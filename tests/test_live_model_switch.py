@@ -88,6 +88,38 @@ class LiveModelSwitchTests(unittest.TestCase):
             self.assertEqual((choice.provider, choice.model), ("claude", "claude-opus-5-5"))
             store.close()
 
+    def test_model_set_accepts_a_provider_only_entry_and_routes_by_tier(self) -> None:
+        # 2026-11-28: the live `jbi model '[{"provider":"glm"}]'` raised KeyError 'model' in
+        # the engine log line, so a by-tier cascade could not be set on a running run.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(
+                Path(tmp) / "run.db",
+                protocol.initial_state(
+                    "r-live", "2026-11-28T00:00:00Z", name="wave5", mode="existing",
+                    target=tmp, max_sessions=5, lanes=4, tmux="tmux",
+                ),
+            )
+            store.commit("run.phase", Changes().replace("run", "phase", "execute"))
+            runtime = FakeRuntime()
+            runtime.cooldowns.mark("glm", 120.0)
+            engine = Engine(store, lambda *a, **k: "", runtime=runtime)
+
+            res = engine.submit({"id": "cmd-model-2", "type": "model.set",
+                                 "payload": {"cascade": '[{"provider":"glm"}]'}})
+            self.assertTrue(res["accepted"], res)
+            self.assertFalse(runtime.cooldowns.cooling("glm"))
+
+            state = store.snapshot()[1]
+            self.assertEqual(state["config"]["provider_cascade"], [{"provider": "glm"}])
+            self.assertTrue(state["accounts"]["glm"]["enabled"])
+            for account in state["accounts"].values():
+                account["status"] = "ok"
+            implement = models.select(state, "implement", cooldowns=runtime.cooldowns)
+            verify = models.select(state, "verify", cooldowns=runtime.cooldowns)
+            self.assertEqual((implement.provider, implement.model), ("glm", "anthropic-glm-5-3"))
+            self.assertEqual((verify.provider, verify.model), ("glm", "anthropic-glm-5-4"))
+            store.close()
+
     def test_cli_model_command_sends_model_set(self) -> None:
         fake_client = mock.MagicMock()
         fake_client.send.return_value = {"protocol": 1, "accepted": True, "id": "cli-1", "seq": 9}
