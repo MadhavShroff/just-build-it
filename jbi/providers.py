@@ -347,8 +347,9 @@ def _glm_call(model: str, prompt: Prompt, timeout: int) -> tuple[str, dict]:
         base, headers = _glm_gateway()
     except BrokerError as error:
         raise ValueError(str(error)) from None
+    user = prompt.user + ("\n\nReply with one JSON value and no other text." if prompt.expect_json else "")
     body = json.dumps({"model": model, "max_tokens": 16000, "system": prompt.system,
-                       "messages": [{"role": "user", "content": prompt.user}]}).encode()
+                       "messages": [{"role": "user", "content": user}]}).encode()
     request = urllib.request.Request(f"{base}/v1/messages", data=body, method="POST",
                                      headers={"Content-Type": "application/json",
                                               "anthropic-version": "2023-06-01", **headers})

@@ -26,6 +26,8 @@ MASKED_HOME_DIRS: tuple[str, ...] = (
     ".tangram-dev",
     ".gemini",
     ".codex",
+    # The fleet gateway token and every other provider key (2026-11-28 review).
+    ".secrets",
 )
 
 

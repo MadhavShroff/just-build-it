@@ -1,7 +1,7 @@
 // Model selection for display. Mirrors jbi/models.py: the first enabled provider whose
 // last probe did not fail, in preference order; the simulator is the fallback.
 
-const PREFERENCE = ['agy', 'codex', 'claude', 'openai-compatible', 'simulator'];
+const PREFERENCE = ['agy', 'codex', 'claude', 'openai-compatible', 'glm', 'simulator'];
 
 export function usableProviders(schema, state) {
   const providers = schema.models.providers;

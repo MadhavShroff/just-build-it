@@ -77,29 +77,28 @@ def _transient_provider_error(detail: str) -> bool:
 
 # An account quota names when it resets. The cooldown follows the stated reset
 # plus a margin, and never runs past the ceiling, so a garbled number cannot
-# retire a provider for good.
-QUOTA_RESET = re.compile(r"resets?\s+in\s+((?:\d+\s*[dhms]\s*)+)", re.IGNORECASE)
-QUOTA_RESET_UNITS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+# retire a provider for good. Only the harness's own HTTP failure line counts:
+# claude_mux_lite writes it as "ERROR: HTTP <status>: <body>". Task output that
+# says "429" or "resets in 2h" never cools a lane (2026-11-28 review).
+QUOTA_FAILURE_LINE = re.compile(r"^ERROR: HTTP 429: (?P<body>.*)$", re.MULTILINE)
+QUOTA_RESET = re.compile(r"\bresets?\s+in\s+(?P<span>(?:\d+\s*(?:ms|[dhms])(?![a-z])\s*)+)", re.IGNORECASE)
+QUOTA_RESET_PART = re.compile(r"(\d+)\s*(ms|[dhms])(?![a-z])", re.IGNORECASE)
+QUOTA_RESET_UNITS = {"d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0, "ms": 0.001}
 QUOTA_RESET_MARGIN_S = 300.0
 QUOTA_RESET_CEILING_S = 8 * 86400.0
 
 
 def _quota_reset_seconds(detail: str) -> float | None:
-    """Seconds until a provider quota resets, when the failure text states it. Else None.
-
-    Only a quota or rate-limit failure counts: the same words in task output never
-    cool a lane."""
-    lower = str(detail).lower()
-    if not any(tok in lower for tok in ("429", "quota", "resource_exhausted", "rate_limit")):
-        return None
-    match = QUOTA_RESET.search(str(detail))
-    if not match:
-        return None
-    total = sum(int(n) * QUOTA_RESET_UNITS[u.lower()]
-                for n, u in re.findall(r"(\d+)\s*([dhms])", match.group(1), re.IGNORECASE))
-    if total <= 0:
-        return None
-    return float(min(total, QUOTA_RESET_CEILING_S))
+    """Seconds until a provider quota resets, when the harness's HTTP 429 line states it. Else None."""
+    for line in QUOTA_FAILURE_LINE.finditer(str(detail)):
+        match = QUOTA_RESET.search(line.group("body"))
+        if not match:
+            continue
+        total = sum(int(n) * QUOTA_RESET_UNITS[u.lower()]
+                    for n, u in QUOTA_RESET_PART.findall(match.group("span")))
+        if total > 0:
+            return float(min(total, QUOTA_RESET_CEILING_S))
+    return None
 
 
 SUMMARY_FAILURE_MARKERS: tuple[str, ...] = (
@@ -1046,6 +1045,12 @@ class Supervisor:
             for want in override.get("prefer") or []:
                 if isinstance(want, dict) and want.get("provider") and want.get("model"):
                     wanted.setdefault(str(want["provider"]).strip().lower(), set()).add(str(want["model"]))
+        # A reviewer provider runs only when its account is enabled (seeding and
+        # resume enable it), so only an enabled one needs the preflight probe.
+        accounts = state.get("accounts") or {}
+        for provider, model in models.reviewer_overrides().values():
+            if (accounts.get(provider) or {}).get("enabled"):
+                wanted.setdefault(provider, set()).add(model)
         for provider, named in wanted.items():
             if provider not in providers.catalog()["providers"]:
                 continue

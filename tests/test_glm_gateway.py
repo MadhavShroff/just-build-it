@@ -17,7 +17,9 @@ from pathlib import Path
 from unittest import mock
 
 from claude_mux_lite import credentials
-from jbi import models, providers, supervisor as sup_mod
+from claude_mux_lite import sandbox
+from jbi import cli, models, providers, supervisor as sup_mod
+from jbi.store import Store
 from jbi.supervisor import Session
 
 
@@ -66,6 +68,21 @@ class GatewayCredentialTests(unittest.TestCase):
         self.assertEqual(key, "")
         self.assertEqual(headers, {credentials.GLM_TOKEN_HEADER: "tok-abc"})
         self.assertEqual(upstream, "http://127.0.0.9:8945")
+
+    def test_an_inherited_base_url_cannot_redirect_a_glm_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _env_file(Path(tmp), GOOD)
+            env = {credentials.PROVIDER_ENV_VAR: "glm", credentials.GLM_ENV_FILE_VAR: str(path),
+                   "CLAUDE_MUX_BASE_URL": "https://elsewhere.example", "CLAUDE_MUX_API_KEY": "sk-ant-x"}
+            with self.assertRaises(credentials.BrokerError):
+                credentials.take_from_environment(env)
+
+    def test_the_bash_sandbox_hides_the_secrets_directory(self) -> None:
+        self.assertIn(".secrets", sandbox.MASKED_HOME_DIRS)
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".secrets").mkdir()
+            args = sandbox.secret_mask_args(Path(tmp))
+        self.assertIn(str(Path(tmp) / ".secrets"), args)
 
     def test_glm_is_an_agent_provider_with_tiers(self) -> None:
         self.assertIn("glm", models.AGENT_PROVIDERS)
@@ -125,14 +142,22 @@ AGY_QUOTA = ('ERROR: HTTP 429: error: Individual quota reached. Please upgrade y
 class QuotaResetTests(unittest.TestCase):
     def test_parses_the_stated_reset(self) -> None:
         self.assertEqual(sup_mod._quota_reset_seconds(AGY_QUOTA), 113 * 3600 + 33 * 60 + 28)
-        self.assertEqual(sup_mod._quota_reset_seconds("HTTP 429 quota. Resets in 2d 4h"), 2 * 86400 + 4 * 3600)
+        self.assertEqual(sup_mod._quota_reset_seconds("ERROR: HTTP 429: quota. Resets in 2d 4h"), 2 * 86400 + 4 * 3600)
 
-    def test_ignores_text_that_is_not_a_quota_failure(self) -> None:
-        self.assertIsNone(sup_mod._quota_reset_seconds("the cache resets in 5m after a test run"))
-        self.assertIsNone(sup_mod._quota_reset_seconds("HTTP 429 rate_limit_error"))
+    def test_ignores_text_that_is_not_the_harness_429_line(self) -> None:
+        for text in ("the cache resets in 5m after a test run",
+                     "ERROR: HTTP 429: rate_limit_error",
+                     "error at line 1429: counter resets in 2h",
+                     "disk quota test: cache resets in 3d",
+                     "ERROR: HTTP 503: overloaded. Resets in 2h",
+                     "FAIL suite: expected 429, got 200. Retry resets in 1h"):
+            self.assertIsNone(sup_mod._quota_reset_seconds(text), text)
+
+    def test_reads_milliseconds_as_milliseconds(self) -> None:
+        self.assertEqual(sup_mod._quota_reset_seconds("ERROR: HTTP 429: quota. Resets in 500ms"), 0.5)
 
     def test_caps_a_garbled_reset(self) -> None:
-        self.assertEqual(sup_mod._quota_reset_seconds("HTTP 429 quota. Resets in 9999h"),
+        self.assertEqual(sup_mod._quota_reset_seconds("ERROR: HTTP 429: quota. Resets in 9999h"),
                          sup_mod.QUOTA_RESET_CEILING_S)
 
     def _cool(self, detail: str) -> models.ProviderCooldowns:
@@ -158,6 +183,39 @@ class QuotaResetTests(unittest.TestCase):
         self.assertLessEqual(cooldowns.remaining("agy/gemini-4-neon-medium"), 120.0)
 
 
+class ReviewerSeedingTests(unittest.TestCase):
+    """A default agy run must enable every provider the reviewer map names (2026-11-28 review)."""
+
+    def _store(self, tmp: str) -> Store:
+        store = Store(Path(tmp) / "s.db", {"run": {"id": "r"}, "accounts": {}, "timeline": [],
+                                           "config": {}, "plan": {"tasks": {}}, "sessions": {}})
+        self.addCleanup(store.close)
+        return store
+
+    def test_a_fresh_default_run_enables_the_reviewer_providers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_obj = cli.Run.__new__(cli.Run)
+            run_obj.store = self._store(tmp)
+            run_obj._seed_accounts(offline=False, agent_provider="agy", cascade=None)
+            for provider, _model in models.reviewer_overrides().values():
+                self.assertTrue(run_obj.store.read(f"/accounts/{provider}/enabled"), provider)
+
+    def test_a_resumed_run_enables_the_reviewer_providers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            cli.prepare_resume(store)
+            for provider, _model in models.reviewer_overrides().values():
+                self.assertTrue(store.read(f"/accounts/{provider}/enabled"), provider)
+
+    def test_an_offline_run_still_enables_only_the_simulator(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_obj = cli.Run.__new__(cli.Run)
+            run_obj.store = self._store(tmp)
+            run_obj._seed_accounts(offline=True, agent_provider="agy", cascade=None)
+            self.assertFalse(run_obj.store.read("/accounts/glm/enabled"))
+            self.assertTrue(run_obj.store.read("/accounts/simulator/enabled"))
+
+
 class ReviewerMapTests(unittest.TestCase):
     def test_reviewer_models_are_distinct_from_each_other_and_the_cascade_reviewer(self) -> None:
         reviewers = models.reviewer_overrides()
@@ -169,6 +227,33 @@ class ReviewerMapTests(unittest.TestCase):
             self.assertIn(model, models.catalog()["providers"][provider]["models"].values()
                           if provider != "glm" else
                           ("anthropic-glm-5-3", "anthropic-glm-5-turbo", "anthropic-glm-5-3-flash"))
+
+
+class DefaultRunReviewFanoutTests(unittest.TestCase):
+    """The review step of a default agy run reads on four distinct models (2026-11-28 review, Q4)."""
+
+    def test_four_distinct_reviewer_models_after_default_seeding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "s.db", {"run": {"id": "r"}, "accounts": {}, "timeline": [],
+                                               "config": {"profile": "balanced"}, "plan": {"tasks": {}},
+                                               "sessions": {}})
+            self.addCleanup(store.close)
+            run_obj = cli.Run.__new__(cli.Run)
+            run_obj.store = store
+            run_obj._seed_accounts(offline=False, agent_provider="agy", cascade=None)
+            state = store.snapshot()[1]
+            for name in state["accounts"]:
+                state["accounts"][name]["status"] = "ok"
+            cooldowns = models.ProviderCooldowns()
+            reviewers = models.reviewer_overrides()
+            picks = {}
+            for stage in ("review-cascade", "review-ds-1", "review-ds-2", "review-ds-3"):
+                choice = models.select(state, "review", cooldowns=cooldowns)
+                override = reviewers.get(stage)
+                if override is not None and override[0] in models.usable(state):
+                    choice = models.Choice(override[0], override[1], choice.tier)
+                picks[stage] = (choice.provider, choice.model)
+        self.assertEqual(len(set(picks.values())), 4, picks)
 
 
 if __name__ == "__main__":

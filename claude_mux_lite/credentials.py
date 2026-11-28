@@ -534,10 +534,14 @@ def take_from_environment(environ: Mapping[str, str]) -> tuple[str, dict[str, st
         if not isinstance(headers, dict) or not all(isinstance(k, str) and isinstance(v, str)
                                                     for k, v in headers.items()):
             raise BrokerError("CLAUDE_MUX_HEADERS must be a JSON object of strings")
+    provider = (environ.get(PROVIDER_ENV_VAR) or "").strip().lower()
     explicit_base = environ.get("CLAUDE_MUX_BASE_URL")
+    if explicit_base and provider == "glm":
+        # glm reads its address and token from the gateway env file only, so an
+        # inherited base URL can never carry a stray key to another endpoint.
+        raise BrokerError("CLAUDE_MUX_BASE_URL is set for provider glm; unset it")
     if explicit_base:
         return key, headers, explicit_base
-    provider = (environ.get(PROVIDER_ENV_VAR) or "").strip().lower()
     if provider == "agy":
         return key, headers, AGY_CLI_UPSTREAM
     if provider == "claude":
