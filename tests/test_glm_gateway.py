@@ -1,0 +1,175 @@
+"""The glm provider (the fleet gateway) and the quota-reset cooldown.
+
+Founder order 2026-11-28: wave-5 moves to smaller implementer models while the
+Gemini quota is spent (reset in about 113 hours) and the raw-HTTP Claude lane
+answers 429. GLM reaches the run only through the fleet gateway, whose token lives
+in ~/.secrets/glm-proxy.env. These tests pin the credential rules and the cooldown.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from claude_mux_lite import credentials
+from jbi import models, providers, supervisor as sup_mod
+from jbi.supervisor import Session
+
+
+def _env_file(folder: Path, text: str, mode: int = 0o600) -> Path:
+    path = folder / "glm-proxy.env"
+    path.write_text(text, encoding="utf-8")
+    os.chmod(path, mode)
+    return path
+
+
+GOOD = "GLM_PROXY_TOKEN=tok-abc\nGLM_PROXY_BIND=127.0.0.9\nGLM_PROXY_PORT=8945\n"
+
+
+class GatewayCredentialTests(unittest.TestCase):
+    def test_reads_base_and_token_from_the_env_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _env_file(Path(tmp), "# comment\nexport " + GOOD)
+            base, token = credentials.glm_gateway({credentials.GLM_ENV_FILE_VAR: str(path)})
+        self.assertEqual(base, "http://127.0.0.9:8945")
+        self.assertEqual(token, "tok-abc")
+
+    def test_refuses_a_file_open_to_group_or_other(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _env_file(Path(tmp), GOOD, mode=0o644)
+            with self.assertRaises(credentials.BrokerError):
+                credentials.glm_gateway({credentials.GLM_ENV_FILE_VAR: str(path)})
+
+    def test_refuses_a_missing_file_and_missing_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(credentials.BrokerError):
+                credentials.glm_gateway({credentials.GLM_ENV_FILE_VAR: str(Path(tmp) / "absent")})
+            path = _env_file(Path(tmp), "GLM_PROXY_TOKEN=x\nGLM_PROXY_BIND=h\n")
+            with self.assertRaises(credentials.BrokerError):
+                credentials.glm_gateway({credentials.GLM_ENV_FILE_VAR: str(path)})
+            path = _env_file(Path(tmp), "GLM_PROXY_TOKEN=x\nGLM_PROXY_BIND=h\nGLM_PROXY_PORT=80;x\n")
+            with self.assertRaises(credentials.BrokerError):
+                credentials.glm_gateway({credentials.GLM_ENV_FILE_VAR: str(path)})
+
+    def test_broker_sends_the_token_header_and_never_a_claude_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _env_file(Path(tmp), GOOD)
+            env = {credentials.PROVIDER_ENV_VAR: "glm", credentials.GLM_ENV_FILE_VAR: str(path),
+                   "CLAUDE_MUX_API_KEY": "sk-ant-should-not-travel",
+                   "ANTHROPIC_BASE_URL": "https://api.anthropic.com"}
+            key, headers, upstream = credentials.take_from_environment(env)
+        self.assertEqual(key, "")
+        self.assertEqual(headers, {credentials.GLM_TOKEN_HEADER: "tok-abc"})
+        self.assertEqual(upstream, "http://127.0.0.9:8945")
+
+    def test_glm_is_an_agent_provider_with_tiers(self) -> None:
+        self.assertIn("glm", models.AGENT_PROVIDERS)
+        tiers = models.catalog()["providers"]["glm"]["models"]
+        self.assertEqual(tiers["S"], "anthropic-glm-5-3")
+        self.assertEqual(tiers["L"], "anthropic-glm-5-4")
+
+
+class GatewayProbeTests(unittest.TestCase):
+    def _probe(self, payload: dict) -> providers.ProbeResult:
+        body = json.dumps(payload).encode()
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read(self, *_):
+                return body
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _env_file(Path(tmp), GOOD)
+            seen = {}
+
+            def fake_open(request, timeout=None):
+                seen["url"] = request.full_url
+                seen["header"] = request.get_header(credentials.GLM_TOKEN_HEADER.capitalize())
+                return Response()
+
+            with mock.patch.dict(os.environ, {credentials.GLM_ENV_FILE_VAR: str(path)}), \
+                    mock.patch.object(providers.urllib.request, "urlopen", fake_open):
+                result = providers.probe("glm")
+        self.assertEqual(seen["url"], "http://127.0.0.9:8945/v1/models")
+        self.assertEqual(seen["header"], "tok-abc")
+        return result
+
+    def test_probe_lists_only_glm_models(self) -> None:
+        result = self._probe({"data": [{"id": "anthropic-glm-5-3"}, {"id": "anthropic-morph-kimik31"}]})
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.models, ["anthropic-glm-5-3"])
+        self.assertNotIn("tok-abc", result.detail)
+
+    def test_probe_fails_when_the_gateway_lists_no_glm(self) -> None:
+        self.assertEqual(self._probe({"data": [{"id": "anthropic-morph-kimik31"}]}).status, "failed")
+
+    def test_probe_is_missing_without_the_env_file(self) -> None:
+        with mock.patch.dict(os.environ, {credentials.GLM_ENV_FILE_VAR: "/nonexistent/glm.env"}):
+            self.assertEqual(providers.probe("glm").status, "missing")
+
+
+AGY_QUOTA = ('ERROR: HTTP 429: error: Individual quota reached. Please upgrade your subscription '
+             'to increase your limits. Resets in 113h33m28s.\nAGY_ERROR: {"status":"RESOURCE_EXHAUSTED"}')
+
+
+class QuotaResetTests(unittest.TestCase):
+    def test_parses_the_stated_reset(self) -> None:
+        self.assertEqual(sup_mod._quota_reset_seconds(AGY_QUOTA), 113 * 3600 + 33 * 60 + 28)
+        self.assertEqual(sup_mod._quota_reset_seconds("HTTP 429 quota. Resets in 2d 4h"), 2 * 86400 + 4 * 3600)
+
+    def test_ignores_text_that_is_not_a_quota_failure(self) -> None:
+        self.assertIsNone(sup_mod._quota_reset_seconds("the cache resets in 5m after a test run"))
+        self.assertIsNone(sup_mod._quota_reset_seconds("HTTP 429 rate_limit_error"))
+
+    def test_caps_a_garbled_reset(self) -> None:
+        self.assertEqual(sup_mod._quota_reset_seconds("HTTP 429 quota. Resets in 9999h"),
+                         sup_mod.QUOTA_RESET_CEILING_S)
+
+    def _cool(self, detail: str) -> models.ProviderCooldowns:
+        fake = mock.Mock()
+        fake.cooldowns = models.ProviderCooldowns()
+        session = Session(sid="s", task="T", role="implement", status_path=Path("/dev/null"), window=None,
+                          status={"exit_code": 1, "turns": 0})
+        sup_mod.Supervisor._maybe_cool_lane(fake, "T", models.Choice("agy", "gemini-4-neon-medium", "S"),
+                                            session, detail)
+        return fake.cooldowns
+
+    def test_a_quota_failure_cools_the_lane_and_the_provider_until_the_reset(self) -> None:
+        cooldowns = self._cool(AGY_QUOTA)
+        self.assertTrue(cooldowns.cooling("agy"))
+        self.assertTrue(cooldowns.cooling("agy/gemini-4-neon-medium"))
+        self.assertGreater(cooldowns.remaining("agy"), 113 * 3600)
+        self.assertFalse(math.isinf(cooldowns.remaining("agy")))
+
+    def test_a_plain_429_still_cools_only_the_lane_for_two_minutes(self) -> None:
+        cooldowns = self._cool('ERROR: HTTP 429: {"type":"rate_limit_error"}')
+        self.assertFalse(cooldowns.cooling("agy"))
+        self.assertTrue(cooldowns.cooling("agy/gemini-4-neon-medium"))
+        self.assertLessEqual(cooldowns.remaining("agy/gemini-4-neon-medium"), 120.0)
+
+
+class ReviewerMapTests(unittest.TestCase):
+    def test_reviewer_models_are_distinct_from_each_other_and_the_cascade_reviewer(self) -> None:
+        reviewers = models.reviewer_overrides()
+        chosen = [reviewers[name] for name in ("review-ds-1", "review-ds-2", "review-ds-3")]
+        self.assertEqual(len(set(chosen)), 3)
+        cascade_reviewer = ("glm", models.catalog()["providers"]["glm"]["models"]["L"])
+        self.assertNotIn(cascade_reviewer, chosen)
+        for provider, model in chosen:
+            self.assertIn(model, models.catalog()["providers"][provider]["models"].values()
+                          if provider != "glm" else
+                          ("anthropic-glm-5-3", "anthropic-glm-5-turbo", "anthropic-glm-5-3-flash"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -66,7 +66,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     start.add_argument("--ci-service", choices=("ci-conductor",), default="ci-conductor",
                        help="the only service that can merge a verified task")
     start.add_argument("--no-tailscale", action="store_true", help="listen on loopback only")
-    start.add_argument("--provider", default="agy", choices=("agy", "openai-compatible", "claude", "codex"),
+    start.add_argument("--provider", default="agy", choices=("agy", "glm", "openai-compatible", "claude", "codex"),
                        help="the provider that dispatches agent stages. Default agy: the standing order of "
                             "2026-11-13 puts no Claude model in any subagent. Name claude only when the "
                             "founder asks for it for this run.")

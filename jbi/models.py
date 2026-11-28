@@ -21,12 +21,12 @@ CATALOG_PATH = Path(__file__).parent / "data" / "models.json"
 # The providers a stage can actually dispatch on: agents.command builds an argument
 # list only for these. A provider that can name a model but start no agent is never a
 # routing target, however healthy its account probe reads.
-AGENT_PROVIDERS = ("agy", "claude", "codex", "openai-compatible")
+AGENT_PROVIDERS = ("agy", "glm", "claude", "codex", "openai-compatible")
 # The order in which enabled providers are tried. The simulator is always last.
 # agy is FIRST: founder order 2026-11-17 puts the DAG execution nodes on agy, and
 # founder order 2026-11-13 puts no Claude model in any subagent. Claude is kept on
 # the list because a run may name it explicitly; it is not the default.
-PREFERENCE = ("agy", "codex", "claude", "openai-compatible", "simulator")
+PREFERENCE = ("agy", "glm", "codex", "claude", "openai-compatible", "simulator")
 # The founder cascade, amended 2026-11-24: opus 5.5 first, then Gemini Neon, falling
 # back to Carbon. `--cascade founder` installs it as the run's provider order. No
 # morph model is in it: morph answers 401, and nothing in jbi may depend on it.

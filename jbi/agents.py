@@ -28,6 +28,8 @@ PROVIDER_ENV: dict[str, tuple[str, ...]] = {
                "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CONFIG_DIR"),
     "codex": ("OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME"),
     "agy": ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"),
+    # The broker reads the gateway token from this file (default ~/.secrets/glm-proxy.env).
+    "glm": ("JBI_GLM_ENV_FILE",),
     "openai-compatible": ("OPENAI_API_KEY", "OPENAI_BASE_URL", "JBI_OPENAI_BASE_URL"),
     "simulator": ("JBI_SIM_FAIL", "JBI_SIM_SLOW"),
 }
@@ -177,7 +179,7 @@ def parse_usage(provider: str, line: str, usage: Usage) -> None:
     if not isinstance(event, dict):
         return
     kind = event.get("type")
-    if provider in ("claude", "simulator", "agy") and kind == "result":
+    if provider in ("claude", "glm", "simulator", "agy") and kind == "result":
         data = event.get("usage") or event.get("stats") or {}
         if isinstance(data, dict):
             cost = event.get("total_cost_usd")

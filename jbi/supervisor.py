@@ -75,6 +75,33 @@ def _transient_provider_error(detail: str) -> bool:
     return any(token in lower for token in TRANSIENT_PROVIDER_TOKENS)
 
 
+# An account quota names when it resets. The cooldown follows the stated reset
+# plus a margin, and never runs past the ceiling, so a garbled number cannot
+# retire a provider for good.
+QUOTA_RESET = re.compile(r"resets?\s+in\s+((?:\d+\s*[dhms]\s*)+)", re.IGNORECASE)
+QUOTA_RESET_UNITS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+QUOTA_RESET_MARGIN_S = 300.0
+QUOTA_RESET_CEILING_S = 8 * 86400.0
+
+
+def _quota_reset_seconds(detail: str) -> float | None:
+    """Seconds until a provider quota resets, when the failure text states it. Else None.
+
+    Only a quota or rate-limit failure counts: the same words in task output never
+    cool a lane."""
+    lower = str(detail).lower()
+    if not any(tok in lower for tok in ("429", "quota", "resource_exhausted", "rate_limit")):
+        return None
+    match = QUOTA_RESET.search(str(detail))
+    if not match:
+        return None
+    total = sum(int(n) * QUOTA_RESET_UNITS[u.lower()]
+                for n, u in re.findall(r"(\d+)\s*([dhms])", match.group(1), re.IGNORECASE))
+    if total <= 0:
+        return None
+    return float(min(total, QUOTA_RESET_CEILING_S))
+
+
 SUMMARY_FAILURE_MARKERS: tuple[str, ...] = (
     "FAIL ",
     "● ",
@@ -1456,7 +1483,8 @@ class Supervisor:
                                    pool=self.provider_pool, cooldowns=self.cooldowns)
             override = reviewers.get(stage.name)
             if override is not None and override[0] in models.usable(state) \
-                    and not self.cooldowns.cooling(f"{override[0]}/{override[1]}"):
+                    and not self.cooldowns.cooling(f"{override[0]}/{override[1]}") \
+                    and not self.cooldowns.cooling(override[0]):
                 choice = models.Choice(override[0], override[1], choice.tier)
             choices[stage.name] = choice
         lanes: dict[tuple[str, str], str] = {}
@@ -1639,6 +1667,19 @@ class Supervisor:
             "retries exhausted",
         ))
         zero_turn_error = session.status.get("turns") == 0
+        reset_s = _quota_reset_seconds(detail)
+        if reset_s is not None:
+            # An account quota names its own reset ("Individual quota reached ...
+            # Resets in 113h33m28s"). It burns every model of the provider, so the
+            # provider cools with the lane: a 120-second cooldown re-burned one
+            # attempt per thaw for every task on the run (wave-5, 2026-11-28).
+            until = reset_s + QUOTA_RESET_MARGIN_S
+            self.cooldowns.mark(lane_key, until)
+            self.cooldowns.mark(choice.provider, until)
+            self.store.log("cascade", f"{tid}: {choice.provider} quota is spent; {lane_key} and "
+                                      f"{choice.provider} cool for {int(until)}s, until the stated reset",
+                           task=tid)
+            return
         if provider_error or zero_turn_error:
             self.cooldowns.mark(lane_key, 120.0)
             self.store.log("cascade", f"{tid}: {lane_key} cooled after dispatch error", task=tid)

@@ -131,7 +131,7 @@ def _normalize_json_node(node: Any) -> dict[str, Any]:
 # provider"). It is a routing choice, never a speed choice: the scheduler still
 # defaults to the account preference, and an override names one provider for one node.
 _OVERRIDE_KEYS = ("prefer", "pin", "profile")
-_PROVIDERS = ("agy", "claude", "codex", "openai-compatible", "simulator")
+_PROVIDERS = ("agy", "glm", "claude", "codex", "openai-compatible", "simulator")
 
 
 def _validate_override(node: dict[str, Any]) -> None:

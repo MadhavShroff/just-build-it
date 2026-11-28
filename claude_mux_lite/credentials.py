@@ -476,6 +476,51 @@ def _claude_oauth_token(environ: Mapping[str, str]) -> str:
     return token.strip() if isinstance(token, str) else ""
 
 
+GLM_ENV_FILE_VAR = "JBI_GLM_ENV_FILE"
+GLM_TOKEN_HEADER = "X-Glm-Proxy-Token"
+
+
+def _glm_env_file(environ: Mapping[str, str]) -> Path:
+    named = environ.get(GLM_ENV_FILE_VAR)
+    if named:
+        return Path(named)
+    return Path(environ.get("HOME") or str(Path.home())) / ".secrets" / "glm-proxy.env"
+
+
+def glm_gateway(environ: Mapping[str, str]) -> tuple[str, str]:
+    """The fleet gateway base URL and its client token, read from the gateway's env file.
+
+    The file is the one `claude-mux` sources (GLM_PROXY_BIND, GLM_PROXY_PORT,
+    GLM_PROXY_TOKEN). It must be a regular file owned by this user and closed to
+    group and other, so a planted file cannot redirect an agent's traffic. The
+    token never leaves the broker: the child holds only the broker's random token.
+    """
+    path = _glm_env_file(environ)
+    try:
+        st = path.stat()
+        if not path.is_file() or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise BrokerError(f"{path} must be a regular file owned by this user with mode 600")
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        raise BrokerError(f"the GLM gateway env file {path} is not readable") from None
+    values: dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, value = line.split("=", 1)
+        name = name.strip()
+        if name.startswith("export "):
+            name = name[len("export "):].strip()
+        values[name] = value.strip().strip("'\"")
+    bind, port, token = values.get("GLM_PROXY_BIND"), values.get("GLM_PROXY_PORT"), values.get("GLM_PROXY_TOKEN")
+    if not (bind and port and token):
+        raise BrokerError(f"{path} must set GLM_PROXY_BIND, GLM_PROXY_PORT and GLM_PROXY_TOKEN")
+    if not port.isdigit():
+        raise BrokerError(f"GLM_PROXY_PORT in {path} is not a port number")
+    return f"http://{bind}:{port}", token
+
+
 def take_from_environment(environ: Mapping[str, str]) -> tuple[str, dict[str, str], str]:
     """The real key, the extra headers and the real base URL. Read once from the environment."""
     key = environ.get("CLAUDE_MUX_API_KEY", "")
@@ -506,6 +551,11 @@ def take_from_environment(environ: Mapping[str, str]) -> tuple[str, dict[str, st
             merged_headers.setdefault("anthropic-beta", "oauth-2025-04-20")
         upstream = environ.get("ANTHROPIC_BASE_URL") or ANTHROPIC_BASE_URL
         return key, merged_headers, upstream
+    if provider == "glm":
+        # No Authorization travels: the gateway reads its own token header, and a stray
+        # Claude key in Authorization would let it serve the turn on a Claude account.
+        base, token = glm_gateway(environ)
+        return "", {**headers, GLM_TOKEN_HEADER: token}, base
     if provider == "openai-compatible":
         upstream = environ.get("JBI_OPENAI_BASE_URL") or environ.get("OPENAI_BASE_URL") or DEFAULT_BASE_URL
         if not key:

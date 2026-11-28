@@ -212,12 +212,38 @@ def _probe_endpoint(_: str) -> ProbeResult:
     return ProbeResult("ok", f"{len(ids)} models at {base}", ids)
 
 
+def _glm_gateway() -> tuple[str, dict[str, str]]:
+    """The gateway base URL and its token header. Raises BrokerError when the env file is unusable."""
+    from claude_mux_lite import credentials
+    base, token = credentials.glm_gateway(os.environ)
+    return base, {credentials.GLM_TOKEN_HEADER: token}
+
+
+def _probe_glm(_: str) -> ProbeResult:
+    """List the gateway's live models. The gateway is the fleet's llm-provider-proxy."""
+    from claude_mux_lite.credentials import BrokerError
+    try:
+        base, headers = _glm_gateway()
+    except BrokerError as error:
+        return ProbeResult("missing", str(error))
+    request = urllib.request.Request(f"{base}/v1/models", headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=PROBE_TIMEOUT) as response:
+            ids = [m["id"] for m in json.load(response).get("data", [])]
+    except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError) as error:
+        return ProbeResult("failed", f"{base}/v1/models gave no model list: {type(error).__name__}")
+    glm = [i for i in ids if isinstance(i, str) and "glm" in i]
+    if not glm:
+        return ProbeResult("failed", f"{base}/v1/models lists no GLM model")
+    return ProbeResult("ok", f"{len(glm)} GLM models at the gateway", glm)
+
+
 def _probe_simulator(_: str) -> ProbeResult:
     return ProbeResult("ok", "Always available", _catalog_models("simulator"))
 
 
 PROBES: dict[str, Callable[[str], ProbeResult]] = {
-    "claude": _probe_claude, "codex": _probe_codex, "agy": _probe_agy,
+    "claude": _probe_claude, "codex": _probe_codex, "agy": _probe_agy, "glm": _probe_glm,
     "openai-compatible": _probe_endpoint, "simulator": _probe_simulator,
 }
 
@@ -314,6 +340,28 @@ def _cli_call(provider: str, model: str, prompt: Prompt, timeout: int) -> tuple[
     return parse(done.stdout)
 
 
+def _glm_call(model: str, prompt: Prompt, timeout: int) -> tuple[str, dict]:
+    """One Messages API completion through the fleet gateway. The token stays in this process."""
+    from claude_mux_lite.credentials import BrokerError
+    try:
+        base, headers = _glm_gateway()
+    except BrokerError as error:
+        raise ValueError(str(error)) from None
+    body = json.dumps({"model": model, "max_tokens": 16000, "system": prompt.system,
+                       "messages": [{"role": "user", "content": prompt.user}]}).encode()
+    request = urllib.request.Request(f"{base}/v1/messages", data=body, method="POST",
+                                     headers={"Content-Type": "application/json",
+                                              "anthropic-version": "2023-06-01", **headers})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        data = json.load(response)
+    text = "".join(block.get("text") or "" for block in data.get("content") or []
+                   if isinstance(block, dict) and block.get("type") == "text")
+    if not text.strip():
+        raise ValueError("glm gave no text")
+    usage = data.get("usage") or {}
+    return text, {"tokens_in": usage.get("input_tokens"), "tokens_out": usage.get("output_tokens")}
+
+
 def _http_call(model: str, prompt: Prompt, timeout: int) -> tuple[str, dict]:
     base = _base_url()
     if not base:
@@ -364,6 +412,8 @@ def completer(state_reader: Callable[[], dict], *, timeout: int = CALL_TIMEOUT,
                 try:
                     if provider == "openai-compatible":
                         text, usage = _http_call(model, prompt, timeout)
+                    elif provider == "glm":
+                        text, usage = _glm_call(model, prompt, timeout)
                     else:
                         text, usage = _cli_call(provider, model, prompt, timeout)
                     return Completion(text=text, model=model, provider=provider, **usage)
