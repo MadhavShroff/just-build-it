@@ -26,7 +26,9 @@ AGENT_PROVIDERS = ("agy", "glm", "claude", "codex", "openai-compatible")
 # agy is FIRST: founder order 2026-11-17 puts the DAG execution nodes on agy, and
 # founder order 2026-11-13 puts no Claude model in any subagent. Claude is kept on
 # the list because a run may name it explicitly; it is not the default.
-PREFERENCE = ("agy", "glm", "codex", "claude", "openai-compatible", "simulator")
+# glm comes after the original order: it is never the default, but `usable` must list it so
+# a cascade or a reviewer override that names it can run (2026-11-28).
+PREFERENCE = ("agy", "codex", "claude", "openai-compatible", "glm", "simulator")
 # The founder cascade, amended 2026-11-24: opus 5.5 first, then Gemini Neon, falling
 # back to Carbon. `--cascade founder` installs it as the run's provider order. No
 # morph model is in it: morph answers 401, and nothing in jbi may depend on it.
