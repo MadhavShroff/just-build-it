@@ -390,7 +390,7 @@ class CascadeOverride(unittest.TestCase):
                          ["claude-opus-5-5", "gemini-4-neon-high", "gemini-4-carbon-high"])
 
     def test_the_default_preference_order_is_unchanged(self):
-        self.assertEqual(models.PREFERENCE, ("agy", "codex", "claude", "openai-compatible", "simulator"))
+        self.assertEqual(models.PREFERENCE, ("agy", "codex", "claude", "openai-compatible", "glm", "simulator"))
         choice = models.select(self.state(cascade=False), "implement")
         self.assertEqual(choice.provider, "agy", "the default order moved")
 

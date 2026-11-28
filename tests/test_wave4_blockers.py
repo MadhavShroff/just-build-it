@@ -641,7 +641,8 @@ class ReviewerDiversityTest(unittest.TestCase):
         state = _state(self.repo, "r-rev")
         state["accounts"] = {"agy": {"label": "agy", "enabled": True, "status": "ok"},
                              "claude": {"label": "claude", "enabled": True, "status": "ok"},
-                             "codex": {"label": "codex", "enabled": True, "status": "ok"}}
+                             "codex": {"label": "codex", "enabled": True, "status": "ok"},
+                             "glm": {"label": "glm", "enabled": True, "status": "ok"}}
         state["plan"] = waves.compile_plan([
             {"id": "T1", "title": "A", "goal": "Write src/a.txt", "deps": [],
              "owns": ["src/a.txt"], "acceptance": "test -f src/a.txt"},
@@ -670,7 +671,7 @@ class ReviewerDiversityTest(unittest.TestCase):
                          f"two reviewers ran the same model: {models_run}")
         for name, want in configured.items():
             self.assertEqual(by_name[name], want, f"{name} ignored its configured reviewer model")
-        self.assertIn("gemini-4-carbon-high", joined)
+            self.assertIn(want[1], joined)
 
     def test_a_duplicate_reviewer_is_skipped_and_its_record_says_so(self):
         empty_catalog = dict(models.catalog())

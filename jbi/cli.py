@@ -66,7 +66,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     start.add_argument("--ci-service", choices=("ci-conductor",), default="ci-conductor",
                        help="the only service that can merge a verified task")
     start.add_argument("--no-tailscale", action="store_true", help="listen on loopback only")
-    start.add_argument("--provider", default="agy", choices=("agy", "openai-compatible", "claude", "codex"),
+    start.add_argument("--provider", default="agy", choices=("agy", "glm", "openai-compatible", "claude", "codex"),
                        help="the provider that dispatches agent stages. Default agy: the standing order of "
                             "2026-11-13 puts no Claude model in any subagent. Name claude only when the "
                             "founder asks for it for this run.")
@@ -289,6 +289,11 @@ def prepare_resume(store: Store, *, offline: bool = False) -> list[str]:
     cascade = store.read("/config/provider_cascade")
     if isinstance(cascade, list) and cascade:
         _enable_cascade_accounts(store, cascade, offline=offline)
+    # A resumed run never seeds its accounts again, so a reviewer provider added to
+    # data/models.json after the run started is enabled here (2026-11-28 review).
+    from . import models as models_mod
+    _enable_cascade_accounts(store, [{"provider": provider} for provider, _model
+                                     in models_mod.reviewer_overrides().values()], offline=offline)
 
     changes = Changes()
     if store.read("/run/stopping") is not None:
@@ -622,9 +627,15 @@ class Run:
         An explicit cascade enables every provider it names: the founder cascade
         runs on claude and agy, and a JSON cascade names its own providers.
         """
-        from . import providers
+        from . import models, providers
         from .store import Changes
         named = cascade_providers(cascade)
+        # The parallel reviewers name their own providers in data/models.json. A
+        # provider they name and the run never enabled drops out of `usable`, so its
+        # reviewer falls back to the review-cascade model and is skipped as a
+        # duplicate: four reviews collapse to one read (2026-11-28 review). The
+        # preflight probe then disables any of them that does not answer.
+        named |= {provider for provider, _model in models.reviewer_overrides().values()}
         changes = Changes()
         for name in providers.catalog()["providers"]:
             account = providers.blank_account(name)

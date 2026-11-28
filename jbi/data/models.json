@@ -1,5 +1,5 @@
 {
-  "_comment": "Model tiers per provider. Edit this file to change the catalog. Model ids verified 2026-11-04 with each provider CLI.",
+  "_comment": "Model tiers per provider. Edit this file to change the catalog. Model ids verified 2026-11-04 with each provider CLI. glm added 2026-11-28: the fleet gateway (llm-provider-proxy) serves the Z.ai GLM models; ids verified with GET /v1/models.",
   "tiers": {
     "XL": "Largest model, strongest reasoning",
     "L": "Large model, strong reasoning",
@@ -40,6 +40,17 @@
         "XS": "gemini-3.8-flash-low"
       }
     },
+    "glm": {
+      "label": "GLM through the fleet gateway",
+      "cli": null,
+      "auth": "GET <gateway>/v1/models with the gateway token from ~/.secrets/glm-proxy.env",
+      "models": {
+        "XL": "anthropic-glm-5-4",
+        "L": "anthropic-glm-5-4",
+        "S": "anthropic-glm-5-3",
+        "XS": "anthropic-glm-5-3-flash"
+      }
+    },
     "openai-compatible": {
       "label": "Local or OpenAI-compatible endpoint",
       "cli": null,
@@ -64,18 +75,18 @@
     }
   },
   "reviewers": {
-    "_comment": "One distinct reviewer model per parallel review stage. review-cascade runs the run cascade's top rung; the three named stages below must each name a model no other reviewer runs. Remove a stage's entry and it runs the routing default, which reads as a duplicate and is skipped.",
+    "_comment": "One distinct reviewer model per parallel review stage. review-cascade runs the run cascade's top rung; the three named stages below must each name a model no other reviewer runs. Remove a stage's entry and it runs the routing default, which reads as a duplicate and is skipped. 2026-11-28: the Gemini quota is spent until ~2026-12-03 and the raw-HTTP Claude lane answers 429, so the three stages read on three GLM models distinct from each other and from the review-cascade model (glm L tier, anthropic-glm-5-4).",
     "review-ds-1": {
-      "provider": "agy",
-      "model": "gemini-4-carbon-high"
+      "provider": "glm",
+      "model": "anthropic-glm-5-3"
     },
     "review-ds-2": {
-      "provider": "claude",
-      "model": "claude-sonnet-5-5"
+      "provider": "glm",
+      "model": "anthropic-glm-5-turbo"
     },
     "review-ds-3": {
-      "provider": "agy",
-      "model": "gemini-3.8-flash-high"
+      "provider": "glm",
+      "model": "anthropic-glm-5-3-flash"
     }
   }
 }

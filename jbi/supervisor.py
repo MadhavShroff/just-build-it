@@ -75,6 +75,32 @@ def _transient_provider_error(detail: str) -> bool:
     return any(token in lower for token in TRANSIENT_PROVIDER_TOKENS)
 
 
+# An account quota names when it resets. The cooldown follows the stated reset
+# plus a margin, and never runs past the ceiling, so a garbled number cannot
+# retire a provider for good. Only the harness's own HTTP failure line counts:
+# claude_mux_lite writes it as "ERROR: HTTP <status>: <body>". Task output that
+# says "429" or "resets in 2h" never cools a lane (2026-11-28 review).
+QUOTA_FAILURE_LINE = re.compile(r"^ERROR: HTTP 429: (?P<body>.*)$", re.MULTILINE)
+QUOTA_RESET = re.compile(r"\bresets?\s+in\s+(?P<span>(?:\d+\s*(?:ms|[dhms])(?![a-z])\s*)+)", re.IGNORECASE)
+QUOTA_RESET_PART = re.compile(r"(\d+)\s*(ms|[dhms])(?![a-z])", re.IGNORECASE)
+QUOTA_RESET_UNITS = {"d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0, "ms": 0.001}
+QUOTA_RESET_MARGIN_S = 300.0
+QUOTA_RESET_CEILING_S = 8 * 86400.0
+
+
+def _quota_reset_seconds(detail: str) -> float | None:
+    """Seconds until a provider quota resets, when the harness's HTTP 429 line states it. Else None."""
+    for line in QUOTA_FAILURE_LINE.finditer(str(detail)):
+        match = QUOTA_RESET.search(line.group("body"))
+        if not match:
+            continue
+        total = sum(int(n) * QUOTA_RESET_UNITS[u.lower()]
+                    for n, u in QUOTA_RESET_PART.findall(match.group("span")))
+        if total > 0:
+            return float(min(total, QUOTA_RESET_CEILING_S))
+    return None
+
+
 SUMMARY_FAILURE_MARKERS: tuple[str, ...] = (
     "FAIL ",
     "● ",
@@ -1019,6 +1045,12 @@ class Supervisor:
             for want in override.get("prefer") or []:
                 if isinstance(want, dict) and want.get("provider") and want.get("model"):
                     wanted.setdefault(str(want["provider"]).strip().lower(), set()).add(str(want["model"]))
+        # A reviewer provider runs only when its account is enabled (seeding and
+        # resume enable it), so only an enabled one needs the preflight probe.
+        accounts = state.get("accounts") or {}
+        for provider, model in models.reviewer_overrides().values():
+            if (accounts.get(provider) or {}).get("enabled"):
+                wanted.setdefault(provider, set()).add(model)
         for provider, named in wanted.items():
             if provider not in providers.catalog()["providers"]:
                 continue
@@ -1456,7 +1488,8 @@ class Supervisor:
                                    pool=self.provider_pool, cooldowns=self.cooldowns)
             override = reviewers.get(stage.name)
             if override is not None and override[0] in models.usable(state) \
-                    and not self.cooldowns.cooling(f"{override[0]}/{override[1]}"):
+                    and not self.cooldowns.cooling(f"{override[0]}/{override[1]}") \
+                    and not self.cooldowns.cooling(override[0]):
                 choice = models.Choice(override[0], override[1], choice.tier)
             choices[stage.name] = choice
         lanes: dict[tuple[str, str], str] = {}
@@ -1639,6 +1672,19 @@ class Supervisor:
             "retries exhausted",
         ))
         zero_turn_error = session.status.get("turns") == 0
+        reset_s = _quota_reset_seconds(detail)
+        if reset_s is not None:
+            # An account quota names its own reset ("Individual quota reached ...
+            # Resets in 113h33m28s"). It burns every model of the provider, so the
+            # provider cools with the lane: a 120-second cooldown re-burned one
+            # attempt per thaw for every task on the run (wave-5, 2026-11-28).
+            until = reset_s + QUOTA_RESET_MARGIN_S
+            self.cooldowns.mark(lane_key, until)
+            self.cooldowns.mark(choice.provider, until)
+            self.store.log("cascade", f"{tid}: {choice.provider} quota is spent; {lane_key} and "
+                                      f"{choice.provider} cool for {int(until)}s, until the stated reset",
+                           task=tid)
+            return
         if provider_error or zero_turn_error:
             self.cooldowns.mark(lane_key, 120.0)
             self.store.log("cascade", f"{tid}: {lane_key} cooled after dispatch error", task=tid)
