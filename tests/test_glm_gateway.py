@@ -172,6 +172,13 @@ class QuotaResetTests(unittest.TestCase):
         text = ZAI_QUOTA.replace("ERROR: HTTP 429: ", "task output: ")
         self.assertIsNone(sup_mod._quota_reset_seconds(text, now=now))
 
+    def test_a_garbled_reset_at_stamp_returns_none(self) -> None:
+        # Opus verify F1, 2026-11-29: fromisoformat raised, and the uncaught error failed the task for good.
+        now = datetime(2026, 11, 28, 18, 30, 29, tzinfo=timezone.utc)
+        for stamp in ("2026-13-45 02:45:22", "2026-11-29 24:00:00", "2026-02-30 01:00:00", "0001-01-01 00:00:00"):
+            text = f"ERROR: HTTP 429: Your limit will reset at {stamp}"
+            self.assertIsNone(sup_mod._quota_reset_seconds(text, now=now), stamp)
+
     def test_resets_in_wins_over_reset_at(self) -> None:
         now = datetime(2026, 11, 28, 18, 30, 29, tzinfo=timezone.utc)
         text = "ERROR: HTTP 429: quota. Resets in 2h. Your limit will reset at 2026-11-29 02:45:22"

@@ -109,8 +109,12 @@ def _quota_reset_seconds(detail: str, now: datetime | None = None) -> float | No
         at = QUOTA_RESET_AT.search(line.group("body"))
         if not at:
             continue
-        stamp = datetime.fromisoformat(at.group("ts").replace(" ", "T"))
-        reset = (stamp - timedelta(hours=QUOTA_RESET_AT_UTC_OFFSET_H)).replace(tzinfo=timezone.utc)
+        try:
+            stamp = datetime.fromisoformat(at.group("ts").replace(" ", "T"))
+            reset = (stamp - timedelta(hours=QUOTA_RESET_AT_UTC_OFFSET_H)).replace(tzinfo=timezone.utc)
+        except (ValueError, OverflowError):
+            # A garbled stamp (month 13, hour 24, year 0001) states no reset: never fail the task on it.
+            continue
         total = (reset - (now or datetime.now(timezone.utc))).total_seconds()
         if total > 0:
             return float(min(total, QUOTA_RESET_CEILING_S))

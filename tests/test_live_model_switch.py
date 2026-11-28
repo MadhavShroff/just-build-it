@@ -110,6 +110,8 @@ class LiveModelSwitchTests(unittest.TestCase):
             self.assertFalse(runtime.cooldowns.cooling("glm"))
 
             state = store.snapshot()[1]
+            logged = [e.get("text", "") for e in state.get("timeline", []) if e.get("kind") == "config"]
+            self.assertIn("Cascade updated: glm (by tier)", logged)
             self.assertEqual(state["config"]["provider_cascade"], [{"provider": "glm"}])
             self.assertTrue(state["accounts"]["glm"]["enabled"])
             for account in state["accounts"].values():
