@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
 
@@ -84,18 +85,33 @@ QUOTA_FAILURE_LINE = re.compile(r"^ERROR: HTTP 429: (?P<body>.*)$", re.MULTILINE
 QUOTA_RESET = re.compile(r"\bresets?\s+in\s+(?P<span>(?:\d+\s*(?:ms|[dhms])(?![a-z])\s*)+)", re.IGNORECASE)
 QUOTA_RESET_PART = re.compile(r"(\d+)\s*(ms|[dhms])(?![a-z])", re.IGNORECASE)
 QUOTA_RESET_UNITS = {"d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0, "ms": 0.001}
+# Z.ai code 1308 states a clock time: "Your limit will reset at 2026-11-29 02:45:22".
+# The clock is Z.ai local time, UTC+8. Proof: the request id of that reply starts
+# 20261129023029 for a call made at 2026-11-28T18:30:29Z.
+QUOTA_RESET_AT = re.compile(r"\breset\s+at\s+(?P<ts>\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})", re.IGNORECASE)
+QUOTA_RESET_AT_UTC_OFFSET_H = 8.0
 QUOTA_RESET_MARGIN_S = 300.0
 QUOTA_RESET_CEILING_S = 8 * 86400.0
 
 
-def _quota_reset_seconds(detail: str) -> float | None:
-    """Seconds until a provider quota resets, when the harness's HTTP 429 line states it. Else None."""
+def _quota_reset_seconds(detail: str, now: datetime | None = None) -> float | None:
+    """Seconds until a provider quota resets, when the harness's HTTP 429 line states it. Else None.
+
+    `now` is an aware UTC datetime for the "reset at <clock time>" form (default: the real clock)."""
     for line in QUOTA_FAILURE_LINE.finditer(str(detail)):
         match = QUOTA_RESET.search(line.group("body"))
-        if not match:
+        if match:
+            total = sum(int(n) * QUOTA_RESET_UNITS[u.lower()]
+                        for n, u in QUOTA_RESET_PART.findall(match.group("span")))
+            if total > 0:
+                return float(min(total, QUOTA_RESET_CEILING_S))
             continue
-        total = sum(int(n) * QUOTA_RESET_UNITS[u.lower()]
-                    for n, u in QUOTA_RESET_PART.findall(match.group("span")))
+        at = QUOTA_RESET_AT.search(line.group("body"))
+        if not at:
+            continue
+        stamp = datetime.fromisoformat(at.group("ts").replace(" ", "T"))
+        reset = (stamp - timedelta(hours=QUOTA_RESET_AT_UTC_OFFSET_H)).replace(tzinfo=timezone.utc)
+        total = (reset - (now or datetime.now(timezone.utc))).total_seconds()
         if total > 0:
             return float(min(total, QUOTA_RESET_CEILING_S))
     return None
