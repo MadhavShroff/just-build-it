@@ -61,38 +61,34 @@ class Defect1DispatchRoutingAndStderr(unittest.TestCase):
         self.run_dir = self.tmp / "run"
         self.run_dir.mkdir()
 
-    def test_claude_provider_uses_anthropic_env_and_oauth_file_without_leaking_to_child(self):
+    def test_claude_provider_passes_no_credential_and_has_no_broker_token_path(self):
+        """Provider claude runs through the claude CLI: no Anthropic variable reaches the child, no token is read."""
         cfg_dir = self.tmp / "claude-cfg"
         cfg_dir.mkdir()
         oauth_secret = "sk-ant-oat01-fake-oauth-token-998877"
         cred_file = cfg_dir / ".credentials.json"
         cred_file.write_text(json.dumps({"claudeAiOauth": {"accessToken": oauth_secret}}))
         os.chmod(cred_file, 0o600)
-
-        with FakeEndpoint([final("BRIEF T1 | uncommitted | PASS")]) as ep:
-            source = {
-                "PATH": os.environ.get("PATH", ""),
-                "HOME": str(self.tmp),
-                "ANTHROPIC_BASE_URL": ep.url,
-                "ANTHROPIC_CUSTOM_HEADERS": "X-Proxy-Token: proxy-secret-4411",
-                "CLAUDE_CONFIG_DIR": str(cfg_dir),
-            }
-            spec = {
-                "cmd": [sys.executable, "-m", "claude_mux_lite", "/x/spec.json"],
-                "provider": "claude",
-                "env": {"PYTHONPATH": str(ROOT)},
-            }
-            argv, env = shim.neutral_launch(spec, source)
-            self.assertEqual(argv[1:], ["-m", "claude_mux_lite", "--bootstrap", "/x/spec.json"])
-            self.assertEqual(env["CLAUDE_MUX_PROVIDER"], "claude")
-            self.assertEqual(env["ANTHROPIC_BASE_URL"], ep.url)
-            self.assertEqual(env["ANTHROPIC_CUSTOM_HEADERS"], "X-Proxy-Token: proxy-secret-4411")
-
-            key, headers, upstream = credentials.take_from_environment(env)
-            self.assertEqual(upstream, ep.url)
-            self.assertEqual(key, oauth_secret)
-            self.assertEqual(headers.get("X-Proxy-Token"), "proxy-secret-4411")
-            self.assertEqual(headers.get("anthropic-beta"), "oauth-2025-04-20")
+        source = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(self.tmp),
+            "ANTHROPIC_API_KEY": "sk-leak",
+            "ANTHROPIC_BASE_URL": "http://127.0.0.1:1",
+            "ANTHROPIC_CUSTOM_HEADERS": "X-Proxy-Token: proxy-secret-4411",
+            "CLAUDE_CONFIG_DIR": str(cfg_dir),
+        }
+        spec = {
+            "cmd": [sys.executable, "-m", "claude_mux_lite", "/x/spec.json"],
+            "provider": "claude",
+            "env": {"PYTHONPATH": str(ROOT)},
+        }
+        argv, env = shim.neutral_launch(spec, source)
+        self.assertEqual(argv[1:], ["-m", "claude_mux_lite", "--bootstrap", "/x/spec.json"])
+        self.assertEqual(env["CLAUDE_MUX_PROVIDER"], "claude")
+        self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(cfg_dir))
+        self.assertEqual([k for k in env if k.startswith("ANTHROPIC_")], [])
+        with self.assertRaises(credentials.BrokerError):
+            credentials.take_from_environment(env)
 
     def test_agy_provider_dispatches_through_structured_cli_bridge_inside_fence(self):
         fake_bin = self.tmp / "bin"
