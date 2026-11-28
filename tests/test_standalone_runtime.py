@@ -269,11 +269,11 @@ class NeutralDispatch(unittest.TestCase):
         call["content"][0]["input"] = {"path": "src/t1.txt", "content": "hello\n"}
         usage = {"input_tokens": 7, "output_tokens": 2, "cache_read_input_tokens": 20,
                  "cache_creation_input_tokens": 8}
-        self.store.commit("account.status", Changes().set("accounts", "claude", {"enabled": True, "status": "ok"}))
+        self.store.commit("account.status", Changes().set("accounts", "openai-compatible", {"enabled": True, "status": "ok"}))
         task = self.store.read("/plan/tasks/t1")
         self.store.commit("task.override",
                           Changes().set("plan", "tasks", "t1", "override",
-                                        {"pin": {"provider": "claude", "model": "neutral"}}), {})
+                                        {"pin": {"provider": "openai-compatible", "model": "neutral"}}), {})
         with FakeEndpoint([call, final("BRIEF t1 | uncommitted | PASS", usage)]) as server:
             with mock.patch.dict(os.environ, {"CLAUDE_MUX_BASE_URL": server.url, "CLAUDE_MUX_API_KEY": SECRET}):
                 good, detail, model = self.sup._agent_stage(
@@ -305,7 +305,7 @@ class NeutralDispatch(unittest.TestCase):
                 self.sup.run_session(
                     "t1", "implement",
                     [__import__("sys").executable, "-m", "claude_mux_lite", "/x/spec.json"],
-                    self.worktree, "claude", "m", 0)
+                    self.worktree, "openai-compatible", "m", 0)
         text = spec_paths[0].read_text()
         self.assertNotIn(key, text)
         self.assertNotIn("CLAUDE_MUX_API_KEY", json.loads(text)["env"])
@@ -314,6 +314,9 @@ class NeutralDispatch(unittest.TestCase):
     def test_bootstrap_receives_the_full_brief_and_releases_its_lease(self):
         from tests.test_lite_process import FakeEndpoint, SECRET, final, write_call
         from unittest import mock
+        state = self.store.snapshot()[1]
+        self.store.commit("account.status", Changes().set("accounts", "openai-compatible", {"enabled": True, "status": "ok"}))
+        self.store.commit("account.status", Changes().set("accounts", "claude", {"enabled": False, "status": "ok"}))
         state = self.store.snapshot()[1]
         state["stack"] = {"layers": [{"layer": "runtime", "choice": "Python", "reason": "small"}]}
         self.store.commit("fixture", Changes().replace("stack", state["stack"])

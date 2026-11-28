@@ -34,6 +34,30 @@ from tests.test_lite_process import FakeEndpoint, SECRET, final, write_call
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def fake_claude(tmp: Path, by_model: dict[str, dict], default: dict | None = None) -> tuple[Path, Path]:
+    """A fake `claude` CLI. `by_model` maps a model to {"result": text, "is_error": bool, "stderr": text, "rc": int}.
+    It appends each model it serves to a log file and returns (script, log)."""
+    log = tmp / "fake-claude.log"
+    script = tmp / "fake-claude"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "sys.stdin.read()\n"
+        "argv = sys.argv[1:]\n"
+        "model = argv[argv.index('--model') + 1]\n"
+        f"open({str(log)!r}, 'a').write(model + '\\n')\n"
+        f"plan = {by_model!r}.get(model, {default!r})\n"
+        "if plan.get('stderr'):\n"
+        "    sys.stderr.write(plan['stderr'])\n"
+        "if 'result' in plan:\n"
+        "    print(json.dumps({'type': 'assistant', 'message': {'id': 'm1', 'content': [{'type': 'text', 'text': plan['result']}]}}), flush=True)\n"
+        "    print(json.dumps({'type': 'result', 'is_error': bool(plan.get('is_error')), 'result': plan['result'], 'num_turns': 1,\n"
+        "                      'usage': {'input_tokens': 1, 'output_tokens': 1}}), flush=True)\n"
+        "sys.exit(plan.get('rc', 0))\n")
+    script.chmod(0o755)
+    return script, log
+
+
 def _make_repo(tmp: Path, name: str = "repo") -> tuple[Path, str]:
     repo = tmp / name
     repo.mkdir(parents=True, exist_ok=True)
@@ -160,14 +184,14 @@ class Defect1DispatchRoutingAndStderr(unittest.TestCase):
         self.addCleanup(sup.tracking.close)
         worktree = wt.create_worktree(self.repo, "T1", self.base, self.run_dir / "worktrees")
 
-        with mock.patch.dict(os.environ, {"CLAUDE_MUX_BASE_URL": "http://127.0.0.1:1",
-                                          "CLAUDE_MUX_API_KEY": SECRET}):
+        script, log = fake_claude(self.tmp, {}, {"stderr": "boom-from-the-cli", "rc": 1})
+        with mock.patch.dict(os.environ, {"JBI_CLAUDE_BIN": str(script)}):
             ok, detail, model = sup._agent_stage(
                 store.read("/plan/tasks/T1"), rigor.stage("vibe", "implement"), worktree, [])
         self.assertFalse(ok)
         self.assertEqual(model, "claude-opus-5-5")
         self.assertNotIn("reason none", detail.lower())
-        self.assertIn("transport failure", detail.lower())
+        self.assertIn("boom-from-the-cli", detail)
 
 
 class Defect2CascadeReachesDispatch(unittest.TestCase):
@@ -202,16 +226,14 @@ class Defect2CascadeReachesDispatch(unittest.TestCase):
         self.addCleanup(sup.tracking.close)
         worktree = wt.create_worktree(self.repo, "T1", self.base, self.run_dir / "worktrees")
 
-        call = write_call()
-        call["content"][0]["input"] = {"path": "src/a.txt", "content": "ok\n"}
-        with FakeEndpoint([call, final("BRIEF T1 | uncommitted | PASS")]) as ep:
-            with mock.patch.dict(os.environ, {"CLAUDE_MUX_BASE_URL": ep.url, "CLAUDE_MUX_API_KEY": SECRET}):
-                ok, detail, model = sup._agent_stage(
-                    store.read("/plan/tasks/T1"), rigor.stage("vibe", "implement"), worktree, [])
+        script, log = fake_claude(self.tmp, {}, {"result": "BRIEF T1 | uncommitted | PASS"})
+        with mock.patch.dict(os.environ, {"JBI_CLAUDE_BIN": str(script)}):
+            ok, detail, model = sup._agent_stage(
+                store.read("/plan/tasks/T1"), rigor.stage("vibe", "implement"), worktree, [])
         self.assertTrue(ok, detail)
         self.assertEqual(model, "claude-opus-5-5")
-        self.assertEqual([r["body"]["model"] for r in ep.requests], ["claude-opus-5-5", "claude-opus-5-5"])
-        self.assertNotIn("gemini-4-argon-high", [r["body"]["model"] for r in ep.requests])
+        self.assertEqual(log.read_text().split(), ["claude-opus-5-5"])
+        self.assertNotIn("gemini-4-argon-high", log.read_text())
         self.assertEqual(store.read("/sessions/s-T1-implement-1/model"), "claude-opus-5-5")
         self.assertEqual(store.read("/sessions/s-T1-implement-1/provider"), "claude")
 
@@ -270,7 +292,10 @@ class Defect2CascadeReachesDispatch(unittest.TestCase):
         worktree = wt.create_worktree(self.repo, "T1", self.base, self.run_dir / "worktrees")
 
         dispatched: list[str] = []
-        with mock.patch.dict(os.environ, {"CLAUDE_MUX_BASE_URL": url, "CLAUDE_MUX_API_KEY": SECRET}):
+        script, log = fake_claude(self.tmp, {"claude-opus-5-5": {
+            "result": "API Error: 429 rate_limit_error", "is_error": True}})
+        with mock.patch.dict(os.environ, {"CLAUDE_MUX_BASE_URL": url, "CLAUDE_MUX_API_KEY": SECRET,
+                                          "JBI_CLAUDE_BIN": str(script)}):
             for attempt in range(3):
                 store.commit("t", Changes().set("plan", "tasks", "T1", "attempts", attempt), {})
                 ok, detail, model = sup._agent_stage(
@@ -281,6 +306,7 @@ class Defect2CascadeReachesDispatch(unittest.TestCase):
         self.assertTrue(ok, detail)
         self.assertEqual(dispatched, ["claude-opus-5-5", "gemini-4-neon-high", "gemini-4-carbon-high"])
         self.assertNotIn("gemini-4-argon-high", seen_models)
+        self.assertEqual(log.read_text().split(), ["claude-opus-5-5"])
 
 
 class Defect3CascadeEnablesClaude(unittest.TestCase):
@@ -316,13 +342,13 @@ class Defect3CascadeEnablesClaude(unittest.TestCase):
         sup = Supervisor(store, _NoopHooks(), self.run_dir, self.repo, use_tmux=False)
         self.addCleanup(sup.tracking.close)
         worktree = wt.create_worktree(self.repo, "T1", self.base, self.run_dir / "worktrees")
-        with FakeEndpoint([final("BRIEF T1 | uncommitted | PASS")]) as ep:
-            with mock.patch.dict(os.environ, {"CLAUDE_MUX_BASE_URL": ep.url, "CLAUDE_MUX_API_KEY": SECRET}):
-                ok, detail, model = sup._agent_stage(
-                    store.read("/plan/tasks/T1"), rigor.stage("vibe", "implement"), worktree, [])
+        script, log = fake_claude(self.tmp, {}, {"result": "BRIEF T1 | uncommitted | PASS"})
+        with mock.patch.dict(os.environ, {"JBI_CLAUDE_BIN": str(script)}):
+            ok, detail, model = sup._agent_stage(
+                store.read("/plan/tasks/T1"), rigor.stage("vibe", "implement"), worktree, [])
         self.assertTrue(ok, detail)
         self.assertEqual(model, "claude-opus-5-5")
-        self.assertEqual(ep.requests[0]["body"]["model"], "claude-opus-5-5")
+        self.assertEqual(log.read_text().split()[0], "claude-opus-5-5")
 
     def test_install_cascade_respects_offline_and_dry_run(self):
         state = protocol.initial_state("r-d3-b", "now", name="demo", mode="existing", target=str(self.repo),
@@ -391,8 +417,8 @@ class Defect4TrackerStormAndLiveness(unittest.TestCase):
 
         # Run 8 consecutive failures (2 full DECISION_AFTER cycles) under failure storm
         seqs = [store.seq]
-        with mock.patch.dict(os.environ, {"CLAUDE_MUX_BASE_URL": "http://127.0.0.1:1",
-                                          "CLAUDE_MUX_API_KEY": SECRET}):
+        script, _log = fake_claude(self.tmp, {}, {"stderr": "storm", "rc": 1})
+        with mock.patch.dict(os.environ, {"JBI_CLAUDE_BIN": str(script)}):
             for attempt in range(8):
                 store.commit("test.attempt", Changes().set("plan", "tasks", "T1", "attempts", attempt), {})
                 ok, detail, _model = sup._agent_stage(
