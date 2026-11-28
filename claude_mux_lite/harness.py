@@ -1343,40 +1343,20 @@ def _tool_text(value: str) -> str:
 CHILD_ENV = ("PATH", "HOME", "USER", "LANG", "TERM", "TZ", "TMPDIR")
 
 
-class LiteHarness:
-    """One agent loop over the raw messages endpoint with six fenced tools."""
+class ToolExecutor:
+    """The six fenced tools, the lease, the bash guard, the fence and the private git checkpoint.
 
-    def __init__(self, *, workdir: Path, model: str, task_id: str, tracking: Any, owns: tuple[str, ...],
-                 transport: Callable | None = None, session: list[dict] | None = None,
-                 max_turns: int = 200, max_output_tokens: int = 16384, effort: str = "high",
-                 timeout_sec: float = 1800.0, bash_max_sec: int = 1800, receipt: Path | None = None,
-                 repo_context: str = "", frozen_contracts: str = "",
-                 before_run: Callable[[], None] | None = None, before_turn: Callable[[], str] | None = None,
-                 on_progress: Callable[[str], None] | None = None,
-                 checkpoint: Path | None = None,
-                 wrap_up_final_turn: bool = False,
-                 require_receipt_line: bool = False,
-                 allowed_commits: bool = False, sleep: Callable[[float], None] = time.sleep,
+    LiteHarness and the MCP server share this one object. It holds no model loop."""
+
+    def __init__(self, *, workdir: Path, task_id: str, tracking: Any, owns: tuple[str, ...],
+                 receipt: Path | None = None, bash_max_sec: int = 1800, allowed_commits: bool = False,
                  clock: Callable[[], float] = time.monotonic):
         self.workdir = Path(workdir)
         self.root = Path(os.path.realpath(workdir))
-        self.model, self.task_id, self.tracking, self.owns = model, task_id, tracking, tuple(owns)
-        self.transport = transport or HttpTransport(timeout=timeout_sec)
-        self.max_turns, self.max_output_tokens, self.effort = max_turns, max_output_tokens, effort
-        self.wrap_up_final_turn = wrap_up_final_turn
-        self.require_receipt_line = require_receipt_line
-        self.timeout_sec, self.bash_max_sec = timeout_sec, bash_max_sec
+        self.task_id, self.tracking, self.owns = task_id, tracking, tuple(owns)
+        self.bash_max_sec = bash_max_sec
         self.receipt = Path(receipt) if receipt else None
-        self.system = build_system(repo_context, frozen_contracts)
-        self.before_run, self.sleep, self.clock = before_run, sleep, clock
-        self.before_turn = before_turn
-        self.on_progress = on_progress
-        self.checkpoint = Path(checkpoint) if checkpoint else None
-        if self.checkpoint is not None and inside(self.root, Path(os.path.realpath(self.checkpoint))):
-            raise ValueError("checkpoint path must be outside the workspace")
-        self._messages = strip_marks(session or [])
-        self._seeded = bool(self._messages)
-        self._ran = False
+        self.clock = clock
         self._secrets = _secrets(dict(os.environ))
         self.guard = BashGuard(self.root, self.owns, self._authorized, allowed_commits)
         self._shell_root = Path(tempfile.mkdtemp(prefix="jbi-lite-shell-"))
@@ -1388,7 +1368,6 @@ class LiteHarness:
             raise
         self._finalized = False
         self._shell_rejected: list[str] = []
-        self.usage = Usage()
 
     def _finish(self, result: HarnessResult) -> HarnessResult:
         """Accept only valid owned private commits. Destroy all other private Git operations."""
@@ -1410,160 +1389,11 @@ class LiteHarness:
                 result.exit_code, result.final_text = 1, error
         return result
 
-    # -- public --
-    def take_messages(self) -> list[dict]:
-        """Deep copy of the history with the cache marks of the next call. No state is shared."""
-        return apply_cache_marks(self._messages)
-
-    def run(self, brief: str) -> HarnessResult:
-        result = HarnessResult()
-        if self._seeded or self._ran:
-            problem = self._check_before_run()
-            if problem:
-                result.exit_code, result.final_text = 1, f"ERROR: before_run refused: {problem}"
-                return self._finish(result)
-        self._messages.append({"role": "user", "content": build_user_content(brief, not self._messages)})
-        self._ran = True
-        deadline = self.clock() + self.timeout_sec
-        last_text = ""
-        non_receipt_nudges = 0
-        try:
-            for turn in range(1, self.max_turns + 1):
-                message = self.before_turn() if self.before_turn else ""
-                if message:
-                    self._messages.append({"role": "user", "content": [{"type": "text", "text": message}]})
-                if self.clock() >= deadline:
-                    return self._fail(result, "timeout", last_text, timed_out=True, code=124)
-                final_wrap_up = self.wrap_up_final_turn and self.max_turns >= 4 and turn == self.max_turns
-                if final_wrap_up:
-                    self._messages.append({"role": "user", "content": [{"type": "text", "text": (
-                        "Final turn reached: do not call any more tools. Emit your complete "
-                        "BRIEF <task> | <sha-or-uncommitted> | PASS or FAIL receipt now based on the evidence gathered."
-                    )}]})
-                if self.on_progress is not None:
-                    self.on_progress(f"[jbi.lite] task={self.task_id} turn={turn} model={self.model} request")
-                payload = build_payload(model=self.model, max_tokens=self.max_output_tokens,
-                                        effort=self.effort, system=self.system, messages=self._messages,
-                                        tools=[] if final_wrap_up else None)
-                resp, err = self._call(payload, deadline)
-                if err:
-                    return self._fail(result, err[1], last_text, timed_out=err[0] == "timeout",
-                                      code=124 if err[0] == "timeout" else 1)
-                result.turns = turn
-                self.usage = add_usage(self.usage, parse_usage(resp.get("usage")))
-                result.usage = self.usage
-                content = resp.get("content")
-                blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
-                texts = [str(b.get("text") or "") for b in blocks if b.get("type") == "text"]
-                if any(t.strip() for t in texts):
-                    last_text = "\n".join(t for t in texts if t.strip())
-                uses = [b for b in blocks if b.get("type") == "tool_use"]
-                if not blocks:
-                    return self._fail(result, "model returned no content", last_text)
-                if any(not isinstance(b.get("id"), str) or not b.get("id") for b in uses):
-                    return self._fail(result, "tool_use block has no id. History not extended", last_text)
-                self._messages.append({"role": "assistant", "content": copy.deepcopy(blocks)})
-                self._save(turn, last_text)
-                if resp.get("stop_reason") == "refusal":
-                    return self._fail(result, "model refused the request", last_text)
-                if not uses:
-                    if resp.get("stop_reason") == "max_tokens":
-                        return self._fail(result, "output truncated at max_tokens", last_text)
-                    first_line = last_text.strip().splitlines()[0] if last_text.strip() else ""
-                    if (self.require_receipt_line and turn < self.max_turns
-                            and non_receipt_nudges < 2 and not RECEIPT_LINE.match(first_line)):
-                        non_receipt_nudges += 1
-                        self._messages.append({"role": "user", "content": [{"type": "text", "text": (
-                            "Your reply did not start with a valid receipt header. If you intended to call a tool, "
-                            "invoke the tool directly instead of printing JSON. When finished, start line 1 with: "
-                            f"BRIEF {self.task_id} | <sha-or-uncommitted> | PASS or FAIL."
-                        )}]})
-                        self._save(turn, last_text)
-                        continue
-                    result.final_text = last_text
-                    self._write_receipt(last_text)
-                    if self.on_progress is not None:
-                        self.on_progress(f"[jbi.lite] task={self.task_id} turn={turn} done "
-                                         f"in={self.usage.input_tokens} out={self.usage.output_tokens} "
-                                         f"cache_read={self.usage.cache_read}")
-                    return result
-                if self.on_progress is not None:
-                    tool_summary = ",".join(str(b.get("name") or "?") for b in uses)
-                    self.on_progress(f"[jbi.lite] task={self.task_id} turn={turn} tools={tool_summary}")
-                results = [self._tool_result(b, deadline) for b in uses]
-                self._messages.append({"role": "user", "content": results})
-                self._save(turn, last_text)
-            return self._fail(result, f"max_turns {self.max_turns} reached", last_text, code=2)
-        finally:
-            result.usage = self.usage
-            self._finish(result)
-
-    # -- internals --
     def _authorized(self, rel: str) -> bool:
         try:
             self.tracking.authorize_write(self.task_id, rel)
         except Exception:
             return False
-        return True
-
-    def _check_before_run(self) -> str | None:
-        try:
-            if self.before_run is not None:
-                self.before_run()
-                return None
-            if self.guard._rev() != self.guard.head or self.guard.snapshot() != self.guard.baseline:
-                return "workdir is not clean at its base commit"
-            fleet = getattr(self.tracking, "fleet", None)
-            for lease in (fleet()["leases"] if callable(fleet) else []):
-                if (lease.get("released_at") is None and lease.get("task_id") != self.task_id
-                        and os.path.realpath(lease.get("worktree", "")) == str(self.root)):
-                    return f"task {lease.get('task_id')} holds a live lease on this workdir"
-        except Exception as exc:
-            return redact(str(exc), self._secrets)
-        return None
-
-    def _fail(self, result: HarnessResult, reason: str, last_text: str, *, timed_out: bool = False,
-              code: int = 1) -> HarnessResult:
-        text = f"ERROR: {redact(reason, self._secrets)}"
-        if last_text:
-            text += f"\nLast agent text:\n{last_text}"
-        result.final_text, result.exit_code, result.timed_out = text, code, timed_out
-        self._save(result.turns, text)
-        return result
-
-    def _save(self, turns: int, final_text: str) -> None:
-        if self.checkpoint is not None:
-            save_checkpoint(self.checkpoint, self._messages, turns, final_text, self._secrets)
-
-    def _call(self, payload: dict, deadline: float) -> tuple[dict | None, tuple[str, str] | None]:
-        """One model call with at most two retries. Returns (response, None) or (None, (kind, reason))."""
-        for attempt in range(3):
-            try:
-                resp = self.transport(payload)
-            except HttpError as exc:
-                if exc.status in RETRYABLE_HTTP and attempt < 2:
-                    if not self._wait(exc.retry_after, attempt, deadline):
-                        return None, ("timeout", "deadline reached while waiting to retry")
-                    continue
-                return None, ("http", redact(f"HTTP {exc.status}: {exc.body}", self._secrets))
-            except TimeoutError:
-                if attempt < 2:
-                    if not self._wait(None, attempt, deadline):
-                        return None, ("timeout", "deadline reached while waiting to retry")
-                    continue
-                return None, ("timeout", "endpoint timed out")
-            except Exception as exc:
-                return None, ("protocol", redact(f"{type(exc).__name__}: {exc}", self._secrets))
-            if not isinstance(resp, dict):
-                return None, ("protocol", "endpoint answer is not an object")
-            return resp, None
-        return None, ("http", "retries exhausted")
-
-    def _wait(self, retry_after: float | None, attempt: int, deadline: float) -> bool:
-        delay = min(30.0, retry_after if retry_after is not None else 2.0 * (2 ** attempt))
-        if self.clock() + delay >= deadline:
-            return False
-        self.sleep(delay)
         return True
 
     def _tool_result(self, block: dict, deadline: float) -> dict:
@@ -1612,7 +1442,6 @@ class LiteHarness:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
 
-    # -- the six tools, in fixed order --
     def _t_bash(self, inp: dict, deadline: float) -> str:
         cmd = inp.get("command")
         if not isinstance(cmd, str) or not cmd.strip():
@@ -1737,7 +1566,6 @@ class LiteHarness:
                         return "\n".join(hits)
         return "\n".join(hits) or "(no matches)"
 
-    # -- receipt --
     def _write_receipt(self, final_text: str) -> None:
         """Write the receipt when the first line has the conventional shape. Never create a parent."""
         if self.receipt is None:
@@ -1755,3 +1583,191 @@ class LiteHarness:
                 fh.write(redact(final_text.strip()[:RECEIPT_MAX], self._secrets) + "\n")
         except Exception:
             return
+
+
+
+class LiteHarness(ToolExecutor):
+    """One agent loop over the raw messages endpoint with six fenced tools."""
+
+    def __init__(self, *, workdir: Path, model: str, task_id: str, tracking: Any, owns: tuple[str, ...],
+                 transport: Callable | None = None, session: list[dict] | None = None,
+                 max_turns: int = 200, max_output_tokens: int = 16384, effort: str = "high",
+                 timeout_sec: float = 1800.0, bash_max_sec: int = 1800, receipt: Path | None = None,
+                 repo_context: str = "", frozen_contracts: str = "",
+                 before_run: Callable[[], None] | None = None, before_turn: Callable[[], str] | None = None,
+                 on_progress: Callable[[str], None] | None = None,
+                 checkpoint: Path | None = None,
+                 wrap_up_final_turn: bool = False,
+                 require_receipt_line: bool = False,
+                 allowed_commits: bool = False, sleep: Callable[[float], None] = time.sleep,
+                 clock: Callable[[], float] = time.monotonic):
+        super().__init__(workdir=workdir, task_id=task_id, tracking=tracking, owns=owns, receipt=receipt,
+                         bash_max_sec=bash_max_sec, allowed_commits=allowed_commits, clock=clock)
+        self.model = model
+        self.transport = transport or HttpTransport(timeout=timeout_sec)
+        self.max_turns, self.max_output_tokens, self.effort = max_turns, max_output_tokens, effort
+        self.wrap_up_final_turn = wrap_up_final_turn
+        self.require_receipt_line = require_receipt_line
+        self.timeout_sec = timeout_sec
+        self.system = build_system(repo_context, frozen_contracts)
+        self.before_run, self.sleep = before_run, sleep
+        self.before_turn = before_turn
+        self.on_progress = on_progress
+        self.checkpoint = Path(checkpoint) if checkpoint else None
+        if self.checkpoint is not None and inside(self.root, Path(os.path.realpath(self.checkpoint))):
+            raise ValueError("checkpoint path must be outside the workspace")
+        self._messages = strip_marks(session or [])
+        self._seeded = bool(self._messages)
+        self._ran = False
+        self.usage = Usage()
+
+    # -- public --
+    def take_messages(self) -> list[dict]:
+        """Deep copy of the history with the cache marks of the next call. No state is shared."""
+        return apply_cache_marks(self._messages)
+
+    def run(self, brief: str) -> HarnessResult:
+        result = HarnessResult()
+        if self._seeded or self._ran:
+            problem = self._check_before_run()
+            if problem:
+                result.exit_code, result.final_text = 1, f"ERROR: before_run refused: {problem}"
+                return self._finish(result)
+        self._messages.append({"role": "user", "content": build_user_content(brief, not self._messages)})
+        self._ran = True
+        deadline = self.clock() + self.timeout_sec
+        last_text = ""
+        non_receipt_nudges = 0
+        try:
+            for turn in range(1, self.max_turns + 1):
+                message = self.before_turn() if self.before_turn else ""
+                if message:
+                    self._messages.append({"role": "user", "content": [{"type": "text", "text": message}]})
+                if self.clock() >= deadline:
+                    return self._fail(result, "timeout", last_text, timed_out=True, code=124)
+                final_wrap_up = self.wrap_up_final_turn and self.max_turns >= 4 and turn == self.max_turns
+                if final_wrap_up:
+                    self._messages.append({"role": "user", "content": [{"type": "text", "text": (
+                        "Final turn reached: do not call any more tools. Emit your complete "
+                        "BRIEF <task> | <sha-or-uncommitted> | PASS or FAIL receipt now based on the evidence gathered."
+                    )}]})
+                if self.on_progress is not None:
+                    self.on_progress(f"[jbi.lite] task={self.task_id} turn={turn} model={self.model} request")
+                payload = build_payload(model=self.model, max_tokens=self.max_output_tokens,
+                                        effort=self.effort, system=self.system, messages=self._messages,
+                                        tools=[] if final_wrap_up else None)
+                resp, err = self._call(payload, deadline)
+                if err:
+                    return self._fail(result, err[1], last_text, timed_out=err[0] == "timeout",
+                                      code=124 if err[0] == "timeout" else 1)
+                result.turns = turn
+                self.usage = add_usage(self.usage, parse_usage(resp.get("usage")))
+                result.usage = self.usage
+                content = resp.get("content")
+                blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+                texts = [str(b.get("text") or "") for b in blocks if b.get("type") == "text"]
+                if any(t.strip() for t in texts):
+                    last_text = "\n".join(t for t in texts if t.strip())
+                uses = [b for b in blocks if b.get("type") == "tool_use"]
+                if not blocks:
+                    return self._fail(result, "model returned no content", last_text)
+                if any(not isinstance(b.get("id"), str) or not b.get("id") for b in uses):
+                    return self._fail(result, "tool_use block has no id. History not extended", last_text)
+                self._messages.append({"role": "assistant", "content": copy.deepcopy(blocks)})
+                self._save(turn, last_text)
+                if resp.get("stop_reason") == "refusal":
+                    return self._fail(result, "model refused the request", last_text)
+                if not uses:
+                    if resp.get("stop_reason") == "max_tokens":
+                        return self._fail(result, "output truncated at max_tokens", last_text)
+                    first_line = last_text.strip().splitlines()[0] if last_text.strip() else ""
+                    if (self.require_receipt_line and turn < self.max_turns
+                            and non_receipt_nudges < 2 and not RECEIPT_LINE.match(first_line)):
+                        non_receipt_nudges += 1
+                        self._messages.append({"role": "user", "content": [{"type": "text", "text": (
+                            "Your reply did not start with a valid receipt header. If you intended to call a tool, "
+                            "invoke the tool directly instead of printing JSON. When finished, start line 1 with: "
+                            f"BRIEF {self.task_id} | <sha-or-uncommitted> | PASS or FAIL."
+                        )}]})
+                        self._save(turn, last_text)
+                        continue
+                    result.final_text = last_text
+                    self._write_receipt(last_text)
+                    if self.on_progress is not None:
+                        self.on_progress(f"[jbi.lite] task={self.task_id} turn={turn} done "
+                                         f"in={self.usage.input_tokens} out={self.usage.output_tokens} "
+                                         f"cache_read={self.usage.cache_read}")
+                    return result
+                if self.on_progress is not None:
+                    tool_summary = ",".join(str(b.get("name") or "?") for b in uses)
+                    self.on_progress(f"[jbi.lite] task={self.task_id} turn={turn} tools={tool_summary}")
+                results = [self._tool_result(b, deadline) for b in uses]
+                self._messages.append({"role": "user", "content": results})
+                self._save(turn, last_text)
+            return self._fail(result, f"max_turns {self.max_turns} reached", last_text, code=2)
+        finally:
+            result.usage = self.usage
+            self._finish(result)
+
+    # -- internals --
+    def _check_before_run(self) -> str | None:
+        try:
+            if self.before_run is not None:
+                self.before_run()
+                return None
+            if self.guard._rev() != self.guard.head or self.guard.snapshot() != self.guard.baseline:
+                return "workdir is not clean at its base commit"
+            fleet = getattr(self.tracking, "fleet", None)
+            for lease in (fleet()["leases"] if callable(fleet) else []):
+                if (lease.get("released_at") is None and lease.get("task_id") != self.task_id
+                        and os.path.realpath(lease.get("worktree", "")) == str(self.root)):
+                    return f"task {lease.get('task_id')} holds a live lease on this workdir"
+        except Exception as exc:
+            return redact(str(exc), self._secrets)
+        return None
+
+    def _fail(self, result: HarnessResult, reason: str, last_text: str, *, timed_out: bool = False,
+              code: int = 1) -> HarnessResult:
+        text = f"ERROR: {redact(reason, self._secrets)}"
+        if last_text:
+            text += f"\nLast agent text:\n{last_text}"
+        result.final_text, result.exit_code, result.timed_out = text, code, timed_out
+        self._save(result.turns, text)
+        return result
+
+    def _save(self, turns: int, final_text: str) -> None:
+        if self.checkpoint is not None:
+            save_checkpoint(self.checkpoint, self._messages, turns, final_text, self._secrets)
+
+    def _call(self, payload: dict, deadline: float) -> tuple[dict | None, tuple[str, str] | None]:
+        """One model call with at most two retries. Returns (response, None) or (None, (kind, reason))."""
+        for attempt in range(3):
+            try:
+                resp = self.transport(payload)
+            except HttpError as exc:
+                if exc.status in RETRYABLE_HTTP and attempt < 2:
+                    if not self._wait(exc.retry_after, attempt, deadline):
+                        return None, ("timeout", "deadline reached while waiting to retry")
+                    continue
+                return None, ("http", redact(f"HTTP {exc.status}: {exc.body}", self._secrets))
+            except TimeoutError:
+                if attempt < 2:
+                    if not self._wait(None, attempt, deadline):
+                        return None, ("timeout", "deadline reached while waiting to retry")
+                    continue
+                return None, ("timeout", "endpoint timed out")
+            except Exception as exc:
+                return None, ("protocol", redact(f"{type(exc).__name__}: {exc}", self._secrets))
+            if not isinstance(resp, dict):
+                return None, ("protocol", "endpoint answer is not an object")
+            return resp, None
+        return None, ("http", "retries exhausted")
+
+    def _wait(self, retry_after: float | None, attempt: int, deadline: float) -> bool:
+        delay = min(30.0, retry_after if retry_after is not None else 2.0 * (2 ** attempt))
+        if self.clock() + delay >= deadline:
+            return False
+        self.sleep(delay)
+        return True
+
+    # -- the six tools, in fixed order --
