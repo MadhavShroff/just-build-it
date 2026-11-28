@@ -95,7 +95,7 @@ def neutral_launch(spec: dict, source: dict[str, str]) -> tuple[list[str], dict[
             variable = KEY_ENV.get(provider)
         except Exception:
             variable = None
-        if variable and source.get(variable):
+        if variable and provider != "claude" and source.get(variable):
             env["CLAUDE_MUX_API_KEY"] = source[variable]
     cmd = spec["cmd"]
     return [cmd[0], "-m", "claude_mux_lite", "--bootstrap", cmd[3]], env

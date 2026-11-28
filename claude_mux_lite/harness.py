@@ -1605,10 +1605,16 @@ class LiteHarness(ToolExecutor):
                  require_receipt_line: bool = False,
                  allowed_commits: bool = False, sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic):
+        # Order of 6c037ad: the transport and the checkpoint check come first, so a bad CLAUDE_MUX_HEADERS
+        # or checkpoint leaks no shell temp dir.
+        self.transport = transport or HttpTransport(timeout=timeout_sec)
+        checkpoint_path = Path(checkpoint) if checkpoint else None
+        if checkpoint_path is not None and inside(Path(os.path.realpath(workdir)),
+                                                  Path(os.path.realpath(checkpoint_path))):
+            raise ValueError("checkpoint path must be outside the workspace")
         super().__init__(workdir=workdir, task_id=task_id, tracking=tracking, owns=owns, receipt=receipt,
                          bash_max_sec=bash_max_sec, allowed_commits=allowed_commits, clock=clock)
         self.model = model
-        self.transport = transport or HttpTransport(timeout=timeout_sec)
         self.max_turns, self.max_output_tokens, self.effort = max_turns, max_output_tokens, effort
         self.wrap_up_final_turn = wrap_up_final_turn
         self.require_receipt_line = require_receipt_line
@@ -1617,9 +1623,7 @@ class LiteHarness(ToolExecutor):
         self.before_run, self.sleep = before_run, sleep
         self.before_turn = before_turn
         self.on_progress = on_progress
-        self.checkpoint = Path(checkpoint) if checkpoint else None
-        if self.checkpoint is not None and inside(self.root, Path(os.path.realpath(self.checkpoint))):
-            raise ValueError("checkpoint path must be outside the workspace")
+        self.checkpoint = checkpoint_path
         self._messages = strip_marks(session or [])
         self._seeded = bool(self._messages)
         self._ran = False
