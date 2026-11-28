@@ -1338,6 +1338,26 @@ def _tool_text(value: str) -> str:
     return value if value else "(no output)"
 
 
+def write_receipt(tracking: Any, task_id: str, receipt: Path | None, final_text: str,
+                  secrets: Iterable[str]) -> None:
+    """Write the receipt when the first line has the conventional shape. Never create a parent."""
+    if receipt is None:
+        return
+    first = final_text.strip().splitlines()[0] if final_text.strip() else ""
+    if not RECEIPT_LINE.match(first):
+        return
+    path = Path(receipt)
+    if not path.is_absolute() or path.parent.is_symlink() or not path.parent.is_dir() or path.is_symlink():
+        return
+    try:
+        tracking.authorize_write(task_id, f"receipts/{path.name}", tool_write=False)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(redact(final_text.strip()[:RECEIPT_MAX], secrets) + "\n")
+    except Exception:
+        return
+
+
 # ---- the harness ---------------------------------------------------------------------------
 
 CHILD_ENV = ("PATH", "HOME", "USER", "LANG", "TERM", "TZ", "TMPDIR")
@@ -1567,23 +1587,7 @@ class ToolExecutor:
         return "\n".join(hits) or "(no matches)"
 
     def _write_receipt(self, final_text: str) -> None:
-        """Write the receipt when the first line has the conventional shape. Never create a parent."""
-        if self.receipt is None:
-            return
-        first = final_text.strip().splitlines()[0] if final_text.strip() else ""
-        if not RECEIPT_LINE.match(first):
-            return
-        path = self.receipt
-        if not path.is_absolute() or path.parent.is_symlink() or not path.parent.is_dir() or path.is_symlink():
-            return
-        try:
-            self.tracking.authorize_write(self.task_id, f"receipts/{path.name}", tool_write=False)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(redact(final_text.strip()[:RECEIPT_MAX], self._secrets) + "\n")
-        except Exception:
-            return
-
+        write_receipt(self.tracking, self.task_id, self.receipt, final_text, self._secrets)
 
 
 class LiteHarness(ToolExecutor):

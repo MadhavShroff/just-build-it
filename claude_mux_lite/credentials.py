@@ -47,6 +47,9 @@ STRIPPED = ("CLAUDE_MUX_API_KEY", "CLAUDE_MUX_HEADERS", "CLAUDE_MUX_BASE_URL", P
             "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS",
             "CLAUDE_CONFIG_DIR", "OPENAI_API_KEY", "OPENAI_BASE_URL", "JBI_OPENAI_BASE_URL",
             "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS")
+# Provider claude runs through the `claude` CLI, which does its own sign-in. It needs only the
+# config directory path, which is not a credential.
+CLAUDE_CLI_KEEP = ("CLAUDE_CONFIG_DIR",)
 DEFAULT_BASE_URL = "http://127.0.0.1:8788"
 ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 AGY_CLI_UPSTREAM = "agy://cli"
@@ -458,24 +461,6 @@ def _parse_custom_headers(raw: str) -> dict[str, str]:
     return headers
 
 
-def _claude_oauth_token(environ: Mapping[str, str]) -> str:
-    config_dir = environ.get("CLAUDE_CONFIG_DIR")
-    base = Path(config_dir) if config_dir else (Path(environ.get("HOME") or str(Path.home())) / ".claude")
-    cred_path = base / ".credentials.json"
-    try:
-        st = cred_path.stat()
-        if not cred_path.is_file() or st.st_uid != os.getuid():
-            return ""
-        data = json.loads(cred_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ""
-    if not isinstance(data, dict):
-        return ""
-    oauth = data.get("claudeAiOauth")
-    token = oauth.get("accessToken") if isinstance(oauth, dict) else ""
-    return token.strip() if isinstance(token, str) else ""
-
-
 GLM_ENV_FILE_VAR = "JBI_GLM_ENV_FILE"
 GLM_TOKEN_HEADER = "X-Glm-Proxy-Token"
 
@@ -545,16 +530,8 @@ def take_from_environment(environ: Mapping[str, str]) -> tuple[str, dict[str, st
     if provider == "agy":
         return key, headers, AGY_CLI_UPSTREAM
     if provider == "claude":
-        custom = _parse_custom_headers(environ.get("ANTHROPIC_CUSTOM_HEADERS") or "")
-        merged_headers = {**custom, **headers}
-        if not key:
-            key = (environ.get("ANTHROPIC_API_KEY")
-                   or environ.get("ANTHROPIC_AUTH_TOKEN")
-                   or _claude_oauth_token(environ))
-        if key.startswith("sk-ant-oat"):
-            merged_headers.setdefault("anthropic-beta", "oauth-2025-04-20")
-        upstream = environ.get("ANTHROPIC_BASE_URL") or ANTHROPIC_BASE_URL
-        return key, merged_headers, upstream
+        # The `claude` CLI does its own sign-in. The broker never reads a Claude token.
+        raise BrokerError("provider claude runs through the claude CLI and has no broker")
     if provider == "glm":
         # No Authorization travels: the gateway reads its own token header, and a stray
         # Claude key in Authorization would let it serve the turn on a Claude account.
@@ -687,8 +664,9 @@ def post(path: str, token: str, payload: dict, headers: dict[str, str], timeout:
         connection.close()
 
 
-def exec_child(spec: str, environ: Mapping[str, str], extra: Mapping[str, str]) -> None:
+def exec_child(spec: str, environ: Mapping[str, str], extra: Mapping[str, str],
+               keep: tuple[str, ...] = ()) -> None:
     """Replace this process with the neutral child. Only `extra` carries credential material."""
-    env = {k: v for k, v in environ.items() if k not in STRIPPED}
+    env = {k: v for k, v in environ.items() if k not in STRIPPED or k in keep}
     env.update(extra)
     os.execve(sys.executable, [sys.executable, "-m", "claude_mux_lite", spec], env)

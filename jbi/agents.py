@@ -24,8 +24,8 @@ BASE_PREFIXES = ("LC_",)
 BASE_SUFFIXES = ("_MONGO_URI", "_MONGODB_URI", "_REDIS_URL")
 PROVIDER_ENV: dict[str, tuple[str, ...]] = {
     "claude-mux-lite": ("CLAUDE_MUX_BASE_URL", "CLAUDE_MUX_API_KEY", "CLAUDE_MUX_HEADERS"),
-    "claude": ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
-               "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CONFIG_DIR"),
+    # The `claude` CLI does its own sign-in from HOME; only its config directory path is passed.
+    "claude": ("CLAUDE_CONFIG_DIR",),
     "codex": ("OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME"),
     "agy": ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"),
     # The broker reads the gateway token from this file (default ~/.secrets/glm-proxy.env).
