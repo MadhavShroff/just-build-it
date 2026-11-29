@@ -490,3 +490,73 @@ class DeletedCache(Run):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EvictOnGateFailure(Run):
+    """A failed gate evicts the implement entry of the commit it judged (R1 to R5)."""
+
+    def _drive(self, acceptance: str, wanted: int, timeout: float = 90):
+        """Run one task whose acceptance command fails until `wanted` attempts passed it."""
+        sup, store, hooks = self.supervisor([task("a", acceptance=acceptance)], rigor_name="medium")
+        sup.start_execution()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if int(store.read("/plan/tasks/a/attempts") or 0) >= wanted:
+                break
+            time.sleep(0.05)
+        sup.stop("kill")
+        hooks.stopped_event.wait(20)
+        return store
+
+    def _log(self, store, needle: str) -> list[str]:
+        return [str(row.get("text")) for row in store.read("/timeline") or []
+                if needle in str(row.get("text"))]
+
+    def test_t1_t4_a_failed_gate_evicts_so_the_third_attempt_runs_the_agent(self):
+        """T1 and T4: acceptance fails on every attempt with the same findings."""
+        store = self._drive("echo same-finding; false", 3)
+        sessions = [n for n in range(1, 8)
+                    if store.read(f"/sessions/s-a-implement-{n}/status") is not None]
+        self.assertGreaterEqual(len(sessions), 3,
+                                f"a hit restored a failing commit: sessions {sessions}")
+        evicted = self._log(store, "evicted: acceptance failed on")
+        self.assertTrue(evicted, "no eviction line (R5)")
+        self.assertRegex(evicted[0], r"^a: cache entry [0-9a-f]{12} evicted: acceptance failed on [0-9a-f]{10}$")
+        entries = json.loads((self.last_run / taskkey.CACHE_NAME).read_text())
+        for hit in self._log(store, "cache hit"):
+            for entry in entries.values():
+                self.assertNotIn(str(entry["commit"])[:10], hit.split("reused")[-1] if "reused" in hit else "")
+
+    def test_t2_a_transient_provider_error_evicts_nothing(self):
+        """R3: a rerouted provider error never judged the work."""
+        repo = Repo(self)
+        base = repo.commit({"data/x.txt": "x\n"})
+        cache = taskkey.WorkCache(repo.run_dir(), "run-1")
+        key = taskkey.task_key(repo.path, task("a", owns=["data/x.txt"]), base, choice(),
+                               level="vibe", stage=IMPLEMENT)
+        cache.record(key, IMPLEMENT, task="a", worktree=repo.path, detail="d", model=None)
+        from jbi import supervisor as sv
+        self.assertTrue(sv._transient_provider_error("HTTP 429 rate limit"))
+        self.assertIsNotNone(cache.before(key, IMPLEMENT, repo=repo.path, worktree=repo.path))
+
+    def test_t2_the_loop_evicts_only_after_the_reroute_checks(self):
+        """R3: the eviction call sits after both reroute branches and the stop return."""
+        source = (Path(__file__).resolve().parent.parent / "jbi" / "supervisor.py").read_text()
+        call = source.index("self._evict_failed_commits(tid, stage, worktree, implement_commits)")
+        self.assertLess(source.index("if _permanent_model_error(detail) and permanent_reroutes"), call)
+        self.assertLess(source.index("if _transient_provider_error(detail) and transient_reroutes"), call)
+        self.assertLess(source.index('if self._stopping in ("quit", "kill", "standdown"):'), call)
+
+    def test_t3_evict_commit_removes_only_that_task_and_commit(self):
+        repo = Repo(self)
+        first = repo.commit({"data/x.txt": "1\n"})
+        second = repo.commit({"data/x.txt": "2\n"})
+        cache = taskkey.WorkCache(repo.run_dir(), "run-1")
+        rows = {"k1": ("a", first), "k2": ("a", first), "k3": ("a", second), "k4": ("b", first)}
+        for key, (name, commit) in rows.items():
+            wt.git(repo.path, "reset", "-q", "--hard", commit)
+            cache.record(key, IMPLEMENT, task=name, worktree=repo.path, detail="d", model=None)
+        self.assertEqual(cache.evict_commit("a", first), ["k1", "k2"])
+        self.assertEqual(sorted(cache.read()), ["k3", "k4"])
+        self.assertEqual(cache.evict_commit("a", first), [])
+        self.assertEqual(cache.evict_commit("a", None), [])

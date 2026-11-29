@@ -1240,6 +1240,7 @@ class Supervisor:
         permanent_reroutes = 0
         transient_reroutes = 0
         last_synced_attempt = -1
+        implement_commits: set[str] = set()   # commits the implement stage made or a hit restored
         while not self._stopping or self._stopping == "finish":
             task = self.store.read(f"/plan/tasks/{tid}")
             if task.get("status") == "paused":     # stop after the current stage; keep progress
@@ -1278,6 +1279,8 @@ class Supervisor:
                     # Cache restoration changes the leased branch. Record its exact head.
                     self._task_update(tid, commit=hit.commit)
                     self.tracking.record_commit(tid, hit.commit)
+                    if hit.commit:
+                        implement_commits.add(str(hit.commit))
                 self.store.log("task", f"{tid}: {detail}", task=tid)
             else:
                 ok, detail, model = self._run_stage(task, stage, level, worktree, findings)
@@ -1297,6 +1300,10 @@ class Supervisor:
                     self._progress()
                     return
                 self._record_hit(tid, key, stage, ok, detail, model, worktree)
+                if stage.name == "implement" and not hit:
+                    made = wt.head(worktree, "HEAD")
+                    if made:
+                        implement_commits.add(made)
                 # The four reviews run together inside the cascade stage, so the
                 # loop must skip past the three DeepSeek stages it already ran.
                 stage_name, findings = stage.name, []
@@ -1341,6 +1348,7 @@ class Supervisor:
                 # burning the task's attempt budget or halting on a request.
                 transient_reroutes += 1
                 continue
+            self._evict_failed_commits(tid, stage, worktree, implement_commits)
             candidates = _extract_widenable_paths(
                 detail, worktree, (self.store.read(f"/plan/tasks/{tid}/owns") or []), repo=self.repo
             )
@@ -1416,6 +1424,23 @@ class Supervisor:
         return self._task_cache.key_for(self.repo, tasks, tid, stage, base=base,
                                         state=self.store.snapshot()[1], findings=findings,
                                         pool=self.provider_pool, cooldowns=self.cooldowns)
+
+    def _evict_failed_commits(self, tid: str, stage: rigor.Stage, worktree: Path,
+                              implement_commits: set[str]) -> None:
+        """A stage after implement judged this work bad: drop every implement entry for it.
+
+        Without this, the next attempt with the same findings repeats the key, the hit
+        restores the same failing commit and the task loops with no agent run."""
+        if stage.name == "implement":
+            return
+        commits = set(implement_commits)
+        head = wt.head(worktree, "HEAD")
+        if head:
+            commits.add(head)
+        for commit in sorted(commits):
+            for key in self._task_cache.evict_commit(tid, commit):
+                self.store.log("task", f"{tid}: cache entry {key[:12]} evicted: "
+                                       f"{stage.name} failed on {commit[:10]}", task=tid)
 
     def _record_hit(self, tid: str, key: str | None, stage: rigor.Stage, ok: bool,
                     detail: str, model: str | None, worktree: Path) -> None:

@@ -264,6 +264,26 @@ class WorkCache:
                           "detail": str(detail)[:2000], "model": model}
             self._write(cache)
 
+    def evict_commit(self, task: str, commit: str | None) -> list[str]:
+        """Remove every implement entry of `task` whose recorded commit is `commit`.
+
+        A gate that failed on this commit judged it bad, so a later hit must not
+        restore it. Entries of another task, or with another commit, stay. Returns
+        the evicted keys, sorted. One lock, one whole-file write.
+        """
+        if not commit:
+            return []
+        with self._lock:
+            cache = self.read()
+            gone = sorted(key for key, entry in cache.items()
+                          if isinstance(entry, dict) and entry.get("task") == task
+                          and entry.get("stage") == "implement" and entry.get("commit") == commit)
+            if gone:
+                for key in gone:
+                    del cache[key]
+                self._write(cache)
+        return gone
+
     def _bump(self, key: str | None) -> None:
         if not key:
             return
