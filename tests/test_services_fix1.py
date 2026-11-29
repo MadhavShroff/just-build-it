@@ -288,6 +288,24 @@ class F5HomeAllowReachesAgentBash(Base):
             out = run_fenced(argv)
         self.assertIn("allow-visible", out.stdout, out.stdout + out.stderr)
 
+    def test_lite_harness_bash_sees_its_home_allow_entry(self):
+        # Guards the LiteHarness -> fenced_argv link (verify2-B): the harness must pass its list.
+        if not HAS_BWRAP:
+            self.skipTest("bwrap is required")
+        tools = self.home_fixture("lite")
+        (tools / "marker.txt").write_text("lite-allow-visible\n")
+        rel = tools.relative_to(Path.home()).as_posix()
+        repo = make_repo(self.tmp)
+
+        class Tracking:
+            def authorize_write(self, *a, **k):
+                return None
+        lite = H.LiteHarness(workdir=repo, model="m", task_id="t1", tracking=Tracking(), owns=("src",),
+                             transport=lambda p: {}, home_allow=(rel,))
+        self.addCleanup(lambda: lite._finish(H.HarnessResult()))
+        out = lite._t_bash({"command": f"cat {tools}/marker.txt || echo HIDDEN"}, time.monotonic() + 60)
+        self.assertIn("lite-allow-visible", out, out)
+
     def test_the_lite_spec_and_neutral_launch_carry_the_list(self):
         from jbi import shim
         _argv, env = shim.neutral_launch({"cmd": ["py", "-m", "claude_mux_lite", "s.json"], "provider": "glm"},
