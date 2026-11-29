@@ -587,6 +587,9 @@ class Supervisor:
         self._merge_done: dict[str, threading.Event] = {}
         self._merge_ok: dict[str, bool] = {}
         self._merge_notes: dict[str, list[str]] = {}
+        # Tasks whose last stage failed on a worktree guard. A guard text holds file names that the agent
+        # chose, so it is never a provider verdict (verify4-B LOW-1).
+        self._guard_failed: set[str] = set()
         self._waves_done: set[int] = set()
         self._all_merged = False
         self._scheduler: threading.Thread | None = None
@@ -1378,7 +1381,9 @@ class Supervisor:
                     self._task_update(tid, resume_after=stage_name)
                     return
                 continue
-            if _permanent_model_error(detail) and permanent_reroutes < PERMANENT_REROUTE_LIMIT:
+            guard_failed = tid in self._guard_failed
+            self._guard_failed.discard(tid)
+            if not guard_failed and _permanent_model_error(detail) and permanent_reroutes < PERMANENT_REROUTE_LIMIT:
                 # A retired model is a run defect, not task work: `_maybe_cool_lane`
                 # already cooled the lane for the whole run, so the same stage re-runs
                 # on the next lane. The attempt budget, the findings, and the resume
@@ -1687,6 +1692,7 @@ class Supervisor:
                     if draft_sha:
                         self._task_update(tid, commit=draft_sha)
                         self.tracking.record_commit(tid, draft_sha)
+                self._guard_failed.add(tid)
                 return False, "; ".join(guard_errors), choice.model
             sha = wt.commit_all(worktree, f"{tid}: implement attempt {attempt + 1}")
             sha = sha or wt.head(worktree, "HEAD")

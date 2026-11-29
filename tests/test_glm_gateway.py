@@ -277,6 +277,14 @@ class Fix3PermanentAndLaneTests(unittest.TestCase):
         self.assertEqual(self._cool(detail, 1), {"claude/claude-sonnet-5-5": math.inf})
 
     def test_f2_an_agent_invalid_model_text_burns_the_attempt(self):
+        self._burn("ERROR: timeout\nLast agent text:\n> I fixed the handler for an invalid_model reply (exit 124)",
+                   guard=False)
+
+    def test_low1_a_guard_error_with_an_agent_file_name_burns_the_attempt(self):
+        """verify4-B LOW-1: the real _agent_stage guard path, with an unowned file "ERROR: invalid_model.txt"."""
+        self._burn(None, guard=True)
+
+    def _burn(self, text, *, guard: bool):
         import shutil
         import subprocess
         from jbi import protocol, waves
@@ -304,11 +312,26 @@ class Fix3PermanentAndLaneTests(unittest.TestCase):
         wt.pin_git_metadata(worktree, repo)
         calls: list[str] = []
 
+        real_agent_stage = sup._agent_stage
+
+        def fake_agent_session(*args, **kwargs):
+            (worktree / "ERROR: invalid_model.txt").write_text("x\n")
+            return Session(sid="s", task="T1", role="implement", status_path=Path("/dev/null"), window=None,
+                           status={"exit_code": 0, "turns": 3})
+
         def fake_run_stage(task, stage, level, worktree, findings):
             calls.append(stage.name)
             if len(calls) == 1:
-                return False, ("ERROR: timeout\nLast agent text:\n> I fixed the handler for an invalid_model "
-                               "reply (exit 124)"), "m"
+                if guard:
+                    with mock.patch.object(sup, "run_session", fake_agent_session), \
+                            mock.patch.object(sup, "_task_lease", lambda *a, **k: None), \
+                            mock.patch.object(sup, "_store_lite_spec", lambda *a, **k: Path("/dev/null")), \
+                            mock.patch.object(models, "select",
+                                              lambda *a, **k: models.Choice("claude", "claude-sonnet-5-5", "S")):
+                        got = real_agent_stage(task, stage, worktree, findings)
+                    self.assertIn("ERROR: invalid_model", got[1])
+                    return got
+                return False, text, "m"
             return True, "ok", "m"
         with mock.patch.object(sup, "_run_stage", fake_run_stage), \
                 mock.patch.object(sup, "_merge", lambda *a, **k: True):
