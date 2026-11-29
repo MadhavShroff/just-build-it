@@ -495,9 +495,12 @@ if __name__ == "__main__":
 class EvictOnGateFailure(Run):
     """A failed gate evicts the implement entry of the commit it judged (R1 to R5)."""
 
-    def _drive(self, acceptance: str, wanted: int, timeout: float = 90):
+    def _drive(self, acceptance: str, wanted: int, timeout: float = 90, override: dict | None = None):
         """Run one task whose acceptance command fails until `wanted` attempts passed it."""
-        sup, store, hooks = self.supervisor([task("a", acceptance=acceptance)], rigor_name="medium")
+        item = task("a", acceptance=acceptance)
+        if override:
+            item = {**item, "override": override}
+        sup, store, hooks = self.supervisor([item], rigor_name="medium")
         sup.start_execution()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -512,42 +515,67 @@ class EvictOnGateFailure(Run):
         return [str(row.get("text")) for row in store.read("/timeline") or []
                 if needle in str(row.get("text"))]
 
-    def test_t1_t4_a_failed_gate_evicts_so_the_third_attempt_runs_the_agent(self):
-        """T1 and T4: acceptance fails on every attempt with the same findings."""
-        store = self._drive("echo same-finding; false", 3)
-        sessions = [n for n in range(1, 8)
+    def _implement_entries(self, tid: str = "a") -> dict:
+        path = self.last_run / taskkey.CACHE_NAME
+        data = json.loads(path.read_text()) if path.exists() else {}
+        return {k: v for k, v in data.items() if v.get("task") == tid and v.get("stage") == "implement"}
+
+    def _fail_once(self, sup, stage_name: str, text: str) -> dict:
+        """Wrap `_run_stage`: the first call of `stage_name` fails with `text`; the rest run for real."""
+        real = sup._run_stage
+        calls = {"n": 0}
+
+        def run_stage(task_doc, stage, level, worktree, findings):
+            if stage.name == stage_name and calls["n"] == 0:
+                calls["n"] += 1
+                return False, text, "sim-s"
+            return real(task_doc, stage, level, worktree, findings)
+
+        sup._run_stage = run_stage
+        return calls
+
+    def _until_logged(self, sup, hooks, store, needle: str, timeout: float = 60) -> bool:
+        sup.start_execution()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not self._log(store, needle):
+            time.sleep(0.05)
+        sup.stop("kill")
+        hooks.stopped_event.wait(20)
+        return bool(self._log(store, needle))
+
+    def test_t1_t4_a_failed_gate_evicts_so_the_key_repeat_runs_the_agent(self):
+        """T1 (R2) and T4 (R5): the tier is fixed, so attempt 3 repeats the key of attempt 2.
+
+        The implementer tier escalates at attempt 2 and later. A fixed profile keeps the
+        key stable, so only the eviction can make attempt 3 run the agent.
+        """
+        store = self._drive("echo same-finding; false", 3, override={"profile": "max"})
+        self.assertEqual(store.read("/plan/tasks/a/override"), {"profile": "max"})
+        sessions = [n for n in range(1, 4)
                     if store.read(f"/sessions/s-a-implement-{n}/status") is not None]
-        self.assertGreaterEqual(len(sessions), 3,
-                                f"a hit restored a failing commit: sessions {sessions}")
+        self.assertEqual(sessions, [1, 2, 3], "a hit restored a failing commit")
+        self.assertEqual(self._log(store, "cache hit"), [])
         evicted = self._log(store, "evicted: acceptance failed on")
         self.assertTrue(evicted, "no eviction line (R5)")
         self.assertRegex(evicted[0], r"^a: cache entry [0-9a-f]{12} evicted: acceptance failed on [0-9a-f]{10}$")
-        entries = json.loads((self.last_run / taskkey.CACHE_NAME).read_text())
-        for hit in self._log(store, "cache hit"):
-            for entry in entries.values():
-                self.assertNotIn(str(entry["commit"])[:10], hit.split("reused")[-1] if "reused" in hit else "")
 
-    def test_t2_a_transient_provider_error_evicts_nothing(self):
-        """R3: a rerouted provider error never judged the work."""
-        repo = Repo(self)
-        base = repo.commit({"data/x.txt": "x\n"})
-        cache = taskkey.WorkCache(repo.run_dir(), "run-1")
-        key = taskkey.task_key(repo.path, task("a", owns=["data/x.txt"]), base, choice(),
-                               level="vibe", stage=IMPLEMENT)
-        cache.record(key, IMPLEMENT, task="a", worktree=repo.path, detail="d", model=None)
-        from jbi import supervisor as sv
-        self.assertTrue(sv._transient_provider_error("HTTP 429 rate limit"))
-        self.assertTrue(hasattr(cache, "evict_commit"), "the eviction method is missing")
-        self.assertEqual(cache.evict_commit("other", wt.head(repo.path)), [])
-        self.assertIsNotNone(cache.before(key, IMPLEMENT, repo=repo.path, worktree=repo.path))
+    def test_t2_a_rerouted_provider_error_evicts_nothing(self):
+        """R3, end to end: a 429 in the review cascade never judged the work."""
+        sup, store, hooks = self.supervisor([task("a")], rigor_name="medium")
+        calls = self._fail_once(sup, rigor.REVIEW_CASCADE_STAGE, "ERROR: HTTP 429: rate_limit_error")
+        self.merged(sup, hooks, store)
+        self.assertEqual(calls["n"], 1, "the review stage never returned the provider error")
+        self.assertEqual(self._log(store, "evicted:"), [], "a rerouted provider error evicted")
+        self.assertTrue(self._implement_entries(), "the implement entry is gone")
+        self.assertEqual(int(store.read("/plan/tasks/a/attempts") or 0), 0)
 
-    def test_t2_the_loop_evicts_only_after_the_reroute_checks(self):
-        """R3: the eviction call sits after both reroute branches and the stop return."""
-        source = (Path(__file__).resolve().parent.parent / "jbi" / "supervisor.py").read_text()
-        call = source.index("self._evict_failed_commits(tid, stage, worktree, implement_commits)")
-        self.assertLess(source.index("if _permanent_model_error(detail) and permanent_reroutes"), call)
-        self.assertLess(source.index("if _transient_provider_error(detail) and transient_reroutes"), call)
-        self.assertLess(source.index('if self._stopping in ("quit", "kill", "standdown"):'), call)
+    def test_t5_a_verify_failure_evicts(self):
+        """R1: a failed verify stage evicts the commit it judged."""
+        sup, store, hooks = self.supervisor([task("a")], rigor_name="high")
+        calls = self._fail_once(sup, "verify", "verify: the change misses the goal")
+        self.assertTrue(self._until_logged(sup, hooks, store, "evicted: verify failed on"),
+                        store.read("/timeline"))
+        self.assertEqual(calls["n"], 1)
 
     def test_t3_evict_commit_removes_only_that_task_and_commit(self):
         repo = Repo(self)
