@@ -26,14 +26,16 @@ class P0SecurityHardeningTests(unittest.TestCase):
                 idx = args.index(target)
                 self.assertEqual(args[idx - 1], "--tmpfs")
 
-    def test_acceptance_argv_masks_secrets_without_unshare_all(self) -> None:
+    def test_acceptance_argv_masks_secrets_and_unshares_the_network(self) -> None:
+        # 2026-11-29 lock-down: acceptance no longer keeps the host network. It unshares
+        # every namespace like agent bash; granted services arrive as sockets (jbi.services).
         with tempfile.TemporaryDirectory() as tmp:
             worktree = Path(tmp) / "wt"
             worktree.mkdir()
             argv = sandbox.acceptance_argv("echo ok", worktree)
             if shutil.which("bwrap"):
                 self.assertEqual(Path(argv[0]).name, "bwrap")
-                self.assertNotIn("--unshare-all", argv)
+                self.assertIn("--unshare-all", argv)
                 self.assertIn("--ro-bind", argv)
                 self.assertIn("--tmpfs", argv)
                 self.assertIn("--bind", argv)

@@ -100,7 +100,8 @@ class RequestBuilding(Base):
         self.assertEqual(p["output_config"], {"effort": "high"})
         self.assertEqual(p["cache_control"], {"type": "ephemeral"})
         self.assertEqual([x["name"] for x in p["tools"]],
-                         ["bash", "read_file", "write_file", "edit_file", "list_dir", "grep_files"])
+                         ["bash", "read_file", "write_file", "edit_file", "list_dir", "grep_files",
+                          "services"])
         self.assertLessEqual(H.count_marks(p) - 1, 4)
 
     def test_system_block_order_and_stability(self):
@@ -108,7 +109,7 @@ class RequestBuilding(Base):
         self.assertEqual(len(a), 1)
         self.assertEqual(a[0]["cache_control"], {"type": "ephemeral"})
         body = a[0]["text"]
-        self.assertLess(body.index("six tools"), body.index("REPO"))
+        self.assertLess(body.index("seven tools"), body.index("REPO"))
         self.assertLess(body.index("REPO"), body.index("FROZEN"))
         self.assertEqual(a, H.build_system("REPO", "FROZEN"))
         self.assertNotRegex(body, r"20\d\d-\d\d-\d\d")

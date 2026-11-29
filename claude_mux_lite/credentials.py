@@ -678,4 +678,5 @@ def exec_child(spec: str, environ: Mapping[str, str], extra: Mapping[str, str],
     """Replace this process with the neutral child. Only `extra` carries credential material."""
     env = {k: v for k, v in environ.items() if k not in STRIPPED or k in keep}
     env.update(extra)
+    env["PYTHONSAFEPATH"] = "1"          # cwd is the worktree; keep it off sys.path
     os.execve(sys.executable, [sys.executable, "-m", "claude_mux_lite", spec], env)

@@ -1,4 +1,4 @@
-"""A stdio MCP server that serves the six fenced harness tools to the `claude` CLI.
+"""A stdio MCP server that serves the six fenced harness tools and the services tool to the `claude` CLI.
 
 Run as `python -m claude_mux_lite.mcp_tools SPEC.json`. It builds one ToolExecutor from the spec,
 so a tool call takes the same lease, guard, fence and private git path as LiteHarness. On stdin
@@ -179,7 +179,10 @@ def build_executor(spec: dict, tracking: Any, shell_parent: Path | None = None) 
     return ToolExecutor(workdir=Path(spec["workdir"]), task_id=spec["task_id"], tracking=tracking,
                         owns=tuple(spec["owns"]),
                         receipt=Path(spec["receipt"]) if spec.get("receipt") else None,
-                        shell_parent=shell_parent)
+                        shell_parent=shell_parent,
+                        services_channel=Path(spec["services_channel"]) if spec.get("services_channel") else None,
+                        services_dir=Path(spec["services_dir"]) if spec.get("services_dir") else None,
+                        home_allow=tuple(str(x) for x in spec.get("home_allow") or ()))
 
 
 def main(arguments: list[str]) -> int:

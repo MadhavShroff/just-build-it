@@ -5,8 +5,8 @@ This module derives selectively from the harness of the MIT-licensed rswarm proj
 It imports no rswarm module and copies no research method or research tool.
 
 The harness speaks the raw HTTP protocol: POST {CLAUDE_MUX_BASE_URL}/v1/messages with API
-version 2023-06-01 and bearer auth from CLAUDE_MUX_API_KEY. It exposes six fenced tools.
-Every write needs a lease through the injected tracking object.
+version 2023-06-01 and bearer auth from CLAUDE_MUX_API_KEY. It exposes six fenced tools and
+one services tool. Every write needs a lease through the injected tracking object.
 """
 
 from __future__ import annotations
@@ -227,14 +227,23 @@ TOOLS: list[dict] = [
           {"path": _S, "old_text": _S, "new_text": _S}, ["path", "old_text", "new_text"]),
     _tool("list_dir", "List one workspace directory.", {"path": _S}, []),
     _tool("grep_files", "Search workspace files with a regex.", {"pattern": _S, "path": _S}, ["pattern"]),
+    _tool("services", "Start, inspect or stop the services (servers, databases) that the brief grants. "
+          "up {names, source: worktree or commit:<sha>} blocks until ready and returns endpoints. "
+          "status, logs {name, tail} and down {names} act on the running services. In bash, run "
+          "jbi-svc-port <name> to print the 127.0.0.1 port of a running service.",
+          {"action": {"type": "string", "enum": ["up", "status", "logs", "down"]},
+           "names": {"type": "array", "items": _S}, "source": _S, "name": _S, "tail": _I},
+          ["action"]),
 ]
 TOOL_NAMES = tuple(t["name"] for t in TOOLS)
 
 SYSTEM_RULES = (
-    "You work in one workspace through exactly six tools, in this order: bash, read_file, write_file, "
-    "edit_file, list_dir, grep_files.\n"
+    "You work in one workspace through exactly seven tools, in this order: bash, read_file, write_file, "
+    "edit_file, list_dir, grep_files, services.\n"
     "A lease limits every write. A write outside the leased paths fails or reverts.\n"
     "Never run git stash. Never write outside the workspace.\n"
+    "The bash sandbox has no network and no host home directory. Start a server or a database only "
+    "through the services tool; a granted service is reachable at 127.0.0.1 inside bash.\n"
     "Follow the brief exactly. When done, make the first line of your final answer: "
     "BRIEF <task> | <sha-or-uncommitted> | PASS or FAIL."
 )
@@ -1397,7 +1406,7 @@ def private_shell_parent(path: Path) -> Path:
 
 
 class ToolExecutor:
-    """The six fenced tools, the lease, the bash guard, the fence and the private git checkpoint.
+    """The six fenced tools, the services tool, the lease, the bash guard, the fence and the private git checkpoint.
 
     LiteHarness and the MCP server share this one object. It holds no model loop.
     The shell scratch root is a new temp directory. With `shell_parent` it is made inside that directory,
@@ -1405,8 +1414,17 @@ class ToolExecutor:
 
     def __init__(self, *, workdir: Path, task_id: str, tracking: Any, owns: tuple[str, ...],
                  receipt: Path | None = None, bash_max_sec: int = 1800, allowed_commits: bool = False,
-                 clock: Callable[[], float] = time.monotonic, shell_parent: Path | None = None):
+                 clock: Callable[[], float] = time.monotonic, shell_parent: Path | None = None,
+                 services_channel: Path | None = None, services_dir: Path | None = None,
+                 home_allow: tuple[str, ...] = (), on_progress: Callable[[str], None] | None = None):
         self.workdir = Path(workdir)
+        # The run's `sandbox.home_allow` (fix1 F5): agent bash binds these HOME paths too.
+        self.home_allow = tuple(home_allow)
+        # The run's service channel (jbi.services.ControlServer) and the lease socket
+        # directory. Both are None when the task has no services.
+        self.services_channel = Path(services_channel) if services_channel else None
+        self.services_dir = Path(services_dir) if services_dir else None
+        self.on_progress = on_progress
         self.root = Path(os.path.realpath(workdir))
         self.task_id, self.tracking, self.owns = task_id, tracking, tuple(owns)
         self.bash_max_sec = bash_max_sec
@@ -1510,7 +1528,9 @@ class ToolExecutor:
         limit = max(1.0, min(float(wanted), float(self.bash_max_sec), deadline - self.clock()))
         env = fence_env()
         from .sandbox import fenced_argv
-        argv, new_fence = fenced_argv(self.guard, cmd, self._private_git, self._shell_root)
+        live = self.services_dir if self.services_dir and (self.services_dir / "manifest.json").is_file() else None
+        argv, new_fence = fenced_argv(self.guard, cmd, self._private_git, self._shell_root, services_dir=live,
+                                     home_allow=self.home_allow)
         with new_fence as fence:
             proc = subprocess.Popen(fence.argv(cmd), cwd=str(self.root), env=env, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
@@ -1618,12 +1638,39 @@ class ToolExecutor:
                         return "\n".join(hits)
         return "\n".join(hits) or "(no matches)"
 
+    def _t_services(self, inp: dict, deadline: float) -> str:
+        """Forward one services request to the run process. It blocks until a result.
+
+        Each heartbeat from the run prints one progress line, so the shim idle timer sees
+        output during a long build. The run process enforces GATE and the task grant."""
+        if self.services_channel is None:
+            raise ToolError("this task has no services; the brief grants none")
+        action = inp.get("action")
+        if action not in ("up", "status", "logs", "down"):
+            raise ToolError("action must be up, status, logs or down")
+        request = {"action": action}
+        for key in ("names", "source", "name", "tail"):
+            if key in inp:
+                request[key] = inp[key]
+        from .services_client import ServiceCallError, call_control
+
+        def beat(message: str) -> None:
+            if self.on_progress is not None:
+                self.on_progress(f"[jbi.lite] task={self.task_id} services {action}: {message}")
+        try:
+            result = call_control(self.services_channel, request, on_beat=beat,
+                                  timeout=max(5.0, deadline - self.clock()))
+        except ServiceCallError as exc:
+            raise ToolError(redact(str(exc), self._secrets)) from None
+        return json.dumps(result, indent=1, sort_keys=True)[:BASH_OUT_MAX]
+
+    # -- receipt --
     def _write_receipt(self, final_text: str) -> None:
         write_receipt(self.tracking, self.task_id, self.receipt, final_text, self._secrets)
 
 
 class LiteHarness(ToolExecutor):
-    """One agent loop over the raw messages endpoint with six fenced tools."""
+    """One agent loop over the raw messages endpoint with six fenced tools and a services tool."""
 
     def __init__(self, *, workdir: Path, model: str, task_id: str, tracking: Any, owns: tuple[str, ...],
                  transport: Callable | None = None, session: list[dict] | None = None,
@@ -1636,7 +1683,9 @@ class LiteHarness(ToolExecutor):
                  wrap_up_final_turn: bool = False,
                  require_receipt_line: bool = False,
                  allowed_commits: bool = False, sleep: Callable[[float], None] = time.sleep,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 services_channel: Path | None = None, services_dir: Path | None = None,
+                 home_allow: tuple[str, ...] = ()):
         # Order of 6c037ad: the transport and the checkpoint check come first, so a bad CLAUDE_MUX_HEADERS
         # or checkpoint leaks no shell temp dir.
         self.transport = transport or HttpTransport(timeout=timeout_sec)
@@ -1645,7 +1694,8 @@ class LiteHarness(ToolExecutor):
                                                   Path(os.path.realpath(checkpoint_path))):
             raise ValueError("checkpoint path must be outside the workspace")
         super().__init__(workdir=workdir, task_id=task_id, tracking=tracking, owns=owns, receipt=receipt,
-                         bash_max_sec=bash_max_sec, allowed_commits=allowed_commits, clock=clock)
+                         bash_max_sec=bash_max_sec, allowed_commits=allowed_commits, clock=clock,
+                         services_channel=services_channel, services_dir=services_dir, home_allow=home_allow)
         self.model = model
         self.max_turns, self.max_output_tokens, self.effort = max_turns, max_output_tokens, effort
         self.wrap_up_final_turn = wrap_up_final_turn

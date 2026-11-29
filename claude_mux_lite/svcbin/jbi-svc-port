@@ -1,0 +1,149 @@
+#!/usr/bin/python3 -I
+"""jbi-svc-port: reach a granted JBI service from inside a fence through 127.0.0.1.
+
+The fence has no network. Each granted service is a unix socket in /run/jbi-services.
+This helper starts one detached loopback forwarder per service and prints the port.
+
+  jbi-svc-port <name>        start (or reuse) the forwarder for <name>, print its port
+  jbi-svc-port --all         start every forwarder that the lease lists
+  jbi-svc-port --list        print each granted name, its port and its URI
+
+A forwarder listens on the port of the lease manifest, so the env values that the
+manager gave (for example MONGO_URI) are correct inside this fence. Standard library only.
+"""
+from __future__ import annotations
+
+import json
+import os
+import select
+import socket
+import sys
+import threading
+import time
+
+ROOT = "/run/jbi-services"
+
+
+def manifest() -> dict:
+    try:
+        with open(os.path.join(ROOT, "manifest.json"), encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError):
+        return {"services": {}}
+    return doc if isinstance(doc, dict) and isinstance(doc.get("services"), dict) else {"services": {}}
+
+
+def pipe(a: socket.socket, b: socket.socket) -> None:
+    try:
+        while True:
+            ready, _, _ = select.select([a, b], [], [], 300)
+            if not ready:
+                return
+            for src in ready:
+                dst = b if src is a else a
+                data = src.recv(65536)
+                if not data:
+                    return
+                dst.sendall(data)
+    except OSError:
+        return
+    finally:
+        for s in (a, b):
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+def serve(listener: socket.socket, path: str) -> None:
+    while True:
+        try:
+            client, _ = listener.accept()
+        except OSError:
+            return
+        upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            upstream.connect(path)
+        except OSError:
+            client.close()
+            upstream.close()
+            continue
+        threading.Thread(target=pipe, args=(client, upstream), daemon=True).start()
+
+
+def bound(port: int) -> bool:
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.settimeout(0.5)
+    try:
+        probe.connect(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+def start(name: str, entry: dict) -> int:
+    port = int(entry.get("port") or 0)
+    path = os.path.join(ROOT, str(entry.get("socket") or name + ".sock"))
+    if not os.path.exists(path):
+        raise SystemExit(f"jbi-svc-port: service {name!r} has no socket in this fence")
+    if port and bound(port):
+        return port
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", port))
+    listener.listen(64)
+    port = listener.getsockname()[1]
+    child = os.fork()
+    if child:
+        listener.close()
+        for _ in range(50):
+            if bound(port):
+                break
+            time.sleep(0.02)
+        return port
+    os.setsid()
+    devnull = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(devnull, fd)
+    try:
+        serve(listener, path)
+    finally:
+        os._exit(0)
+
+
+def main(argv: list[str]) -> int:
+    services = manifest()["services"]
+    quiet = "--quiet" in argv
+    args = [a for a in argv if a != "--quiet"]
+    if args == ["--list"]:
+        for name, entry in sorted(services.items()):
+            print(f"{name} 127.0.0.1:{entry.get('port')} {entry.get('uri') or ''}".rstrip())
+        return 0
+    if args == ["--all"]:
+        failed = 0
+        for name, entry in sorted(services.items()):
+            try:
+                port = start(name, entry)
+            except (SystemExit, OSError) as error:
+                failed += 1
+                print(f"jbi-svc-port: {name}: {error}", file=sys.stderr)
+                continue
+            if not quiet:
+                print(f"{name} 127.0.0.1:{port}")
+        return 1 if failed else 0
+    if len(args) != 1 or args[0].startswith("-"):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    name = args[0]
+    if name not in services:
+        granted = ", ".join(sorted(services)) or "none"
+        print(f"jbi-svc-port: {name!r} is not granted to this task (granted: {granted})", file=sys.stderr)
+        return 3
+    print(start(name, services[name]))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

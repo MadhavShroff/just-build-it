@@ -13,9 +13,42 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Iterable
+
+# HOME is default-deny inside every fence: `--tmpfs $HOME`, then only these toolchain paths
+# come back read-only (2026-11-29 lock-down: agent bash read ~/*.env files and a production
+# backend.env). This tuple is the module default. A run adds paths through the
+# JBI_SANDBOX_HOME_ALLOW variable (colon list) or `sandbox.home_allow` in .jbi/services.json.
+# A path that does not exist is skipped. A masked path never comes back.
+DEFAULT_HOME_ALLOW: tuple[str, ...] = (
+    ".nvm", ".cargo/bin", ".rustup", ".local/bin", ".local/lib", ".local/share/uv",
+    ".local/share/pnpm", ".local/go", ".yarn", ".npm", ".bun", "sdk", "go",
+    ".cache/ms-playwright", ".cache/node-gyp", ".cache/pip",
+    # corepack keeps the pinned yarn and pnpm releases here. Without it `corepack yarn`
+    # tries a download, and the fence has no network (fix1 F3).
+    ".cache/node/corepack",
+)
+HOME_ALLOW_ENV = "JBI_SANDBOX_HOME_ALLOW"
+# A runtime socket directory gives a host-side escape: the user systemd bus starts host
+# units, docker.sock starts containers, an ssh agent signs as the user. Every fence hides
+# the whole of /run (and /var/run, a symlink to it on this host) with a tmpfs. These
+# entries alone come back, read-only, because they hold plain files and no socket.
+RUN_KEEP: tuple[str, ...] = ("/run/systemd/resolve",)
+# Daemon sockets outside /run on some hosts. Each one is masked by its REAL path with
+# /dev/null, after the /run tmpfs, so a socket that a symlink moves elsewhere is hidden too.
+DAEMON_SOCKETS: tuple[str, ...] = (
+    "/run/docker.sock", "/var/run/docker.sock",
+    "/run/containerd/containerd.sock", "/run/containerd/containerd.sock.ttrpc",
+    "/run/podman/podman.sock", "/run/crio/crio.sock", "/run/buildkit/buildkitd.sock",
+    "/var/lib/docker.sock", "/run/snapd.socket", "/run/snapd-snap.socket",
+)
+# Where the service sockets of one lease appear inside a fence (see jbi.services).
+SERVICES_MOUNT = "/run/jbi-services"
 
 # Host credential and control-plane directories masked with empty tmpfs inside bwrap
-# before any authorized worktree leaf is mounted on top.
+# before any authorized worktree leaf is mounted on top. With HOME default-deny these
+# masks are defence in depth: they still hide a credential directory that an allowlist
+# entry would otherwise expose.
 MASKED_HOME_DIRS: tuple[str, ...] = (
     ".ssh",
     ".claude",
@@ -31,9 +64,13 @@ MASKED_HOME_DIRS: tuple[str, ...] = (
 )
 
 
+def _home() -> Path:
+    return Path(os.environ.get("HOME") or Path.home())
+
+
 def secret_mask_args(home: Path | None = None) -> list[str]:
     """Return bwrap --tmpfs arguments that hide sensitive directories under HOME."""
-    base = home if home is not None else Path(os.environ.get("HOME") or Path.home())
+    base = home if home is not None else _home()
     args: list[str] = []
     for rel in MASKED_HOME_DIRS:
         target = base / rel
@@ -42,24 +79,323 @@ def secret_mask_args(home: Path | None = None) -> list[str]:
     return args
 
 
-def acceptance_argv(command: str, workdir: Path, *,
-                    bwrap_path: str | None = None) -> list[str]:
-    """Wrap one acceptance command in a secret-masked bwrap sandbox with host loopback kept.
+def _clean_relative(entry: str) -> str | None:
+    """A safe HOME-relative path, or None. Absolute paths and parent steps are refused."""
+    text = str(entry).strip().strip("/")
+    parts = [p for p in text.split("/") if p and p != "."]
+    if not parts or str(entry).strip().startswith("/") or any(p == ".." for p in parts):
+        return None
+    return "/".join(parts)
 
-    Unlike agent bash calls (--unshare-all), acceptance keeps host network access so
-    disposable local test services (MongoDB, Redis, Playwright) remain reachable while
-    host secret directories (~/.ssh, ~/.claude, ~/.just-build-it, ~/.tangram-dev) stay
-    masked and the host filesystem outside workdir and /tmp stays read-only.
+
+def _under_mask(rel: str) -> bool:
+    return any(rel == m or rel.startswith(m + "/") for m in MASKED_HOME_DIRS)
+
+
+def home_allow_list(extra: Iterable[str] | None = None,
+                    environ: dict[str, str] | None = None) -> tuple[str, ...]:
+    """The HOME-relative paths that a fence binds back read-only.
+
+    The list is the module default, then JBI_SANDBOX_HOME_ALLOW, then `extra` (the run
+    configuration). An unsafe entry, or an entry at or under a masked directory, is dropped."""
+    env = os.environ if environ is None else environ
+    raw = list(DEFAULT_HOME_ALLOW) + [p for p in (env.get(HOME_ALLOW_ENV) or "").split(":") if p]
+    raw += list(extra or ())
+    out: list[str] = []
+    for entry in raw:
+        rel = _clean_relative(entry)
+        if rel and not _under_mask(rel) and rel not in out:
+            out.append(rel)
+    return tuple(out)
+
+
+def home_fence_args(home: Path | None = None, allow: Iterable[str] | None = None) -> list[str]:
+    """Default-deny HOME: an empty tmpfs, the allowlist read-only, then the secret masks.
+
+    The masks come after the allowlist, so an allowed parent never exposes a masked child."""
+    base = home if home is not None else _home()
+    entries = home_allow_list() if allow is None else tuple(allow)
+    args = ["--tmpfs", str(base)]
+    for rel in entries:
+        clean = _clean_relative(rel)
+        if not clean or _under_mask(clean):
+            continue
+        source = base / clean
+        if os.path.lexists(source) and (source.is_dir() or source.is_file()):
+            args += ["--ro-bind", str(source), str(source)]
+    return args + secret_mask_args(base)
+
+
+def runtime_fence_args() -> list[str]:
+    """Hide every runtime socket: an empty /run, a read-only keep list, daemon sockets masked.
+
+    /var/run is a symlink to /run on most hosts. A host where it is a real directory gets
+    its own tmpfs. Each daemon socket that exists is masked by its real path."""
+    args = ["--tmpfs", "/run"]
+    for keep in RUN_KEEP:
+        if os.path.isdir(keep):
+            args += ["--ro-bind", keep, keep]
+    if os.path.isdir("/var/run") and not os.path.islink("/var/run"):
+        args += ["--tmpfs", "/var/run"]
+    # The daemon socket masks are NOT here: `socket_mask_args` applies them after every
+    # bind, so no later bind of a parent directory can re-open one (fix1 F1c).
+    return args
+
+
+def _masked_absolute(path: str, home: Path) -> bool:
+    """True when `path` sits under a masked HOME directory."""
+    try:
+        rel = Path(path).relative_to(home).as_posix()
+    except ValueError:
+        return False
+    return any(rel == m or rel.startswith(m + "/") for m in MASKED_HOME_DIRS)
+
+
+# ---- dependency binds (fix1 F1) ----------------------------------------------------------
+#
+# The HOST is the only source of a dependency bind. `jbi.worktrees.link_ignored_deps` writes
+# one record for each worktree in a host directory that no fence can write (under the JBI
+# state, which every fence masks). A `.jbi-linked-deps` marker in a worktree grants nothing.
+# Each bind target must sit under the deps source root, by realpath, and is checked again
+# when a fence reads the record.
+
+DEPS_RECORD_ENV = "JBI_DEPS_RECORD_DIR"
+# Never a bind target, and never a deps source root: an allowlist under the source root
+# applies first, and these prefixes are a second check.
+FORBIDDEN_BIND_ROOTS: tuple[str, ...] = ("/run", "/var/run", "/proc", "/sys", "/dev", "/etc", "/boot", "/root")
+
+
+def deps_record_dir() -> Path:
+    raw = os.environ.get(DEPS_RECORD_ENV, "").strip()
+    if raw:
+        return Path(raw)
+    jbi_home = os.environ.get("JBI_HOME", "").strip()
+    return (Path(jbi_home) if jbi_home else _home() / ".just-build-it") / "deps-binds"
+
+
+def _record_path(workdir: Path) -> Path:
+    import hashlib
+    real = os.path.realpath(workdir)
+    return deps_record_dir() / (hashlib.sha256(real.encode("utf-8", "surrogateescape")).hexdigest()[:32] + ".json")
+
+
+def _under(path: str, root: str) -> bool:
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def _has_env_entry(directory: str) -> bool:
+    try:
+        return any(e.name.startswith(".env") for e in os.scandir(directory))
+    except OSError:
+        return True
+
+
+def safe_source_root(source: Path | str, home: Path | None = None) -> str | None:
+    """The realpath of a deps source root, or None when it may not serve binds."""
+    base = os.path.realpath(home if home is not None else _home())
+    real = os.path.realpath(source)
+    if real in ("/", base) or not os.path.isdir(real):
+        return None
+    if any(_under(real, f) for f in FORBIDDEN_BIND_ROOTS) or _masked_absolute(real, Path(base)):
+        return None
+    return real
+
+
+def bind_target_allowed(target: str, source_root: str, home: Path | None = None) -> bool:
+    """True when one bind target is a real directory strictly under the deps source root,
+    is no `.env*` path, holds no `.env*` entry at its top level, and is no forbidden path."""
+    base = os.path.realpath(home if home is not None else _home())
+    real = os.path.realpath(target)
+    if real != target or not os.path.isdir(real) or real == source_root:
+        return False
+    if not _under(real, source_root) or real == base:
+        return False
+    if any(part.startswith(".env") for part in Path(real).parts):
+        return False
+    if any(_under(real, f) for f in FORBIDDEN_BIND_ROOTS) or _masked_absolute(real, Path(base)):
+        return False
+    return not _has_env_entry(real)
+
+
+def compute_dependency_binds(link_dirs: Iterable[Path], source_root: str,
+                             home: Path | None = None) -> list[str]:
+    """The bind targets for the symlinks that the HOST made in `link_dirs`.
+
+    Each symlink target needs a bind: the nearest `node_modules` ancestor of its real
+    path, else its directory. A scoped package directory (`@scope`) is followed one level.
+    Every target is checked with `bind_target_allowed`; a refused target gives no bind."""
+    dests: set[str] = set()
+
+    def add(link: str) -> None:
+        real = os.path.realpath(link)
+        if not os.path.exists(real):
+            return
+        path = Path(real)
+        dest = next((a for a in [path, *path.parents] if a.name == "node_modules"), None)
+        if dest is None:
+            dest = path if path.is_dir() else path.parent
+        if bind_target_allowed(str(dest), source_root, home):
+            dests.add(str(dest))
+
+    for directory in link_dirs:
+        try:
+            entries = list(os.scandir(directory))
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_symlink():
+                continue
+            add(entry.path)
+            if entry.name.startswith("@") and os.path.isdir(entry.path):
+                try:
+                    for child in os.scandir(entry.path):
+                        if child.is_symlink():
+                            add(child.path)
+                except OSError:
+                    pass
+    return sorted(d for d in dests if not any(d != o and d.startswith(o + os.sep) for o in dests))
+
+
+def write_deps_record(workdir: Path, source_root: Path | str, marker_dirs: Iterable[str]) -> Path | None:
+    """HOST side only: record the marker dirs and bind roots that the linker made for
+    `workdir`. The record lives outside the worktree; a record dir inside it is refused."""
+    import json
+    root = os.path.realpath(workdir)
+    source = safe_source_root(source_root)
+    record_dir = deps_record_dir()
+    if source is None or _under(os.path.realpath(record_dir), root):
+        return None
+    rels = sorted({str(r) for r in marker_dirs})
+    binds = compute_dependency_binds([Path(root) / r for r in rels], source)
+    record_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(record_dir, 0o700)
+    path = _record_path(Path(root))
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"worktree": root, "source_root": source, "marker_dirs": rels,
+                               "binds": binds}), encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+def read_deps_record(workdir: Path) -> dict | None:
+    """The host record of `workdir`, or None. A record for another worktree is ignored."""
+    import json
+    try:
+        doc = json.loads(_record_path(workdir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict) or doc.get("worktree") != os.path.realpath(workdir):
+        return None
+    return doc
+
+
+def dependency_bind_args(workdir: Path, home: Path | None = None, *, record_of: Path | None = None) -> list[str]:
+    """Read-only binds for the dependency trees that the HOST linked into `workdir`.
+
+    The binds come only from the host record of `record_of` (default `workdir`). Each one
+    is checked again against the source root of that record. A `.jbi-linked-deps` marker
+    or a symlink that the agent made gives no bind."""
+    doc = read_deps_record(record_of if record_of is not None else workdir)
+    if doc is None:
+        return []
+    source = safe_source_root(str(doc.get("source_root") or ""), home)
+    if source is None or source != doc.get("source_root"):
+        return []
+    args: list[str] = []
+    for dest in doc.get("binds") or []:
+        if isinstance(dest, str) and bind_target_allowed(dest, source, home):
+            args += ["--ro-bind", dest, dest]
+    return args
+
+
+def socket_mask_args(keep: Iterable[Path | str] = (), home: Path | None = None,
+                     visible: Iterable[str] = ()) -> list[str]:
+    """Mask every daemon socket that a fence can still see, by its real path (fix1 F1c, F7).
+
+    The list is the fixed DAEMON_SOCKETS and every listening unix socket in /proc/net/unix
+    that lies outside the hidden roots (/run, /tmp, HOME), plus each one under a re-exposed
+    path (`visible`: RUN_KEEP and the HOME, dependency and Git binds). A socket under `keep`
+    (the granted service sockets, the worktree, scratch) stays. These args go LAST."""
+    base = os.path.realpath(home if home is not None else _home())
+    keeps = [os.path.realpath(k) for k in keep]
+    shown = [os.path.realpath(v) for v in (*RUN_KEEP, *visible) if os.path.realpath(v) != "/"]
+    forced = {os.path.realpath(c) for c in DAEMON_SOCKETS}
+    found: list[str] = sorted(forced)
+    try:
+        with open("/proc/net/unix", encoding="utf-8", errors="replace") as fh:
+            next(fh, None)
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 8 and parts[7].startswith("/"):
+                    found.append(os.path.realpath(parts[7]))
+    except OSError:
+        pass
+    args: list[str] = []
+    seen: set[str] = set()
+    import stat as _stat
+    for real in found:
+        if real in seen or any(_under(real, k) for k in keeps):
+            continue
+        seen.add(real)
+        hidden = any(_under(real, h) for h in ("/run", "/var/run", "/tmp", base, "/proc", "/dev"))
+        if hidden and real not in forced and not any(_under(real, v) for v in shown):
+            continue
+        try:
+            if not _stat.S_ISSOCK(os.stat(real).st_mode):
+                continue
+        except OSError:
+            continue
+        args += ["--ro-bind", "/dev/null", real]
+    return args
+
+
+def _bound_paths(argv: list[str]) -> list[str]:
+    out = []
+    for i, a in enumerate(argv):
+        if a in ("--ro-bind", "--bind") and i + 2 < len(argv):
+            out.append(argv[i + 2])
+    return out
+
+
+def services_bind_args(services_dir: Path | None) -> list[str]:
+    """Bind one lease's service sockets and the JBI helper into a fence, both read-only."""
+    if services_dir is None:
+        return []
+    return ["--ro-bind", str(services_dir), SERVICES_MOUNT, "--ro-bind", str(SVC_BIN_DIR), SVC_BIN_MOUNT]
+
+
+# The helper `jbi-svc-port` starts loopback forwarders inside a fence (see jbi.services).
+SVC_BIN_DIR = Path(__file__).resolve().parent / "svcbin"
+SVC_BIN_MOUNT = "/run/jbi-bin"
+SVC_HELPER = SVC_BIN_MOUNT + "/jbi-svc-port"
+# The command a fence runs before the caller's command when a lease is bound. It starts
+# one forwarder for each granted service, so 127.0.0.1:<port> reaches that service.
+# A failed forwarder start prints its reason and never blocks the command.
+SVC_PRELUDE = f"/usr/bin/python3 -I {SVC_HELPER} --all --quiet\n"
+
+
+def acceptance_argv(command: str, workdir: Path, *,
+                    bwrap_path: str | None = None, services_dir: Path | None = None,
+                    home_allow: Iterable[str] | None = None) -> list[str]:
+    """Wrap one acceptance command in the same fence as agent bash.
+
+    The fence unshares every namespace, the network included: only the sockets of the
+    granted services (`services_dir`) are reachable, through 127.0.0.1 forwarders that
+    start before the command. HOME is default-deny, /run is empty, and the host
+    filesystem outside the worktree, its Git storage and /tmp stays read-only.
     """
     exe = bwrap_path or shutil.which("bwrap")
     resolved = workdir.resolve()
     if not exe:
-        return ["bash", "-c", command]
+        raise SandboxError("bwrap is required for an acceptance command")
+    allow = home_allow_list(home_allow)
     argv = [
-        exe, "--die-with-parent", "--new-session",
+        exe, "--unshare-all", "--die-with-parent", "--new-session",
         "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
         "--tmpfs", "/tmp",
-        *secret_mask_args(),
+        *runtime_fence_args(),
+        *home_fence_args(allow=allow),
+        *dependency_bind_args(resolved),
         "--bind", str(resolved), str(resolved),
     ]
     git_file = resolved / ".git"
@@ -79,7 +415,15 @@ def acceptance_argv(command: str, workdir: Path, *,
                             argv += ["--ro-bind", str(cd), str(cd)]
         except OSError:
             pass
-    argv += ["--chdir", str(resolved), "--", "bash", "-c", command]
+    prelude = ""
+    if services_dir is not None:
+        argv += services_bind_args(services_dir)
+        argv += ["--setenv", "JBI_SERVICES_DIR", SERVICES_MOUNT,
+                 "--setenv", "PATH", SVC_BIN_MOUNT + ":" + os.environ.get("PATH", "/usr/bin:/bin")]
+        prelude = SVC_PRELUDE
+    keep = [resolved] + ([services_dir] if services_dir is not None else [])
+    argv += socket_mask_args(keep, visible=[p for p in _bound_paths(argv) if p not in map(str, keep)])
+    argv += ["--chdir", str(resolved), "--", "bash", "-c", prelude + command]
     return argv
 
 
@@ -110,7 +454,8 @@ class LinuxSandbox:
 
     def __init__(self, workdir: Path, *, executable: str | None = None, scratch: Path | None = None,
                  git_dir: Path | None = None, common_dir: Path | None = None,
-                 private_git: bool = False, real_common_dir: Path | None = None):
+                 private_git: bool = False, real_common_dir: Path | None = None,
+                 services_dir: Path | None = None, home_allow: Iterable[str] | None = None):
         self.workdir = workdir.resolve()
         self.executable = executable or shutil.which("bwrap")
         self.scratch = scratch
@@ -119,6 +464,9 @@ class LinuxSandbox:
         self.private_git = private_git
         self.real_common_dir = real_common_dir
         self.no_hooks: Path | None = None
+        # A granted services lease (jbi.services): its sockets and the forwarder helper.
+        self.services_dir = Path(services_dir) if services_dir else None
+        self.home_allow = home_allow_list(home_allow)
         if not self.executable:
             raise SandboxError("bwrap is required for live bash dispatch")
         if not (self.workdir / ".git").exists():
@@ -172,13 +520,17 @@ class LinuxSandbox:
         """Wrap one shell in a read-only root, a private /tmp and the authorized writable leaves."""
         if self.root is None:
             raise SandboxError("the sandbox must be entered before bash dispatch")
+        # Order matters: the HOME tmpfs and the /run tmpfs come first, so the worktree, Git
+        # storage and scratch binds that follow stay visible even when they live under HOME.
         argv = [self.executable, "--unshare-all", "--die-with-parent", "--new-session",
                 "--clearenv", "--setenv", "PATH", os.environ.get("PATH", "/usr/bin:/bin"),
                 "--setenv", "HOME", os.environ.get("HOME", str(self.workdir)),
                 "--setenv", "USER", os.environ.get("USER", "jbi"),
                 "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
                 "--tmpfs", "/tmp",
-                *secret_mask_args(),
+                *runtime_fence_args(),
+                *home_fence_args(allow=self.home_allow),
+                *dependency_bind_args(self.workdir),
                 "--bind", str(self.workdir), str(self.workdir),
                 *self.git_mounts(),
                 "--bind", str(self.scratch), str(self.scratch),
@@ -202,18 +554,30 @@ class LinuxSandbox:
                      "--setenv", "GIT_CONFIG_VALUE_4", "false",
                      "--setenv", "GIT_CONFIG_KEY_5", "diff.external",
                      "--setenv", "GIT_CONFIG_VALUE_5", ""]
-        argv += ["--", "bash", "-c", 'cd "$JBI_WORKDIR" && ' + command]
+        prelude = ""
+        if self.services_dir is not None:
+            argv += services_bind_args(self.services_dir)
+            argv += ["--setenv", "JBI_SERVICES_DIR", SERVICES_MOUNT,
+                     "--setenv", "PATH", SVC_BIN_MOUNT + ":" + os.environ.get("PATH", "/usr/bin:/bin")]
+            prelude = SVC_PRELUDE
+        keep = [self.workdir, self.scratch, self.no_hooks] + ([self.services_dir] if self.services_dir else [])
+        keep_text = {str(k) for k in keep}
+        argv += socket_mask_args(keep, visible=[p for p in _bound_paths(argv) if p not in keep_text])
+        argv += ["--", "bash", "-c", prelude + 'cd "$JBI_WORKDIR" && ' + command]
         return argv
 
 
-def fenced_argv(guard: object, command: str, private: object, scratch: Path) -> tuple[list[str], LinuxSandbox]:
+def fenced_argv(guard: object, command: str, private: object, scratch: Path, *,
+                services_dir: Path | None = None,
+                home_allow: Iterable[str] | None = None) -> tuple[list[str], LinuxSandbox]:
     """Return the production private-Git shell invocation. The caller owns process timing."""
     refusal = guard.check(command)
     if refusal:
         raise ValueError("command refused by the fence: " + refusal)
     fence = LinuxSandbox(guard.root, git_dir=guard.git_dir, common_dir=guard.common_dir,
                          scratch=scratch / "command", private_git=True,
-                         real_common_dir=private.real_common)
+                         real_common_dir=private.real_common, services_dir=services_dir,
+                         home_allow=home_allow)
     fence.__enter__()
     return fence.argv(command), fence
 

@@ -19,6 +19,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -34,6 +35,7 @@ from . import (
     models,
     providers,
     rigor,
+    services as services_mod,
     taskkey,
     tracking as tracking_mod,
     waves,
@@ -599,6 +601,11 @@ class Supervisor:
         self.sibling_lease_poll_interval = 1.0
         self._ci_lock = threading.Lock()
         self.session_dispatches: dict[str, int] = {}
+        # On-demand services (jbi.services). The config is read and validated at run start.
+        self.services_config: services_mod.ServicesConfig | None = None
+        self.services = services_mod.ServiceManager(self.run_dir, run_id=str(run_id or "run"),
+                                                    record=self._record_gate_jobs)
+        self._service_channels: dict[str, services_mod.ControlServer] = {}
 
     _summarize_findings = staticmethod(_summarize_findings)
 
@@ -638,6 +645,54 @@ class Supervisor:
             self._handovers[tid] = ci_mod.HandoverResult(
                 task=tid, branch=task["branch"], pr_number=record["pr_number"],
                 head_sha=record["head_sha"], reply=reply, base_commit=record["base_commit"])
+
+    # ---- services --------------------------------------------------------------------
+
+    def _record_gate_jobs(self, jobs: list[dict]) -> None:
+        """Keep every live service GATE id in state, so a resume can stop it (resume 2.4)."""
+        ids = [str(job["id"]) for job in jobs]
+        self.store.commit("services.gate", Changes().set("gate_jobs", ids).set("service_jobs", jobs),
+                          {"gate_jobs": len(ids)})
+
+    def load_services_config(self) -> None:
+        """Read and validate `.jbi/services.json` and every task's `services` list. A bad file
+        fails the run start loudly; it is never ignored."""
+        config = services_mod.load_config(self.repo)
+        services_mod.validate_task_services(config, (self.store.read("/plan") or {}).get("tasks") or {})
+        self.services_config = config
+        if config is not None:
+            self.services.home_allow = config.home_allow
+            self.store.log("run", f"Services: {', '.join(sorted(config.services))} "
+                                  f"(idle TTL {config.idle_ttl_s:g}s)")
+
+    def _task_services(self, task: dict) -> list[str]:
+        return [str(n) for n in (task.get("services") or [])]
+
+    def _open_service_channel(self, tid: str, worktree: Path, names: list[str]) -> tuple[str, str] | None:
+        """One control socket per task. It grants only the services that the task lists."""
+        if not names or self.services_config is None:
+            return None
+        with self._lock:
+            channel = self._service_channels.get(tid)
+            if channel is None:
+                sock = Path(tempfile.mkdtemp(prefix="jbictl-", dir=str(self.services.socket_root))) / "ctl.sock"
+                channel = services_mod.ControlServer(self.services, tid, sock, config=self.services_config,
+                                                     worktree=worktree, allowed=self.services_config.order(names))
+                self._service_channels[tid] = channel
+        # The lease directory exists before the agent starts, so the path in its spec is fixed.
+        return str(channel.path), str(self.services.pin(tid))
+
+    def _end_task_services(self, tid: str) -> None:
+        """Stop every service lease of `tid` and close its channel. Never raises."""
+        try:
+            self.services.end_task(tid)
+        except Exception as error:
+            self.store.log("services", f"{tid}: service stop failed: {error}", task=tid)
+        with self._lock:
+            channel = self._service_channels.pop(tid, None)
+        if channel is not None:
+            channel.close()
+            shutil.rmtree(channel.path.parent, ignore_errors=True)
 
     @staticmethod
     def _slug(text: str, fallback: str = "dag") -> str:
@@ -739,6 +794,11 @@ class Supervisor:
                 "usage_path": str(base / "usage.json")}
         if provider:
             spec["provider"] = provider
+        if self.services_config is not None and self.services_config.home_allow:
+            spec["home_allow"] = list(self.services_config.home_allow)
+        channel = self._open_service_channel(task_id, cwd, self._task_services(task))
+        if channel is not None:
+            spec["services_channel"], spec["services_dir"] = channel
         base.mkdir(parents=True, exist_ok=True)
         path = base / "spec.json"
         path.write_text(json.dumps(spec), encoding="utf-8")
@@ -1122,6 +1182,8 @@ class Supervisor:
     def start_execution(self) -> None:
         self.branch = self.store.read("/bootstrap/branch") or self.branch
         self.base_branch = self.store.read("/bootstrap/base_branch") or self.branch
+        if (self.repo / ".git").exists():
+            self.load_services_config()        # a bad services file fails the start loudly
         if not self.store.read("/config/dry_run") and (self.repo / ".git").exists():
             self._preflight_models()
             self._refresh_base_from_origin()
@@ -1227,6 +1289,8 @@ class Supervisor:
                 self.store.log("task", f"{tid} failed: {note[:300]}", task=tid)
             except Exception:
                 pass
+        finally:
+            self._end_task_services(tid)        # a lease never outlives its task
 
     def _stage_provider(self, tid: str, stage: str, attempt: int) -> str | None:
         """The provider that ran one stage, read from its session record.
@@ -1500,7 +1564,7 @@ class Supervisor:
 
     def _run_acceptance_command(self, task: dict, worktree: Path) -> tuple[bool, str]:
         tid = task["id"]
-        wt.refresh_linked_workspace_dists(worktree)
+        wt.refresh_linked_workspace_dists(worktree, source_root=wt.deps_source_root(self.repo))
         wt.purge_tsbuildinfo(worktree)
         self._task_lease(tid, worktree)
         acc_timeout = float(rigor.task_timeouts(task).get("acceptance_timeout_s") or ACCEPTANCE_TIMEOUT)
@@ -1508,10 +1572,35 @@ class Supervisor:
         self._stage_dispatch(sid, tid, worktree, "acceptance", attempt=task.get("attempts", 0))
         try:
             from claude_mux_lite.sandbox import acceptance_argv
-            acc_argv = acceptance_argv(task["acceptance"], worktree)
-            result = run_command(acc_argv, cwd=worktree, env=agents.child_env(None),
+            names = self._task_services(task)
+            services_dir: Path | None = None
+            extra: dict[str, str] = {}
+            if names:
+                if self.services_config is None:
+                    return False, "exit 1\nthe task lists services but .jbi/services.json is absent"
+                try:
+                    # Acceptance tests the committed head, never the agent's live files: any
+                    # service that the agent left running stops first, then all start fresh.
+                    self.services.end_task(tid)
+                    head = wt.head(worktree, "HEAD")
+                    if not head:
+                        return False, "exit 1\nacceptance needs a committed head to build services from"
+                    lease = self.services.up(tid, names, f"commit:{head}",
+                                             config=self.services_config, worktree=worktree)
+                except (services_mod.ServiceError, services_mod.ServicesConfigError) as error:
+                    return False, f"exit 1\nservices did not start: {error}"
+                services_dir, extra = lease.sock_dir, lease.env()
+            acc_argv = acceptance_argv(task["acceptance"], worktree, services_dir=services_dir,
+                                       home_allow=(self.services_config.home_allow
+                                                   if self.services_config else None))
+            result = run_command(acc_argv, cwd=worktree, env=agents.child_env(None, extra=extra),
                                  timeout=acc_timeout, parent_pid=self.parent_pid, groups=self.groups)
         finally:
+            if self._task_services(task):
+                try:
+                    self.services.end_task(tid)
+                except Exception as error:
+                    self.store.log("services", f"{tid}: acceptance service stop failed: {error}", task=tid)
             wt.discard_changes(worktree)
             did = self.active_dispatch.pop(sid, None)
             if did is not None:
@@ -1947,7 +2036,7 @@ class Supervisor:
                 capture_output=True, text=True, stdin=subprocess.DEVNULL, env=wt._host_env(),
             )
         if merge_proc.returncode == 0:
-            wt.refresh_linked_workspace_dists(worktree)
+            wt.refresh_linked_workspace_dists(worktree, source_root=wt.deps_source_root(self.repo))
             wt.purge_tsbuildinfo(worktree)
             new_head = wt.head(worktree, "HEAD")
             if new_head:
@@ -2549,6 +2638,12 @@ class Supervisor:
         else:
             self._signal_sessions(signal.SIGTERM, groups_too=True)
             self._wait_sessions(10.0)
+        try:
+            self.services.stop_all()           # every lease stops with the run
+        except Exception as error:
+            self.store.log("services", f"service stop on run stop failed: {error}")
+        for tid in list(self._service_channels):
+            self._end_task_services(tid)
         self.tmux.kill_server()
         for session in list(self.sessions.values()):
             if session.direct:

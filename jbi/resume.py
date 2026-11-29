@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -347,6 +348,40 @@ def _gateids_from_state(record: dict | None) -> list[str]:
     return [str(item) for item in raw if isinstance(item, (str, int))]
 
 
+# A hung dockerd must never block a resume (fix1 L2).
+DOCKER_TIMEOUT = 60
+
+
+def reclaim_service_containers(run_id: str, report: OrphanReport, *, docker_path: str | None = None) -> None:
+    """Remove the service containers of a dead run, found by their JBI run label (2.4).
+
+    `gatectl stop` stops the unit of a container job but not the container, which dockerd
+    owns. The label names the run, so no other run's container and no other tool's
+    container can match."""
+    from .services import LABEL_RUN
+    binary = docker_path or shutil.which("docker")
+    if binary is None or not run_id:
+        return
+    label = re.sub(r"[^A-Za-z0-9-]", "-", str(run_id))[-16:]
+    try:
+        listed = subprocess.run([binary, "ps", "-aq", "--filter", f"label={LABEL_RUN}={label}"],
+                                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=DOCKER_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        report.notes.append(f"docker ps timed out after {DOCKER_TIMEOUT}s; service containers kept")
+        return
+    for cid in [line.strip() for line in (listed.stdout or "").splitlines() if line.strip()]:
+        try:
+            gone = subprocess.run([binary, "rm", "-f", cid], capture_output=True, text=True,
+                                  stdin=subprocess.DEVNULL, timeout=DOCKER_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            report.notes.append(f"service container {cid} kept: docker rm timed out after {DOCKER_TIMEOUT}s")
+            continue
+        if gone.returncode == 0:
+            report.notes.append(f"removed service container {cid}")
+        else:
+            report.notes.append(f"service container {cid} kept: {(gone.stderr or '').strip()[:200]}")
+
+
 def reclaim_gate_jobs(gate_ids: list[str], report: OrphanReport, *, gatectl_path: str | None = None) -> None:
     """Stop each recorded GATE job through `gatectl stop`, never directly (2.4)."""
     if not gate_ids:
@@ -391,7 +426,8 @@ def write_resume_record(run_dir: Path, report: OrphanReport) -> Path:
 
 
 def orphaned(run_id: str, run_dir: Path, *, target_repo: Path | None = None,
-             gate_ids: list[str] | None = None, gatectl_path: str | None = None) -> OrphanReport:
+             gate_ids: list[str] | None = None, gatectl_path: str | None = None,
+             docker_path: str | None = None) -> OrphanReport:
     """Reclaim every orphan of the run. Idempotent (1.3): a second pass finds
     nothing to reclaim. Never raises (2.5): every failure is recorded in the
     report and the caller continues.
@@ -413,6 +449,10 @@ def orphaned(run_id: str, run_dir: Path, *, target_repo: Path | None = None,
         reclaim_gate_jobs(gate_ids or [], report, gatectl_path=gatectl_path)
     except Exception as error:
         report.notes.append(f"gate reclaim failed: {type(error).__name__}: {error}")
+    try:
+        reclaim_service_containers(run_id, report, docker_path=docker_path)
+    except Exception as error:
+        report.notes.append(f"service container reclaim failed: {type(error).__name__}: {error}")
     return report
 
 

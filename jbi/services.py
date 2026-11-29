@@ -1,0 +1,1127 @@
+"""On-demand services for agent tasks: one configurable, repository-neutral mechanism.
+
+A target repository declares its services in `.jbi/services.json`, beside
+`.jbi/commands.json`. A DAG task may list `services: [names]`. The run process owns one
+`ServiceManager`. The manager starts the services of one task from a SNAPSHOT of the
+task's current files, and it stops them on `down`, on task end, on run stop and on resume.
+
+Isolation (proven on this host 2026-11-29):
+
+- GATE admits every service (`gatectl run <name> <cmd> <cap_gb> <cpus>`). A refusal goes
+  back to the caller as an error. Nothing bypasses it.
+- A `process` service runs inside its own bwrap fence: every namespace unshared, the
+  network included, HOME default-deny, /run empty. It sees its snapshot, its data
+  directory and the sockets of its dependencies.
+- A `container` service runs with `--network none`, no new privileges, a small capability
+  set, a memory, CPU, CPU-set and PID cap, no host mount except a read-only static busybox,
+  and the JBI labels. A Docker `--internal` network still reaches the host gateway
+  address, so this module uses no Docker network at all.
+- Each service is one unix socket in a per-lease directory. The host side holds the only
+  bridges. A fence binds the lease directory read-only, and `jbi-svc-port` forwards
+  127.0.0.1:<port> inside that fence to the socket.
+
+Standard library only. No product is named here; a worked example is in docs/SERVICES.md.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import select
+import shlex
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+SERVICES_FILE = ".jbi/services.json"
+NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,30}\Z")
+ENV_NAME_RE = re.compile(r"[A-Z_][A-Z0-9_]{0,63}\Z")
+REF_RE = re.compile(r"\{\{\s*([a-z][a-z0-9-]{0,30})\.(uri|host|port|name)\s*\}\}")
+OWN_RE = re.compile(r"\{\{\s*(host|port|name|data)\s*\}\}")
+IMAGE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]{0,199}\Z")
+KINDS = ("process", "container")
+HEALTH_KINDS = ("tcp", "http", "cmd")
+SERVICE_KEYS = {"kind", "build", "start", "image", "args", "env", "port", "health", "ready_timeout_s",
+                "memory_gb", "cpus", "depends_on", "uri", "data_dir"}
+ROOT_KEYS = {"version", "services", "sandbox", "idle_ttl_s"}
+DEFAULT_IDLE_TTL = 1800.0
+MAX_MEMORY_GB = 64.0
+MAX_CPUS = 8.0
+MAX_READY = 1800.0
+LOG_TAIL = 6000
+LABEL_RUN, LABEL_TASK, LABEL_SERVICE, LABEL_LEASE = "ai.jbi.run", "ai.jbi.task", "ai.jbi.service", "ai.jbi.lease"
+# The capabilities an official database image needs to drop to its own user. Nothing else.
+CONTAINER_CAPS = ("CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE", "FOWNER")
+# A unix socket path has a 108-byte limit, and run directories are long. Lease sockets
+# live under a short root; the run directory keeps logs, snapshots and data.
+SOCKET_ROOT_ENV = "JBI_SERVICES_SOCKET_ROOT"
+SVC_LISTEN = Path(__file__).resolve().parent / "data" / "svc_listen.py"
+LISTEN_MOUNT = "/run/jbi-listen"
+
+
+class ServicesConfigError(ValueError):
+    """`.jbi/services.json` is malformed. The message names the field."""
+
+
+class ServiceError(RuntimeError):
+    """A service could not start, or GATE refused it. The message goes back to the agent."""
+
+
+# ---- configuration -----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Health:
+    kind: str = "tcp"
+    path: str = "/"
+    command: str = ""
+    interval_s: float = 0.5
+
+
+@dataclass(frozen=True)
+class ServiceSpec:
+    name: str
+    kind: str
+    port: int
+    start: str = ""
+    build: tuple[str, ...] = ()
+    image: str = ""
+    args: tuple[str, ...] = ()
+    env: tuple[tuple[str, str], ...] = ()
+    health: Health = field(default_factory=Health)
+    ready_timeout_s: float = 120.0
+    memory_gb: float = 1.0
+    cpus: float = 1.0
+    depends_on: tuple[str, ...] = ()
+    uri: str = "tcp://{{host}}:{{port}}"
+    data_dir: str = ""
+
+
+@dataclass(frozen=True)
+class ServicesConfig:
+    services: dict[str, ServiceSpec]
+    home_allow: tuple[str, ...] = ()
+    idle_ttl_s: float = DEFAULT_IDLE_TTL
+
+    def order(self, names: Iterable[str]) -> list[str]:
+        """The names and every dependency, dependencies first. An unknown name or a cycle fails."""
+        out: list[str] = []
+
+        def visit(name: str, trail: tuple[str, ...]) -> None:
+            if name not in self.services:
+                raise ServicesConfigError(f"unknown service {name!r}")
+            if name in trail:
+                raise ServicesConfigError("service dependency cycle: " + " -> ".join((*trail, name)))
+            if name in out:
+                return
+            for dep in self.services[name].depends_on:
+                visit(dep, (*trail, name))
+            out.append(name)
+
+        for name in names:
+            visit(name, ())
+        return out
+
+
+def _number(value: Any, where: str, *, low: float, high: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not low < float(value) <= high:
+        raise ServicesConfigError(f"{where} must be a number above {low:g} and at most {high:g}")
+    return float(value)
+
+
+def _strings(value: Any, where: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+        raise ServicesConfigError(f"{where} must be a list of non-empty strings")
+    return tuple(value)
+
+
+def _health(raw: Any, where: str, kind_of_service: str) -> Health:
+    if raw is None:
+        return Health()
+    if not isinstance(raw, dict):
+        raise ServicesConfigError(f"{where} must be an object")
+    unknown = sorted(set(raw) - {"kind", "path", "command", "interval_s"})
+    if unknown:
+        raise ServicesConfigError(f"{where} has unknown field {unknown[0]!r}")
+    kind = raw.get("kind", "tcp")
+    if kind not in HEALTH_KINDS:
+        raise ServicesConfigError(f"{where}.kind must be one of {', '.join(HEALTH_KINDS)}")
+    path = raw.get("path", "/")
+    if not isinstance(path, str) or not path.startswith("/") or any(c in path for c in "\r\n "):
+        raise ServicesConfigError(f"{where}.path must be one URL path that starts with /")
+    command = raw.get("command", "")
+    if kind == "cmd" and (not isinstance(command, str) or not command.strip()):
+        raise ServicesConfigError(f"{where}.command is required for a cmd health check")
+    interval = _number(raw.get("interval_s", 0.5), f"{where}.interval_s", low=0.0, high=60.0)
+    return Health(kind, path, str(command or ""), interval)
+
+
+def _spec(name: str, raw: Any) -> ServiceSpec:
+    where = f"services.{name}"
+    if not isinstance(raw, dict):
+        raise ServicesConfigError(f"{where} must be an object")
+    unknown = sorted(set(raw) - SERVICE_KEYS)
+    if unknown:
+        raise ServicesConfigError(f"{where} has unknown field {unknown[0]!r}")
+    kind = raw.get("kind")
+    if kind not in KINDS:
+        raise ServicesConfigError(f"{where}.kind must be one of {', '.join(KINDS)}")
+    start, image = raw.get("start", ""), raw.get("image", "")
+    if kind == "process":
+        if not isinstance(start, str) or not start.strip():
+            raise ServicesConfigError(f"{where}.start is required for a process service")
+        if image or raw.get("args") or raw.get("data_dir"):
+            raise ServicesConfigError(f"{where}: image, args and data_dir are for container services")
+    else:
+        if not isinstance(image, str) or not IMAGE_RE.match(image):
+            raise ServicesConfigError(f"{where}.image must be a plain image reference")
+        if start or raw.get("build"):
+            raise ServicesConfigError(f"{where}: start and build are for process services")
+    port = raw.get("port")
+    if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+        raise ServicesConfigError(f"{where}.port must be the TCP port that the service listens on")
+    env = raw.get("env", {})
+    if not isinstance(env, dict) or not all(isinstance(k, str) and ENV_NAME_RE.match(k)
+                                            and isinstance(v, str) for k, v in env.items()):
+        raise ServicesConfigError(f"{where}.env must map upper-case names to strings")
+    uri = raw.get("uri", "tcp://{{host}}:{{port}}")
+    if not isinstance(uri, str) or not uri.strip():
+        raise ServicesConfigError(f"{where}.uri must be a non-empty string")
+    data_dir = raw.get("data_dir", "")
+    if not isinstance(data_dir, str) or (data_dir and (not data_dir.startswith("/") or ".." in data_dir)):
+        raise ServicesConfigError(f"{where}.data_dir must be an absolute in-container path")
+    memory = _number(raw.get("memory_gb", 1), f"{where}.memory_gb", low=0.0, high=MAX_MEMORY_GB)
+    if kind == "container" and (memory < 1 or memory != int(memory)):
+        raise ServicesConfigError(f"{where}.memory_gb must be a whole number of 1 or more for a container")
+    health = _health(raw.get("health"), f"{where}.health", kind)
+    if kind == "container" and raw.get("depends_on"):
+        raise ServicesConfigError(f"{where}.depends_on: a container service has no network, so it "
+                                  "cannot depend on another service")
+    if kind == "process" and health.kind == "cmd":
+        raise ServicesConfigError(f"{where}.health: a cmd health check runs only inside a container; "
+                                  "use tcp or http for a process service")
+    return ServiceSpec(
+        name=name, kind=kind, port=port, start=str(start or ""),
+        build=_strings(raw["build"], f"{where}.build") if "build" in raw else (),
+        image=str(image or ""), args=_strings(raw["args"], f"{where}.args") if "args" in raw else (),
+        env=tuple(sorted(env.items())), health=health,
+        ready_timeout_s=_number(raw.get("ready_timeout_s", 120), f"{where}.ready_timeout_s",
+                                low=0.0, high=MAX_READY),
+        memory_gb=memory, cpus=_number(raw.get("cpus", 1), f"{where}.cpus", low=0.0, high=MAX_CPUS),
+        depends_on=_strings(raw["depends_on"], f"{where}.depends_on") if "depends_on" in raw else (),
+        uri=uri, data_dir=data_dir)
+
+
+def parse_config(doc: Any) -> ServicesConfig:
+    """Validate one parsed services document. Every error names its field."""
+    if not isinstance(doc, dict):
+        raise ServicesConfigError("the services file must hold a JSON object")
+    unknown = sorted(set(doc) - ROOT_KEYS)
+    if unknown:
+        raise ServicesConfigError(f"unknown root field {unknown[0]!r}")
+    if doc.get("version", 1) != 1:
+        raise ServicesConfigError("version must be 1")
+    raw = doc.get("services")
+    if not isinstance(raw, dict) or not raw:
+        raise ServicesConfigError("services must be a non-empty object")
+    specs: dict[str, ServiceSpec] = {}
+    for name, body in raw.items():
+        if not isinstance(name, str) or not NAME_RE.match(name):
+            raise ServicesConfigError(f"service name {name!r} must match {NAME_RE.pattern}")
+        specs[name] = _spec(name, body)
+    for spec in specs.values():
+        for dep in spec.depends_on:
+            if dep not in specs:
+                raise ServicesConfigError(f"services.{spec.name}.depends_on names unknown service {dep!r}")
+        text = " ".join([*(v for _, v in spec.env), spec.start, *spec.build, *spec.args, spec.uri])
+        for ref, _attr in REF_RE.findall(text):
+            if ref not in spec.depends_on:
+                raise ServicesConfigError(
+                    f"services.{spec.name} uses {{{{{ref}.*}}}} but does not list {ref!r} in depends_on")
+    ServicesConfig(specs).order(specs)           # raises on a cycle
+    sandbox_doc = doc.get("sandbox", {})
+    if not isinstance(sandbox_doc, dict) or sorted(set(sandbox_doc) - {"home_allow"}):
+        raise ServicesConfigError("sandbox may hold only home_allow")
+    allow = _strings(sandbox_doc["home_allow"], "sandbox.home_allow") if "home_allow" in sandbox_doc else ()
+    for entry in allow:
+        if entry.startswith("/") or ".." in entry.split("/"):
+            raise ServicesConfigError(f"sandbox.home_allow entry {entry!r} must be HOME-relative")
+    ttl = _number(doc.get("idle_ttl_s", DEFAULT_IDLE_TTL), "idle_ttl_s", low=0.0, high=86400.0)
+    return ServicesConfig(specs, allow, ttl)
+
+
+def load_config(repo: Path | str) -> ServicesConfig | None:
+    """Read `.jbi/services.json` from `repo`. None when the file is absent; an error when bad."""
+    path = Path(repo) / SERVICES_FILE
+    if not path.is_file():
+        return None
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ServicesConfigError(f"{SERVICES_FILE} is not valid JSON: {error}") from None
+    try:
+        return parse_config(doc)
+    except ServicesConfigError as error:
+        raise ServicesConfigError(f"{SERVICES_FILE}: {error}") from None
+
+
+def validate_task_services(config: ServicesConfig | None, tasks: dict) -> None:
+    """Every name that a task lists must exist in the configuration."""
+    for tid, task in (tasks or {}).items():
+        names = (task or {}).get("services")
+        if not names:
+            continue
+        if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
+            raise ServicesConfigError(f"task {tid!r} field 'services' must be a list of names")
+        if config is None:
+            raise ServicesConfigError(f"task {tid!r} lists services but {SERVICES_FILE} is absent")
+        config.order(names)
+
+
+def substitute(text: str, deps: dict[str, dict[str, str]], own: dict[str, str]) -> str:
+    """Replace `{{svc.attr}}` with a dependency value and `{{attr}}` with an own value."""
+    def ref(match: re.Match) -> str:
+        if match.group(1) not in deps:
+            raise ServiceError(f"no endpoint for service {match.group(1)!r}")
+        return str(deps[match.group(1)][match.group(2)])
+    return OWN_RE.sub(lambda m: str(own.get(m.group(1), m.group(0))), REF_RE.sub(ref, text))
+
+
+# ---- host bridges ------------------------------------------------------------------------
+
+
+def _close(*socks: socket.socket) -> None:
+    for s in socks:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def _pipe(a: socket.socket, b: socket.socket, stop: threading.Event) -> None:
+    try:
+        while not stop.is_set():
+            ready, _, _ = select.select([a, b], [], [], 1.0)
+            for src in ready:
+                data = src.recv(65536)
+                if not data:
+                    return
+                (b if src is a else a).sendall(data)
+    except OSError:
+        return
+    finally:
+        _close(a, b)
+
+
+class Bridge:
+    """A host unix listener. Each connection goes to `dial()`: a socket, or a pipe runner."""
+
+    def __init__(self, path: Path, dial: Callable[[], Any], name: str):
+        self.path, self.dial = Path(path), dial
+        self.stop = threading.Event()
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        for stale in (tmp, self.path):
+            try:
+                stale.unlink()
+            except FileNotFoundError:
+                pass
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(str(tmp))
+        os.chmod(tmp, 0o600)
+        self.listener.listen(64)
+        self.listener.settimeout(0.5)
+        os.replace(tmp, self.path)
+        self.thread = threading.Thread(target=self._serve, name=f"jbi-svc-bridge-{name}", daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        while not self.stop.is_set():
+            try:
+                client, _ = self.listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            try:
+                upstream = self.dial()
+            except Exception:
+                _close(client)
+                continue
+            if isinstance(upstream, socket.socket):
+                threading.Thread(target=_pipe, args=(client, upstream, self.stop), daemon=True).start()
+            else:
+                threading.Thread(target=upstream, args=(client, self.stop), daemon=True).start()
+
+    def close(self) -> None:
+        self.stop.set()
+        _close(self.listener)
+        try:
+            self.path.unlink()
+        except OSError:
+            pass
+        self.thread.join(timeout=2)
+
+
+def unix_dialer(path: Path) -> Callable[[], socket.socket]:
+    def dial() -> socket.socket:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(10)
+        s.connect(str(path))
+        s.settimeout(None)
+        return s
+    return dial
+
+
+def exec_dialer(container: str, port: int, docker: str) -> Callable[[], Callable]:
+    """Each connection runs `docker exec -i <c> /jbi/busybox nc 127.0.0.1 <port>`.
+
+    The container has a loopback interface only, so this exec is the one path into it."""
+    def dial() -> Callable:
+        proc = subprocess.Popen([docker, "exec", "-i", container, "/jbi/busybox", "nc", "127.0.0.1", str(port)],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+        def run(client: socket.socket, stop: threading.Event) -> None:
+            def upward() -> None:
+                try:
+                    while not stop.is_set():
+                        data = client.recv(65536)
+                        if not data:
+                            break
+                        proc.stdin.write(data)
+                        proc.stdin.flush()
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+            threading.Thread(target=upward, daemon=True).start()
+            try:
+                while True:
+                    data = proc.stdout.read1(65536)
+                    if not data:
+                        break
+                    client.sendall(data)
+            except (OSError, ValueError):
+                pass
+            finally:
+                _close(client)
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+        return run
+    return dial
+
+
+# ---- snapshots ---------------------------------------------------------------------------
+
+
+def _git_env(index: Path | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "TZ")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0",
+               GIT_CONFIG_GLOBAL=os.devnull)
+    if index is not None:
+        env["GIT_INDEX_FILE"] = str(index)
+    return env
+
+
+def snapshot_tree(worktree: Path, dest: Path, *, commit: str | None = None) -> Path:
+    """Copy a task's files into `dest`. The worktree, its index and every ref stay unchanged.
+
+    `commit=None` copies the CURRENT files: each tracked path and each untracked path that
+    is not ignored, read through a temporary COPY of the index, so the real index never
+    changes and no object, ref or stash is written. `commit=<sha>` exports that commit.
+    Directories that `link_ignored_deps` linked (`.jbi-linked-deps`) are copied as links."""
+    from claude_mux_lite.sandbox import discover_git
+    source = Path(os.path.realpath(worktree))
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    git_dir, common = discover_git(source)
+    base = ["git", "--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+            "-c", "core.untrackedCache=false", f"--git-dir={git_dir}", f"--work-tree={source}"]
+    if commit is not None:
+        if not re.fullmatch(r"[0-9a-f]{7,64}", commit):
+            raise ServiceError("source commit must be a hex sha")
+        env = _git_env()
+        env["GIT_COMMON_DIR"] = str(common)
+        archive = subprocess.run(base + ["archive", "--format=tar", commit], capture_output=True, env=env,
+                                 stdin=subprocess.DEVNULL, timeout=300)
+        if archive.returncode != 0:
+            raise ServiceError(f"cannot export commit {commit}: {archive.stderr.decode(errors='replace')[-300:]}")
+        untar = subprocess.run(["tar", "-x", "--no-same-owner", "-C", str(dest)], input=archive.stdout,
+                               capture_output=True, timeout=300)
+        if untar.returncode != 0:
+            raise ServiceError("cannot unpack the source commit")
+    else:
+        with tempfile.TemporaryDirectory(prefix="jbi-svc-index-") as tmp:
+            index = Path(tmp) / "index"
+            if (git_dir / "index").is_file():
+                shutil.copyfile(git_dir / "index", index)
+            env = _git_env(index)
+            env["GIT_COMMON_DIR"] = str(common)
+            listed = subprocess.run(base + ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                                    capture_output=True, env=env, stdin=subprocess.DEVNULL, timeout=300)
+        if listed.returncode != 0:
+            raise ServiceError("cannot list the worktree files: " + listed.stderr.decode(errors="replace")[-300:])
+        for raw in sorted(set(listed.stdout.split(b"\0"))):
+            rel = raw.decode("utf-8", "surrogateescape")
+            if not rel or rel.startswith("/") or ".." in rel.split("/"):
+                continue
+            src, dst = source / rel, dest / rel
+            if not os.path.lexists(src):
+                continue                         # deleted in the worktree: not in the snapshot
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if os.path.islink(src):
+                target = os.readlink(src)
+                resolved = Path(os.path.normpath(src.parent / target))
+                if not os.path.isabs(target) and (resolved == source or source in resolved.parents):
+                    os.symlink(target, dst)      # an escaping symlink never enters a snapshot
+            elif src.is_file():
+                shutil.copy2(src, dst, follow_symlinks=False)
+    # Only the dependency dirs that the HOST linked (its record, never a worktree marker)
+    # enter the snapshot (fix1 F8). The process fence binds their targets from that record.
+    from claude_mux_lite.sandbox import read_deps_record
+    record = read_deps_record(source) or {}
+    for rel in record.get("marker_dirs") or []:
+        if not isinstance(rel, str) or rel.startswith("/") or ".." in rel.split("/"):
+            continue
+        current, target_dir = source / rel, dest / rel
+        if current.is_dir() and not current.is_symlink() and not os.path.lexists(target_dir):
+            target_dir.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(current, target_dir, symlinks=True)
+    return dest
+
+
+# ---- GATE --------------------------------------------------------------------------------
+
+
+class Gate:
+    """The admission seam. `run` returns a job id, or raises ServiceError with GATE's refusal."""
+
+    def __init__(self, binary: str | None = None):
+        self.binary = binary or shutil.which("gatectl") or "gatectl"
+
+    def run(self, name: str, command: str, cap_gb: float, cpus: float) -> str:
+        try:
+            proc = subprocess.run([self.binary, "run", name, command, f"{cap_gb:g}", f"{cpus:g}"],
+                                  capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise ServiceError(f"GATE is unreachable for {name}: {error}") from None
+        try:
+            doc = json.loads(proc.stdout or "{}")
+        except ValueError:
+            doc = {}
+        jid = doc.get("id") if isinstance(doc, dict) else None
+        if proc.returncode != 0 or not jid:
+            reason = (doc.get("message") if isinstance(doc, dict) else None) \
+                or ((proc.stdout or "") + (proc.stderr or "")).strip() or f"rc {proc.returncode}"
+            raise ServiceError(f"GATE refused {name}: {reason}"[:800])
+        return str(jid)
+
+    def stop(self, job: str) -> tuple[bool, str]:
+        try:
+            proc = subprocess.run([self.binary, "stop", str(job)], capture_output=True, text=True,
+                                  stdin=subprocess.DEVNULL, timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return False, str(error)
+        text = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        return proc.returncode == 0 or "no job id or name" in text, text
+
+
+# ---- leases ------------------------------------------------------------------------------
+
+
+@dataclass
+class Running:
+    spec: ServiceSpec
+    gate_id: str
+    log: Path
+    socket: Path
+    uri: str
+    container: str | None = None
+    bridges: list[Bridge] = field(default_factory=list)
+
+
+@dataclass
+class Lease:
+    task: str
+    lease_id: str
+    root: Path
+    sock_dir: Path
+    running: dict[str, Running] = field(default_factory=dict)
+    # The worktree whose host deps record the process fences of this lease use.
+    worktree: Path | None = None
+    last_used: float = 0.0
+    # A pinned lease keeps its socket directory after `down`: an agent fence already names
+    # that path. Only `end_task` (or `stop_all`) removes a pinned lease.
+    pinned: bool = False
+
+    def endpoints(self) -> dict[str, dict]:
+        return {n: {"uri": r.uri, "host": "127.0.0.1", "port": r.spec.port, "gate_id": r.gate_id}
+                for n, r in self.running.items()}
+
+    def env(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for name, r in self.running.items():
+            key = name.upper().replace("-", "_")
+            out[f"JBI_SVC_{key}_URI"] = r.uri
+            out[f"JBI_SVC_{key}_PORT"] = str(r.spec.port)
+        return out
+
+
+def _busybox() -> Path:
+    for candidate in ("/bin/busybox", "/usr/bin/busybox"):
+        path = Path(candidate)
+        try:
+            data = path.read_bytes()[:4096]
+        except OSError:
+            continue
+        if data[:4] == b"\x7fELF" and b"/lib/ld-" not in data and b"/lib64/ld-" not in data:
+            return path
+    raise ServiceError("a static busybox (package busybox-static) is required for container services")
+
+
+def _tail(path: Path, lines: int) -> str:
+    try:
+        data = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return "\n".join(data.splitlines()[-max(1, min(int(lines), 400)):])[-LOG_TAIL:]
+
+
+def _connect(path: Path, payload: bytes | None = None, timeout: float = 2.0) -> bytes | None:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(str(path))
+        if payload is None:
+            return b""
+        s.sendall(payload)
+        return s.recv(64)
+    except OSError:
+        return None
+    finally:
+        _close(s)
+
+
+class ServiceManager:
+    """One per run. Starts leases, records GATE ids, stops leases. Thread-safe."""
+
+    def __init__(self, run_dir: Path, *, run_id: str, gate: Gate | None = None,
+                 record: Callable[[list[dict]], None] | None = None,
+                 clock: Callable[[], float] = time.monotonic, home_allow: Iterable[str] = (),
+                 docker: str | None = None, socket_root: Path | None = None):
+        self.run_dir = Path(run_dir)
+        self.run_id = re.sub(r"[^A-Za-z0-9-]", "-", str(run_id))[-16:] or "run"
+        self.gate = gate or Gate()
+        self.record = record
+        self.clock = clock
+        self.home_allow = tuple(home_allow)
+        self.docker = docker or shutil.which("docker") or "docker"
+        self.socket_root = Path(socket_root or os.environ.get(SOCKET_ROOT_ENV) or "/tmp")
+        self.leases: dict[str, Lease] = {}
+        self._lock = threading.RLock()
+        self._task_locks: dict[str, threading.Lock] = {}
+        self._jobs: dict[str, dict] = {}
+        self._reaper: threading.Thread | None = None
+        self._stopping = threading.Event()
+
+    # -- bookkeeping --
+    def gate_ids(self) -> list[str]:
+        with self._lock:
+            return sorted(self._jobs)
+
+    def jobs(self) -> list[dict]:
+        with self._lock:
+            return [{"id": gid, **meta} for gid, meta in sorted(self._jobs.items())]
+
+    def _publish(self) -> None:
+        """Hand the live job list to the run's record. A record failure is loud: a GATE id that
+        state does not hold is a job that a resume can never stop. The caller holds the lock,
+        so a slow writer can never store an older list over a newer one (fix1 F2)."""
+        if self.record is not None:
+            self.record(self.jobs())
+
+    def _register(self, gid: str, lease: Lease, spec: ServiceSpec, container: str | None) -> None:
+        with self._lock:
+            self._jobs[gid] = {"task": lease.task, "service": spec.name, "lease": lease.lease_id,
+                               "container": container}
+            self._publish()
+
+    def _unregister(self, gid: str) -> None:
+        with self._lock:
+            self._jobs.pop(gid, None)
+            self._publish()
+
+    def _task_lock(self, task: str) -> threading.Lock:
+        with self._lock:
+            return self._task_locks.setdefault(task, threading.Lock())
+
+    # -- public API --
+    def up(self, task: str, names: Iterable[str], source: str, *, config: ServicesConfig,
+           worktree: Path, beat: Callable[[str], None] | None = None) -> Lease:
+        """Start `names` and their dependencies for `task`, in dependency order. Return the lease.
+
+        `source` is "worktree" (the task's current files) or "commit:<sha>"."""
+        if self._stopping.is_set():
+            raise ServiceError("the run is stopping; no service starts")
+        text = str(source or "worktree")
+        commit = None
+        if text.startswith("commit:"):
+            commit = text.split(":", 1)[1].strip()
+            if not re.fullmatch(r"[0-9a-f]{7,64}", commit):
+                raise ServiceError("source commit must be a hex sha")
+        elif text != "worktree":
+            raise ServiceError("source must be 'worktree' or 'commit:<sha>'")
+        wanted = config.order(list(names))
+        beat = beat or (lambda _msg: None)
+        with self._task_lock(task):
+            with self._lock:
+                lease = self.leases.get(task) or self._new_lease(task)
+                self.leases[task] = lease
+            lease.last_used = self.clock()
+            lease.worktree = Path(worktree)
+            snapshot: Path | None = None
+            try:
+                for name in wanted:
+                    if name in lease.running:
+                        continue
+                    spec = config.services[name]
+                    if spec.kind == "process" and snapshot is None:
+                        snapshot = lease.root / f"src-{os.urandom(3).hex()}"
+                        beat(f"snapshot {task} from {text}")
+                        snapshot_tree(worktree, snapshot, commit=commit)
+                    lease.running[name] = self._start(lease, spec, snapshot, beat)
+                    self._write_manifest(lease)
+            finally:
+                self._write_manifest(lease)
+                lease.last_used = self.clock()
+            self._ensure_reaper(config.idle_ttl_s)
+            return lease
+
+    def status(self, task: str) -> dict:
+        with self._lock:
+            lease = self.leases.get(task)
+        if lease is None:
+            return {"lease": None, "services": {}}
+        lease.last_used = self.clock()
+        return {"lease": lease.lease_id,
+                "services": {n: {**lease.endpoints()[n], "alive": self._alive(r)} for n, r in lease.running.items()}}
+
+    def logs(self, task: str, name: str, tail: int = 80) -> str:
+        with self._lock:
+            lease = self.leases.get(task)
+        if lease is None or name not in lease.running:
+            raise ServiceError(f"service {name!r} is not up for task {task!r}")
+        lease.last_used = self.clock()
+        return _tail(lease.running[name].log, tail)
+
+    def down(self, task: str, names: Iterable[str] | None = None) -> list[str]:
+        """Stop `names` (all when None) of `task`, dependents first. Return the stopped names."""
+        with self._task_lock(task):
+            with self._lock:
+                lease = self.leases.get(task)
+            if lease is None:
+                return []
+            order = list(lease.running)
+            targets = set(order if names is None else [n for n in names if n in lease.running])
+            changed = True
+            while changed:                       # a dependent of a stopped service stops too
+                changed = False
+                for n in order:
+                    if n not in targets and any(d in targets for d in lease.running[n].spec.depends_on):
+                        targets.add(n)
+                        changed = True
+            stopped = []
+            for name in reversed(order):
+                if name in targets:
+                    self._stop_one(lease.running.pop(name))
+                    stopped.append(name)
+            self._write_manifest(lease)
+            if not lease.running and not lease.pinned:
+                self._remove(lease)
+            return stopped
+
+    def pin(self, task: str) -> Path:
+        """Create (or keep) the lease of `task` before its agent starts. Return its socket
+        directory. The path stays fixed until `end_task`, so an agent fence can bind it."""
+        with self._task_lock(task):
+            with self._lock:
+                lease = self.leases.get(task) or self._new_lease(task)
+                self.leases[task] = lease
+                lease.pinned = True
+            return lease.sock_dir
+
+    def end_task(self, task: str) -> list[str]:
+        """Stop every service of `task` and remove its lease, pinned or not."""
+        stopped = self.down(task, None)
+        with self._task_lock(task):
+            with self._lock:
+                lease = self.leases.get(task)
+            if lease is not None and not lease.running:
+                self._remove(lease)
+        return stopped
+
+    def stop_all(self) -> None:
+        self._stopping.set()
+        for task in list(self.leases):
+            try:
+                self.end_task(task)
+            except Exception:
+                pass
+
+    def _remove(self, lease: Lease) -> None:
+        with self._lock:
+            if self.leases.get(lease.task) is lease:
+                self.leases.pop(lease.task)
+        subprocess.run(["chmod", "-R", "u+w", str(lease.root)], capture_output=True)
+        shutil.rmtree(lease.root, ignore_errors=True)
+        shutil.rmtree(lease.sock_dir, ignore_errors=True)
+
+    def env_for(self, task: str) -> dict[str, str]:
+        with self._lock:
+            lease = self.leases.get(task)
+        return lease.env() if lease else {}
+
+    def sock_dir(self, task: str) -> Path | None:
+        with self._lock:
+            lease = self.leases.get(task)
+        return lease.sock_dir if lease else None
+
+    # -- internals --
+    def _new_lease(self, task: str) -> Lease:
+        safe = re.sub(r"[^A-Za-z0-9-]", "-", task)[:20]
+        lease_id = f"{safe}-{os.urandom(4).hex()}"
+        root = self.run_dir / "services" / lease_id
+        root.mkdir(parents=True, exist_ok=True)
+        os.chmod(root, 0o700)
+        self.socket_root.mkdir(parents=True, exist_ok=True)
+        sock_dir = Path(tempfile.mkdtemp(prefix="jbisvc-", dir=str(self.socket_root)))
+        os.chmod(sock_dir, 0o711)
+        lease = Lease(task, lease_id, root, sock_dir, last_used=self.clock())
+        self._write_manifest(lease)
+        return lease
+
+    def _write_manifest(self, lease: Lease) -> None:
+        doc = {"lease": lease.lease_id, "task": lease.task,
+               "services": {n: {"port": r.spec.port, "socket": r.socket.name, "uri": r.uri}
+                            for n, r in lease.running.items()}}
+        tmp = lease.sock_dir / ".manifest.tmp"
+        try:
+            tmp.write_text(json.dumps(doc), encoding="utf-8")
+            os.replace(tmp, lease.sock_dir / "manifest.json")
+        except OSError:
+            pass
+
+    def _alive(self, r: Running) -> bool:
+        if r.container:
+            proc = subprocess.run([self.docker, "inspect", "-f", "{{.State.Running}}", r.container],
+                                  capture_output=True, text=True, timeout=30)
+            return proc.stdout.strip() == "true"
+        return _connect(r.socket) is not None
+
+    def _deps(self, lease: Lease, spec: ServiceSpec) -> dict[str, dict[str, str]]:
+        return {d: {"uri": lease.running[d].uri, "host": "127.0.0.1", "port": str(lease.running[d].spec.port),
+                    "name": d} for d in spec.depends_on}
+
+    def _start(self, lease: Lease, spec: ServiceSpec, snapshot: Path | None,
+               beat: Callable[[str], None]) -> Running:
+        work = lease.root / spec.name
+        if work.exists():
+            shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True)
+        log = work / "service.log"
+        log.write_text("", encoding="utf-8")
+        deps = self._deps(lease, spec)
+        own = {"host": "127.0.0.1", "port": str(spec.port), "name": spec.name, "data": str(work / "data")}
+        uri = substitute(spec.uri, deps, own)
+        public = lease.sock_dir / f"{spec.name}.sock"
+        job = f"jbi-svc-{self.run_id}-{re.sub(r'[^A-Za-z0-9-]', '-', lease.task)[:20]}-{spec.name}"
+        if spec.kind == "process":
+            assert snapshot is not None
+            return self._start_process(lease, spec, deps, own, snapshot, work, log, public, uri, job, beat)
+        return self._start_container(lease, spec, deps, own, log, public, uri, job, beat)
+
+    def _start_process(self, lease: Lease, spec: ServiceSpec, deps, own, snapshot: Path, work: Path,
+                       log: Path, public: Path, uri: str, job: str, beat) -> Running:
+        from claude_mux_lite import sandbox
+        data, listen = work / "data", work / "listen"
+        data.mkdir()
+        listen.mkdir()
+        lines = ["set -e", f"cd {shlex.quote(str(snapshot))}"]
+        if spec.depends_on:
+            lines.append(sandbox.SVC_PRELUDE.strip())
+        for step in spec.build:
+            command = substitute(step, deps, own)
+            lines += [f"echo {shlex.quote('[jbi] build: ' + command)}", command]
+        lines.append(f"/usr/bin/python3 -I {shlex.quote(str(SVC_LISTEN))} {spec.port} "
+                     f"{shlex.quote(LISTEN_MOUNT + '/' + spec.name + '.sock')} &")
+        lines.append(f"echo {shlex.quote('[jbi] start: ' + substitute(spec.start, deps, own))}")
+        lines.append("exec " + substitute(spec.start, deps, own))
+        script = work / "run.sh"
+        script.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(sandbox._home()),
+               "USER": os.environ.get("USER", "jbi"), "LANG": os.environ.get("LANG", "C.UTF-8"),
+               "TMPDIR": "/tmp", "JBI_SERVICE": spec.name, "JBI_SERVICE_DATA": str(data),
+               "PORT": str(spec.port), "NODE_OPTIONS": "--max-old-space-size=4096"}
+        for key, value in spec.env:
+            env[key] = substitute(value, deps, own)
+        argv = [shutil.which("bwrap") or "bwrap", "--unshare-all", "--die-with-parent", "--new-session",
+                "--clearenv", *[x for k, v in sorted(env.items()) for x in ("--setenv", k, v)],
+                "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+                *sandbox.runtime_fence_args(),
+                *sandbox.home_fence_args(allow=sandbox.home_allow_list(self.home_allow)),
+                *sandbox.dependency_bind_args(snapshot, record_of=lease.worktree or snapshot),
+                "--bind", str(snapshot), str(snapshot), "--bind", str(data), str(data),
+                "--bind", str(listen), LISTEN_MOUNT,
+                "--ro-bind", str(script), str(script), "--ro-bind", str(SVC_LISTEN), str(SVC_LISTEN)]
+        if spec.depends_on:
+            argv += sandbox.services_bind_args(lease.sock_dir)
+        keep = [snapshot, data, listen, lease.sock_dir]
+        argv += sandbox.socket_mask_args(keep, visible=[x for x in sandbox._bound_paths(argv)
+                                                         if x not in {str(k) for k in keep}])
+        argv += ["--chdir", str(snapshot), "--", "bash", str(script)]
+        command = " ".join(shlex.quote(a) for a in argv) + f" > {shlex.quote(str(log))} 2>&1"
+        beat(f"admit {spec.name}")
+        gid = self.gate.run(job, command, spec.memory_gb, spec.cpus)
+        self._register(gid, lease, spec, None)
+        running = Running(spec, gid, log, public, uri)
+        inner = listen / f"{spec.name}.sock"
+        try:
+            deadline = self.clock() + spec.ready_timeout_s
+            while not inner.exists():
+                if self.clock() >= deadline:
+                    raise ServiceError(f"{spec.name}: no listener on port {spec.port} after "
+                                       f"{spec.ready_timeout_s:g}s\n{_tail(log, 40)}")
+                beat(f"build {spec.name}")
+                time.sleep(0.25)
+            running.bridges.append(Bridge(public, self._touching(lease, unix_dialer(inner)), spec.name))
+            self._wait_health(running, deadline, beat)
+        except BaseException:
+            self._stop_one(running)
+            raise
+        return running
+
+    def _start_container(self, lease: Lease, spec: ServiceSpec, deps, own, log: Path, public: Path,
+                         uri: str, job: str, beat) -> Running:
+        if spec.depends_on:
+            raise ServiceError(f"{spec.name}: a container service has no network, so it cannot "
+                               "depend on another service")
+        container = f"jbi-svc-{os.urandom(5).hex()}"
+        mem, cpus = int(spec.memory_gb), spec.cpus
+        cores = max(1, int(-(-cpus // 1)))
+        argv = [self.docker, "run", "--rm", "--init", "--name", container, "--network", "none",
+                "--memory", f"{mem}g", "--memory-swap", f"{mem}g", "--cpus", f"{cpus:g}",
+                "--cpuset-cpus", f"0-{cores - 1}" if cores > 1 else "0", "--pids-limit", "512",
+                "--cap-drop", "ALL", *[x for cap in CONTAINER_CAPS for x in ("--cap-add", cap)],
+                "--security-opt", "no-new-privileges",
+                "--label", f"{LABEL_RUN}={self.run_id}", "--label", f"{LABEL_TASK}={lease.task}",
+                "--label", f"{LABEL_SERVICE}={spec.name}", "--label", f"{LABEL_LEASE}={lease.lease_id}",
+                "--mount", f"type=bind,src={_busybox()},dst=/jbi/busybox,readonly"]
+        if spec.data_dir:
+            argv.append(f"--tmpfs={spec.data_dir}:rw,size={mem}g")
+        for key, value in spec.env:
+            argv += ["-e", f"{key}={substitute(value, deps, own)}"]
+        argv += ["--", spec.image, *[substitute(a, deps, own) for a in spec.args]]
+        command = " ".join(shlex.quote(a) for a in argv) + f" > {shlex.quote(str(log))} 2>&1"
+        beat(f"admit {spec.name}")
+        gid = self.gate.run(job, command, float(mem), cpus)
+        self._register(gid, lease, spec, container)
+        running = Running(spec, gid, log, public, uri, container=container)
+        try:
+            deadline = self.clock() + spec.ready_timeout_s
+            while not self._alive(running):
+                if self.clock() >= deadline:
+                    raise ServiceError(f"{spec.name}: the container did not start\n{_tail(log, 40)}")
+                beat(f"pull {spec.name}")
+                time.sleep(0.5)
+            running.bridges.append(Bridge(public, self._touching(lease, exec_dialer(container, spec.port, self.docker)),
+                                          spec.name))
+            self._wait_health(running, deadline, beat)
+        except BaseException:
+            self._stop_one(running)
+            raise
+        return running
+
+    def _touching(self, lease: Lease, dial: Callable[[], Any]) -> Callable[[], Any]:
+        """Each connection through a bridge (bash, jbi-svc-port, acceptance) is a use: it
+        moves the idle clock of the lease (fix1 L1)."""
+        def dial_and_touch() -> Any:
+            lease.last_used = self.clock()
+            return dial()
+        return dial_and_touch
+
+    def _healthy(self, r: Running) -> bool:
+        health = r.spec.health
+        if health.kind == "cmd":
+            # parse_config refuses a cmd check on a process service (fix1 L3).
+            proc = subprocess.run([self.docker, "exec", r.container, "/bin/sh", "-c", health.command],
+                                  capture_output=True, timeout=60)
+            return proc.returncode == 0
+        if r.container:
+            # The exec bridge accepts before the inner connect, so probe inside the container.
+            proc = subprocess.run([self.docker, "exec", "-i", r.container, "/jbi/busybox", "nc", "127.0.0.1",
+                                   str(r.spec.port)], input=b"", capture_output=True, timeout=30)
+            if proc.returncode != 0:
+                return False
+        if health.kind == "tcp":
+            return _connect(r.socket) is not None
+        head = _connect(r.socket, f"GET {health.path} HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n".encode(), 5.0)
+        return bool(head) and bool(re.match(rb"HTTP/\d\.\d [23]\d\d", head))
+
+    def _wait_health(self, running: Running, deadline: float, beat) -> None:
+        while not self._healthy(running):
+            if self.clock() >= deadline:
+                raise ServiceError(f"{running.spec.name}: not healthy after {running.spec.ready_timeout_s:g}s"
+                                   f"\n{_tail(running.log, 40)}")
+            beat(f"health {running.spec.name}")
+            time.sleep(running.spec.health.interval_s)
+
+    def _stop_one(self, running: Running) -> None:
+        for bridge in running.bridges:
+            bridge.close()
+        gone, _text = self.gate.stop(running.gate_id)
+        if running.container:
+            subprocess.run([self.docker, "rm", "-f", running.container], capture_output=True, timeout=60)
+        if gone:
+            self._unregister(running.gate_id)
+
+    def _ensure_reaper(self, ttl: float) -> None:
+        with self._lock:
+            if self._reaper is not None and self._reaper.is_alive():
+                return
+
+            def reap() -> None:
+                while not self._stopping.wait(min(30.0, max(0.2, ttl / 4))):
+                    now = self.clock()
+                    for task, lease in list(self.leases.items()):
+                        if now - lease.last_used >= ttl:
+                            try:
+                                self.down(task, None)
+                            except Exception:
+                                pass
+
+            self._reaper = threading.Thread(target=reap, name="jbi-svc-reaper", daemon=True)
+            self._reaper.start()
+
+
+# ---- the agent channel -------------------------------------------------------------------
+
+
+class ControlServer:
+    """The run process serves the agent's `services` tool on one unix socket per task.
+
+    The agent child (claude_mux_lite) holds no Docker or GATE access. It sends one JSON
+    line per request; the server answers with heartbeat lines and one final result line.
+    Each socket is bound to one task, so a request can never act on another task."""
+
+    def __init__(self, manager: ServiceManager, task: str, path: Path, *, config: ServicesConfig,
+                 worktree: Path, allowed: Iterable[str] | None = None):
+        self.manager, self.task, self.path = manager, task, Path(path)
+        self.config, self.worktree = config, Path(worktree)
+        self.allowed = set(allowed) if allowed is not None else set(config.services)
+        self.stop = threading.Event()
+        try:
+            self.path.unlink()
+        except FileNotFoundError:
+            pass
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(str(self.path))
+        os.chmod(self.path, 0o600)
+        self.listener.listen(8)
+        self.listener.settimeout(0.5)
+        self.thread = threading.Thread(target=self._serve, name=f"jbi-svc-ctl-{task}", daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        while not self.stop.is_set():
+            try:
+                conn, _ = self.listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def _handle(self, conn: socket.socket) -> None:
+        lock = threading.Lock()
+
+        def send(doc: dict) -> None:
+            with lock:
+                try:
+                    conn.sendall((json.dumps(doc) + "\n").encode())
+                except OSError:
+                    pass
+        try:
+            conn.settimeout(30)
+            raw = b""
+            while not raw.endswith(b"\n") and len(raw) < 65536:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                raw += chunk
+            conn.settimeout(None)
+            request = json.loads(raw.decode() or "{}")
+            send({"result": self.dispatch(request, lambda msg: send({"beat": msg}))})
+        except Exception as error:
+            send({"error": f"{type(error).__name__}: {error}"[:2000]})
+        finally:
+            _close(conn)
+
+    def dispatch(self, request: dict, beat: Callable[[str], None]) -> dict:
+        action = request.get("action")
+        names = request.get("names") or []
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            raise ServiceError("names must be a list of service names")
+        refused = [n for n in names if n not in self.allowed]
+        if refused:
+            raise ServiceError(f"service(s) {', '.join(refused)} are not granted to task {self.task}; "
+                               f"granted: {', '.join(sorted(self.allowed)) or 'none'}")
+        if action == "up":
+            if not names:
+                raise ServiceError("up needs at least one name")
+            lease = self.manager.up(self.task, names, str(request.get("source") or "worktree"),
+                                    config=self.config, worktree=self.worktree, beat=beat)
+            return {"lease": lease.lease_id, "endpoints": lease.endpoints()}
+        if action == "status":
+            return self.manager.status(self.task)
+        if action == "logs":
+            name = request.get("name")
+            if not isinstance(name, str) or name not in self.allowed:
+                raise ServiceError("logs needs one granted service name")
+            tail = request.get("tail")
+            return {"name": name, "log": self.manager.logs(self.task, name, tail if isinstance(tail, int) else 80)}
+        if action == "down":
+            return {"stopped": self.manager.down(self.task, names or None)}
+        raise ServiceError("action must be up, status, logs or down")
+
+    def close(self) -> None:
+        self.stop.set()
+        _close(self.listener)
+        try:
+            self.path.unlink()
+        except OSError:
+            pass
+
+
+def call_control(path: Path | str, request: dict, *, on_beat: Callable[[str], None] | None = None,
+                 timeout: float = 1800.0) -> dict:
+    """The agent-side call, re-exported for host callers. It raises ServiceError."""
+    from claude_mux_lite.services_client import ServiceCallError, call_control as _call
+    try:
+        return _call(path, request, on_beat=on_beat, timeout=timeout)
+    except ServiceCallError as error:
+        raise ServiceError(str(error)) from None
+
+
+__all__ = ["ServiceManager", "ServicesConfig", "ServiceSpec", "ServicesConfigError", "ServiceError",
+           "ControlServer", "call_control", "load_config", "parse_config", "validate_task_services",
+           "snapshot_tree", "Gate", "Lease"]
