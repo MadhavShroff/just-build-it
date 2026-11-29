@@ -253,12 +253,12 @@ class CliLimits(CliBase):
 
     def test_f5_api_error_status_429_cools_the_lane_with_the_stated_reset(self):
         from jbi.supervisor import _quota_reset_seconds
-        result = {**result_event("Server is temporarily limiting requests", is_error=True), "api_error_status": 429}
+        result = {**result_event("API Error: rate_limit_error", is_error=True), "api_error_status": 429}
         fake = self.fake_cli([assistant("m1", "x"), limit_event(7200), result])
         spec, path = self.cli_spec()
         self.assertEqual(self.run_main(path, fake).returncode, 1)
         text = self.final_text(spec)
-        self.assertTrue(text.startswith("ERROR: HTTP 429: Server is temporarily limiting requests"), text)
+        self.assertTrue(text.startswith("ERROR: HTTP 429: API Error: rate_limit_error"), text)
         self.assertTrue(7000 < _quota_reset_seconds(text) <= 7200, text)
 
     def test_f5_hit_your_limit_text_without_a_status_uses_the_event_reset(self):
@@ -344,12 +344,12 @@ class AgentTextNeverCools(CliBase):
         """The CLI's own 429 status still cools, so the M1 fix keeps the real path."""
         from jbi.supervisor import _quota_reset_seconds
         result = {"type": "result", "subtype": "error_during_execution", "is_error": True, "num_turns": 1,
-                  "errors": ["API Error: Server is temporarily limiting requests"], "api_error_status": 429}
+                  "errors": ["API Error: rate_limit_error"], "api_error_status": 429}
         fake = self.fake_cli([assistant("m1", "harmless"), limit_event(7200), result])
         spec, path = self.cli_spec()
         self.run_main(path, fake)
         detail = self.detail(spec)
-        self.assertTrue(detail.startswith("ERROR: HTTP 429: API Error: Server is temporarily limiting"), detail)
+        self.assertTrue(detail.startswith("ERROR: HTTP 429: API Error: rate_limit_error"), detail)
         self.assertTrue(7000 < _quota_reset_seconds(detail) <= 7200, detail)
 
     def test_m1_every_agent_line_is_quoted_on_a_cli_timeout_and_max_turns(self):
@@ -762,7 +762,70 @@ class ParentReconcile(CliBase):
         self.assertNotEqual(proc.returncode, 0, proc.stderr)
         text = json.loads(Path(spec["usage_path"]).read_text())["final_text"]
         self.assertIn("the parent fence refused the worktree", text)
-        self.assertIn("other.txt", text)
+        self.assertIn("> commit touches unowned path(s): other.txt", text)
+        self.assertNotIn("other.txt", text.split("\nLast agent text:", 1)[0])
+
+
+class AgentPathNeverCools(ParentReconcile):
+    """fix3 F1: a path that the agent chose never stands in the harness text before the agent block."""
+
+    def cool(self, detail: str, code: int, turns: int) -> dict:
+        from jbi import models, supervisor as sup_mod
+        from jbi.supervisor import Session
+        fake = mock.Mock()
+        fake.cooldowns = models.ProviderCooldowns()
+        session = Session(sid="s", task="T", role="implement", status_path=Path("/dev/null"), window=None,
+                          status={"exit_code": code, "turns": turns})
+        sup_mod.Supervisor._maybe_cool_lane(fake, "T", models.Choice("claude", "claude-sonnet-5-5", "S"),
+                                            session, detail)
+        return fake.cooldowns.lanes()
+
+    def run_named(self, name: str) -> dict:
+        lite, _ids = self.start([("bash", {"command": f"echo x > {name}; sleep 30"})], commit=False, delay=0.0)
+        self.assertTrue(wait_for_files(self.repo, (name,), 30))
+        os.killpg(lite.pid, signal.SIGTERM)
+        lite.wait(timeout=60)
+        usage = json.loads((self.tmp / "state" / "usage.json").read_text())
+        detail = f"{usage['final_text'][:1500]} (exit {usage['exit_code']}, timeout)"
+        self.assertFalse((self.repo / name).exists(), detail)
+        self.assertNotIn(name, detail.split("\nLast agent text:", 1)[0], detail)
+        self.assertIn(f"> reverted: {name}", detail)
+        lanes = self.cool(detail, usage["exit_code"], usage["turns"])
+        # The fake CLI makes no model turn, so the zero-turn rule cools the lane 120 s for ANY name. The file
+        # name must add nothing: no whole-run retirement, no quota cooldown, no provider cooldown.
+        self.assertEqual(lanes, {"claude/claude-sonnet-5-5": 120.0}, detail)
+        return lanes
+
+    def test_f1_an_unleased_invalid_model_file_gives_no_cooldown(self):
+        self.run_named("invalid_model.txt")
+
+    def test_f1_an_unleased_quota_429_file_gives_no_cooldown(self):
+        self.run_named("quota-reset-in-90h-429.txt")
+
+
+class TransientLimitNeverWaitsForAReset(CliBase):
+    """fix3 F5: "temporarily limiting requests (not your usage limit)" is a transient server limit."""
+
+    def test_f5_a_transient_server_limit_cools_the_lane_120_s_only(self):
+        from jbi import models, supervisor as sup_mod
+        from jbi.supervisor import Session, _quota_reset_seconds
+        message = "API Error: Server is temporarily limiting requests (not your usage limit) \u00b7 Rate limited"
+        result = {**result_event(message, is_error=True), "api_error_status": 429}
+        fake = self.fake_cli([assistant("m1", "x"), limit_event(252000), result])
+        spec, path = self.cli_spec()
+        self.run_main(path, fake)
+        text = json.loads(Path(spec["usage_path"]).read_text())["final_text"]
+        self.assertTrue(text.startswith("ERROR: HTTP 429: API Error: Server is temporarily limiting"), text)
+        self.assertIsNone(_quota_reset_seconds(text), text)
+        sup = mock.Mock()
+        sup.cooldowns = models.ProviderCooldowns()
+        session = Session(sid="s", task="T", role="implement", status_path=Path("/dev/null"), window=None,
+                          status={"exit_code": 1, "turns": 1})
+        sup_mod.Supervisor._maybe_cool_lane(sup, "T", models.Choice("claude", "claude-opus-5-5", "S"),
+                                            session, text + " (exit 1)")
+        self.assertFalse(sup.cooldowns.cooling("claude"), text)
+        self.assertLessEqual(sup.cooldowns.remaining("claude/claude-opus-5-5"), 120.0, text)
+        self.assertTrue(sup.cooldowns.cooling("claude/claude-opus-5-5"), text)
 
 
 class FollowupBoundsAndStops(CliStageHelpers):

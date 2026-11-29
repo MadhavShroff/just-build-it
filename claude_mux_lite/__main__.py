@@ -86,6 +86,10 @@ ARGV_PROMPT_MAX = 100_000
 RATE_LIMIT_RE = re.compile(r"\b429\b|rate[_ ]limit", re.IGNORECASE)
 LIMIT_TEXT_RE = re.compile(r"hit your\b.{0,40}\blimit|temporarily limiting requests", re.IGNORECASE)
 HIT_LIMIT_RE = re.compile(r"hit your\b.{0,40}\blimit", re.IGNORECASE)
+# A transient server limit names no account reset. The CLI says so itself: "Server is temporarily limiting
+# requests (not your usage limit)". Its failure line takes no reset, so the lane cools 120 s, never to a
+# window reset (live JBI cooled the claude lane about 70 h on this text, 2026-11-29).
+TRANSIENT_LIMIT_RE = re.compile(r"temporarily limiting requests|not your usage limit", re.IGNORECASE)
 RESETS_IN_RE = re.compile(r"\bresets?\s+in\b", re.IGNORECASE)
 # The window that a "You've hit your <label>" text names, as a rate_limit_event rateLimitType.
 # Source: the label table and the "session limit" alias in the claude CLI 2.1.322 binary.
@@ -253,6 +257,8 @@ def _error_text(message: str, *, status: object = None, rate: dict | None = None
     if not (status == 429 or RATE_LIMIT_RE.search(message) or LIMIT_TEXT_RE.search(message)):
         return f"ERROR: {message}"
     text = f"ERROR: HTTP 429: {' '.join(message.split())}"
+    if TRANSIENT_LIMIT_RE.search(message):
+        return text
     if HIT_LIMIT_RE.search(message):
         window = _limit_window(message)
         info = (windows or {}).get(window) if window else None
@@ -295,6 +301,22 @@ def _one_line(text: object) -> str:
     """`text` on one line. A path or a message from the worktree can hold a newline, and a new line that
     starts with "ERROR: HTTP 429:" would pass as the harness's own failure line."""
     return " ".join(str(text).split())
+
+
+AGENT_TEXT_HEAD = "\nLast agent text:\n"
+
+
+def _with_quoted_items(text: str, head: str, items: list[str]) -> str:
+    """`text` with the harness line `head` before the agent block and `items` quoted below it.
+
+    An item can name a path that the agent chose (invalid_model.txt, quota-429.txt). The supervisor reads
+    only the text before the first "Last agent text:" marker, so an item there could cool a lane."""
+    harness, sep, tail = text.partition(AGENT_TEXT_HEAD)
+    harness = f"{harness}\n{head}" if harness else head
+    quoted = "\n".join("> " + _one_line(item) for item in items if str(item).strip())
+    if not quoted:
+        return harness + sep + tail
+    return harness + AGENT_TEXT_HEAD + (f"{tail}\n{quoted}" if sep else quoted)
 
 
 def _remove_tree(path: Path) -> None:
@@ -591,7 +613,7 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
         try:
             status = json.loads(status_file.read_text(encoding="utf-8"))
             if status.get("exit_code"):
-                publish_error = _one_line(status.get("error") or "")
+                publish_error = str(status.get("error") or "").strip() or "the tool server failed"
         except (OSError, ValueError):
             pass
         if final_event is not None:
@@ -662,22 +684,22 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
             result.exit_code = 128 + stop_sig[0]
             result.final_text = f"ERROR: stopped by {signal.Signals(stop_sig[0]).name}"
         if publish_error:
-            if result.exit_code:
-                result.final_text += "\n" + publish_error
-            else:
-                result.exit_code, result.final_text = 1, publish_error
+            if not result.exit_code:
+                result.exit_code, result.final_text = 1, ""
+            result.final_text = _with_quoted_items(result.final_text, "ERROR: the tool server failed",
+                                                   [publish_error])
         if fence["reverted"]:
-            note = "ERROR: the parent fence reverted after the CLI: " + _one_line(", ".join(fence["reverted"]))
+            note = f"ERROR: the parent fence reverted {len(fence['reverted'])} path(s) after the CLI"
             if progress is not None:
                 progress(f"[jbi.lite] task={spec['task_id']} {note}")
             if result.exit_code:
-                result.final_text += "\n" + note
+                result.final_text = _with_quoted_items(result.final_text, note,
+                                                       ["reverted: " + ", ".join(fence["reverted"])])
         if fence["errors"]:
-            note = "ERROR: the parent fence refused the worktree: " + _one_line("; ".join(fence["errors"]))
-            if result.exit_code:
-                result.final_text += "\n" + note
-            else:
-                result.exit_code, result.final_text = 1, note
+            note = f"ERROR: the parent fence refused the worktree ({len(fence['errors'])} problem(s))"
+            if not result.exit_code:
+                result.exit_code, result.final_text = 1, ""
+            result.final_text = _with_quoted_items(result.final_text, note, fence["errors"])
         result.final_text = redact(result.final_text, secrets)
         return result
     finally:
