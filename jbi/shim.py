@@ -99,6 +99,10 @@ def neutral_launch(spec: dict, source: dict[str, str]) -> tuple[list[str], dict[
             variable = None
         if variable and source.get(variable):
             env["CLAUDE_MUX_API_KEY"] = source[variable]
+    # The child starts with cwd = the task worktree. `python -m` puts cwd first on
+    # sys.path, so a planted `json.py` there would run as the host user. PYTHONSAFEPATH
+    # (= -P) keeps cwd off sys.path (fix1 F6 audit).
+    env["PYTHONSAFEPATH"] = "1"
     cmd = spec["cmd"]
     return [cmd[0], "-m", "claude_mux_lite", "--bootstrap", cmd[3]], env
 

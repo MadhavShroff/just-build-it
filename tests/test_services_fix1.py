@@ -12,6 +12,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -341,6 +342,20 @@ class F6HostNeverRunsWorktreeTsc(Base):
         self.assertEqual(wt.refresh_linked_workspace_dists(repo, source_root=source), ["pkg/dist"])
         self.assertTrue(good.exists())
         self.assertFalse(marker.exists())
+
+
+class F6LiteChildIgnoresWorktreeModules(Base):
+    def test_a_planted_module_in_the_worktree_never_runs_in_the_lite_child(self):
+        from jbi import shim
+        repo = make_repo(self.tmp)
+        marker = self.tmp / "PLANTED-RAN"
+        (repo / "json.py").write_text(f"open({str(marker)!r}, 'w').write('x')\nraise SystemExit(9)\n")
+        root = Path(H.__file__).resolve().parent.parent
+        argv, env = shim.neutral_launch({"cmd": [sys.executable, "-m", "claude_mux_lite", "/nonexistent.json"],
+                                         "provider": "glm", "env": {"PYTHONPATH": str(root)}},
+                                        {"PATH": os.environ.get("PATH", "/usr/bin"), "HOME": str(Path.home())})
+        subprocess.run(argv, cwd=repo, env=env, capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
+        self.assertFalse(marker.exists(), "the host lite child imported a worktree module")
 
 
 class L1ReaperSeesUse(Base):
