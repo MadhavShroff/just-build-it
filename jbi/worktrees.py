@@ -449,6 +449,26 @@ def deps_source_root(repo: Path | None) -> Path:
     return Path(deps_override).resolve() if deps_override else Path(repo or ".").resolve()
 
 
+def _prelinked_under_root(dst: Path, repo_root: Path) -> bool:
+    """True when `dst` is a host-linked dependency dir whose links all stay under the root."""
+    if dst.is_symlink() or not dst.is_dir() or not (dst / ".jbi-linked-deps").is_file():
+        return False
+    root = os.path.realpath(repo_root)
+    links = 0
+    try:
+        entries = list(os.scandir(dst))
+    except OSError:
+        return False
+    for entry in entries:
+        if not entry.is_symlink():
+            continue
+        links += 1
+        real = os.path.realpath(entry.path)
+        if not real.startswith(root + os.sep):
+            return False
+    return links > 0
+
+
 def _link_ignored_deps(repo_root: Path, wt_root: Path, linked: list[str], marker_dirs: list[str]) -> list[str]:
     skip_dirs = {".git", "worktrees", ".next", "dist", "build", "coverage", ".turbo", "__pycache__"}
     candidates: list[Path] = []
@@ -465,7 +485,14 @@ def _link_ignored_deps(repo_root: Path, wt_root: Path, linked: list[str], marker
     for rel in sorted(candidates):
         src = repo_root / rel
         dst = wt_root / rel
-        if not src.is_dir() or not dst.parent.is_dir() or os.path.lexists(dst):
+        if not src.is_dir() or not dst.parent.is_dir():
+            continue
+        if os.path.lexists(dst):
+            # A worktree linked before the host record existed (fix2): record the dir only
+            # when it is a real dir with the host marker AND every top-level symlink resolves
+            # under the deps source root. bind_target_allowed still checks each bind.
+            if _prelinked_under_root(dst, repo_root):
+                marker_dirs.append(rel.as_posix())
             continue
         chk = subprocess.run(["git", *HOST_CONFIG, "-C", str(wt_root), "check-ignore", "-q", rel.as_posix() + "/"],
                              capture_output=True, stdin=subprocess.DEVNULL, env=_host_env())

@@ -165,6 +165,56 @@ class F1ForgedMarker(F1Base):
                 if os.path.exists("/run/docker.sock") else None
 
 
+class F1aPreLinkedWorktree(F1Base):
+    """fix2: a worktree linked before fix1 already holds node_modules. A relink must still
+    record it, when the host marker is there AND every top-level link resolves under the
+    deps source root. A marker alone, or a link outside the root, grants nothing."""
+
+    def _setup(self):
+        source = self.home_fixture("deps")
+        (source / "node_modules" / "pkg").mkdir(parents=True)
+        (source / "node_modules" / "pkg" / "index.js").write_text("module.exports = 1\n")
+        repo = make_repo(self.tmp)
+        (repo / ".gitignore").write_text("node_modules/\n")
+        git(repo, "add", ".gitignore")
+        git(repo, "commit", "-q", "-m", "ignore")
+        return source, repo
+
+    def test_a_pre_linked_node_modules_gets_a_record_and_its_bind(self):
+        source, repo = self._setup()
+        with mock.patch.dict(os.environ, {"JBI_DEPS_SOURCE": str(source)}):
+            wt.link_ignored_deps(repo, repo)
+            for rec in Path(os.environ["JBI_DEPS_RECORD_DIR"]).iterdir():
+                rec.unlink()                     # the pre-fix1 state: links exist, no record
+            wt.link_ignored_deps(repo, repo)
+        doc = sandbox.read_deps_record(repo)
+        self.assertIsNotNone(doc)
+        self.assertEqual(doc["marker_dirs"], ["node_modules"])
+        nm = str(source / "node_modules")
+        self.assertIn(nm, doc["binds"])
+        self.assertEqual(sandbox.dependency_bind_args(repo)[:3], ["--ro-bind", nm, nm])
+
+    def test_a_pre_existing_dir_with_a_link_outside_the_root_is_not_recorded(self):
+        source, repo = self._setup()
+        (repo / "node_modules").mkdir()
+        (repo / "node_modules" / ".jbi-linked-deps").write_text("")
+        os.symlink(source / "node_modules" / "pkg", repo / "node_modules" / "pkg")
+        os.symlink(os.path.realpath("/var/run/docker.sock"), repo / "node_modules" / "evil")
+        with mock.patch.dict(os.environ, {"JBI_DEPS_SOURCE": str(source)}):
+            wt.link_ignored_deps(repo, repo)
+        doc = sandbox.read_deps_record(repo) or {}
+        self.assertEqual(doc.get("marker_dirs", []), [])
+        self.assertEqual(sandbox.dependency_bind_args(repo), [])
+
+    def test_a_pre_existing_dir_without_the_marker_is_not_recorded(self):
+        source, repo = self._setup()
+        (repo / "node_modules").mkdir()
+        os.symlink(source / "node_modules" / "pkg", repo / "node_modules" / "pkg")
+        with mock.patch.dict(os.environ, {"JBI_DEPS_SOURCE": str(source)}):
+            wt.link_ignored_deps(repo, repo)
+        self.assertEqual(sandbox.dependency_bind_args(repo), [])
+
+
 class F8Snapshot(F1Base):
     def test_the_snapshot_drops_a_planted_link_dir_and_its_fence_binds_nothing(self):
         repo = make_repo(self.tmp)
