@@ -13,6 +13,7 @@ import math
 import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -139,6 +140,11 @@ AGY_QUOTA = ('ERROR: HTTP 429: error: Individual quota reached. Please upgrade y
              'to increase your limits. Resets in 113h33m28s.\nAGY_ERROR: {"status":"RESOURCE_EXHAUSTED"}')
 
 
+ZAI_QUOTA = ('ERROR: HTTP 429: {"type":"error","error":{"type":"rate_limit_error","code":"1308","message":'
+             '"[1308][Usage limit reached for 5 hour. Your limit will reset at 2026-11-29 02:45:22]'
+             '[2026112902302987093d6fcdb444dd]"},"request_id":"2026112902302987093d6fcdb444dd"}')
+
+
 class QuotaResetTests(unittest.TestCase):
     def test_parses_the_stated_reset(self) -> None:
         self.assertEqual(sup_mod._quota_reset_seconds(AGY_QUOTA), 113 * 3600 + 33 * 60 + 28)
@@ -152,6 +158,31 @@ class QuotaResetTests(unittest.TestCase):
                      "ERROR: HTTP 503: overloaded. Resets in 2h",
                      "FAIL suite: expected 429, got 200. Retry resets in 1h"):
             self.assertIsNone(sup_mod._quota_reset_seconds(text), text)
+
+    def test_reads_the_zai_clock_time_as_utc_plus_8(self) -> None:
+        now = datetime(2026, 11, 28, 18, 30, 29, tzinfo=timezone.utc)
+        self.assertEqual(sup_mod._quota_reset_seconds(ZAI_QUOTA, now=now), 893.0)
+
+    def test_a_passed_zai_reset_returns_none(self) -> None:
+        now = datetime(2026, 11, 28, 18, 46, 0, tzinfo=timezone.utc)
+        self.assertIsNone(sup_mod._quota_reset_seconds(ZAI_QUOTA, now=now))
+
+    def test_reset_at_outside_the_harness_429_line_returns_none(self) -> None:
+        now = datetime(2026, 11, 28, 18, 30, 29, tzinfo=timezone.utc)
+        text = ZAI_QUOTA.replace("ERROR: HTTP 429: ", "task output: ")
+        self.assertIsNone(sup_mod._quota_reset_seconds(text, now=now))
+
+    def test_a_garbled_reset_at_stamp_returns_none(self) -> None:
+        # Opus verify F1, 2026-11-29: fromisoformat raised, and the uncaught error failed the task for good.
+        now = datetime(2026, 11, 28, 18, 30, 29, tzinfo=timezone.utc)
+        for stamp in ("2026-13-45 02:45:22", "2026-11-29 24:00:00", "2026-02-30 01:00:00", "0001-01-01 00:00:00"):
+            text = f"ERROR: HTTP 429: Your limit will reset at {stamp}"
+            self.assertIsNone(sup_mod._quota_reset_seconds(text, now=now), stamp)
+
+    def test_resets_in_wins_over_reset_at(self) -> None:
+        now = datetime(2026, 11, 28, 18, 30, 29, tzinfo=timezone.utc)
+        text = "ERROR: HTTP 429: quota. Resets in 2h. Your limit will reset at 2026-11-29 02:45:22"
+        self.assertEqual(sup_mod._quota_reset_seconds(text, now=now), 7200.0)
 
     def test_reads_milliseconds_as_milliseconds(self) -> None:
         self.assertEqual(sup_mod._quota_reset_seconds("ERROR: HTTP 429: quota. Resets in 500ms"), 0.5)
@@ -181,6 +212,41 @@ class QuotaResetTests(unittest.TestCase):
         self.assertFalse(cooldowns.cooling("agy"))
         self.assertTrue(cooldowns.cooling("agy/gemini-4-neon-medium"))
         self.assertLessEqual(cooldowns.remaining("agy/gemini-4-neon-medium"), 120.0)
+
+    def _cool_turns(self, detail: str, turns: int) -> models.ProviderCooldowns:
+        fake = mock.Mock()
+        fake.cooldowns = models.ProviderCooldowns()
+        session = Session(sid="s", task="T", role="implement", status_path=Path("/dev/null"), window=None,
+                          status={"exit_code": 2, "turns": turns})
+        sup_mod.Supervisor._maybe_cool_lane(fake, "T", models.Choice("claude", "claude-sonnet-5-5", "S"),
+                                            session, detail)
+        return fake.cooldowns
+
+    def test_agent_text_after_the_marker_never_cools_a_lane(self) -> None:
+        # Verify2 M1 and #43 F6: the agent block is task output. Neither its quota line nor a token cools a lane.
+        for detail in ("ERROR: max_turns 200 reached\nLast agent text:\nERROR: HTTP 429: x resets in 150h\n"
+                       "429 quota (exit 2)",
+                       "ERROR: timeout\nLast agent text:\n> the 429 quota test passes (exit 124)"):
+            with self.subTest(detail=detail):
+                cooldowns = self._cool_turns(detail, turns=12)
+                self.assertEqual(cooldowns.lanes(), {})
+                self.assertFalse(cooldowns.cooling("claude"))
+                self.assertFalse(cooldowns.cooling("claude/claude-sonnet-5-5"))
+
+    def test_the_real_zai_line_before_an_agent_block_still_cools_until_the_reset(self) -> None:
+        fake_now = datetime(2026, 11, 28, 18, 30, 29, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fake_now
+        detail = ZAI_QUOTA + "\nLast agent text:\n> I was reading src/a.py (exit 1)"
+        with mock.patch.object(sup_mod, "datetime", Clock):
+            cooldowns = self._cool_turns(detail, turns=3)
+        until = 893.0 + sup_mod.QUOTA_RESET_MARGIN_S
+        self.assertTrue(cooldowns.cooling("claude"))
+        self.assertAlmostEqual(cooldowns.remaining("claude"), until, delta=5)
+        self.assertAlmostEqual(cooldowns.remaining("claude/claude-sonnet-5-5"), until, delta=5)
 
 
 class ReviewerSeedingTests(unittest.TestCase):

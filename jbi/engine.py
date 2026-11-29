@@ -278,7 +278,9 @@ class Engine:
                 account = self.store.read(f"/accounts/{name}") or providers.blank_account(name)
                 if not account.get("enabled"):
                     changes.set("accounts", name, {**account, "enabled": True})
-        order = ", ".join(f"{e['provider']}/{e['model']}" for e in entries)
+        # A provider-only entry has no model: it resolves by tier at selection time.
+        order = ", ".join(f"{e['provider']}/{e['model']}" if e.get("model") else f"{e['provider']} (by tier)"
+                          for e in entries)
         self.store.log("config", f"Cascade updated: {order}", extra=changes, etype="run.config")
         if payload.get("clear_cooldowns", True) and self.runtime is not None:
             cooldowns = getattr(self.runtime, "cooldowns", None)
@@ -286,7 +288,8 @@ class Engine:
                 lanes = []
                 for entry in entries:
                     lanes.append(entry["provider"])
-                    lanes.append(f"{entry['provider']}/{entry['model']}")
+                    if entry.get("model"):
+                        lanes.append(f"{entry['provider']}/{entry['model']}")
                 cooldowns.clear(lanes)
         if self.runtime and self.store.read("/run/phase") == "execute":
             self.runtime.wake()
