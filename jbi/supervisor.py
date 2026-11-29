@@ -55,10 +55,25 @@ PERMANENT_MODEL_TOKENS = ("model not recognized", "invalid_model")
 PERMANENT_REROUTE_LIMIT = 6
 
 
+# The supervisor ends a failure detail with "(exit <code>)" or "(exit <code>, <reason>)".
+_DETAIL_EXIT = re.compile(r"\(exit (?P<code>-?\d+|None)(?:, [\w-]+)?\)\s*$")
+
+
 def _permanent_model_error(detail: str) -> bool:
-    """True when a dispatch failure text says the provider does not know the model."""
-    lower = str(detail).lower()
-    return any(token in lower for token in PERMANENT_MODEL_TOKENS)
+    """True when the provider itself says that it does not know the model.
+
+    Only the harness text counts (the text before the first agent-text marker), and only a harness
+    failure line: the token must follow "ERROR:" on the same line. A stage that exited 0 never
+    retires a lane, because its text is the agent's own reply (verify3 MEDIUM-2, 2026-11-29)."""
+    text = str(detail)
+    exit_match = _DETAIL_EXIT.search(text)
+    if exit_match and exit_match.group("code") in ("0", "None"):
+        return False
+    for line in _harness_text(text).lower().splitlines():
+        at = line.find("error:")
+        if at >= 0 and any(token in line[at:] for token in PERMANENT_MODEL_TOKENS):
+            return True
+    return False
 
 
 TRANSIENT_PROVIDER_TOKENS = (
@@ -340,7 +355,8 @@ def _extract_widenable_paths(detail: str, worktree: Path, current_owns: Iterable
     found: list[str] = []
     seen: set[str] = set()
     for line in text.splitlines():
-        if line.lstrip().startswith("ok "):
+        # The harness quotes each agent line with "> ". A quoted "ok " line is still a passing test line.
+        if re.sub(r"^(?:\s*>)+", "", line).lstrip().startswith("ok "):
             continue
         explicit_lease_gap = bool(_LINE_LEASE_GAP_RE.search(line))
         for raw_match in _PATH_TOKEN_RE.findall(line):
@@ -1703,7 +1719,7 @@ class Supervisor:
         if choice.provider == "simulator":
             return
         code = session.status.get("exit_code")
-        permanent = _permanent_model_error(detail)
+        permanent = code not in (None, 0) and _permanent_model_error(detail)
         if code in (None, 0) and not permanent:
             return
         lower = detail.lower()

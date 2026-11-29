@@ -249,6 +249,99 @@ class QuotaResetTests(unittest.TestCase):
         self.assertAlmostEqual(cooldowns.remaining("claude/claude-sonnet-5-5"), until, delta=5)
 
 
+class Fix3PermanentAndLaneTests(unittest.TestCase):
+    """fix3 F2, F3 and LOW-2 (verify3-A MEDIUM-2, LOW-3; verify3-B LOW-2)."""
+
+    def _cool(self, detail: str, code: int) -> dict:
+        fake = mock.Mock()
+        fake.cooldowns = models.ProviderCooldowns()
+        session = Session(sid="s", task="T", role="implement", status_path=Path("/dev/null"), window=None,
+                          status={"exit_code": code, "turns": 4})
+        sup_mod.Supervisor._maybe_cool_lane(fake, "T", models.Choice("claude", "claude-sonnet-5-5", "S"),
+                                            session, detail)
+        return fake.cooldowns.lanes()
+
+    def test_f2_agent_text_naming_invalid_model_retires_nothing(self):
+        for detail, code in (("ERROR: timeout\nLast agent text:\n> I fixed the handler for an invalid_model "
+                              "reply (exit 124)", 124),
+                             ("The provider returns model not recognized for old ids. (exit 0)", 0),
+                             ("no valid receipt (exit 1); fixed invalid_model handling in src/llm.py", 1)):
+            with self.subTest(detail=detail):
+                self.assertFalse(sup_mod._permanent_model_error(detail), detail)
+                self.assertEqual(self._cool(detail, code), {}, detail)
+
+    def test_f2_a_real_cli_model_error_still_retires_the_lane(self):
+        detail = ("ERROR: There's an issue with the selected model (claude-sonnet-5-5). It may not exist: "
+                  "model not recognized (exit 1)")
+        self.assertTrue(sup_mod._permanent_model_error(detail))
+        self.assertEqual(self._cool(detail, 1), {"claude/claude-sonnet-5-5": math.inf})
+
+    def test_f2_an_agent_invalid_model_text_burns_the_attempt(self):
+        import shutil
+        import subprocess
+        from jbi import protocol, waves
+        from jbi import worktrees as wt
+        tmp = Path(tempfile.mkdtemp(prefix="jbi-fix3-"))
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        repo = tmp / "repo"
+        repo.mkdir()
+        for args in (["init", "-q", "-b", "main"], ["commit", "-q", "--allow-empty", "-m", "base"]):
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True)
+        base = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True,
+                              text=True).stdout.strip()
+        state = protocol.initial_state("r-f2", "now", name="d", mode="existing", target=str(repo),
+                                       max_sessions=1, lanes=1, tmux="")
+        state["plan"] = waves.compile_plan([{"id": "T1", "title": "A", "goal": "g", "deps": [],
+                                             "owns": ["src/a.txt"], "acceptance": "true"}], 1)
+        run_dir = tmp / "run"
+        run_dir.mkdir()
+        store = Store(run_dir / "s.db", state)
+        self.addCleanup(store.close)
+        from tests.test_wave4_blockers import _NoopHooks
+        sup = sup_mod.Supervisor(store, _NoopHooks(), run_dir, repo, use_tmux=False)
+        self.addCleanup(sup.tracking.close)
+        worktree = wt.create_worktree(repo, "T1", base, run_dir / "worktrees")
+        wt.pin_git_metadata(worktree, repo)
+        calls: list[str] = []
+
+        def fake_run_stage(task, stage, level, worktree, findings):
+            calls.append(stage.name)
+            if len(calls) == 1:
+                return False, ("ERROR: timeout\nLast agent text:\n> I fixed the handler for an invalid_model "
+                               "reply (exit 124)"), "m"
+            return True, "ok", "m"
+        with mock.patch.object(sup, "_run_stage", fake_run_stage), \
+                mock.patch.object(sup, "_merge", lambda *a, **k: True):
+            sup._run_task_body("T1")
+        self.assertEqual(store.read("/plan/tasks/T1").get("attempts", 0), 1,
+                         "agent text made a free permanent reroute")
+
+    def test_f3_a_provider_only_entry_skips_its_cooled_tier_lane(self):
+        state = {"config": {"profile": "balanced",
+                            "provider_cascade": [{"provider": "glm"}, {"provider": "claude"}]},
+                 "accounts": {"glm": {"enabled": True, "status": "ok"},
+                              "claude": {"enabled": True, "status": "ok"}}}
+        first = models.select(state, "implement", cooldowns=models.ProviderCooldowns())
+        self.assertEqual(first.provider, "glm")
+        for seconds in (120.0, math.inf):
+            with self.subTest(seconds=seconds):
+                cooldowns = models.ProviderCooldowns()
+                cooldowns.mark(f"glm/{first.model}", seconds)
+                chosen = models.select(state, "implement", cooldowns=cooldowns)
+                self.assertFalse(cooldowns.cooling(f"{chosen.provider}/{chosen.model}"), chosen)
+                self.assertEqual(chosen.provider, "claude")
+
+    def test_low2_a_quoted_ok_line_never_widens_the_lease(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            worktree = Path(tmp)
+            (worktree / "src").mkdir()
+            (worktree / "src" / "x.test.ts").write_text("x\n")
+            for detail in ("ERROR: timeout\nLast agent text:\n> ok 1 - src/x.test.ts passes",
+                           "ok 1 - src/x.test.ts passes"):
+                with self.subTest(detail=detail):
+                    self.assertEqual(sup_mod._extract_widenable_paths(detail, worktree, ["src/a.ts"]), [])
+
+
 class ReviewerSeedingTests(unittest.TestCase):
     """A default agy run must enable every provider the reviewer map names (2026-11-28 review)."""
 

@@ -212,6 +212,9 @@ def select(state: dict, role: str, *, task: dict | None = None, attempts: int = 
         def lane_burned(want: dict, respect_provider_cooldown: bool) -> bool:
             provider = str(want.get("provider") or "").strip().lower()
             model = want.get("model")
+            if not model and provider in catalog()["providers"]:
+                # A provider-only entry runs the tier model: that lane's own cooldown counts too.
+                model = catalog()["providers"][provider]["models"].get(tier)
             if model and cooldowns is not None and cooldowns.cooling(f"{provider}/{model}"):
                 return True
             return bool(respect_provider_cooldown and cooldowns is not None

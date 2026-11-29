@@ -552,7 +552,7 @@ class RetiredModelTest(unittest.TestCase):
         sup, _store = self._supervisor(_state(self.repo, "r-perm2"))
         choice = models.Choice("agy", "gemini-4-neon-high", "S")
         session = type("S", (), {"status": {"exit_code": 1, "turns": 0}})()
-        sup._maybe_cool_lane("T1", choice, session, "invalid_model: gemini-4-neon-high")
+        sup._maybe_cool_lane("T1", choice, session, "ERROR: invalid_model: gemini-4-neon-high")
         self.assertEqual(sup.cooldowns.remaining("agy/gemini-4-neon-high"), float("inf"))
 
     def test_a_permanent_failure_costs_no_attempt_and_reroutes_the_stage(self):
@@ -595,7 +595,7 @@ class RetiredModelTest(unittest.TestCase):
 
         def fake_run_stage(task, stage, level, worktree, findings):
             calls.append(stage.name)
-            return False, "invalid_model: every model is retired", None
+            return False, "ERROR: invalid_model: every model is retired", None
         with mock.patch.object(sup, "_run_stage", fake_run_stage):
             sup._run_task_body("T1")
         task = store.read("/plan/tasks/T1")
