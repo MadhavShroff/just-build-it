@@ -213,6 +213,41 @@ class QuotaResetTests(unittest.TestCase):
         self.assertTrue(cooldowns.cooling("agy/gemini-4-neon-medium"))
         self.assertLessEqual(cooldowns.remaining("agy/gemini-4-neon-medium"), 120.0)
 
+    def _cool_turns(self, detail: str, turns: int) -> models.ProviderCooldowns:
+        fake = mock.Mock()
+        fake.cooldowns = models.ProviderCooldowns()
+        session = Session(sid="s", task="T", role="implement", status_path=Path("/dev/null"), window=None,
+                          status={"exit_code": 2, "turns": turns})
+        sup_mod.Supervisor._maybe_cool_lane(fake, "T", models.Choice("claude", "claude-sonnet-5-5", "S"),
+                                            session, detail)
+        return fake.cooldowns
+
+    def test_agent_text_after_the_marker_never_cools_a_lane(self) -> None:
+        # Verify2 M1 and #43 F6: the agent block is task output. Neither its quota line nor a token cools a lane.
+        for detail in ("ERROR: max_turns 200 reached\nLast agent text:\nERROR: HTTP 429: x resets in 150h\n"
+                       "429 quota (exit 2)",
+                       "ERROR: timeout\nLast agent text:\n> the 429 quota test passes (exit 124)"):
+            with self.subTest(detail=detail):
+                cooldowns = self._cool_turns(detail, turns=12)
+                self.assertEqual(cooldowns.lanes(), {})
+                self.assertFalse(cooldowns.cooling("claude"))
+                self.assertFalse(cooldowns.cooling("claude/claude-sonnet-5-5"))
+
+    def test_the_real_zai_line_before_an_agent_block_still_cools_until_the_reset(self) -> None:
+        fake_now = datetime(2026, 11, 28, 18, 30, 29, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fake_now
+        detail = ZAI_QUOTA + "\nLast agent text:\n> I was reading src/a.py (exit 1)"
+        with mock.patch.object(sup_mod, "datetime", Clock):
+            cooldowns = self._cool_turns(detail, turns=3)
+        until = 893.0 + sup_mod.QUOTA_RESET_MARGIN_S
+        self.assertTrue(cooldowns.cooling("claude"))
+        self.assertAlmostEqual(cooldowns.remaining("claude"), until, delta=5)
+        self.assertAlmostEqual(cooldowns.remaining("claude/claude-sonnet-5-5"), until, delta=5)
+
 
 class ReviewerSeedingTests(unittest.TestCase):
     """A default agy run must enable every provider the reviewer map names (2026-11-28 review)."""

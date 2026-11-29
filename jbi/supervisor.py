@@ -92,6 +92,15 @@ QUOTA_RESET_AT = re.compile(r"\breset\s+at\s+(?P<ts>\d{4}-\d{2}-\d{2}[ T]\d{2}:\
 QUOTA_RESET_AT_UTC_OFFSET_H = 8.0
 QUOTA_RESET_MARGIN_S = 300.0
 QUOTA_RESET_CEILING_S = 8 * 86400.0
+# claude_mux_lite appends the agent's last text after this marker. That text is task output,
+# so a lane cools only on the harness text before the first marker (defence in depth: the
+# harness also prefixes each agent line with "> ").
+AGENT_TEXT_MARKER = "\nLast agent text:"
+
+
+def _harness_text(detail: str) -> str:
+    """The harness's own failure text: `detail` up to the first agent-text marker."""
+    return str(detail).split(AGENT_TEXT_MARKER, 1)[0]
 
 
 def _quota_reset_seconds(detail: str, now: datetime | None = None) -> float | None:
@@ -1684,7 +1693,11 @@ class Supervisor:
             self.store.log("cascade", f"{tid}: {lane_key} is retired by its provider; "
                                       "the lane cools for the whole run", task=tid)
             return
-        provider_error = any(tok in lower for tok in (
+        # The provider tokens and the quota reset come from the harness text only, never
+        # from the agent text after the marker (task output never cools a lane).
+        harness = _harness_text(detail)
+        harness_lower = harness.lower()
+        provider_error = any(tok in harness_lower for tok in (
             "429", "529", "401", "403", "502", "503", "504",
             "rate limit", "rate_limit", "quota", "overloaded", "capacity",
             "authentication_error", "transport failure", "connection refused",
@@ -1692,7 +1705,7 @@ class Supervisor:
             "retries exhausted",
         ))
         zero_turn_error = session.status.get("turns") == 0
-        reset_s = _quota_reset_seconds(detail)
+        reset_s = _quota_reset_seconds(harness)
         if reset_s is not None:
             # An account quota names its own reset ("Individual quota reached ...
             # Resets in 113h33m28s"). It burns every model of the provider, so the
