@@ -449,24 +449,43 @@ def deps_source_root(repo: Path | None) -> Path:
     return Path(deps_override).resolve() if deps_override else Path(repo or ".").resolve()
 
 
-def _prelinked_under_root(dst: Path, repo_root: Path) -> bool:
-    """True when `dst` is a host-linked dependency dir whose links all stay under the root."""
+def _prelinked_under_root(dst: Path, repo_root: Path, wt_root: Path | None = None) -> bool:
+    """True when `dst` is a host-linked dependency dir whose links all stay inside.
+
+    Each top-level symlink, and each child link of an `@scope` dir, must resolve under the
+    deps source root or under the worktree itself (the linker points workspace packages at
+    the worktree's own copy; those need no bind). At least one must resolve under the root."""
     if dst.is_symlink() or not dst.is_dir() or not (dst / ".jbi-linked-deps").is_file():
         return False
     root = os.path.realpath(repo_root)
-    links = 0
+    wt = os.path.realpath(wt_root) if wt_root is not None else None
+    under_root = 0
+
+    def check(path: str) -> bool:
+        nonlocal under_root
+        real = os.path.realpath(path)
+        if real.startswith(root + os.sep):
+            under_root += 1
+            return True
+        return wt is not None and (real == wt or real.startswith(wt + os.sep))
+
     try:
         entries = list(os.scandir(dst))
     except OSError:
         return False
     for entry in entries:
-        if not entry.is_symlink():
-            continue
-        links += 1
-        real = os.path.realpath(entry.path)
-        if not real.startswith(root + os.sep):
-            return False
-    return links > 0
+        if entry.is_symlink():
+            if not check(entry.path):
+                return False
+        elif entry.name.startswith("@") and entry.is_dir(follow_symlinks=False):
+            try:
+                children = list(os.scandir(entry.path))
+            except OSError:
+                return False
+            for child in children:
+                if child.is_symlink() and not check(child.path):
+                    return False
+    return under_root > 0
 
 
 def _link_ignored_deps(repo_root: Path, wt_root: Path, linked: list[str], marker_dirs: list[str]) -> list[str]:
@@ -491,7 +510,7 @@ def _link_ignored_deps(repo_root: Path, wt_root: Path, linked: list[str], marker
             # A worktree linked before the host record existed (fix2): record the dir only
             # when it is a real dir with the host marker AND every top-level symlink resolves
             # under the deps source root. bind_target_allowed still checks each bind.
-            if _prelinked_under_root(dst, repo_root):
+            if _prelinked_under_root(dst, repo_root, wt_root):
                 marker_dirs.append(rel.as_posix())
             continue
         chk = subprocess.run(["git", *HOST_CONFIG, "-C", str(wt_root), "check-ignore", "-q", rel.as_posix() + "/"],

@@ -206,6 +206,22 @@ class F1aPreLinkedWorktree(F1Base):
         self.assertEqual(doc.get("marker_dirs", []), [])
         self.assertEqual(sandbox.dependency_bind_args(repo), [])
 
+    def test_a_pre_linked_dir_with_a_link_into_the_worktree_is_recorded(self):
+        source, repo = self._setup()
+        (repo / "tg-ui").mkdir()
+        (repo / "node_modules").mkdir()
+        (repo / "node_modules" / ".jbi-linked-deps").write_text("")
+        os.symlink(source / "node_modules" / "pkg", repo / "node_modules" / "pkg")
+        os.symlink(repo / "tg-ui", repo / "node_modules" / "tg-ui")
+        (repo / "node_modules" / "@scope").mkdir()
+        os.symlink(repo / "tg-ui", repo / "node_modules" / "@scope" / "ui")
+        with mock.patch.dict(os.environ, {"JBI_DEPS_SOURCE": str(source)}):
+            wt.link_ignored_deps(repo, repo)
+        doc = sandbox.read_deps_record(repo) or {}
+        self.assertEqual(doc.get("marker_dirs"), ["node_modules"])
+        nm = str(source / "node_modules")
+        self.assertEqual(sandbox.dependency_bind_args(repo), ["--ro-bind", nm, nm])
+
     def test_a_pre_existing_dir_without_the_marker_is_not_recorded(self):
         source, repo = self._setup()
         (repo / "node_modules").mkdir()
