@@ -95,7 +95,7 @@ class CliArgvAndEnv(CliBase):
         system = argv[argv.index("--append-system-prompt") + 1]
         self.assertIn("REPO-CONTEXT", system)
         self.assertIn("FROZEN-CONTRACTS", system)
-        self.assertIn("exactly six tools", system)
+        self.assertIn("exactly seven tools", system)
         mcp = json.loads(argv[argv.index("--mcp-config") + 1])
         self.assertEqual(list(mcp["mcpServers"]), ["jbi"])
         self.assertEqual(mcp["mcpServers"]["jbi"]["args"][:2], ["-m", "claude_mux_lite.mcp_tools"])
@@ -182,7 +182,7 @@ class McpServerTests(CliBase):
         stdout = io.StringIO()
         server.serve(stdin, stdout)
         replies = [json.loads(line) for line in stdout.getvalue().splitlines()]
-        self.assertEqual(len(replies[0]["result"]["tools"]), 6)
+        self.assertEqual(len(replies[0]["result"]["tools"]), 7)
         self.assertEqual(replies[1]["error"]["code"], -32700)
 
 
