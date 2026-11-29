@@ -490,3 +490,103 @@ class DeletedCache(Run):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EvictOnGateFailure(Run):
+    """A failed gate evicts the implement entry of the commit it judged (R1 to R5)."""
+
+    def _drive(self, acceptance: str, wanted: int, timeout: float = 90, override: dict | None = None):
+        """Run one task whose acceptance command fails until `wanted` attempts passed it."""
+        item = task("a", acceptance=acceptance)
+        if override:
+            item = {**item, "override": override}
+        sup, store, hooks = self.supervisor([item], rigor_name="medium")
+        sup.start_execution()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if int(store.read("/plan/tasks/a/attempts") or 0) >= wanted:
+                break
+            time.sleep(0.05)
+        sup.stop("kill")
+        hooks.stopped_event.wait(20)
+        return store
+
+    def _log(self, store, needle: str) -> list[str]:
+        return [str(row.get("text")) for row in store.read("/timeline") or []
+                if needle in str(row.get("text"))]
+
+    def _implement_entries(self, tid: str = "a") -> dict:
+        path = self.last_run / taskkey.CACHE_NAME
+        data = json.loads(path.read_text()) if path.exists() else {}
+        return {k: v for k, v in data.items() if v.get("task") == tid and v.get("stage") == "implement"}
+
+    def _fail_once(self, sup, stage_name: str, text: str) -> dict:
+        """Wrap `_run_stage`: the first call of `stage_name` fails with `text`; the rest run for real."""
+        real = sup._run_stage
+        calls = {"n": 0}
+
+        def run_stage(task_doc, stage, level, worktree, findings):
+            if stage.name == stage_name and calls["n"] == 0:
+                calls["n"] += 1
+                return False, text, "sim-s"
+            return real(task_doc, stage, level, worktree, findings)
+
+        sup._run_stage = run_stage
+        return calls
+
+    def _until_logged(self, sup, hooks, store, needle: str, timeout: float = 60) -> bool:
+        sup.start_execution()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not self._log(store, needle):
+            time.sleep(0.05)
+        sup.stop("kill")
+        hooks.stopped_event.wait(20)
+        return bool(self._log(store, needle))
+
+    def test_t1_t4_a_failed_gate_evicts_so_the_key_repeat_runs_the_agent(self):
+        """T1 (R2) and T4 (R5): the tier is fixed, so attempt 3 repeats the key of attempt 2.
+
+        The implementer tier escalates at attempt 2 and later. A fixed profile keeps the
+        key stable, so only the eviction can make attempt 3 run the agent.
+        """
+        store = self._drive("echo same-finding; false", 3, override={"profile": "max"})
+        self.assertEqual(store.read("/plan/tasks/a/override"), {"profile": "max"})
+        sessions = [n for n in range(1, 4)
+                    if store.read(f"/sessions/s-a-implement-{n}/status") is not None]
+        self.assertEqual(sessions, [1, 2, 3], "a hit restored a failing commit")
+        self.assertEqual(self._log(store, "cache hit"), [])
+        evicted = self._log(store, "evicted: acceptance failed on")
+        self.assertTrue(evicted, "no eviction line (R5)")
+        self.assertRegex(evicted[0], r"^a: cache entry [0-9a-f]{12} evicted: acceptance failed on [0-9a-f]{10}$")
+
+    def test_t2_a_rerouted_provider_error_evicts_nothing(self):
+        """R3, end to end: a 429 in the review cascade never judged the work."""
+        sup, store, hooks = self.supervisor([task("a")], rigor_name="medium")
+        calls = self._fail_once(sup, rigor.REVIEW_CASCADE_STAGE, "ERROR: HTTP 429: rate_limit_error")
+        self.merged(sup, hooks, store)
+        self.assertEqual(calls["n"], 1, "the review stage never returned the provider error")
+        self.assertEqual(self._log(store, "evicted:"), [], "a rerouted provider error evicted")
+        self.assertTrue(self._implement_entries(), "the implement entry is gone")
+        self.assertEqual(int(store.read("/plan/tasks/a/attempts") or 0), 0)
+
+    def test_t5_a_verify_failure_evicts(self):
+        """R1: a failed verify stage evicts the commit it judged."""
+        sup, store, hooks = self.supervisor([task("a")], rigor_name="high")
+        calls = self._fail_once(sup, "verify", "verify: the change misses the goal")
+        self.assertTrue(self._until_logged(sup, hooks, store, "evicted: verify failed on"),
+                        store.read("/timeline"))
+        self.assertEqual(calls["n"], 1)
+
+    def test_t3_evict_commit_removes_only_that_task_and_commit(self):
+        repo = Repo(self)
+        first = repo.commit({"data/x.txt": "1\n"})
+        second = repo.commit({"data/x.txt": "2\n"})
+        cache = taskkey.WorkCache(repo.run_dir(), "run-1")
+        rows = {"k1": ("a", first), "k2": ("a", first), "k3": ("a", second), "k4": ("b", first)}
+        for key, (name, commit) in rows.items():
+            wt.git(repo.path, "reset", "-q", "--hard", commit)
+            cache.record(key, IMPLEMENT, task=name, worktree=repo.path, detail="d", model=None)
+        self.assertEqual(cache.evict_commit("a", first), ["k1", "k2"])
+        self.assertEqual(sorted(cache.read()), ["k3", "k4"])
+        self.assertEqual(cache.evict_commit("a", first), [])
+        self.assertEqual(cache.evict_commit("a", None), [])
