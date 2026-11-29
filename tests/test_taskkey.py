@@ -537,6 +537,8 @@ class EvictOnGateFailure(Run):
         cache.record(key, IMPLEMENT, task="a", worktree=repo.path, detail="d", model=None)
         from jbi import supervisor as sv
         self.assertTrue(sv._transient_provider_error("HTTP 429 rate limit"))
+        self.assertTrue(hasattr(cache, "evict_commit"), "the eviction method is missing")
+        self.assertEqual(cache.evict_commit("other", wt.head(repo.path)), [])
         self.assertIsNotNone(cache.before(key, IMPLEMENT, repo=repo.path, worktree=repo.path))
 
     def test_t2_the_loop_evicts_only_after_the_reroute_checks(self):
