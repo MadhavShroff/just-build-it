@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -309,6 +310,48 @@ class BrokerBootstrap(ProcessBase):
             status, _, body = credentials.post(extra["CLAUDE_MUX_BROKER"], extra["CLAUDE_MUX_API_KEY"], {}, {}, 5)
             self.assertEqual(status, 200)
             self.assertEqual(ep.headers[0]["Authorization"], f"Bearer {SECRET}")
+
+
+class BrokerChildNeverReturns(ProcessBase):
+    """fix3 F4 (verify3-A LOW-4): a SIGTERM to the broker child never returns it into the caller."""
+
+    def test_f4_sigterm_to_the_broker_child_never_runs_the_caller_code(self):
+        """The first SIGTERM stops the broker. Its cleanup is slowed to 1 s (os.unlink sleeps), and a second
+        SIGTERM lands in it. The caller must write its marker once, from its own pid, with its own rc."""
+        marker = self.tmp / "returned.txt"
+        script = self.tmp / "caller.py"
+        script.write_text(
+            "import os, signal, sys, time\n"
+            "from pathlib import Path\n"
+            "from claude_mux_lite import credentials\n"
+            "real_unlink = os.unlink\n"
+            "def slow_unlink(path, *a, **k):\n"
+            "    time.sleep(1.0)\n"
+            "    return real_unlink(path, *a, **k)\n"
+            "os.unlink = slow_unlink\n"
+            "try:\n"                                  # a test runner catches SystemExit and runs on
+            f"    extra = credentials.start_broker(Path({str(self.tmp / 'sessions')!r}), "
+            f"{{'CLAUDE_MUX_API_KEY': 'k', 'CLAUDE_MUX_BASE_URL': 'http://127.0.0.1:9'}})\n"
+            "except BaseException:\n"
+            f"    open({str(marker)!r}, 'a').write(str(os.getpid()) + '\\n')\n"
+            "    os._exit(0)\n"
+            "me = os.getpid()\n"
+            "kid = int(open(f'/proc/{me}/task/{me}/children').read().split()[0])\n"
+            "time.sleep(0.5)\n"
+            "os.kill(kid, signal.SIGTERM)\n"
+            "time.sleep(0.9)\n"
+            "os.kill(kid, signal.SIGTERM)\n"
+            "os.waitpid(kid, 0)\n"
+            f"open({str(marker)!r}, 'a').write(str(os.getpid()) + '\\n')\n"
+            "sys.exit(7)\n")
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.tmp), "PYTHONPATH": str(ROOT)}
+        proc = subprocess.Popen([sys.executable, str(script)], env=env, cwd=str(self.tmp),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        _out, err = proc.communicate(timeout=60)
+        time.sleep(1.0)                                  # a child that returned would write by now
+        self.assertEqual(proc.returncode, 7, err)
+        self.assertEqual(marker.read_text().split(), [str(proc.pid)],
+                         "the broker child ran the caller code after its stop")
 
 
 class ShimLaunch(unittest.TestCase):

@@ -616,14 +616,16 @@ def start_broker(session_dir: Path, environ: Mapping[str, str]) -> dict[str, str
         if os.getppid() != parent:
             raise SystemExit(0)
 
-        def stop(*_: object) -> None:
-            raise SystemExit(0)
+        stopping: list[int] = []
+
+        def stop(signum: int, _frame: object) -> None:
+            stopping.append(signum)            # never raise: an exception could escape past os._exit
 
         signal.signal(signal.SIGTERM, stop)
         server = _Server(sock, _Handler, token=token, upstream=upstream, key=key, headers=headers)
         server.timeout = 0.5
         try:
-            while os.getppid() == parent:
+            while os.getppid() == parent and not stopping:
                 server.handle_request()
         finally:
             server.close_bridge()
@@ -632,13 +634,20 @@ def start_broker(session_dir: Path, environ: Mapping[str, str]) -> dict[str, str
     except BaseException:
         code = 1
     finally:
+        # A second SIGTERM during the cleanup would raise SystemExit past os._exit, and the forked child
+        # would return into the caller's stack (a second pytest session, verify3 LOW-4). Ignore it here.
+        try:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        except BaseException:
+            pass
         try:
             os.unlink(path)
             os.rmdir(folder)
-        except OSError:
+        except BaseException:
             pass
         os._exit(code)
-    return {}
+    os._exit(1)                                 # not reached: the child never returns into the caller
 
 
 class _UnixConnection(http.client.HTTPConnection):
