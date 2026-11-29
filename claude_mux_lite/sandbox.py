@@ -13,9 +13,37 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Iterable
+
+# HOME is default-deny inside every fence: `--tmpfs $HOME`, then only these toolchain paths
+# come back read-only (2026-11-29 lock-down: agent bash read ~/*.env files and a production
+# backend.env). This tuple is the module default. A run adds paths through the
+# JBI_SANDBOX_HOME_ALLOW variable (colon list) or `sandbox.home_allow` in .jbi/services.json.
+# A path that does not exist is skipped. A masked path never comes back.
+DEFAULT_HOME_ALLOW: tuple[str, ...] = (
+    ".nvm", ".cargo/bin", ".rustup", ".local/bin", ".local/lib", ".local/share/uv",
+    ".local/share/pnpm", ".local/go", ".yarn", ".npm", ".bun", "sdk", "go",
+    ".cache/ms-playwright", ".cache/node-gyp", ".cache/pip",
+)
+HOME_ALLOW_ENV = "JBI_SANDBOX_HOME_ALLOW"
+# A runtime socket directory gives a host-side escape: the user systemd bus starts host
+# units, docker.sock starts containers, an ssh agent signs as the user. Every fence hides
+# the whole of /run (and /var/run, a symlink to it on this host) with a tmpfs. These
+# entries alone come back, read-only, because they hold plain files and no socket.
+RUN_KEEP: tuple[str, ...] = ("/run/systemd/resolve",)
+# Daemon sockets outside /run on some hosts. Each one is masked by its REAL path with
+# /dev/null, after the /run tmpfs, so a socket that a symlink moves elsewhere is hidden too.
+DAEMON_SOCKETS: tuple[str, ...] = (
+    "/run/docker.sock", "/var/run/docker.sock",
+    "/run/containerd/containerd.sock", "/run/containerd/containerd.sock.ttrpc",
+    "/run/podman/podman.sock", "/run/crio/crio.sock", "/run/buildkit/buildkitd.sock",
+    "/var/lib/docker.sock", "/run/snapd.socket", "/run/snapd-snap.socket",
+)
 
 # Host credential and control-plane directories masked with empty tmpfs inside bwrap
-# before any authorized worktree leaf is mounted on top.
+# before any authorized worktree leaf is mounted on top. With HOME default-deny these
+# masks are defence in depth: they still hide a credential directory that an allowlist
+# entry would otherwise expose.
 MASKED_HOME_DIRS: tuple[str, ...] = (
     ".ssh",
     ".claude",
@@ -31,9 +59,13 @@ MASKED_HOME_DIRS: tuple[str, ...] = (
 )
 
 
+def _home() -> Path:
+    return Path(os.environ.get("HOME") or Path.home())
+
+
 def secret_mask_args(home: Path | None = None) -> list[str]:
     """Return bwrap --tmpfs arguments that hide sensitive directories under HOME."""
-    base = home if home is not None else Path(os.environ.get("HOME") or Path.home())
+    base = home if home is not None else _home()
     args: list[str] = []
     for rel in MASKED_HOME_DIRS:
         target = base / rel
@@ -42,24 +74,162 @@ def secret_mask_args(home: Path | None = None) -> list[str]:
     return args
 
 
-def acceptance_argv(command: str, workdir: Path, *,
-                    bwrap_path: str | None = None) -> list[str]:
-    """Wrap one acceptance command in a secret-masked bwrap sandbox with host loopback kept.
+def _clean_relative(entry: str) -> str | None:
+    """A safe HOME-relative path, or None. Absolute paths and parent steps are refused."""
+    text = str(entry).strip().strip("/")
+    parts = [p for p in text.split("/") if p and p != "."]
+    if not parts or str(entry).strip().startswith("/") or any(p == ".." for p in parts):
+        return None
+    return "/".join(parts)
 
-    Unlike agent bash calls (--unshare-all), acceptance keeps host network access so
-    disposable local test services (MongoDB, Redis, Playwright) remain reachable while
-    host secret directories (~/.ssh, ~/.claude, ~/.just-build-it, ~/.tangram-dev) stay
-    masked and the host filesystem outside workdir and /tmp stays read-only.
+
+def _under_mask(rel: str) -> bool:
+    return any(rel == m or rel.startswith(m + "/") for m in MASKED_HOME_DIRS)
+
+
+def home_allow_list(extra: Iterable[str] | None = None,
+                    environ: dict[str, str] | None = None) -> tuple[str, ...]:
+    """The HOME-relative paths that a fence binds back read-only.
+
+    The list is the module default, then JBI_SANDBOX_HOME_ALLOW, then `extra` (the run
+    configuration). An unsafe entry, or an entry at or under a masked directory, is dropped."""
+    env = os.environ if environ is None else environ
+    raw = list(DEFAULT_HOME_ALLOW) + [p for p in (env.get(HOME_ALLOW_ENV) or "").split(":") if p]
+    raw += list(extra or ())
+    out: list[str] = []
+    for entry in raw:
+        rel = _clean_relative(entry)
+        if rel and not _under_mask(rel) and rel not in out:
+            out.append(rel)
+    return tuple(out)
+
+
+def home_fence_args(home: Path | None = None, allow: Iterable[str] | None = None) -> list[str]:
+    """Default-deny HOME: an empty tmpfs, the allowlist read-only, then the secret masks.
+
+    The masks come after the allowlist, so an allowed parent never exposes a masked child."""
+    base = home if home is not None else _home()
+    entries = home_allow_list() if allow is None else tuple(allow)
+    args = ["--tmpfs", str(base)]
+    for rel in entries:
+        clean = _clean_relative(rel)
+        if not clean or _under_mask(clean):
+            continue
+        source = base / clean
+        if os.path.lexists(source) and (source.is_dir() or source.is_file()):
+            args += ["--ro-bind", str(source), str(source)]
+    return args + secret_mask_args(base)
+
+
+def runtime_fence_args() -> list[str]:
+    """Hide every runtime socket: an empty /run, a read-only keep list, daemon sockets masked.
+
+    /var/run is a symlink to /run on most hosts. A host where it is a real directory gets
+    its own tmpfs. Each daemon socket that exists is masked by its real path."""
+    args = ["--tmpfs", "/run"]
+    for keep in RUN_KEEP:
+        if os.path.isdir(keep):
+            args += ["--ro-bind", keep, keep]
+    if os.path.isdir("/var/run") and not os.path.islink("/var/run"):
+        args += ["--tmpfs", "/var/run"]
+    masked: list[str] = []
+    for candidate in DAEMON_SOCKETS:
+        real = os.path.realpath(candidate)
+        if os.path.exists(real) and real not in masked:
+            masked.append(real)
+            args += ["--ro-bind", "/dev/null", real]
+    return args
+
+
+def _masked_absolute(path: str, home: Path) -> bool:
+    """True when `path` sits under a masked HOME directory other than the JBI run root."""
+    try:
+        rel = Path(path).relative_to(home).as_posix()
+    except ValueError:
+        return False
+    return any(rel == m or rel.startswith(m + "/") for m in MASKED_HOME_DIRS if m != ".just-build-it")
+
+
+_DEP_SKIP = frozenset({".git", "node_modules", "dist", "build", ".next", "coverage", ".turbo", "__pycache__"})
+
+
+def dependency_bind_args(workdir: Path, home: Path | None = None) -> list[str]:
+    """Read-only binds for the dependency trees that `jbi.worktrees.link_ignored_deps` linked.
+
+    A linked `node_modules` or `dist` directory carries a `.jbi-linked-deps` marker and holds
+    absolute symlinks into the source checkout. HOME is default-deny, so each symlink target
+    needs a bind: the nearest `node_modules` ancestor of its real path, else its directory.
+    A scoped package directory (`@scope`) is followed one level. The source checkout itself
+    is never bound, so its `.env` files stay hidden. The walk stops at depth 5 and never
+    enters an unmarked dependency tree."""
+    base = home if home is not None else _home()
+    root = Path(os.path.realpath(workdir))
+    dests: set[str] = set()
+
+    def add(link: str) -> None:
+        real = os.path.realpath(link)
+        if not os.path.exists(real) or real == str(root) or real.startswith(str(root) + os.sep):
+            return
+        path = Path(real)
+        dest = next((a for a in [path, *path.parents] if a.name == "node_modules"), None)
+        if dest is None:
+            dest = path if path.is_dir() else path.parent
+        text = str(dest)
+        if _masked_absolute(text, base) or text in ("/", str(base)):
+            return
+        dests.add(text)
+
+    def scan(directory: str) -> None:
+        try:
+            entries = list(os.scandir(directory))
+        except OSError:
+            return
+        for entry in entries:
+            if not entry.is_symlink():
+                continue
+            add(entry.path)
+            if entry.name.startswith("@") and os.path.isdir(entry.path):
+                try:
+                    for child in os.scandir(entry.path):
+                        if child.is_symlink():
+                            add(child.path)
+                except OSError:
+                    pass
+
+    for current, dirs, _files in os.walk(root, followlinks=False):
+        depth = len(Path(current).relative_to(root).parts)
+        marked = [d for d in dirs if (Path(current) / d / ".jbi-linked-deps").is_file()]
+        for name in marked:
+            scan(os.path.join(current, name))
+        dirs[:] = [] if depth >= 5 else [d for d in dirs if d not in _DEP_SKIP and d not in marked]
+    kept = sorted(d for d in dests if not any(d != o and d.startswith(o + os.sep) for o in dests))
+    args: list[str] = []
+    for dest in kept:
+        args += ["--ro-bind", dest, dest]
+    return args
+
+
+def acceptance_argv(command: str, workdir: Path, *,
+                    bwrap_path: str | None = None,
+                    home_allow: Iterable[str] | None = None) -> list[str]:
+    """Wrap one acceptance command in the same fence as agent bash.
+
+    The fence unshares every namespace, the network included: no host loopback port is
+    reachable. HOME is default-deny, /run is empty, and the host filesystem outside the
+    worktree, its Git storage and /tmp stays read-only.
     """
     exe = bwrap_path or shutil.which("bwrap")
     resolved = workdir.resolve()
     if not exe:
-        return ["bash", "-c", command]
+        raise SandboxError("bwrap is required for an acceptance command")
+    allow = home_allow_list(home_allow)
     argv = [
-        exe, "--die-with-parent", "--new-session",
+        exe, "--unshare-all", "--die-with-parent", "--new-session",
         "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
         "--tmpfs", "/tmp",
-        *secret_mask_args(),
+        *runtime_fence_args(),
+        *home_fence_args(allow=allow),
+        *dependency_bind_args(resolved),
         "--bind", str(resolved), str(resolved),
     ]
     git_file = resolved / ".git"
@@ -110,7 +280,8 @@ class LinuxSandbox:
 
     def __init__(self, workdir: Path, *, executable: str | None = None, scratch: Path | None = None,
                  git_dir: Path | None = None, common_dir: Path | None = None,
-                 private_git: bool = False, real_common_dir: Path | None = None):
+                 private_git: bool = False, real_common_dir: Path | None = None,
+                 home_allow: Iterable[str] | None = None):
         self.workdir = workdir.resolve()
         self.executable = executable or shutil.which("bwrap")
         self.scratch = scratch
@@ -119,6 +290,7 @@ class LinuxSandbox:
         self.private_git = private_git
         self.real_common_dir = real_common_dir
         self.no_hooks: Path | None = None
+        self.home_allow = home_allow_list(home_allow)
         if not self.executable:
             raise SandboxError("bwrap is required for live bash dispatch")
         if not (self.workdir / ".git").exists():
@@ -172,13 +344,17 @@ class LinuxSandbox:
         """Wrap one shell in a read-only root, a private /tmp and the authorized writable leaves."""
         if self.root is None:
             raise SandboxError("the sandbox must be entered before bash dispatch")
+        # Order matters: the HOME tmpfs and the /run tmpfs come first, so the worktree, Git
+        # storage and scratch binds that follow stay visible even when they live under HOME.
         argv = [self.executable, "--unshare-all", "--die-with-parent", "--new-session",
                 "--clearenv", "--setenv", "PATH", os.environ.get("PATH", "/usr/bin:/bin"),
                 "--setenv", "HOME", os.environ.get("HOME", str(self.workdir)),
                 "--setenv", "USER", os.environ.get("USER", "jbi"),
                 "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
                 "--tmpfs", "/tmp",
-                *secret_mask_args(),
+                *runtime_fence_args(),
+                *home_fence_args(allow=self.home_allow),
+                *dependency_bind_args(self.workdir),
                 "--bind", str(self.workdir), str(self.workdir),
                 *self.git_mounts(),
                 "--bind", str(self.scratch), str(self.scratch),
