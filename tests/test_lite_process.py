@@ -157,7 +157,8 @@ class FreshProcess(ProcessBase):
         self.assertEqual(first["path"], "/v1/messages")
         body = first["body"]
         self.assertEqual([t["name"] for t in body["tools"]],
-                         ["bash", "read_file", "write_file", "edit_file", "list_dir", "grep_files"])
+                         ["bash", "read_file", "write_file", "edit_file", "list_dir", "grep_files",
+                          "services"])
         self.assertIn("REPO-CONTEXT", body["system"][0]["text"])
         self.assertIn("FROZEN-CONTRACTS", body["system"][0]["text"])
         self.assertEqual(body["messages"][0]["content"][-1]["text"], "Brief:\nWrite src/new.txt.")

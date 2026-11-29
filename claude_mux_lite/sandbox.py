@@ -39,6 +39,8 @@ DAEMON_SOCKETS: tuple[str, ...] = (
     "/run/podman/podman.sock", "/run/crio/crio.sock", "/run/buildkit/buildkitd.sock",
     "/var/lib/docker.sock", "/run/snapd.socket", "/run/snapd-snap.socket",
 )
+# Where the service sockets of one lease appear inside a fence (see jbi.services).
+SERVICES_MOUNT = "/run/jbi-services"
 
 # Host credential and control-plane directories masked with empty tmpfs inside bwrap
 # before any authorized worktree leaf is mounted on top. With HOME default-deny these
@@ -209,14 +211,32 @@ def dependency_bind_args(workdir: Path, home: Path | None = None) -> list[str]:
     return args
 
 
+def services_bind_args(services_dir: Path | None) -> list[str]:
+    """Bind one lease's service sockets and the JBI helper into a fence, both read-only."""
+    if services_dir is None:
+        return []
+    return ["--ro-bind", str(services_dir), SERVICES_MOUNT, "--ro-bind", str(SVC_BIN_DIR), SVC_BIN_MOUNT]
+
+
+# The helper `jbi-svc-port` starts loopback forwarders inside a fence (see jbi.services).
+SVC_BIN_DIR = Path(__file__).resolve().parent / "svcbin"
+SVC_BIN_MOUNT = "/run/jbi-bin"
+SVC_HELPER = SVC_BIN_MOUNT + "/jbi-svc-port"
+# The command a fence runs before the caller's command when a lease is bound. It starts
+# one forwarder for each granted service, so 127.0.0.1:<port> reaches that service.
+# A failed forwarder start prints its reason and never blocks the command.
+SVC_PRELUDE = f"/usr/bin/python3 -I {SVC_HELPER} --all --quiet\n"
+
+
 def acceptance_argv(command: str, workdir: Path, *,
-                    bwrap_path: str | None = None,
+                    bwrap_path: str | None = None, services_dir: Path | None = None,
                     home_allow: Iterable[str] | None = None) -> list[str]:
     """Wrap one acceptance command in the same fence as agent bash.
 
-    The fence unshares every namespace, the network included: no host loopback port is
-    reachable. HOME is default-deny, /run is empty, and the host filesystem outside the
-    worktree, its Git storage and /tmp stays read-only.
+    The fence unshares every namespace, the network included: only the sockets of the
+    granted services (`services_dir`) are reachable, through 127.0.0.1 forwarders that
+    start before the command. HOME is default-deny, /run is empty, and the host
+    filesystem outside the worktree, its Git storage and /tmp stays read-only.
     """
     exe = bwrap_path or shutil.which("bwrap")
     resolved = workdir.resolve()
@@ -249,7 +269,13 @@ def acceptance_argv(command: str, workdir: Path, *,
                             argv += ["--ro-bind", str(cd), str(cd)]
         except OSError:
             pass
-    argv += ["--chdir", str(resolved), "--", "bash", "-c", command]
+    prelude = ""
+    if services_dir is not None:
+        argv += services_bind_args(services_dir)
+        argv += ["--setenv", "JBI_SERVICES_DIR", SERVICES_MOUNT,
+                 "--setenv", "PATH", SVC_BIN_MOUNT + ":" + os.environ.get("PATH", "/usr/bin:/bin")]
+        prelude = SVC_PRELUDE
+    argv += ["--chdir", str(resolved), "--", "bash", "-c", prelude + command]
     return argv
 
 
@@ -281,7 +307,7 @@ class LinuxSandbox:
     def __init__(self, workdir: Path, *, executable: str | None = None, scratch: Path | None = None,
                  git_dir: Path | None = None, common_dir: Path | None = None,
                  private_git: bool = False, real_common_dir: Path | None = None,
-                 home_allow: Iterable[str] | None = None):
+                 services_dir: Path | None = None, home_allow: Iterable[str] | None = None):
         self.workdir = workdir.resolve()
         self.executable = executable or shutil.which("bwrap")
         self.scratch = scratch
@@ -290,6 +316,8 @@ class LinuxSandbox:
         self.private_git = private_git
         self.real_common_dir = real_common_dir
         self.no_hooks: Path | None = None
+        # A granted services lease (jbi.services): its sockets and the forwarder helper.
+        self.services_dir = Path(services_dir) if services_dir else None
         self.home_allow = home_allow_list(home_allow)
         if not self.executable:
             raise SandboxError("bwrap is required for live bash dispatch")
@@ -378,18 +406,25 @@ class LinuxSandbox:
                      "--setenv", "GIT_CONFIG_VALUE_4", "false",
                      "--setenv", "GIT_CONFIG_KEY_5", "diff.external",
                      "--setenv", "GIT_CONFIG_VALUE_5", ""]
-        argv += ["--", "bash", "-c", 'cd "$JBI_WORKDIR" && ' + command]
+        prelude = ""
+        if self.services_dir is not None:
+            argv += services_bind_args(self.services_dir)
+            argv += ["--setenv", "JBI_SERVICES_DIR", SERVICES_MOUNT,
+                     "--setenv", "PATH", SVC_BIN_MOUNT + ":" + os.environ.get("PATH", "/usr/bin:/bin")]
+            prelude = SVC_PRELUDE
+        argv += ["--", "bash", "-c", prelude + 'cd "$JBI_WORKDIR" && ' + command]
         return argv
 
 
-def fenced_argv(guard: object, command: str, private: object, scratch: Path) -> tuple[list[str], LinuxSandbox]:
+def fenced_argv(guard: object, command: str, private: object, scratch: Path, *,
+                services_dir: Path | None = None) -> tuple[list[str], LinuxSandbox]:
     """Return the production private-Git shell invocation. The caller owns process timing."""
     refusal = guard.check(command)
     if refusal:
         raise ValueError("command refused by the fence: " + refusal)
     fence = LinuxSandbox(guard.root, git_dir=guard.git_dir, common_dir=guard.common_dir,
                          scratch=scratch / "command", private_git=True,
-                         real_common_dir=private.real_common)
+                         real_common_dir=private.real_common, services_dir=services_dir)
     fence.__enter__()
     return fence.argv(command), fence
 

@@ -142,6 +142,8 @@ def main(arguments: list[str]) -> int:
                 max_turns=max_turns, effort=spec.get("effort", "high"),
                 repo_context=spec.get("repo_context", ""), frozen_contracts=spec.get("frozen_contracts", ""),
                 wrap_up_final_turn=is_readonly_stage, require_receipt_line=is_jbi_stage,
+                services_channel=Path(spec["services_channel"]) if spec.get("services_channel") else None,
+                services_dir=Path(spec["services_dir"]) if spec.get("services_dir") else None,
             )
             result = harness.run(correction_note + spec["brief"])
         finally:

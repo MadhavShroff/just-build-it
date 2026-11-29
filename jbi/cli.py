@@ -399,6 +399,11 @@ def _reclaim_orphans_on_resume(store: Store, resume_mod) -> None:
             gate_ids=list(gate_ids) if isinstance(gate_ids, list) else [],
         )
         resume_mod.write_resume_record(run_dir, report)
+        if isinstance(gate_ids, list) and gate_ids:
+            # A stopped id leaves the state; a reused id can never be stopped by a later resume.
+            kept = [str(item["id"]) for item in report.gate_jobs_kept if isinstance(item, dict)]
+            from .store import Changes
+            store.commit("services.gate", Changes().set("gate_jobs", kept), {"gate_jobs": len(kept)})
     except Exception as error:                          # never abort the resume (2.5)
         try:
             (run_dir / "resume-record.json").write_text(

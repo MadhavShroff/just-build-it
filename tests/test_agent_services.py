@@ -1,7 +1,5 @@
 """Sandbox lock-down and the on-demand services system (brief jbi-services, 2026-11-29).
 
-This first part holds the lock-down tests (T1, T2, T3, T9). The services tests follow.
-
 T1  the Docker daemon socket is unreachable from agent bash and from acceptance.
 T2  a HOME file outside the allowlist is unreadable; node and git still run.
 T3  acceptance cannot reach a host loopback port that it was not granted.
@@ -37,7 +35,7 @@ from pathlib import Path
 
 from claude_mux_lite import harness as H
 from claude_mux_lite import sandbox
-from jbi import agents
+from jbi import agents, services as S
 
 HAS_BWRAP = shutil.which("bwrap") is not None
 STUB_SERVER = r'''
@@ -100,6 +98,48 @@ def stub_services(port: int, *, ready: float = 20, extra: dict | None = None) ->
     return doc
 
 
+class LocalGate(S.Gate):
+    """A stub GATE: `run` starts the command as its own process group; `stop` kills it."""
+
+    def __init__(self, refuse: str | None = None):
+        super().__init__("gatectl-stub")
+        self.refuse, self.jobs, self.calls = refuse, {}, []
+        self._next = 9000
+
+    def run(self, name, command, cap_gb, cpus):
+        self.calls.append(("run", name, cap_gb, cpus))
+        if self.refuse:
+            raise S.ServiceError(f"GATE refused {name}: {self.refuse}")
+        proc = subprocess.Popen(["/bin/sh", "-c", command], start_new_session=True,
+                                stdin=subprocess.DEVNULL)
+        self._next += 1
+        self.jobs[str(self._next)] = proc
+        return str(self._next)
+
+    def stop(self, job):
+        self.calls.append(("stop", job))
+        proc = self.jobs.pop(str(job), None)
+        if proc is None:
+            return True, "no job id or name"
+        # Like `gatectl stop`, answer DOWN only once no process of the job is left.
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                break
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and group_alive(proc.pid):
+                proc.poll()
+                time.sleep(0.02)
+            if not group_alive(proc.pid):
+                break
+        proc.wait(timeout=5)
+        return not group_alive(proc.pid), "DOWN"
+
+    def live_pids(self):
+        return [p.pid for p in self.jobs.values() if p.poll() is None]
+
+
 def group_alive(pgid: int) -> bool:
     try:
         os.killpg(pgid, 0)
@@ -114,6 +154,16 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="jbi-svc-test-"))
         self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.sockets = Path(tempfile.mkdtemp(prefix="jst-", dir="/tmp"))
+        self.addCleanup(lambda: shutil.rmtree(self.sockets, ignore_errors=True))
+
+    def manager(self, gate=None, **kw):
+        gate = gate or LocalGate()
+        records: list[list[dict]] = []
+        mgr = S.ServiceManager(self.tmp / "run", run_id="r-test", gate=gate, record=records.append,
+                               socket_root=self.sockets, **kw)
+        self.addCleanup(mgr.stop_all)
+        return mgr, gate, records
 
 
 def run_fenced(argv: list[str], timeout: float = 60) -> subprocess.CompletedProcess:
@@ -237,6 +287,486 @@ class T3AcceptanceLoopback(Base):
         thread.join(timeout=10)
         self.assertIn("BLOCKED", result.stdout, result.stdout + result.stderr)
         self.assertEqual(accepted, [])
+
+
+class T4ConfigValidation(unittest.TestCase):
+    GOOD = {"version": 1, "sandbox": {"home_allow": [".deno"]}, "services": {
+        "db": {"kind": "container", "image": "mongo:7", "port": 27017, "memory_gb": 2, "cpus": 1,
+               "args": ["--replSet", "rs0"], "data_dir": "/data/db",
+               "health": {"kind": "cmd", "command": "true"}, "uri": "mongodb://{{host}}:{{port}}/?directConnection=true"},
+        "api": {"kind": "process", "build": ["true"], "start": "python3 -I server.py", "port": 8080,
+                "env": {"DB_URI": "{{db.uri}}"}, "depends_on": ["db"],
+                "health": {"kind": "http", "path": "/health"}}}}
+
+    def test_good_file_parses_with_dependency_order(self):
+        config = S.parse_config(json.loads(json.dumps(self.GOOD)))
+        self.assertEqual(config.order(["api"]), ["db", "api"])
+        self.assertEqual(config.home_allow, (".deno",))
+        self.assertEqual(config.services["db"].data_dir, "/data/db")
+
+    def test_bad_files_fail_loudly_with_the_field(self):
+        cases = [
+            ({"services": {}}, "services must be a non-empty object"),
+            ({"services": {"Bad": {"kind": "process", "start": "x", "port": 1}}}, "service name"),
+            ({"services": {"a": {"kind": "vm", "port": 1}}}, "kind must be one of"),
+            ({"services": {"a": {"kind": "process", "port": 1}}}, "start is required"),
+            ({"services": {"a": {"kind": "process", "start": "x", "port": 0}}}, "port must be"),
+            ({"services": {"a": {"kind": "process", "start": "x", "port": 1, "memory_gb": 999}}}, "memory_gb"),
+            ({"services": {"a": {"kind": "process", "start": "x", "port": 1, "env": {"X": "{{b.uri}}"}},
+                           "b": {"kind": "process", "start": "y", "port": 2}}}, "does not list 'b'"),
+            ({"services": {"a": {"kind": "container", "image": "x; rm -rf /", "port": 1}}}, "image"),
+            ({"services": {"a": {"kind": "process", "start": "x", "port": 1, "surprise": 1}}}, "unknown field"),
+            ({"services": {"a": {"kind": "process", "start": "x", "port": 1}}, "sandbox": {"home_allow": ["/etc"]}},
+             "HOME-relative"),
+        ]
+        for doc, needle in cases:
+            with self.subTest(needle=needle):
+                with self.assertRaises(S.ServicesConfigError) as caught:
+                    S.parse_config(doc)
+                self.assertIn(needle, str(caught.exception))
+
+    def test_a_dependency_cycle_fails(self):
+        doc = {"services": {
+            "a": {"kind": "process", "start": "x", "port": 1, "depends_on": ["b"]},
+            "b": {"kind": "process", "start": "y", "port": 2, "depends_on": ["a"]}}}
+        with self.assertRaises(S.ServicesConfigError) as caught:
+            S.parse_config(doc)
+        self.assertIn("cycle", str(caught.exception))
+
+    def test_load_config_and_task_lists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self.assertIsNone(S.load_config(repo))
+            with self.assertRaises(S.ServicesConfigError):
+                S.validate_task_services(None, {"t1": {"services": ["db"]}})
+            (repo / ".jbi").mkdir()
+            (repo / ".jbi" / "services.json").write_text("{not json")
+            with self.assertRaises(S.ServicesConfigError) as caught:
+                S.load_config(repo)
+            self.assertIn(".jbi/services.json", str(caught.exception))
+            (repo / ".jbi" / "services.json").write_text(json.dumps(self.GOOD))
+            config = S.load_config(repo)
+            S.validate_task_services(config, {"t1": {"services": ["api"]}, "t2": {}})
+            with self.assertRaises(S.ServicesConfigError):
+                S.validate_task_services(config, {"t1": {"services": ["nope"]}})
+
+    def test_the_dag_loader_keeps_task_services(self):
+        from jbi import dag_loader
+        dag = {"project": "p", "nodes": [{"id": "T1", "title": "t", "goal": "g", "deps": [],
+                                          "acceptance": "true", "services": ["api"]}]}
+        plan = dag_loader.load(json.dumps(dag))
+        self.assertEqual(plan["tasks"]["T1"]["services"], ["api"])
+
+
+@unittest.skipUnless(HAS_BWRAP, "bwrap is required")
+class T5Lifecycle(Base):
+    def test_up_waits_for_health_returns_endpoint_and_down_stops_it(self):
+        port = free_port()
+        repo = make_repo(self.tmp, stub_services(port))
+        config = S.load_config(repo)
+        mgr, gate, records = self.manager()
+        lease = mgr.up("t1", ["api"], "worktree", config=config, worktree=repo)
+        endpoint = lease.endpoints()["api"]
+        self.assertEqual(endpoint["port"], port)
+        self.assertEqual(endpoint["uri"], f"tcp://127.0.0.1:{port}")
+        reply = S._connect(lease.sock_dir / "api.sock", b"GET /health HTTP/1.0\r\n\r\n", 5)
+        self.assertTrue(reply and reply.startswith(b"HTTP/1.0 200"), reply)
+        self.assertEqual(records[-1][0]["service"], "api")
+        pids = gate.live_pids()
+        self.assertEqual(len(pids), 1)
+        self.assertEqual(mgr.gate_ids(), [records[-1][0]["id"]])
+        self.assertEqual(mgr.down("t1", ["api"]), ["api"])
+        self.assertFalse(group_alive(pids[0]))
+        self.assertEqual(mgr.gate_ids(), [])
+        self.assertEqual(records[-1], [])
+        self.assertFalse(lease.sock_dir.exists())
+
+    def test_a_pinned_lease_keeps_its_socket_path_across_down_and_up(self):
+        port = free_port()
+        repo = make_repo(self.tmp, stub_services(port))
+        config = S.load_config(repo)
+        mgr, gate, _ = self.manager()
+        pinned = mgr.pin("t1")
+        lease = mgr.up("t1", ["api"], "worktree", config=config, worktree=repo)
+        self.assertEqual(lease.sock_dir, pinned)
+        mgr.down("t1", ["api"])
+        self.assertTrue(pinned.is_dir())
+        self.assertEqual(json.loads((pinned / "manifest.json").read_text())["services"], {})
+        again = mgr.up("t1", ["api"], "worktree", config=config, worktree=repo)
+        self.assertEqual(again.sock_dir, pinned)
+        self.assertTrue(S._connect(pinned / "api.sock") is not None)
+        mgr.end_task("t1")
+        self.assertFalse(pinned.exists())
+        self.assertEqual(gate.live_pids(), [])
+
+    def test_task_end_and_run_stop_leave_no_process(self):
+        port = free_port()
+        repo = make_repo(self.tmp, stub_services(port))
+        config = S.load_config(repo)
+        mgr, gate, _records = self.manager()
+        mgr.up("t1", ["api"], "worktree", config=config, worktree=repo)
+        first = gate.live_pids()
+        mgr.end_task("t1")
+        self.assertFalse(any(group_alive(p) for p in first))
+        mgr.up("t2", ["api"], "worktree", config=config, worktree=repo)
+        second = gate.live_pids()
+        mgr.stop_all()
+        self.assertFalse(any(group_alive(p) for p in second))
+        self.assertEqual(mgr.gate_ids(), [])
+        with self.assertRaises(S.ServiceError):
+            mgr.up("t3", ["api"], "worktree", config=config, worktree=repo)
+
+    def test_a_service_that_never_listens_fails_with_its_log_and_stops(self):
+        port = free_port()
+        doc = stub_services(port, ready=2)
+        doc["services"]["api"]["start"] = "python3 -I -c \"print('boot failed', flush=True)\""
+        repo = make_repo(self.tmp, doc)
+        mgr, gate, _ = self.manager()
+        with self.assertRaises(S.ServiceError) as caught:
+            mgr.up("t1", ["api"], "worktree", config=S.load_config(repo), worktree=repo)
+        self.assertIn("boot failed", str(caught.exception))
+        self.assertEqual(gate.live_pids(), [])
+        self.assertEqual(mgr.gate_ids(), [])
+
+    def test_resume_stops_recorded_gate_jobs_through_gatectl(self):
+        from jbi import cli, protocol, resume
+        from jbi.store import Changes, Store
+        run_dir = self.tmp / "resumed"
+        run_dir.mkdir()
+        store = Store(run_dir / "run.db", protocol.initial_state("r-res", "now", name="n", mode="existing",
+                                                                 target=str(self.tmp), max_sessions=1,
+                                                                 lanes=1, tmux="t"))
+        self.addCleanup(store.close)
+        # The supervisor records each live service job id under /gate_jobs.
+        mgr = S.ServiceManager(run_dir, run_id="r-res", gate=LocalGate(),
+                               record=lambda jobs: store.commit("services.gate", Changes().set(
+                                   "gate_jobs", [j["id"] for j in jobs]), {}), socket_root=self.sockets)
+        port = free_port()
+        repo = make_repo(self.tmp, stub_services(port))
+        mgr.up("t1", ["api"], "worktree", config=S.load_config(repo), worktree=repo)
+        gid = mgr.gate_ids()[0]
+        self.assertEqual(store.read("/gate_jobs"), [gid])
+        pids = mgr.gate.live_pids()
+        # The run dies here: no stop_all. Resume must stop the job through gatectl.
+        log = self.tmp / "gatectl.log"
+        stub = self.tmp / "gatectl"
+        stub.write_text(f"#!/bin/sh\necho \"$@\" >> {log}\nexit 0\n")
+        stub.chmod(0o755)
+        docker = self.tmp / "docker"
+        docker.write_text("#!/bin/sh\nexit 0\n")
+        docker.chmod(0o755)
+        original = resume.orphaned
+
+        def orphaned(*args, **kwargs):
+            kwargs.update(gatectl_path=str(stub), docker_path=str(docker))
+            report = original(*args, **kwargs)
+            for job in report.gate_jobs_stopped:
+                mgr.gate.stop(job)               # the stub gatectl answered DOWN; end the stub job
+            return report
+        import types
+        cli._reclaim_orphans_on_resume(store, types.SimpleNamespace(orphaned=orphaned,
+                                                                     write_resume_record=resume.write_resume_record))
+        self.assertIn(f"stop {gid}", log.read_text())
+        self.assertFalse(any(group_alive(p) for p in pids))
+        self.assertEqual(store.read("/gate_jobs"), [])
+        record = json.loads((run_dir / "resume-record.json").read_text())
+        self.assertEqual(record["gate_jobs_stopped"], [gid])
+
+
+@unittest.skipUnless(HAS_BWRAP, "bwrap is required")
+class T5SupervisorAcceptance(Base):
+    def test_acceptance_starts_the_task_services_from_the_commit_and_stops_them(self):
+        from jbi import protocol, supervisor, waves, worktrees as wt
+        from jbi.store import Store
+        port = free_port()
+        repo = make_repo(self.tmp, stub_services(port))
+        (repo / "check.py").write_text(
+            "import os, socket\nport = int(os.environ['JBI_SVC_API_PORT'])\n"
+            "s = socket.create_connection(('127.0.0.1', port), 5); s.sendall(b'GET / HTTP/1.0\\r\\n\\r\\n')\n"
+            "body = s.recv(200); print(body)\nassert b'committed-build' in body, body\n")
+        doc = stub_services(port)
+        doc["services"]["api"]["build"] = ["cat src/app.txt > banner.txt"]
+        doc["services"]["api"]["start"] = "env BANNER=\"$(cat banner.txt)\" python3 -I server.py"
+        (repo / ".jbi" / "services.json").write_text(json.dumps(doc))
+        (repo / "src" / "app.txt").write_text("committed-build")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "services")
+        run_dir = self.tmp / "run"
+        run_dir.mkdir()
+        tasks = [{"id": "T1", "title": "T1", "goal": "G", "deps": [], "owns": ["src"],
+                  "acceptance": "python3 -I check.py", "services": ["api"]}]
+        state = protocol.initial_state("r-acc", "now", name="demo", mode="existing", target=str(repo),
+                                       max_sessions=1, lanes=1, tmux="")
+        state["plan"] = waves.compile_plan(tasks, 1)
+        store = Store(run_dir / "run.db", state)
+        self.addCleanup(store.close)
+
+        class Hooks:
+            def __getattr__(self, _name):
+                return lambda *a, **k: None
+        sup = supervisor.Supervisor(store, Hooks(), run_dir, repo, use_tmux=False)
+        gate = LocalGate()
+        sup.services.gate = gate
+        sup.services.socket_root = self.sockets
+        self.addCleanup(sup.services.stop_all)
+        sup.load_services_config()
+        self.assertEqual(store.read("/plan/tasks/T1/services"), ["api"])
+        worktree = wt.create_worktree(repo, "T1", "main", run_dir / "worktrees")
+        # The agent left a lease running on its uncommitted edit; acceptance must not reuse it.
+        (worktree / "src" / "app.txt").write_text("agent-uncommitted")
+        sup.services.up("T1", ["api"], "worktree", config=sup.services_config, worktree=worktree)
+        agent_pids = gate.live_pids()
+        wt.discard_changes(worktree)
+        ok, detail = sup._run_acceptance_command(store.read("/plan/tasks/T1"), worktree)
+        self.assertTrue(ok, detail)
+        self.assertIn("committed-build", detail)
+        self.assertFalse(any(group_alive(p) for p in agent_pids))
+        self.assertEqual(gate.live_pids(), [])
+        self.assertEqual(sup.services.gate_ids(), [])
+        self.assertEqual(store.read("/gate_jobs"), [])
+        runs = [c for c in gate.calls if c[0] == "run"]
+        self.assertEqual(len(runs), 2)
+
+    def test_a_bad_services_file_fails_the_run_start(self):
+        from jbi import protocol, supervisor, waves
+        from jbi.store import Store
+        repo = make_repo(self.tmp, {"version": 1, "services": {"api": {"kind": "process", "port": 1}}})
+        run_dir = self.tmp / "run"
+        run_dir.mkdir()
+        state = protocol.initial_state("r-bad", "now", name="demo", mode="existing", target=str(repo),
+                                       max_sessions=1, lanes=1, tmux="")
+        state["plan"] = waves.compile_plan([{"id": "T1", "title": "T1", "goal": "G", "deps": [],
+                                             "acceptance": "true"}], 1)
+        store = Store(run_dir / "run.db", state)
+        self.addCleanup(store.close)
+
+        class Hooks:
+            def __getattr__(self, _name):
+                return lambda *a, **k: None
+        sup = supervisor.Supervisor(store, Hooks(), run_dir, repo, use_tmux=False)
+        with self.assertRaises(S.ServicesConfigError) as caught:
+            sup.load_services_config()
+        self.assertIn("start is required", str(caught.exception))
+
+
+class T5SupervisorRecord(Base):
+    def test_the_supervisor_records_gate_ids_in_state(self):
+        from jbi import protocol, supervisor
+        from jbi.store import Store
+        run_dir = self.tmp / "sup"
+        run_dir.mkdir()
+        store = Store(run_dir / "run.db", protocol.initial_state("r-sup", "now", name="n", mode="existing",
+                                                                 target=str(self.tmp), max_sessions=1, lanes=1,
+                                                                 tmux="t"))
+        self.addCleanup(store.close)
+        sup = supervisor.Supervisor.__new__(supervisor.Supervisor)
+        sup.store = store
+        sup._record_gate_jobs([{"id": "71", "task": "t1", "service": "api", "lease": "l", "container": None}])
+        self.assertEqual(store.read("/gate_jobs"), ["71"])
+        self.assertEqual(store.read("/service_jobs")[0]["service"], "api")
+        sup._record_gate_jobs([])
+        self.assertEqual(store.read("/gate_jobs"), [])
+
+
+@unittest.skipUnless(HAS_BWRAP, "bwrap is required")
+class T6AgentReach(Base):
+    def test_agent_bash_reaches_a_granted_service_and_not_an_ungranted_one(self):
+        granted_port, other_port = free_port(), free_port()
+        doc = stub_services(granted_port)
+        repo = make_repo(self.tmp, doc)
+        config = S.load_config(repo)
+        mgr, _gate, _ = self.manager()
+        lease = mgr.up("t1", ["api"], "worktree", config=config, worktree=repo)
+        # An ungranted service on the host loopback: the fence must not reach it.
+        host = socket.socket()
+        host.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        host.bind(("127.0.0.1", other_port))
+        host.listen(4)
+        self.addCleanup(host.close)
+        probe = ("import socket, sys\nfor port in map(int, sys.argv[1:]):\n    s = socket.socket(); s.settimeout(3)\n"
+                 "    try:\n        s.connect(('127.0.0.1', port)); s.sendall(b'ping'); print(port, s.recv(64))\n"
+                 "    except OSError as e:\n        print(port, 'BLOCKED', type(e).__name__)\n")
+        work = self.tmp / "agent"
+        shutil.copytree(repo, work, symlinks=True)
+        (work / "probe.py").write_text(probe)
+        guard = H.BashGuard(work, ("probe.py",))
+        self.assertIsNone(guard.check("jbi-svc-port api"))      # the agent's own command passes the fence
+        command = f"jbi-svc-port api && python3 -I probe.py {granted_port} {other_port}"
+        with sandbox.LinuxSandbox(work, services_dir=lease.sock_dir) as fence:
+            result = run_fenced(fence.argv(command))
+        self.assertIn(f"{granted_port} b'api-ok:ping'", result.stdout, result.stdout + result.stderr)
+        self.assertIn(f"{other_port} BLOCKED", result.stdout)
+        # Without the lease the same fence reaches nothing.
+        with sandbox.LinuxSandbox(work) as fence:
+            bare = run_fenced(fence.argv(f"python3 -I probe.py {granted_port}"))
+        self.assertIn(f"{granted_port} BLOCKED", bare.stdout)
+
+    def test_the_channel_refuses_an_ungranted_service(self):
+        port = free_port()
+        doc = stub_services(port, extra={"other": {"kind": "process", "start": "python3 -I server.py",
+                                                    "port": free_port()}})
+        repo = make_repo(self.tmp, doc)
+        config = S.load_config(repo)
+        mgr, gate, _ = self.manager()
+        channel = S.ControlServer(mgr, "t1", self.sockets / "ctl.sock", config=config, worktree=repo,
+                                  allowed=["api"])
+        self.addCleanup(channel.close)
+        with self.assertRaises(S.ServiceError) as caught:
+            S.call_control(channel.path, {"action": "up", "names": ["other"]})
+        self.assertIn("not granted", str(caught.exception))
+        self.assertEqual(gate.calls, [])
+
+    def test_acceptance_gets_only_the_granted_endpoints(self):
+        port = free_port()
+        repo = make_repo(self.tmp, stub_services(port))
+        config = S.load_config(repo)
+        mgr, _gate, _ = self.manager()
+        lease = mgr.up("t1", ["api"], "worktree", config=config, worktree=repo)
+        (repo / "check.py").write_text(
+            "import os, socket\nport = int(os.environ['JBI_SVC_API_PORT'])\n"
+            "s = socket.create_connection(('127.0.0.1', port), 3); s.sendall(b'GET / HTTP/1.0\\r\\n\\r\\n')\n"
+            "print(s.recv(64)); print(sorted(k for k in os.environ if k.endswith(('_MONGO_URI', '_REDIS_URL'))))\n")
+        env = agents.child_env(None, {**os.environ, "PROD_MONGO_URI": "mongodb://127.0.0.1:1/x"}, extra=lease.env())
+        result = subprocess.run(sandbox.acceptance_argv("python3 -I check.py", repo, services_dir=lease.sock_dir),
+                                capture_output=True, text=True, env=env, timeout=60)
+        self.assertIn("200 OK", result.stdout, result.stdout + result.stderr)
+        self.assertIn("[]", result.stdout)
+
+
+class T7GateRefusal(Base):
+    def test_a_gate_refusal_is_a_tool_error_for_the_agent(self):
+        port = free_port()
+        repo = make_repo(self.tmp, stub_services(port))
+        config = S.load_config(repo)
+        mgr, gate, _ = self.manager(gate=LocalGate(refuse="rejected: MemAvailable 3.1G < cap 1G + margin 4G"))
+        channel = S.ControlServer(mgr, "t1", self.sockets / "ctl.sock", config=config, worktree=repo,
+                                  allowed=["api"])
+        self.addCleanup(channel.close)
+
+        class Tracking:
+            def authorize_write(self, *a, **k):
+                return None
+        lite = H.LiteHarness(workdir=repo, model="m", task_id="t1", tracking=Tracking(), owns=("src",),
+                             transport=lambda p: {}, services_channel=channel.path)
+        self.addCleanup(lambda: lite._finish(H.HarnessResult()))
+        block = {"type": "tool_use", "id": "u1", "name": "services",
+                 "input": {"action": "up", "names": ["api"]}}
+        out = lite._tool_result(block, time.monotonic() + 60)
+        self.assertTrue(out.get("is_error"))
+        self.assertIn("GATE refused", out["content"])
+        self.assertIn("MemAvailable", out["content"])
+        self.assertEqual(gate.calls[0][0], "run")
+        self.assertEqual(mgr.gate_ids(), [])
+
+    def test_the_real_gate_seam_reads_a_409_as_a_refusal(self):
+        stub = self.tmp / "gatectl"
+        stub.write_text("#!/bin/sh\necho '{\"id\": null, \"message\": \"rejected: cpus over budget\"}'\nexit 22\n")
+        stub.chmod(0o755)
+        with self.assertRaises(S.ServiceError) as caught:
+            S.Gate(str(stub)).run("jbi-svc-x", "true", 1, 1)
+        self.assertIn("rejected: cpus over budget", str(caught.exception))
+
+    def test_services_tool_is_listed_and_heartbeats_reach_progress(self):
+        names = [t["name"] for t in H.TOOLS]
+        self.assertEqual(names[-1], "services")
+        self.assertIn("seven tools", H.SYSTEM_RULES)
+        server = self.sockets / "beat.sock"
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(str(server))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+
+        def serve():
+            conn, _ = listener.accept()
+            conn.recv(4096)
+            for i in range(3):
+                conn.sendall(json.dumps({"beat": f"build {i}"}).encode() + b"\n")
+                time.sleep(0.05)
+            conn.sendall(json.dumps({"result": {"endpoints": {}}}).encode() + b"\n")
+            conn.close()
+        threading.Thread(target=serve, daemon=True).start()
+        progress: list[str] = []
+        repo = make_repo(self.tmp)
+
+        class Tracking:
+            def authorize_write(self, *a, **k):
+                return None
+        lite = H.LiteHarness(workdir=repo, model="m", task_id="t1", tracking=Tracking(), owns=("src",),
+                             transport=lambda p: {}, services_channel=server, on_progress=progress.append)
+        self.addCleanup(lambda: lite._finish(H.HarnessResult()))
+        out = lite._tool_result({"type": "tool_use", "id": "u", "name": "services",
+                                 "input": {"action": "status"}}, time.monotonic() + 30)
+        self.assertNotIn("is_error", out)
+        self.assertEqual(len([p for p in progress if "services status: build" in p]), 3)
+
+
+class T8Snapshot(Base):
+    def _state(self, repo: Path) -> tuple:
+        git_dir = Path(git(repo, "rev-parse", "--absolute-git-dir").strip())
+        index = hashlib.sha256((git_dir / "index").read_bytes()).hexdigest()
+        refs = git(repo, "for-each-ref", "--format=%(refname) %(objectname)")
+        status = git(repo, "status", "--porcelain=v1", "--untracked-files=all")
+        files = {p.relative_to(repo).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                 for p in sorted(repo.rglob("*")) if p.is_file() and ".git" not in p.parts}
+        objects = git(repo, "count-objects", "-v")
+        return index, refs, status, files, objects
+
+    def test_snapshot_uses_uncommitted_files_and_changes_nothing(self):
+        repo = make_repo(self.tmp)
+        (repo / "src" / "app.txt").write_text("edited, not committed\n")
+        (repo / "src" / "new.txt").write_text("untracked new file\n")
+        (repo / "server.py").unlink()
+        (repo / ".gitignore").write_text("ignored.log\n")
+        (repo / "ignored.log").write_text("ignored\n")
+        before = self._state(repo)
+        dest = S.snapshot_tree(repo, self.tmp / "snap")
+        self.assertEqual((dest / "src" / "app.txt").read_text(), "edited, not committed\n")
+        self.assertEqual((dest / "src" / "new.txt").read_text(), "untracked new file\n")
+        self.assertFalse((dest / "server.py").exists())
+        self.assertFalse((dest / "ignored.log").exists())
+        self.assertFalse((dest / ".git").exists())
+        self.assertEqual(self._state(repo), before)
+        head = git(repo, "rev-parse", "HEAD").strip()
+        committed = S.snapshot_tree(repo, self.tmp / "snap2", commit=head)
+        self.assertEqual((committed / "src" / "app.txt").read_text(), "committed\n")
+        self.assertTrue((committed / "server.py").exists())
+        self.assertEqual(self._state(repo), before)
+
+    def test_snapshot_of_a_private_git_task_reads_the_real_worktree(self):
+        repo = make_repo(self.tmp)
+        guard = H.BashGuard(repo, ("src",))
+        from claude_mux_lite.private_git import PrivateGit
+        scratch = self.tmp / "pg"
+        scratch.mkdir()
+        private = PrivateGit(guard, scratch)
+        self.addCleanup(private.__exit__)
+        (repo / "src" / "app.txt").write_text("agent edit\n")
+        private_head = (private.git_dir / "HEAD").read_bytes()
+        private_index = (private.git_dir / "index").read_bytes()
+        before = self._state(repo)
+        dest = S.snapshot_tree(repo, self.tmp / "snap")
+        self.assertEqual((dest / "src" / "app.txt").read_text(), "agent edit\n")
+        self.assertEqual((private.git_dir / "HEAD").read_bytes(), private_head)
+        self.assertEqual((private.git_dir / "index").read_bytes(), private_index)
+        self.assertEqual(self._state(repo), before)
+
+    def test_up_builds_from_the_uncommitted_files(self):
+        if not HAS_BWRAP:
+            self.skipTest("bwrap is required")
+        port = free_port()
+        doc = stub_services(port)
+        doc["services"]["api"]["env"] = {"BANNER": "{{name}}"}
+        doc["services"]["api"]["build"] = ["cat src/app.txt > banner.txt"]
+        doc["services"]["api"]["start"] = "env BANNER=\"$(cat banner.txt)\" python3 -I server.py"
+        repo = make_repo(self.tmp, doc)
+        (repo / "src" / "app.txt").write_text("uncommitted-banner")
+        before = self._state(repo)
+        mgr, _gate, _ = self.manager()
+        lease = mgr.up("t1", ["api"], "worktree", config=S.load_config(repo), worktree=repo)
+        reply = S._connect(lease.sock_dir / "api.sock", b"x", 5)
+        self.assertEqual(reply, b"uncommitted-banner:x")
+        self.assertEqual(self._state(repo), before)
+        self.assertFalse((repo / "banner.txt").exists())
 
 
 class T9ChildEnv(unittest.TestCase):

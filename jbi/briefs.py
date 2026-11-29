@@ -166,7 +166,19 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
         middle_blocks += ["## Findings from the last attempt", *(f"- {f}" for f in findings[:20]), ""]
 
     owns_items = list(task.get("owns") or ["(no declared paths)"])
+    services = [str(n) for n in (task.get("services") or [])]
+    service_blocks = [
+        "## Services",
+        f"This task may start these services: {', '.join(services)}.",
+        "Call the `services` tool: `up` with `names` (and `source` `worktree`, the default, or "
+        "`commit:<sha>`) builds them from your current files and blocks until they are ready.",
+        "Bash has no network. In the same bash call, `jbi-svc-port <name>` prints the 127.0.0.1 port "
+        "of a running service; `services` `status`, `logs` and `down` inspect and stop them.",
+        "Acceptance starts the same services from the committed head and passes their endpoints in env.",
+        "",
+    ] if services else []
     tail_blocks = [
+        *service_blocks,
         "## Acceptance", f"`{task.get('acceptance') or 'none'}` must exit 0.", "",
         "## Receipt", f"Write {receipt}.",
         f"First line: `BRIEF {task['id']} | <commit sha or uncommitted> | PASS` or `... | FAIL`.",
