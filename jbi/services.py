@@ -201,6 +201,12 @@ def _spec(name: str, raw: Any) -> ServiceSpec:
     if kind == "container" and (memory < 1 or memory != int(memory)):
         raise ServicesConfigError(f"{where}.memory_gb must be a whole number of 1 or more for a container")
     health = _health(raw.get("health"), f"{where}.health", kind)
+    if kind == "container" and raw.get("depends_on"):
+        raise ServicesConfigError(f"{where}.depends_on: a container service has no network, so it "
+                                  "cannot depend on another service")
+    if kind == "process" and health.kind == "cmd":
+        raise ServicesConfigError(f"{where}.health: a cmd health check runs only inside a container; "
+                                  "use tcp or http for a process service")
     return ServiceSpec(
         name=name, kind=kind, port=port, start=str(start or ""),
         build=_strings(raw["build"], f"{where}.build") if "build" in raw else (),
@@ -480,14 +486,17 @@ def snapshot_tree(worktree: Path, dest: Path, *, commit: str | None = None) -> P
                     os.symlink(target, dst)      # an escaping symlink never enters a snapshot
             elif src.is_file():
                 shutil.copy2(src, dst, follow_symlinks=False)
-    for current, dirs, _files in os.walk(source, followlinks=False):
-        dirs[:] = [d for d in dirs if d != ".git"]
-        if (Path(current) / ".jbi-linked-deps").is_file():
-            target_dir = dest / Path(current).relative_to(source)
-            if not os.path.lexists(target_dir):
-                target_dir.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(current, target_dir, symlinks=True)
-            dirs[:] = []
+    # Only the dependency dirs that the HOST linked (its record, never a worktree marker)
+    # enter the snapshot (fix1 F8). The process fence binds their targets from that record.
+    from claude_mux_lite.sandbox import read_deps_record
+    record = read_deps_record(source) or {}
+    for rel in record.get("marker_dirs") or []:
+        if not isinstance(rel, str) or rel.startswith("/") or ".." in rel.split("/"):
+            continue
+        current, target_dir = source / rel, dest / rel
+        if current.is_dir() and not current.is_symlink() and not os.path.lexists(target_dir):
+            target_dir.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(current, target_dir, symlinks=True)
     return dest
 
 
@@ -548,6 +557,8 @@ class Lease:
     root: Path
     sock_dir: Path
     running: dict[str, Running] = field(default_factory=dict)
+    # The worktree whose host deps record the process fences of this lease use.
+    worktree: Path | None = None
     last_used: float = 0.0
     # A pinned lease keeps its socket directory after `down`: an agent fence already names
     # that path. Only `end_task` (or `stop_all`) removes a pinned lease.
@@ -634,7 +645,8 @@ class ServiceManager:
 
     def _publish(self) -> None:
         """Hand the live job list to the run's record. A record failure is loud: a GATE id that
-        state does not hold is a job that a resume can never stop."""
+        state does not hold is a job that a resume can never stop. The caller holds the lock,
+        so a slow writer can never store an older list over a newer one (fix1 F2)."""
         if self.record is not None:
             self.record(self.jobs())
 
@@ -642,12 +654,12 @@ class ServiceManager:
         with self._lock:
             self._jobs[gid] = {"task": lease.task, "service": spec.name, "lease": lease.lease_id,
                                "container": container}
-        self._publish()
+            self._publish()
 
     def _unregister(self, gid: str) -> None:
         with self._lock:
             self._jobs.pop(gid, None)
-        self._publish()
+            self._publish()
 
     def _task_lock(self, task: str) -> threading.Lock:
         with self._lock:
@@ -676,6 +688,7 @@ class ServiceManager:
                 lease = self.leases.get(task) or self._new_lease(task)
                 self.leases[task] = lease
             lease.last_used = self.clock()
+            lease.worktree = Path(worktree)
             snapshot: Path | None = None
             try:
                 for name in wanted:
@@ -866,12 +879,15 @@ class ServiceManager:
                 "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
                 *sandbox.runtime_fence_args(),
                 *sandbox.home_fence_args(allow=sandbox.home_allow_list(self.home_allow)),
-                *sandbox.dependency_bind_args(snapshot),
+                *sandbox.dependency_bind_args(snapshot, record_of=lease.worktree or snapshot),
                 "--bind", str(snapshot), str(snapshot), "--bind", str(data), str(data),
                 "--bind", str(listen), LISTEN_MOUNT,
                 "--ro-bind", str(script), str(script), "--ro-bind", str(SVC_LISTEN), str(SVC_LISTEN)]
         if spec.depends_on:
             argv += sandbox.services_bind_args(lease.sock_dir)
+        keep = [snapshot, data, listen, lease.sock_dir]
+        argv += sandbox.socket_mask_args(keep, visible=[x for x in sandbox._bound_paths(argv)
+                                                         if x not in {str(k) for k in keep}])
         argv += ["--chdir", str(snapshot), "--", "bash", str(script)]
         command = " ".join(shlex.quote(a) for a in argv) + f" > {shlex.quote(str(log))} 2>&1"
         beat(f"admit {spec.name}")
@@ -887,7 +903,7 @@ class ServiceManager:
                                        f"{spec.ready_timeout_s:g}s\n{_tail(log, 40)}")
                 beat(f"build {spec.name}")
                 time.sleep(0.25)
-            running.bridges.append(Bridge(public, unix_dialer(inner), spec.name))
+            running.bridges.append(Bridge(public, self._touching(lease, unix_dialer(inner)), spec.name))
             self._wait_health(running, deadline, beat)
         except BaseException:
             self._stop_one(running)
@@ -927,21 +943,29 @@ class ServiceManager:
                     raise ServiceError(f"{spec.name}: the container did not start\n{_tail(log, 40)}")
                 beat(f"pull {spec.name}")
                 time.sleep(0.5)
-            running.bridges.append(Bridge(public, exec_dialer(container, spec.port, self.docker), spec.name))
+            running.bridges.append(Bridge(public, self._touching(lease, exec_dialer(container, spec.port, self.docker)),
+                                          spec.name))
             self._wait_health(running, deadline, beat)
         except BaseException:
             self._stop_one(running)
             raise
         return running
 
+    def _touching(self, lease: Lease, dial: Callable[[], Any]) -> Callable[[], Any]:
+        """Each connection through a bridge (bash, jbi-svc-port, acceptance) is a use: it
+        moves the idle clock of the lease (fix1 L1)."""
+        def dial_and_touch() -> Any:
+            lease.last_used = self.clock()
+            return dial()
+        return dial_and_touch
+
     def _healthy(self, r: Running) -> bool:
         health = r.spec.health
         if health.kind == "cmd":
-            if r.container:
-                proc = subprocess.run([self.docker, "exec", r.container, "/bin/sh", "-c", health.command],
-                                      capture_output=True, timeout=60)
-                return proc.returncode == 0
-            return _connect(r.socket) is not None
+            # parse_config refuses a cmd check on a process service (fix1 L3).
+            proc = subprocess.run([self.docker, "exec", r.container, "/bin/sh", "-c", health.command],
+                                  capture_output=True, timeout=60)
+            return proc.returncode == 0
         if r.container:
             # The exec bridge accepts before the inner connect, so probe inside the container.
             proc = subprocess.run([self.docker, "exec", "-i", r.container, "/jbi/busybox", "nc", "127.0.0.1",

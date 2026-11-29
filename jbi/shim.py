@@ -81,7 +81,9 @@ def neutral_launch(spec: dict, source: dict[str, str]) -> tuple[list[str], dict[
     from .agents import BASE_ENV, BASE_PREFIXES, PROVIDER_ENV
     provider = str(spec.get("provider") or "")
     provider_vars = set(PROVIDER_ENV.get(provider, ())) if provider != "simulator" else set()
-    allowed = set(BASE_ENV) | set(PROVIDER_ENV["claude-mux-lite"]) | provider_vars
+    # JBI_SANDBOX_HOME_ALLOW reaches the child so agent bash binds the same HOME list as
+    # acceptance (fix1 F5). It names paths, never a credential.
+    allowed = set(BASE_ENV) | set(PROVIDER_ENV["claude-mux-lite"]) | provider_vars | {"JBI_SANDBOX_HOME_ALLOW"}
     blocked_spec = set(PROVIDER_ENV["claude-mux-lite"]) | provider_vars | {"CLAUDE_MUX_PROVIDER"}
     env = {k: v for k, v in source.items() if k in allowed or k.startswith(BASE_PREFIXES)}
     for name, value in (spec.get("env") or {}).items():

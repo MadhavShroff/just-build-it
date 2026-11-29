@@ -24,6 +24,9 @@ DEFAULT_HOME_ALLOW: tuple[str, ...] = (
     ".nvm", ".cargo/bin", ".rustup", ".local/bin", ".local/lib", ".local/share/uv",
     ".local/share/pnpm", ".local/go", ".yarn", ".npm", ".bun", "sdk", "go",
     ".cache/ms-playwright", ".cache/node-gyp", ".cache/pip",
+    # corepack keeps the pinned yarn and pnpm releases here. Without it `corepack yarn`
+    # tries a download, and the fence has no network (fix1 F3).
+    ".cache/node/corepack",
 )
 HOME_ALLOW_ENV = "JBI_SANDBOX_HOME_ALLOW"
 # A runtime socket directory gives a host-side escape: the user systemd bus starts host
@@ -134,58 +137,111 @@ def runtime_fence_args() -> list[str]:
             args += ["--ro-bind", keep, keep]
     if os.path.isdir("/var/run") and not os.path.islink("/var/run"):
         args += ["--tmpfs", "/var/run"]
-    masked: list[str] = []
-    for candidate in DAEMON_SOCKETS:
-        real = os.path.realpath(candidate)
-        if os.path.exists(real) and real not in masked:
-            masked.append(real)
-            args += ["--ro-bind", "/dev/null", real]
+    # The daemon socket masks are NOT here: `socket_mask_args` applies them after every
+    # bind, so no later bind of a parent directory can re-open one (fix1 F1c).
     return args
 
 
 def _masked_absolute(path: str, home: Path) -> bool:
-    """True when `path` sits under a masked HOME directory other than the JBI run root."""
+    """True when `path` sits under a masked HOME directory."""
     try:
         rel = Path(path).relative_to(home).as_posix()
     except ValueError:
         return False
-    return any(rel == m or rel.startswith(m + "/") for m in MASKED_HOME_DIRS if m != ".just-build-it")
+    return any(rel == m or rel.startswith(m + "/") for m in MASKED_HOME_DIRS)
 
 
-_DEP_SKIP = frozenset({".git", "node_modules", "dist", "build", ".next", "coverage", ".turbo", "__pycache__"})
+# ---- dependency binds (fix1 F1) ----------------------------------------------------------
+#
+# The HOST is the only source of a dependency bind. `jbi.worktrees.link_ignored_deps` writes
+# one record for each worktree in a host directory that no fence can write (under the JBI
+# state, which every fence masks). A `.jbi-linked-deps` marker in a worktree grants nothing.
+# Each bind target must sit under the deps source root, by realpath, and is checked again
+# when a fence reads the record.
+
+DEPS_RECORD_ENV = "JBI_DEPS_RECORD_DIR"
+# Never a bind target, and never a deps source root: an allowlist under the source root
+# applies first, and these prefixes are a second check.
+FORBIDDEN_BIND_ROOTS: tuple[str, ...] = ("/run", "/var/run", "/proc", "/sys", "/dev", "/etc", "/boot", "/root")
 
 
-def dependency_bind_args(workdir: Path, home: Path | None = None) -> list[str]:
-    """Read-only binds for the dependency trees that `jbi.worktrees.link_ignored_deps` linked.
+def deps_record_dir() -> Path:
+    raw = os.environ.get(DEPS_RECORD_ENV, "").strip()
+    if raw:
+        return Path(raw)
+    jbi_home = os.environ.get("JBI_HOME", "").strip()
+    return (Path(jbi_home) if jbi_home else _home() / ".just-build-it") / "deps-binds"
 
-    A linked `node_modules` or `dist` directory carries a `.jbi-linked-deps` marker and holds
-    absolute symlinks into the source checkout. HOME is default-deny, so each symlink target
-    needs a bind: the nearest `node_modules` ancestor of its real path, else its directory.
-    A scoped package directory (`@scope`) is followed one level. The source checkout itself
-    is never bound, so its `.env` files stay hidden. The walk stops at depth 5 and never
-    enters an unmarked dependency tree."""
-    base = home if home is not None else _home()
-    root = Path(os.path.realpath(workdir))
+
+def _record_path(workdir: Path) -> Path:
+    import hashlib
+    real = os.path.realpath(workdir)
+    return deps_record_dir() / (hashlib.sha256(real.encode("utf-8", "surrogateescape")).hexdigest()[:32] + ".json")
+
+
+def _under(path: str, root: str) -> bool:
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def _has_env_entry(directory: str) -> bool:
+    try:
+        return any(e.name.startswith(".env") for e in os.scandir(directory))
+    except OSError:
+        return True
+
+
+def safe_source_root(source: Path | str, home: Path | None = None) -> str | None:
+    """The realpath of a deps source root, or None when it may not serve binds."""
+    base = os.path.realpath(home if home is not None else _home())
+    real = os.path.realpath(source)
+    if real in ("/", base) or not os.path.isdir(real):
+        return None
+    if any(_under(real, f) for f in FORBIDDEN_BIND_ROOTS) or _masked_absolute(real, Path(base)):
+        return None
+    return real
+
+
+def bind_target_allowed(target: str, source_root: str, home: Path | None = None) -> bool:
+    """True when one bind target is a real directory strictly under the deps source root,
+    is no `.env*` path, holds no `.env*` entry at its top level, and is no forbidden path."""
+    base = os.path.realpath(home if home is not None else _home())
+    real = os.path.realpath(target)
+    if real != target or not os.path.isdir(real) or real == source_root:
+        return False
+    if not _under(real, source_root) or real == base:
+        return False
+    if any(part.startswith(".env") for part in Path(real).parts):
+        return False
+    if any(_under(real, f) for f in FORBIDDEN_BIND_ROOTS) or _masked_absolute(real, Path(base)):
+        return False
+    return not _has_env_entry(real)
+
+
+def compute_dependency_binds(link_dirs: Iterable[Path], source_root: str,
+                             home: Path | None = None) -> list[str]:
+    """The bind targets for the symlinks that the HOST made in `link_dirs`.
+
+    Each symlink target needs a bind: the nearest `node_modules` ancestor of its real
+    path, else its directory. A scoped package directory (`@scope`) is followed one level.
+    Every target is checked with `bind_target_allowed`; a refused target gives no bind."""
     dests: set[str] = set()
 
     def add(link: str) -> None:
         real = os.path.realpath(link)
-        if not os.path.exists(real) or real == str(root) or real.startswith(str(root) + os.sep):
+        if not os.path.exists(real):
             return
         path = Path(real)
         dest = next((a for a in [path, *path.parents] if a.name == "node_modules"), None)
         if dest is None:
             dest = path if path.is_dir() else path.parent
-        text = str(dest)
-        if _masked_absolute(text, base) or text in ("/", str(base)):
-            return
-        dests.add(text)
+        if bind_target_allowed(str(dest), source_root, home):
+            dests.add(str(dest))
 
-    def scan(directory: str) -> None:
+    for directory in link_dirs:
         try:
             entries = list(os.scandir(directory))
         except OSError:
-            return
+            continue
         for entry in entries:
             if not entry.is_symlink():
                 continue
@@ -197,18 +253,108 @@ def dependency_bind_args(workdir: Path, home: Path | None = None) -> list[str]:
                             add(child.path)
                 except OSError:
                     pass
+    return sorted(d for d in dests if not any(d != o and d.startswith(o + os.sep) for o in dests))
 
-    for current, dirs, _files in os.walk(root, followlinks=False):
-        depth = len(Path(current).relative_to(root).parts)
-        marked = [d for d in dirs if (Path(current) / d / ".jbi-linked-deps").is_file()]
-        for name in marked:
-            scan(os.path.join(current, name))
-        dirs[:] = [] if depth >= 5 else [d for d in dirs if d not in _DEP_SKIP and d not in marked]
-    kept = sorted(d for d in dests if not any(d != o and d.startswith(o + os.sep) for o in dests))
+
+def write_deps_record(workdir: Path, source_root: Path | str, marker_dirs: Iterable[str]) -> Path | None:
+    """HOST side only: record the marker dirs and bind roots that the linker made for
+    `workdir`. The record lives outside the worktree; a record dir inside it is refused."""
+    import json
+    root = os.path.realpath(workdir)
+    source = safe_source_root(source_root)
+    record_dir = deps_record_dir()
+    if source is None or _under(os.path.realpath(record_dir), root):
+        return None
+    rels = sorted({str(r) for r in marker_dirs})
+    binds = compute_dependency_binds([Path(root) / r for r in rels], source)
+    record_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(record_dir, 0o700)
+    path = _record_path(Path(root))
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"worktree": root, "source_root": source, "marker_dirs": rels,
+                               "binds": binds}), encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+def read_deps_record(workdir: Path) -> dict | None:
+    """The host record of `workdir`, or None. A record for another worktree is ignored."""
+    import json
+    try:
+        doc = json.loads(_record_path(workdir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict) or doc.get("worktree") != os.path.realpath(workdir):
+        return None
+    return doc
+
+
+def dependency_bind_args(workdir: Path, home: Path | None = None, *, record_of: Path | None = None) -> list[str]:
+    """Read-only binds for the dependency trees that the HOST linked into `workdir`.
+
+    The binds come only from the host record of `record_of` (default `workdir`). Each one
+    is checked again against the source root of that record. A `.jbi-linked-deps` marker
+    or a symlink that the agent made gives no bind."""
+    doc = read_deps_record(record_of if record_of is not None else workdir)
+    if doc is None:
+        return []
+    source = safe_source_root(str(doc.get("source_root") or ""), home)
+    if source is None or source != doc.get("source_root"):
+        return []
     args: list[str] = []
-    for dest in kept:
-        args += ["--ro-bind", dest, dest]
+    for dest in doc.get("binds") or []:
+        if isinstance(dest, str) and bind_target_allowed(dest, source, home):
+            args += ["--ro-bind", dest, dest]
     return args
+
+
+def socket_mask_args(keep: Iterable[Path | str] = (), home: Path | None = None,
+                     visible: Iterable[str] = ()) -> list[str]:
+    """Mask every daemon socket that a fence can still see, by its real path (fix1 F1c, F7).
+
+    The list is the fixed DAEMON_SOCKETS and every listening unix socket in /proc/net/unix
+    that lies outside the hidden roots (/run, /tmp, HOME), plus each one under a re-exposed
+    path (`visible`: RUN_KEEP and the HOME, dependency and Git binds). A socket under `keep`
+    (the granted service sockets, the worktree, scratch) stays. These args go LAST."""
+    base = os.path.realpath(home if home is not None else _home())
+    keeps = [os.path.realpath(k) for k in keep]
+    shown = [os.path.realpath(v) for v in (*RUN_KEEP, *visible) if os.path.realpath(v) != "/"]
+    forced = {os.path.realpath(c) for c in DAEMON_SOCKETS}
+    found: list[str] = sorted(forced)
+    try:
+        with open("/proc/net/unix", encoding="utf-8", errors="replace") as fh:
+            next(fh, None)
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 8 and parts[7].startswith("/"):
+                    found.append(os.path.realpath(parts[7]))
+    except OSError:
+        pass
+    args: list[str] = []
+    seen: set[str] = set()
+    import stat as _stat
+    for real in found:
+        if real in seen or any(_under(real, k) for k in keeps):
+            continue
+        seen.add(real)
+        hidden = any(_under(real, h) for h in ("/run", "/var/run", "/tmp", base, "/proc", "/dev"))
+        if hidden and real not in forced and not any(_under(real, v) for v in shown):
+            continue
+        try:
+            if not _stat.S_ISSOCK(os.stat(real).st_mode):
+                continue
+        except OSError:
+            continue
+        args += ["--ro-bind", "/dev/null", real]
+    return args
+
+
+def _bound_paths(argv: list[str]) -> list[str]:
+    out = []
+    for i, a in enumerate(argv):
+        if a in ("--ro-bind", "--bind") and i + 2 < len(argv):
+            out.append(argv[i + 2])
+    return out
 
 
 def services_bind_args(services_dir: Path | None) -> list[str]:
@@ -275,6 +421,8 @@ def acceptance_argv(command: str, workdir: Path, *,
         argv += ["--setenv", "JBI_SERVICES_DIR", SERVICES_MOUNT,
                  "--setenv", "PATH", SVC_BIN_MOUNT + ":" + os.environ.get("PATH", "/usr/bin:/bin")]
         prelude = SVC_PRELUDE
+    keep = [resolved] + ([services_dir] if services_dir is not None else [])
+    argv += socket_mask_args(keep, visible=[p for p in _bound_paths(argv) if p not in map(str, keep)])
     argv += ["--chdir", str(resolved), "--", "bash", "-c", prelude + command]
     return argv
 
@@ -412,19 +560,24 @@ class LinuxSandbox:
             argv += ["--setenv", "JBI_SERVICES_DIR", SERVICES_MOUNT,
                      "--setenv", "PATH", SVC_BIN_MOUNT + ":" + os.environ.get("PATH", "/usr/bin:/bin")]
             prelude = SVC_PRELUDE
+        keep = [self.workdir, self.scratch, self.no_hooks] + ([self.services_dir] if self.services_dir else [])
+        keep_text = {str(k) for k in keep}
+        argv += socket_mask_args(keep, visible=[p for p in _bound_paths(argv) if p not in keep_text])
         argv += ["--", "bash", "-c", prelude + 'cd "$JBI_WORKDIR" && ' + command]
         return argv
 
 
 def fenced_argv(guard: object, command: str, private: object, scratch: Path, *,
-                services_dir: Path | None = None) -> tuple[list[str], LinuxSandbox]:
+                services_dir: Path | None = None,
+                home_allow: Iterable[str] | None = None) -> tuple[list[str], LinuxSandbox]:
     """Return the production private-Git shell invocation. The caller owns process timing."""
     refusal = guard.check(command)
     if refusal:
         raise ValueError("command refused by the fence: " + refusal)
     fence = LinuxSandbox(guard.root, git_dir=guard.git_dir, common_dir=guard.common_dir,
                          scratch=scratch / "command", private_git=True,
-                         real_common_dir=private.real_common, services_dir=services_dir)
+                         real_common_dir=private.real_common, services_dir=services_dir,
+                         home_allow=home_allow)
     fence.__enter__()
     return fence.argv(command), fence
 

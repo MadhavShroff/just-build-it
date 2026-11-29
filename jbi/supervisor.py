@@ -746,6 +746,8 @@ class Supervisor:
                 "usage_path": str(base / "usage.json")}
         if provider:
             spec["provider"] = provider
+        if self.services_config is not None and self.services_config.home_allow:
+            spec["home_allow"] = list(self.services_config.home_allow)
         channel = self._open_service_channel(task_id, cwd, self._task_services(task))
         if channel is not None:
             spec["services_channel"], spec["services_dir"] = channel
@@ -1487,7 +1489,7 @@ class Supervisor:
 
     def _run_acceptance_command(self, task: dict, worktree: Path) -> tuple[bool, str]:
         tid = task["id"]
-        wt.refresh_linked_workspace_dists(worktree)
+        wt.refresh_linked_workspace_dists(worktree, source_root=wt.deps_source_root(self.repo))
         wt.purge_tsbuildinfo(worktree)
         self._task_lease(tid, worktree)
         acc_timeout = float(rigor.task_timeouts(task).get("acceptance_timeout_s") or ACCEPTANCE_TIMEOUT)
@@ -1954,7 +1956,7 @@ class Supervisor:
                 capture_output=True, text=True, stdin=subprocess.DEVNULL, env=wt._host_env(),
             )
         if merge_proc.returncode == 0:
-            wt.refresh_linked_workspace_dists(worktree)
+            wt.refresh_linked_workspace_dists(worktree, source_root=wt.deps_source_root(self.repo))
             wt.purge_tsbuildinfo(worktree)
             new_head = wt.head(worktree, "HEAD")
             if new_head:

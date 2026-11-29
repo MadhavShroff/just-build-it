@@ -14,7 +14,17 @@ Every agent shell and every acceptance command runs in the same bwrap fence:
   `JBI_SANDBOX_HOME_ALLOW`, then `sandbox.home_allow` in `.jbi/services.json`. The secret
   masks (`MASKED_HOME_DIRS`) still apply on top of an allowed directory.
 - `/run` is an empty tmpfs. The Docker, containerd, user D-Bus, ssh-agent and tailscale
-  sockets are all hidden. Each daemon socket is also masked by its real path.
+  sockets are all hidden. Each daemon socket is also masked by its real path. Every
+  listening unix socket that a fence can still see (a re-exposed directory, or a path
+  outside /run, /tmp and HOME, such as a snap CUPS socket) is masked too. The masks come
+  AFTER every bind, so no later bind of a parent directory re-opens a socket.
+- Linked dependencies: the host linker (`link_ignored_deps`) records each `node_modules`
+  and `dist` link directory, and its bind targets, in `~/.just-build-it/deps-binds`
+  (override `JBI_DEPS_RECORD_DIR`). A fence binds only what that record names. A marker
+  file in a worktree grants nothing. Each bind target sits strictly under the deps source
+  root (`JBI_DEPS_SOURCE` or the target repository) and holds no `.env*` file.
+- The host never runs a file that an agent can write: the dist rebuild runs `tsc` only
+  from the deps source root.
 - The JBI process forwards no `*_MONGO_URI` or `*_REDIS_URL` variable. A task gets service
   endpoints only from its own services lease.
 
@@ -75,10 +85,10 @@ Fields of one service:
 | `image`, `args` | Container only. A plain image reference and its arguments. |
 | `port` | The TCP port that the service listens on inside its own fence. |
 | `env` | Variables. `{{svc.uri}}`, `{{svc.host}}`, `{{svc.port}}` name a dependency; `{{host}}`, `{{port}}`, `{{name}}`, `{{data}}` name the service itself. |
-| `health` | `tcp` (default), `http` with `path`, or `cmd` with `command` (run inside a container). |
+| `health` | `tcp` (default), `http` with `path`, or `cmd` with `command` (container services only; refused at load for a process service). |
 | `ready_timeout_s` | The build, start and health wait, in seconds. |
 | `memory_gb`, `cpus` | The GATE caps. A container needs a whole number of GiB. |
-| `depends_on` | Services that start first. A cycle fails validation. |
+| `depends_on` | Services that start first. A cycle fails validation. A container service has no network, so `depends_on` on a container fails at load. |
 | `uri` | The endpoint that the agent and acceptance receive. |
 | `data_dir` | Container only. An in-container path that gets a tmpfs of `memory_gb`. |
 

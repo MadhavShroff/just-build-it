@@ -144,6 +144,7 @@ def main(arguments: list[str]) -> int:
                 wrap_up_final_turn=is_readonly_stage, require_receipt_line=is_jbi_stage,
                 services_channel=Path(spec["services_channel"]) if spec.get("services_channel") else None,
                 services_dir=Path(spec["services_dir"]) if spec.get("services_dir") else None,
+                home_allow=tuple(str(x) for x in spec.get("home_allow") or ()),
             )
             result = harness.run(correction_note + spec["brief"])
         finally:

@@ -755,7 +755,9 @@ class LeaseAutoWidenAndSiblingWaitTests(unittest.TestCase):
         wt_dist.mkdir(parents=True, exist_ok=True)
         os.link(stale_file, wt_dist / "index.d.ts")
 
-        bin_dir = worktree / "node_modules" / ".bin"
+        # fix1 F6: the host runs tsc only from the deps source root, never from the worktree.
+        deps_root = self.tmp / "deps-source"
+        bin_dir = deps_root / "node_modules" / ".bin"
         bin_dir.mkdir(parents=True, exist_ok=True)
         fake_tsc = bin_dir / "tsc"
         count_file = self.tmp / "tsc-runs.txt"
@@ -771,7 +773,7 @@ class LeaseAutoWidenAndSiblingWaitTests(unittest.TestCase):
         )
         fake_tsc.chmod(0o755)
 
-        rebuilt1 = wt.refresh_linked_workspace_dists(worktree)
+        rebuilt1 = wt.refresh_linked_workspace_dists(worktree, source_root=deps_root)
         self.assertEqual(rebuilt1, ["tg-contracts/dist"])
         # Source repo stale file MUST NOT be mutated via hardlink!
         self.assertEqual(stale_file.read_text(encoding="utf-8"), "export declare const v = 0;\n")
@@ -780,13 +782,13 @@ class LeaseAutoWidenAndSiblingWaitTests(unittest.TestCase):
         self.assertEqual(wt.dirty_paths(worktree), [])
 
         # Second call with unchanged src is a cache hit (0 extra tsc invocations)
-        rebuilt2 = wt.refresh_linked_workspace_dists(worktree)
+        rebuilt2 = wt.refresh_linked_workspace_dists(worktree, source_root=deps_root)
         self.assertEqual(rebuilt2, [])
         self.assertEqual(len(count_file.read_text().splitlines()), 1)
 
         # Modifying src invalidates signature and rebuilds dist
         (worktree / "tg-contracts" / "src" / "index.ts").write_text("export const v = 2;\n", encoding="utf-8")
-        rebuilt3 = wt.refresh_linked_workspace_dists(worktree)
+        rebuilt3 = wt.refresh_linked_workspace_dists(worktree, source_root=deps_root)
         self.assertEqual(rebuilt3, ["tg-contracts/dist"])
         self.assertIn("export const v = 2;", (wt_dist / "index.d.ts").read_text(encoding="utf-8"))
         self.assertEqual(len(count_file.read_text().splitlines()), 2)

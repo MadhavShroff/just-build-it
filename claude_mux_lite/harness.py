@@ -1367,8 +1367,11 @@ class LiteHarness:
                  require_receipt_line: bool = False,
                  allowed_commits: bool = False, sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic,
-                 services_channel: Path | None = None, services_dir: Path | None = None):
+                 services_channel: Path | None = None, services_dir: Path | None = None,
+                 home_allow: tuple[str, ...] = ()):
         self.workdir = Path(workdir)
+        # The run's `sandbox.home_allow` (fix1 F5): agent bash binds these HOME paths too.
+        self.home_allow = tuple(home_allow)
         # The run's service channel (jbi.services.ControlServer) and the lease socket
         # directory. Both are None when the task has no services.
         self.services_channel = Path(services_channel) if services_channel else None
@@ -1644,7 +1647,8 @@ class LiteHarness:
         env = fence_env()
         from .sandbox import fenced_argv
         live = self.services_dir if self.services_dir and (self.services_dir / "manifest.json").is_file() else None
-        argv, new_fence = fenced_argv(self.guard, cmd, self._private_git, self._shell_root, services_dir=live)
+        argv, new_fence = fenced_argv(self.guard, cmd, self._private_git, self._shell_root, services_dir=live,
+                                     home_allow=self.home_allow)
         with new_fence as fence:
             proc = subprocess.Popen(fence.argv(cmd), cwd=str(self.root), env=env, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)

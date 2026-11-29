@@ -426,11 +426,30 @@ def link_ignored_deps(repo: Path, worktree: Path) -> list[str]:
     inside the bwrap root mount.
     """
     linked: list[str] = []
-    deps_override = os.environ.get("JBI_DEPS_SOURCE", "").strip()
-    repo_root = Path(deps_override).resolve() if deps_override else Path(repo).resolve()
+    marker_dirs: list[str] = []
+    repo_root = deps_source_root(repo)
     wt_root = Path(worktree).resolve()
     if repo_root == wt_root or not repo_root.is_dir() or not wt_root.is_dir():
         return linked
+    try:
+        return _link_ignored_deps(repo_root, wt_root, linked, marker_dirs)
+    finally:
+        # fix1 F1a: the host records each marker dir it made, outside the worktree. A fence
+        # binds only what this record names; a marker that the agent writes grants nothing.
+        from claude_mux_lite.sandbox import write_deps_record
+        try:
+            write_deps_record(wt_root, repo_root, marker_dirs)
+        except OSError:
+            pass
+
+
+def deps_source_root(repo: Path | None) -> Path:
+    """The dependency source root: JBI_DEPS_SOURCE, else the target repository."""
+    deps_override = os.environ.get("JBI_DEPS_SOURCE", "").strip()
+    return Path(deps_override).resolve() if deps_override else Path(repo or ".").resolve()
+
+
+def _link_ignored_deps(repo_root: Path, wt_root: Path, linked: list[str], marker_dirs: list[str]) -> list[str]:
     skip_dirs = {".git", "worktrees", ".next", "dist", "build", "coverage", ".turbo", "__pycache__"}
     candidates: list[Path] = []
     for base, dirs, _files in os.walk(repo_root, followlinks=False):
@@ -455,6 +474,7 @@ def link_ignored_deps(repo: Path, worktree: Path) -> list[str]:
         try:
             dst.mkdir(exist_ok=True)
             (dst / ".jbi-linked-deps").write_text("", encoding="utf-8")
+            marker_dirs.append(rel.as_posix())
             with os.scandir(src) as src_entries:
                 entries = list(src_entries)
             for entry in entries:
@@ -492,6 +512,7 @@ def link_ignored_deps(repo: Path, worktree: Path) -> list[str]:
                                         shutil.rmtree(dst_dist, ignore_errors=True)
                                         dst_dist.mkdir(exist_ok=True)
                                         (dst_dist / ".jbi-linked-deps").write_text("", encoding="utf-8")
+                                        marker_dirs.append((rel_target / "dist").as_posix())
                                         for dentry in os.scandir(src_dist):
                                             os.symlink(dentry.path, dst_dist / dentry.name)
                     except (OSError, ValueError):
@@ -525,22 +546,37 @@ def _package_src_signature(pkg_dir: Path) -> str:
     return digest.hexdigest()
 
 
-def _find_tsc_executable(worktree: Path, pkg_dir: Path) -> str | None:
-    """Locate a local `tsc` binary in `pkg_dir`, `worktree`, `JBI_DEPS_SOURCE`, or `PATH`."""
-    roots = [pkg_dir, worktree, worktree / "tangram-backend" / "nest-backend", worktree / "tangram-ui"]
-    deps_override = os.environ.get("JBI_DEPS_SOURCE", "").strip()
-    if deps_override:
-        dep_root = Path(deps_override).resolve()
-        roots.extend([dep_root, dep_root / "tangram-backend" / "nest-backend", dep_root / "tangram-ui"])
-    for root in roots:
-        cand = root / "node_modules" / ".bin" / "tsc"
+def _find_tsc_executable(worktree: Path, pkg_dir: Path, source_root: Path | None = None) -> str | None:
+    """Locate `tsc` ONLY under the deps source root, by realpath (fix1 F6).
+
+    The host never executes a file that the agent can write. A `node_modules/.bin/tsc`
+    in the worktree (or a link from it) is never a candidate: each candidate must
+    resolve under the source root and outside the worktree. No PATH fallback."""
+    if source_root is None:
+        return None
+    root = Path(os.path.realpath(source_root))
+    wt_real = Path(os.path.realpath(worktree))
+    if root == wt_real or not root.is_dir() or root in wt_real.parents or wt_real in root.parents:
+        return None
+    try:
+        rel_pkg = Path(os.path.realpath(pkg_dir)).relative_to(wt_real)
+    except ValueError:
+        rel_pkg = None
+    bases = ([root / rel_pkg] if rel_pkg is not None else []) + [root]
+    for base in bases:
+        cand = Path(os.path.realpath(base / "node_modules" / ".bin" / "tsc"))
+        if not (cand == root or root in cand.parents) or wt_real in cand.parents:
+            continue
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
-    return shutil.which("tsc")
+    return None
 
 
-def refresh_linked_workspace_dists(worktree: Path, *, timeout: int = 120) -> list[str]:
-    """Rebuild gitignored `<pkg>/dist` folders in `worktree` when `<pkg>/src` outpaces linked `dist`."""
+def refresh_linked_workspace_dists(worktree: Path, *, timeout: int = 120,
+                                   source_root: Path | None = None) -> list[str]:
+    """Rebuild gitignored `<pkg>/dist` folders in `worktree` when `<pkg>/src` outpaces linked `dist`.
+
+    `tsc` runs only from `source_root` (the deps source root); without one nothing rebuilds."""
     rebuilt: list[str] = []
     wt_root = Path(worktree).resolve()
     if not wt_root.is_dir() or not (wt_root / ".git").exists():
@@ -568,7 +604,7 @@ def refresh_linked_workspace_dists(worktree: Path, *, timeout: int = 120) -> lis
                     continue
             except OSError:
                 pass
-        tsc_bin = _find_tsc_executable(wt_root, pkg_dir)
+        tsc_bin = _find_tsc_executable(wt_root, pkg_dir, source_root)
         if not tsc_bin:
             continue
         # Remove hardlinked `dist` directory first so JBI_DEPS_SOURCE files are never mutated.
@@ -595,7 +631,8 @@ def prepare_worktree(worktree: Path, *, repo: Path | None = None, setup_commands
         linked = link_ignored_deps(repo, worktree)
         if linked:
             notes.append(f"linked {len(linked)} node_modules dir(s)")
-    refreshed = refresh_linked_workspace_dists(worktree)
+    refreshed = refresh_linked_workspace_dists(
+        worktree, source_root=deps_source_root(repo) if repo is not None else None)
     if refreshed:
         notes.append(f"rebuilt {', '.join(refreshed)}")
     purged = purge_tsbuildinfo(worktree)

@@ -153,9 +153,28 @@ def group_alive(pgid: int) -> bool:
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="jbi-svc-test-"))
+        # Every test owns its host deps record directory (fix1 F1a).
+        from unittest import mock
+        records = Path(tempfile.mkdtemp(prefix="jbi-deps-rec-"))
+        self.addCleanup(lambda: shutil.rmtree(records, ignore_errors=True))
+        patcher = mock.patch.dict(os.environ, {getattr(sandbox, "DEPS_RECORD_ENV", "JBI_DEPS_RECORD_DIR"): str(records)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
         self.sockets = Path(tempfile.mkdtemp(prefix="jst-", dir="/tmp"))
         self.addCleanup(lambda: shutil.rmtree(self.sockets, ignore_errors=True))
+
+    def home_fixture(self, name: str) -> Path:
+        """A fixture dir under HOME (outside every allowlist entry), removed after the test."""
+        home = Path(os.environ.get("HOME") or Path.home())
+        path = home / f".jbi-fix1-{name}-{os.getpid()}-{os.urandom(3).hex()}"
+        path.mkdir()
+        self.addCleanup(lambda: shutil.rmtree(path, ignore_errors=True))
+        return path
+
+    def env(self, **values):
+        from unittest import mock
+        return mock.patch.dict(os.environ, values)
 
     def manager(self, gate=None, **kw):
         gate = gate or LocalGate()
@@ -228,18 +247,20 @@ class T2HomeAllowlist(Base):
                 self.assertIn("42", result.stdout, f"{label}: {result.stdout} {result.stderr}")
 
     def test_linked_dependencies_resolve_without_exposing_the_source_root(self):
-        home = Path(os.environ.get("HOME") or Path.home())
-        source = home / f".jbi-deps-probe-{os.getpid()}"
+        # The HOST linker makes the links and its record; the fence binds only that record.
+        from jbi import worktrees as wt
+        source = self.home_fixture("deps-src")
         (source / "node_modules" / "leftpad").mkdir(parents=True)
         (source / "node_modules" / "leftpad" / "index.js").write_text("module.exports = 'pad-ok'\n")
         (source / ".env").write_text("TOKEN=source-root-secret\n")
-        self.addCleanup(lambda: shutil.rmtree(source, ignore_errors=True))
         repo = make_repo(self.tmp)
         (repo / ".gitignore").write_text("node_modules/\n")
-        (repo / "node_modules").mkdir()
-        (repo / "node_modules" / ".jbi-linked-deps").write_text("")
-        os.symlink(source / "node_modules" / "leftpad", repo / "node_modules" / "leftpad")
-        command = (f"cat node_modules/leftpad/index.js; cat {source}/.env || echo ROOT_HIDDEN")
+        git(repo, "add", ".gitignore")
+        git(repo, "commit", "-q", "-m", "ignore")
+        with self.env(JBI_DEPS_SOURCE=str(source)):
+            self.assertEqual(wt.link_ignored_deps(repo, repo), ["node_modules"])
+        command = (f"node -e \"console.log(require('leftpad'))\" || cat node_modules/leftpad/index.js; "
+                   f"cat {source}/.env || echo ROOT_HIDDEN")
         with sandbox.LinuxSandbox(repo) as fence:
             result = run_fenced(fence.argv(command))
         self.assertIn("pad-ok", result.stdout, result.stdout + result.stderr)
@@ -318,6 +339,12 @@ class T4ConfigValidation(unittest.TestCase):
             ({"services": {"a": {"kind": "process", "start": "x", "port": 1, "surprise": 1}}}, "unknown field"),
             ({"services": {"a": {"kind": "process", "start": "x", "port": 1}}, "sandbox": {"home_allow": ["/etc"]}},
              "HOME-relative"),
+            # fix1 F4: a container service with depends_on fails at load, not at up().
+            ({"services": {"db": {"kind": "container", "image": "mongo:7", "port": 27017, "depends_on": ["b"]},
+                           "b": {"kind": "process", "start": "y", "port": 2}}}, "cannot depend on another service"),
+            # fix1 L3: a cmd health check on a process service fails at load.
+            ({"services": {"a": {"kind": "process", "start": "x", "port": 1,
+                                 "health": {"kind": "cmd", "command": "true"}}}}, "cmd health check runs only inside"),
         ]
         for doc, needle in cases:
             with self.subTest(needle=needle):

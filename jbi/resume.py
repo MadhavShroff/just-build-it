@@ -348,6 +348,10 @@ def _gateids_from_state(record: dict | None) -> list[str]:
     return [str(item) for item in raw if isinstance(item, (str, int))]
 
 
+# A hung dockerd must never block a resume (fix1 L2).
+DOCKER_TIMEOUT = 60
+
+
 def reclaim_service_containers(run_id: str, report: OrphanReport, *, docker_path: str | None = None) -> None:
     """Remove the service containers of a dead run, found by their JBI run label (2.4).
 
@@ -359,10 +363,19 @@ def reclaim_service_containers(run_id: str, report: OrphanReport, *, docker_path
     if binary is None or not run_id:
         return
     label = re.sub(r"[^A-Za-z0-9-]", "-", str(run_id))[-16:]
-    listed = subprocess.run([binary, "ps", "-aq", "--filter", f"label={LABEL_RUN}={label}"],
-                            capture_output=True, text=True)
+    try:
+        listed = subprocess.run([binary, "ps", "-aq", "--filter", f"label={LABEL_RUN}={label}"],
+                                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=DOCKER_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        report.notes.append(f"docker ps timed out after {DOCKER_TIMEOUT}s; service containers kept")
+        return
     for cid in [line.strip() for line in (listed.stdout or "").splitlines() if line.strip()]:
-        gone = subprocess.run([binary, "rm", "-f", cid], capture_output=True, text=True)
+        try:
+            gone = subprocess.run([binary, "rm", "-f", cid], capture_output=True, text=True,
+                                  stdin=subprocess.DEVNULL, timeout=DOCKER_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            report.notes.append(f"service container {cid} kept: docker rm timed out after {DOCKER_TIMEOUT}s")
+            continue
         if gone.returncode == 0:
             report.notes.append(f"removed service container {cid}")
         else:
