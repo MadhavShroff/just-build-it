@@ -802,9 +802,10 @@ class FollowupBoundsAndStops(CliStageHelpers):
                                        max_turns=8, require_receipt=True)
         elapsed = time.monotonic() - started
         self.assertEqual([c["tools"] for c in self.recorded()], [True, False, False])
-        self.assertLess(elapsed, 4.9, f"the follow-ups ran {elapsed:.1f}s from the run start")
+        self.assertFalse((self.receipts / "t1-implement-1.txt").exists(),
+                         "the second follow-up finished after the shared bound and wrote a receipt")
         self.assertEqual(result.final_text, bad)
-        self.assertFalse((self.receipts / "t1-implement-1.txt").exists())
+        self.assertLess(elapsed, 4.9, f"the follow-ups ran {elapsed:.1f}s from the run start")
 
     def test_l6_a_failed_cli_start_keeps_the_messages_pending(self):
         spec, path = self.cli_spec()
