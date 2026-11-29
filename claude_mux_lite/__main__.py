@@ -10,13 +10,15 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
 
-from .harness import (RECEIPT_LINE, SYSTEM_RULES, TOOL_NAMES, HarnessResult, LiteHarness, Usage, add_usage,
-                      build_system, build_user_content, fence_env, redact, strip_marks, write_receipt)
-from .mcp_tools import set_parent_death_signal
+from .harness import (RECEIPT_LINE, SYSTEM_RULES, TOOL_NAMES, BashGuard, HarnessResult, LiteHarness, Usage,
+                      add_usage, agent_text_block, authorize_lease_write, build_system, build_user_content,
+                      fence_env, redact, strip_marks, write_receipt)
+from .mcp_tools import child_pids, is_child_subreaper, set_child_subreaper, set_parent_death_signal
 from jbi.store import now
 from jbi.tracking import Tracking
 
@@ -83,7 +85,13 @@ CLI_ENV_DROP = ("CLAUDECODE",)
 ARGV_PROMPT_MAX = 100_000
 RATE_LIMIT_RE = re.compile(r"\b429\b|rate[_ ]limit", re.IGNORECASE)
 LIMIT_TEXT_RE = re.compile(r"hit your\b.{0,40}\blimit|temporarily limiting requests", re.IGNORECASE)
+HIT_LIMIT_RE = re.compile(r"hit your\b.{0,40}\blimit", re.IGNORECASE)
 RESETS_IN_RE = re.compile(r"\bresets?\s+in\b", re.IGNORECASE)
+# The window that a "You've hit your <label>" text names, as a rate_limit_event rateLimitType.
+# Source: the label table and the "session limit" alias in the claude CLI 2.1.322 binary.
+LIMIT_WINDOW_LABELS = {"5-hour limit": "five_hour", "session limit": "five_hour", "weekly limit": "seven_day",
+                       "opus limit": "seven_day_opus", "sonnet limit": "seven_day_sonnet",
+                       "fable limit": "seven_day_overage_included", "usage credit limit": "overage"}
 MCP_SERVER_NAME = "jbi"
 FOLLOWUP_MAX = 2
 FOLLOWUP_TIMEOUT_SEC = 300.0
@@ -117,23 +125,27 @@ def cli_env() -> dict[str, str]:
     return env
 
 
-def mcp_config(spec_path: Path) -> str:
-    """The inline MCP config that names the fenced tool server for this spec."""
+def mcp_config(spec_path: Path, shell_parent: Path | None = None) -> str:
+    """The inline MCP config that names the fenced tool server for this spec.
+
+    `shell_parent` is the scratch parent that the lite parent made. The server makes its scratch root in it.
+    The parent removes it after the run, also when the CLI kills the server before the server removes its root."""
     package_root = str(Path(__file__).resolve().parent.parent)
-    server = {"command": sys.executable, "args": ["-m", "claude_mux_lite.mcp_tools", str(spec_path)],
+    args = ["-m", "claude_mux_lite.mcp_tools", str(spec_path)] + ([str(shell_parent)] if shell_parent else [])
+    server = {"command": sys.executable, "args": args,
               "env": {"PYTHONPATH": package_root, "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                       "HOME": os.environ.get("HOME", "")}}
     return json.dumps({"mcpServers": {MCP_SERVER_NAME: server}}, separators=(",", ":"))
 
 
 def cli_argv(spec: dict, spec_path: Path | None, system_text: str, system_file: Path | None = None,
-             *, tools: bool = True) -> list[str]:
+             *, tools: bool = True, shell_parent: Path | None = None) -> list[str]:
     """The CLI argv. With `tools` false the call names no MCP server and allows no tool."""
     argv = [cli_binary(), "-p", "--model", spec["model"], "--output-format", "stream-json", "--verbose",
             "--tools", "", "--strict-mcp-config"]
     if tools:
         allowed = ",".join(f"mcp__{MCP_SERVER_NAME}__{name}" for name in TOOL_NAMES)
-        argv += ["--mcp-config", mcp_config(spec_path), "--allowedTools", allowed]
+        argv += ["--mcp-config", mcp_config(spec_path, shell_parent), "--allowedTools", allowed]
     argv += ["--setting-sources", "", "--disable-slash-commands",
              "--no-session-persistence", "--permission-mode", "dontAsk"]
     if system_file is not None:
@@ -150,11 +162,48 @@ def _signal_group(proc: subprocess.Popen, sig: int) -> None:
         pass
 
 
-def _drain_group(proc: subprocess.Popen, status_file: Path, stop: bool) -> None:
+def _reap_adopted(exclude: set[int]) -> set[int]:
+    """Reap each dead child of this process outside `exclude`. Return the children that still live.
+
+    During a CLI run the lite parent is a child subreaper. A process of the CLI tree whose parent died
+    becomes a child here, and a dead one stays a zombie (its group stays "alive") until this call reaps it."""
+    live: set[int] = set()
+    for pid in child_pids() - exclude:
+        try:
+            done, _ = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            continue
+        if done == 0:
+            live.add(pid)
+    return live
+
+
+def _sweep_adopted(exclude: set[int], timeout: float = 10.0) -> set[int]:
+    """SIGKILL and reap every adopted child outside `exclude`, with its group. Return the pids that outlived it.
+
+    A killed child's own children come here next, so the loop ends only when the whole adopted tree is gone."""
+    until = time.monotonic() + timeout
+    while True:
+        live = _reap_adopted(exclude)
+        if not live or time.monotonic() >= until:
+            return live
+        for pid in live:
+            try:
+                if os.getpgid(pid) == pid and pid != os.getpgrp():
+                    os.killpg(pid, signal.SIGKILL)
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        time.sleep(0.05)
+
+
+def _drain_group(proc: subprocess.Popen, status_file: Path, stop: bool, exclude: set[int] | None = None) -> None:
     """End the CLI process group. The tool server needs time to publish its private commits.
 
-    With `stop` set, send SIGTERM first. Wait for the server status file while the group lives.
-    Then send SIGKILL to whatever remains."""
+    With `stop` set, send SIGTERM first. Wait for the server status file while the group or an adopted
+    child lives (a server outside the CLI group is adopted when the CLI dies). Then send SIGKILL to the group.
+    Adopted children outside `exclude` are reaped on the way."""
+    keep = set(exclude or ()) | {proc.pid}
     if stop:
         _signal_group(proc, signal.SIGTERM)
     try:
@@ -162,7 +211,10 @@ def _drain_group(proc: subprocess.Popen, status_file: Path, stop: bool) -> None:
     except subprocess.TimeoutExpired:
         _signal_group(proc, signal.SIGTERM)
     until = time.monotonic() + 30
-    while not status_file.exists() and time.monotonic() < until and _group_alive(proc.pid):
+    while not status_file.exists() and time.monotonic() < until:
+        adopted = _reap_adopted(keep)
+        if not _group_alive(proc.pid) and not adopted:
+            break
         time.sleep(0.2)
     _signal_group(proc, signal.SIGKILL)
     try:
@@ -182,25 +234,49 @@ def _cli_usage(raw: object) -> Usage:
                  num("cache_creation_input_tokens"))
 
 
-def _error_text(message: str, *, status: object = None, rate: dict | None = None) -> str:
+def _limit_window(message: str) -> str | None:
+    """The rateLimitType that a "You've hit your <label>" text names, else None."""
+    match = re.search(r"hit your\s+(.{0,40}?\blimit)\b", message, re.IGNORECASE)
+    return LIMIT_WINDOW_LABELS.get(" ".join(match.group(1).lower().split())) if match else None
+
+
+def _error_text(message: str, *, status: object = None, rate: dict | None = None,
+                windows: dict[str, dict] | None = None) -> str:
     """The failure line. A limit gives `ERROR: HTTP 429: ...`, with the stated reset when the CLI knows it.
 
-    The reset comes from the last rate_limit_event. A transient 429 with an `allowed` event states no reset,
-    because that event holds the reset of a window that is not spent. A "hit your ... limit" text always uses it."""
+    `message` is CLI data only: the result text, the result errors or the CLI stderr. Never agent text.
+    A "hit your <label> limit" text takes its reset only from the rate_limit_event of the same window
+    (`windows` maps rateLimitType to the last event of that type). With no such event it states no reset.
+    Any other limit takes the reset of the last event (`rate`) only when that window is not `allowed`,
+    because an allowed event holds the reset of a window that is not spent."""
     message = message.strip() or "claude CLI failed"
     if not (status == 429 or RATE_LIMIT_RE.search(message) or LIMIT_TEXT_RE.search(message)):
         return f"ERROR: {message}"
     text = f"ERROR: HTTP 429: {' '.join(message.split())}"
-    resets_at = (rate or {}).get("resetsAt")
-    state = (rate or {}).get("status")
-    spent = (isinstance(state, str) and bool(state) and not state.startswith("allowed")) \
-        or bool(re.search(r"hit your\b.{0,40}\blimit", message, re.IGNORECASE))
-    if (isinstance(resets_at, (int, float)) and not isinstance(resets_at, bool) and spent
-            and not RESETS_IN_RE.search(message)):
+    if HIT_LIMIT_RE.search(message):
+        window = _limit_window(message)
+        info = (windows or {}).get(window) if window else None
+        resets_at = (info or {}).get("resetsAt")
+    else:
+        state = (rate or {}).get("status")
+        spent = isinstance(state, str) and bool(state) and not state.startswith("allowed")
+        resets_at = (rate or {}).get("resetsAt") if spent else None
+    if isinstance(resets_at, (int, float)) and not isinstance(resets_at, bool) and not RESETS_IN_RE.search(message):
         remaining = int(resets_at - time.time())
         if remaining > 0:
             text += f" resets in {remaining}s"
     return text
+
+
+def _result_message(event: dict) -> str:
+    """The CLI's own failure text of an error result: its `result`, else its `errors`. Never agent text."""
+    text = str(event.get("result") or "").strip()
+    if text:
+        return text
+    errors = event.get("errors")
+    if isinstance(errors, list) and any(str(e).strip() for e in errors):
+        return "; ".join(str(e).strip() for e in errors if str(e).strip())
+    return f"claude CLI result {event.get('subtype')}" if event.get("subtype") else ""
 
 
 def _block_text(content: object) -> str:
@@ -215,8 +291,56 @@ def _cli_preexec() -> None:
     set_parent_death_signal()
 
 
+def _one_line(text: object) -> str:
+    """`text` on one line. A path or a message from the worktree can hold a newline, and a new line that
+    starts with "ERROR: HTTP 429:" would pass as the harness's own failure line."""
+    return " ".join(str(text).split())
+
+
+def _remove_tree(path: Path) -> None:
+    """Remove a scratch tree, also one with read-only private Git files."""
+    subprocess.run(["chmod", "--recursive", "u+w", str(path)], capture_output=True, stdin=subprocess.DEVNULL)
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def parent_fence(spec: dict, tracking) -> BashGuard:
+    """The lite parent's own fence baseline. Take it before the CLI starts.
+
+    It uses the same worktree, owns and lease check as the tool server. The tool server can publish owned
+    private commits (private_git update-ref), so the parent judges a moved HEAD as an allowed commit: a commit
+    that touches only owned paths stays, and a commit that touches an unowned path is an error."""
+    task_id = spec["task_id"]
+    return BashGuard(Path(spec["workdir"]), tuple(spec["owns"]),
+                     lambda rel: authorize_lease_write(tracking, task_id, rel), allow_commits=True)
+
+
+class Inbox:
+    """The pending operator messages of one session. `take` reads them, and `ack` marks them delivered.
+
+    A call takes and acks at once, as the LiteHarness before_turn hook needs."""
+
+    def __init__(self, tracking, session_id: str):
+        self.tracking, self.session_id = tracking, session_id
+
+    def take(self) -> tuple[str, list[int]]:
+        rows = self.tracking.pending_messages(self.session_id)
+        text = "\n".join(f"Message from {m['sender']}: {m['text']}" for m in rows).strip()
+        return text, [m["id"] for m in rows]
+
+    def ack(self, ids: list[int]) -> None:
+        for ident in ids:
+            self.tracking.message_receipt(ident, "delivered", "injected before the next model turn")
+
+    def __call__(self) -> str:
+        text, ids = self.take()
+        self.ack(ids)
+        return text
+
+
 class _CliStream:
-    """One `claude` child in its own session, and a reader thread for each pipe."""
+    """One `claude` child in its own session, and a reader thread for each pipe.
+
+    `delivered` is True when the whole prompt reached the CLI's stdin."""
 
     def __init__(self, argv: list[str], cwd: str, prompt: str):
         self.proc = subprocess.Popen(argv, cwd=cwd, env=cli_env(), stdin=subprocess.PIPE,
@@ -224,11 +348,13 @@ class _CliStream:
                                      preexec_fn=_cli_preexec, text=True, encoding="utf-8", errors="replace")
         self._lines: queue.Queue = queue.Queue()
         self._stderr: list[str] = []
+        self.delivered = False
         threading.Thread(target=self._pump_out, daemon=True).start()
         threading.Thread(target=self._pump_err, daemon=True).start()
         try:
             self.proc.stdin.write(prompt)
             self.proc.stdin.close()
+            self.delivered = True
         except OSError:
             pass
 
@@ -260,14 +386,16 @@ def _transcript_tail(parts: list[str]) -> str:
 
 
 def _followup(spec: dict, system_text: str, system_file: Path | None, prompt: str,
-              stop_sig: list) -> tuple[dict | None, str]:
-    """One CLI call with no tools. Returns (result event, last assistant text)."""
+              stop_sig: list, until: float) -> tuple[dict | None, str, bool]:
+    """One CLI call with no tools. It ends by FOLLOWUP_TIMEOUT_SEC or by `until`, the shared follow-up bound.
+
+    Returns (result event, last assistant text, True when the prompt reached the CLI)."""
     try:
         stream = _CliStream(cli_argv(spec, None, system_text, system_file, tools=False),
                             str(spec["workdir"]), prompt)
     except OSError:
-        return None, ""
-    deadline = time.monotonic() + FOLLOWUP_TIMEOUT_SEC
+        return None, "", False
+    deadline = min(time.monotonic() + FOLLOWUP_TIMEOUT_SEC, until)
     final: dict | None = None
     last_text = ""
     try:
@@ -297,19 +425,25 @@ def _followup(spec: dict, system_text: str, system_file: Path | None, prompt: st
             stream.proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
-    return final, last_text
+    return final, last_text, stream.delivered
 
 
 def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: float, max_turns: int,
             progress=None, require_receipt: bool = False, wrap_up: bool = False,
-            inbox=None) -> HarnessResult:
+            inbox: Inbox | None = None) -> HarnessResult:
     """Run one dispatch through the `claude` CLI with the fenced MCP tools. Same result shape as LiteHarness.
 
-    SIGTERM and SIGHUP stop the agent: the CLI group is drained as for a timeout, and the result is non-zero.
-    A readonly stage (`wrap_up`) that hits the turn limit gets a receipt call with no tools.
-    A stage that needs a receipt (`require_receipt`) gets up to two follow-up calls for a bad first line."""
+    SIGTERM and SIGHUP stop the agent: the CLI group is drained as for a timeout, and the result is non-zero,
+    also when the stop comes during a follow-up call. A readonly stage (`wrap_up`) that hits the turn limit gets
+    a receipt call with no tools. A stage that needs a receipt (`require_receipt`) gets up to two follow-up
+    calls for a bad first line. All follow-up calls end by timeout_sec + FOLLOWUP_TIMEOUT_SEC from the run start.
+
+    The parent takes its own fence baseline before the CLI starts, and reconciles the worktree after the CLI
+    tree is gone. The CLI can kill the tool server before the server reconciles, so this does not depend on it."""
     result = HarnessResult()
     secrets: list[str] = []
+    run_start = time.monotonic()
+    followup_until = run_start + timeout_sec + FOLLOWUP_TIMEOUT_SEC
     budget = (f"\n\nTurn budget: this run allows {max_turns} model turns. Each reply that holds a tool call "
               f"uses one turn. Put your receipt in a reply that holds no tool call. "
               f"The run stops after turn {max_turns}, and you can call no more tools.")
@@ -336,23 +470,70 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
         except ValueError:                              # not the main thread
             pass
     stream: _CliStream | None = None
-    drained = False
-    try:
-        start_text = inbox() if inbox else ""
+    guard: BashGuard | None = None
+    shell_root: Path | None = None
+    was_reaper = is_child_subreaper()
+    reaper_set = False
+    before_kids: set[int] = set()
+    settled = False
+    fence: dict[str, list[str]] = {"reverted": [], "errors": []}
+
+    def settle(stop: bool) -> None:
+        """Drain the CLI tree and reap the processes it left. Then reconcile from the parent baseline. Once."""
+        nonlocal settled
+        if settled:
+            return
+        settled = True
         try:
-            stream = _CliStream(cli_argv(spec, spec_path, system_text, system_file), str(spec["workdir"]),
-                                brief + (("\n\n" + start_text) if start_text else ""))
-        except OSError as exc:
-            result.exit_code, result.final_text = 127, f"ERROR: cannot start the claude CLI: {exc}"
+            if stream is not None:
+                _drain_group(stream.proc, status_file, stop=stop, exclude=before_kids)
+                left = _sweep_adopted(before_kids | {stream.proc.pid})
+                if left:
+                    fence["errors"].append("a process of the CLI tree outlived the stop: "
+                                           + ", ".join(str(pid) for pid in sorted(left)))
+        finally:
+            if reaper_set:
+                set_child_subreaper(was_reaper)
+            if guard is not None and stream is not None:
+                try:
+                    reverted, errors = guard.reconcile()
+                    fence["reverted"] += reverted
+                    fence["errors"] += errors
+                except Exception as exc:                # a failed check is a failed fence, never a pass
+                    fence["errors"].append(f"the check failed: {type(exc).__name__}: {exc}")
+            if shell_root is not None:
+                _remove_tree(shell_root)
+
+    try:
+        try:
+            guard = parent_fence(spec, tracking)
+        except Exception as exc:
+            result.exit_code = 1
+            result.final_text = f"ERROR: the fence baseline failed: {_one_line(redact(str(exc), secrets))}"
             return result
+        shell_root = Path(tempfile.mkdtemp(prefix="jbi-lite-shell-"))
+        before_kids = child_pids()
+        reaper_set = set_child_subreaper(True)
+        start_text, start_ids = inbox.take() if inbox else ("", [])
+        try:
+            stream = _CliStream(cli_argv(spec, spec_path, system_text, system_file, shell_parent=shell_root),
+                                str(spec["workdir"]), brief + (("\n\n" + start_text) if start_text else ""))
+        except OSError as exc:
+            result.exit_code, result.final_text = 127, f"ERROR: cannot start the claude CLI: {_one_line(exc)}"
+            return result
+        if inbox and stream.delivered:
+            inbox.ack(start_ids)
         proc = stream.proc
-        deadline = time.monotonic() + timeout_sec
+        keep = before_kids | {proc.pid}
+        deadline = run_start + timeout_sec
         message_ids: set[str] = set()
         last_text = ""
         final_event: dict | None = None
         rate: dict = {}
+        windows: dict[str, dict] = {}
         transcript: list[str] = []
         killed = ""
+        next_reap = time.monotonic() + 2.0
         while True:
             if stop_sig:
                 killed = "signal"
@@ -360,6 +541,9 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
             if time.monotonic() >= deadline:
                 killed = "timeout"
                 break
+            if reaper_set and time.monotonic() >= next_reap:
+                _reap_adopted(keep)                      # a dead orphan of the CLI tree is never left a zombie
+                next_reap = time.monotonic() + 2.0
             try:
                 line = stream.read(0.5)
             except queue.Empty:
@@ -396,17 +580,18 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
                         transcript.append("[tool result]\n" + _block_text(block.get("content")))
             elif kind == "rate_limit_event" and isinstance(event.get("rate_limit_info"), dict):
                 rate = event["rate_limit_info"]
+                if isinstance(rate.get("rateLimitType"), str):
+                    windows[rate["rateLimitType"]] = rate
             elif kind == "result":
                 final_event = event
-        _drain_group(proc, status_file, stop=bool(killed))
-        drained = True
+        settle(stop=bool(killed))
         if stop_sig and not killed:
             killed = "signal"
         publish_error = ""
         try:
             status = json.loads(status_file.read_text(encoding="utf-8"))
             if status.get("exit_code"):
-                publish_error = str(status.get("error") or "")
+                publish_error = _one_line(status.get("error") or "")
         except (OSError, ValueError):
             pass
         if final_event is not None:
@@ -419,13 +604,15 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
             """Up to FOLLOWUP_MAX calls with no tools. Returns the first reply with a valid header, else ''."""
             instruction = first_instruction
             for _ in range(FOLLOWUP_MAX):
-                if stop_sig:
+                if stop_sig or time.monotonic() >= followup_until:
                     return ""
-                more = inbox() if inbox else ""
+                more, more_ids = inbox.take() if inbox else ("", [])
                 prompt = (f"{brief}\n\n--- Work done so far in this run (text and tool results only) ---\n"
                           f"{_transcript_tail(transcript)}\n\n--- Instruction ---\n{instruction}"
                           + (f"\n\n{more}" if more else ""))
-                final, text = _followup(spec, system_text, system_file, prompt, stop_sig)
+                final, text, delivered = _followup(spec, system_text, system_file, prompt, stop_sig, followup_until)
+                if inbox and delivered:
+                    inbox.ack(more_ids)
                 if final is None:
                     return ""
                 result.usage = add_usage(result.usage, _cli_usage(final.get("usage")))
@@ -439,25 +626,24 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
                 instruction = nudge_text(spec["task_id"])
             return ""
 
+        receipt_path = Path(spec["receipt"]) if spec.get("receipt") else None
         if killed == "timeout":
             result.exit_code, result.timed_out = 124, True
-            result.final_text = "ERROR: timeout" + (f"\nLast agent text:\n{last_text}" if last_text else "")
+            result.final_text = "ERROR: timeout" + agent_text_block(last_text)
         elif killed == "signal":
             result.exit_code = 128 + stop_sig[0]
             result.final_text = f"ERROR: stopped by {signal.Signals(stop_sig[0]).name}"
         elif killed == "max_turns":
             result.exit_code = 2
-            result.final_text = (f"ERROR: max_turns {max_turns} reached"
-                                 + (f"\nLast agent text:\n{last_text}" if last_text else ""))
+            result.final_text = f"ERROR: max_turns {max_turns} reached" + agent_text_block(last_text)
             reply = receipt_followups(WRAP_UP_TEXT) if wrap_up else ""
-            if reply:
+            if reply and not stop_sig:
                 result.exit_code, result.final_text = 0, reply
-                write_receipt(tracking, spec["task_id"], Path(spec["receipt"]) if spec.get("receipt") else None,
-                              reply, secrets)
+                write_receipt(tracking, spec["task_id"], receipt_path, reply, secrets)
         elif final_event is not None and final_event.get("is_error"):
             result.exit_code = 1
-            result.final_text = _error_text(str(final_event.get("result") or last_text),
-                                            status=final_event.get("api_error_status"), rate=rate)
+            result.final_text = _error_text(_result_message(final_event),
+                                            status=final_event.get("api_error_status"), rate=rate, windows=windows)
         elif final_event is not None:
             result.final_text = str(final_event.get("result") or last_text)
             first = result.final_text.strip().splitlines()[0] if result.final_text.strip() else ""
@@ -465,22 +651,37 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
                 reply = receipt_followups(nudge_text(spec["task_id"]))
                 if reply:
                     result.final_text = reply
-            write_receipt(tracking, spec["task_id"], Path(spec["receipt"]) if spec.get("receipt") else None,
-                          result.final_text, secrets)
+            if not stop_sig:
+                write_receipt(tracking, spec["task_id"], receipt_path, result.final_text, secrets)
         else:
             result.exit_code = 1
             result.final_text = _error_text(
-                f"claude CLI ended with no result (exit {proc.returncode}). {stream.stderr_tail()}", rate=rate)
+                f"claude CLI ended with no result (exit {proc.returncode}). {stream.stderr_tail()}",
+                rate=rate, windows=windows)
+        if stop_sig and killed != "signal":             # a stop during a follow-up call
+            result.exit_code = 128 + stop_sig[0]
+            result.final_text = f"ERROR: stopped by {signal.Signals(stop_sig[0]).name}"
         if publish_error:
             if result.exit_code:
                 result.final_text += "\n" + publish_error
             else:
                 result.exit_code, result.final_text = 1, publish_error
+        if fence["reverted"]:
+            note = "ERROR: the parent fence reverted after the CLI: " + _one_line(", ".join(fence["reverted"]))
+            if progress is not None:
+                progress(f"[jbi.lite] task={spec['task_id']} {note}")
+            if result.exit_code:
+                result.final_text += "\n" + note
+        if fence["errors"]:
+            note = "ERROR: the parent fence refused the worktree: " + _one_line("; ".join(fence["errors"]))
+            if result.exit_code:
+                result.final_text += "\n" + note
+            else:
+                result.exit_code, result.final_text = 1, note
         result.final_text = redact(result.final_text, secrets)
         return result
     finally:
-        if stream is not None and not drained:
-            _drain_group(stream.proc, status_file, stop=True)
+        settle(stop=True)
         for sig, handler in previous.items():
             signal.signal(sig, handler)
 
@@ -543,12 +744,7 @@ def main(arguments: list[str]) -> int:
         if is_readonly_stage:
             timeout_sec = min(timeout_sec, 1080.0)
             max_turns = min(max_turns, 16)
-        def inbox() -> str:
-            text = []
-            for message in tracking.pending_messages(spec["session_id"]):
-                text.append(f"Message from {message['sender']}: {message['text']}")
-                tracking.message_receipt(message["id"], "delivered", "injected before the next model turn")
-            return "\n".join(text).strip()
+        inbox = Inbox(tracking, spec["session_id"])
 
         import threading
         def progress(msg: str) -> None:

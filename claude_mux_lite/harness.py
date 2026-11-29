@@ -20,6 +20,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -1338,6 +1339,17 @@ def _tool_text(value: str) -> str:
     return value if value else "(no output)"
 
 
+def agent_text_block(text: str) -> str:
+    """The "Last agent text:" block of a failure text, or "" when the agent wrote no text.
+
+    Each agent line starts with "> ". Agent text is task output, so no agent line can start with
+    "ERROR: " and pass as the harness's own failure line (an "ERROR: HTTP 429:" line cools a lane)."""
+    lines = str(text or "").splitlines()
+    if not any(line.strip() for line in lines):
+        return ""
+    return "\nLast agent text:\n" + "\n".join("> " + line for line in lines)
+
+
 def write_receipt(tracking: Any, task_id: str, receipt: Path | None, final_text: str,
                   secrets: Iterable[str]) -> None:
     """Write the receipt when the first line has the conventional shape. Never create a parent."""
@@ -1363,14 +1375,37 @@ def write_receipt(tracking: Any, task_id: str, receipt: Path | None, final_text:
 CHILD_ENV = ("PATH", "HOME", "USER", "LANG", "TERM", "TZ", "TMPDIR")
 
 
+def authorize_lease_write(tracking: Any, task_id: str, rel: str) -> bool:
+    """True when the live lease of `task_id` owns `rel`. The bash guard of every transport uses this check."""
+    try:
+        tracking.authorize_write(task_id, rel)
+    except Exception:
+        return False
+    return True
+
+
+def private_shell_parent(path: Path) -> Path:
+    """Accept the shell scratch parent that the lite parent made: a real directory of this user, closed to others."""
+    root = Path(path)
+    try:
+        st = os.lstat(root)
+    except OSError as exc:
+        raise ValueError(f"the shell scratch parent is missing: {exc}") from None
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise ValueError("the shell scratch parent must be a private directory of this user")
+    return root
+
+
 class ToolExecutor:
     """The six fenced tools, the lease, the bash guard, the fence and the private git checkpoint.
 
-    LiteHarness and the MCP server share this one object. It holds no model loop."""
+    LiteHarness and the MCP server share this one object. It holds no model loop.
+    The shell scratch root is a new temp directory. With `shell_parent` it is made inside that directory,
+    which the caller made and removes, so a killed executor leaves no scratch directory behind."""
 
     def __init__(self, *, workdir: Path, task_id: str, tracking: Any, owns: tuple[str, ...],
                  receipt: Path | None = None, bash_max_sec: int = 1800, allowed_commits: bool = False,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic, shell_parent: Path | None = None):
         self.workdir = Path(workdir)
         self.root = Path(os.path.realpath(workdir))
         self.task_id, self.tracking, self.owns = task_id, tracking, tuple(owns)
@@ -1379,7 +1414,8 @@ class ToolExecutor:
         self.clock = clock
         self._secrets = _secrets(dict(os.environ))
         self.guard = BashGuard(self.root, self.owns, self._authorized, allowed_commits)
-        self._shell_root = Path(tempfile.mkdtemp(prefix="jbi-lite-shell-"))
+        parent = private_shell_parent(shell_parent) if shell_parent is not None else None
+        self._shell_root = Path(tempfile.mkdtemp(prefix="jbi-lite-shell-", dir=parent))
         try:
             from .private_git import PrivateGit
             self._private_git = PrivateGit(self.guard, self._shell_root)
@@ -1410,11 +1446,7 @@ class ToolExecutor:
         return result
 
     def _authorized(self, rel: str) -> bool:
-        try:
-            self.tracking.authorize_write(self.task_id, rel)
-        except Exception:
-            return False
-        return True
+        return authorize_lease_write(self.tracking, self.task_id, rel)
 
     def _tool_result(self, block: dict, deadline: float) -> dict:
         name, inp = block.get("name"), block.get("input")
@@ -1736,9 +1768,7 @@ class LiteHarness(ToolExecutor):
 
     def _fail(self, result: HarnessResult, reason: str, last_text: str, *, timed_out: bool = False,
               code: int = 1) -> HarnessResult:
-        text = f"ERROR: {redact(reason, self._secrets)}"
-        if last_text:
-            text += f"\nLast agent text:\n{last_text}"
+        text = f"ERROR: {redact(reason, self._secrets)}" + agent_text_block(last_text)
         result.final_text, result.exit_code, result.timed_out = text, code, timed_out
         self._save(result.turns, text)
         return result

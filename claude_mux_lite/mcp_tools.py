@@ -18,23 +18,53 @@ from typing import Any
 
 from .harness import TOOL_NAMES, TOOLS, HarnessResult, ToolExecutor
 
-_LIBC = ctypes.CDLL(None, use_errno=True)
+try:                                            # resolve prctl before any fork (as jbi/shim.py does)
+    _PRCTL = ctypes.CDLL(None, use_errno=True).prctl if sys.platform.startswith("linux") else None
+except (OSError, AttributeError):
+    _PRCTL = None
 PR_SET_PDEATHSIG = 1
+PR_SET_CHILD_SUBREAPER = 36
+PR_GET_CHILD_SUBREAPER = 37
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "jbi"
 
 
 def set_parent_death_signal(sig: int = signal.SIGTERM) -> None:
-    """Ask the kernel to send `sig` to this process when its parent dies. A SIGKILL of the parent still stops us."""
+    """Ask the kernel to send `sig` to this process when its parent dies. A SIGKILL of the parent still stops us.
+
+    A preexec_fn calls this in a forked child, so it uses the pointer that import resolved: no ctypes lookup."""
+    if _PRCTL is None:
+        return
     try:
-        _LIBC.prctl(PR_SET_PDEATHSIG, int(sig), 0, 0, 0)
+        _PRCTL(PR_SET_PDEATHSIG, int(sig), 0, 0, 0)
     except Exception:
         pass
 
 
-def _child_groups() -> list[int]:
-    """Process groups that this process leads for its own children. Fenced bash runs in one of them."""
-    me, found = os.getpid(), []
+def set_child_subreaper(on: bool) -> bool:
+    """Make this process the reaper of its orphaned descendants. Returns True when the kernel accepted it."""
+    if _PRCTL is None:
+        return False
+    try:
+        return _PRCTL(PR_SET_CHILD_SUBREAPER, 1 if on else 0, 0, 0, 0) == 0
+    except Exception:
+        return False
+
+
+def is_child_subreaper() -> bool:
+    """True when this process is a child subreaper."""
+    if _PRCTL is None:
+        return False
+    value = ctypes.c_int(0)
+    try:
+        return _PRCTL(PR_GET_CHILD_SUBREAPER, ctypes.byref(value), 0, 0, 0) == 0 and value.value != 0
+    except Exception:
+        return False
+
+
+def child_pids() -> set[int]:
+    """Every unreaped child of this process, from each thread's children list."""
+    me, found = os.getpid(), set()
     try:
         names = os.listdir(f"/proc/{me}/task")
     except OSError:
@@ -44,12 +74,19 @@ def _child_groups() -> list[int]:
             kids = open(f"/proc/{me}/task/{tid}/children").read().split()
         except OSError:
             continue
-        for kid in kids:
-            try:
-                if os.getpgid(int(kid)) == int(kid):
-                    found.append(int(kid))
-            except (OSError, ValueError):
-                continue
+        found.update(int(kid) for kid in kids if kid.isdigit())
+    return found
+
+
+def _child_groups() -> list[int]:
+    """Process groups that this process leads for its own children. Fenced bash runs in one of them."""
+    found = []
+    for kid in sorted(child_pids()):
+        try:
+            if os.getpgid(kid) == kid:
+                found.append(kid)
+        except OSError:
+            continue
     return found
 
 
@@ -138,20 +175,22 @@ class McpServer:
             raise SystemExit(0)
 
 
-def build_executor(spec: dict, tracking: Any) -> ToolExecutor:
+def build_executor(spec: dict, tracking: Any, shell_parent: Path | None = None) -> ToolExecutor:
     return ToolExecutor(workdir=Path(spec["workdir"]), task_id=spec["task_id"], tracking=tracking,
                         owns=tuple(spec["owns"]),
-                        receipt=Path(spec["receipt"]) if spec.get("receipt") else None)
+                        receipt=Path(spec["receipt"]) if spec.get("receipt") else None,
+                        shell_parent=shell_parent)
 
 
 def main(arguments: list[str]) -> int:
-    if len(arguments) != 1:
-        print("usage: python -m claude_mux_lite.mcp_tools SPEC.json", file=sys.stderr)
+    """`SPEC.json [SHELL_PARENT]`. SHELL_PARENT is the scratch parent that the lite parent made and removes."""
+    if len(arguments) not in (1, 2):
+        print("usage: python -m claude_mux_lite.mcp_tools SPEC.json [SHELL_PARENT]", file=sys.stderr)
         return 2
     from jbi.tracking import Tracking
     spec = json.loads(Path(arguments[0]).read_text(encoding="utf-8"))
     tracking = Tracking(Path(spec["tracking"]))
-    executor = build_executor(spec, tracking)
+    executor = build_executor(spec, tracking, Path(arguments[1]) if len(arguments) == 2 else None)
     server = McpServer(executor, float(spec.get("timeout_sec", 1800)))
 
     start_parent = os.getppid()
