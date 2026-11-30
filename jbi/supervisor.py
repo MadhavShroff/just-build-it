@@ -2779,6 +2779,36 @@ class Supervisor:
         while self._live_sessions() and time.monotonic() < deadline:
             time.sleep(0.1)
 
+    def _stand_down_task(self, tid: str) -> None:
+        """Commit, park and release one running task at stand-down. Call it under self._lock."""
+        worktree = self.run_dir / "worktrees" / tid
+        if not any(row["task_id"] == tid and row["released_at"] is None
+                   for row in self.tracking.fleet()["leases"]):
+            return              # released and parked: the worktree is the detached base, not the work
+        if (worktree / ".git").exists():
+            task = self.tracking.get_task(tid) or {}
+            unsafe = [rel for rel in wt.dirty_paths(worktree)
+                      if not wt.path_owned(rel, task.get("owns") or [])]
+            if unsafe:
+                self.store.log("task", f"{tid}: unowned work preserved; stand-down commit refused: "
+                               f"{', '.join(unsafe)}", task=tid)
+                return
+            try:
+                wt.commit_all(worktree, f"{tid}: work in progress (stand down)")
+            except wt.GitError as error:
+                self.store.log("task", f"{tid}: uncommitted work preserved: {error}", task=tid)
+        if self.store.read(f"/plan/tasks/{tid}/status") == "merged":
+            return
+        self.tracking.mark_task_state(tid, "paused")
+        try:
+            head = wt.head(worktree, "HEAD")
+            if head:
+                self.tracking.record_commit(tid, head)
+            self.tracking.release(tid, reason="abandon", abandon=True, repository=self.repo)
+        except Exception as error:
+            self.store.log("lease", f"{tid}: uncommitted work and lease preserved: {error}", task=tid)
+        self._task_update(tid, status="paused")
+
     def _stop(self, mode: str) -> None:
         if mode == "finish":
             for thread in list(self._running.values()):
@@ -2787,33 +2817,10 @@ class Supervisor:
             self._signal_sessions(signal.SIGINT, groups_too=False)
             self._wait_sessions(STANDDOWN_WAIT)
             for tid in list(self._running):
-                worktree = self.run_dir / "worktrees" / tid
-                if not any(row["task_id"] == tid and row["released_at"] is None
-                           for row in self.tracking.fleet()["leases"]):
-                    continue        # released and parked: the worktree is the detached base, not the work
-                if (worktree / ".git").exists():
-                    task = self.tracking.get_task(tid) or {}
-                    unsafe = [rel for rel in wt.dirty_paths(worktree)
-                              if not wt.path_owned(rel, task.get("owns") or [])]
-                    if unsafe:
-                        self.store.log("task", f"{tid}: unowned work preserved; stand-down commit refused: "
-                                       f"{', '.join(unsafe)}", task=tid)
-                        continue
-                    try:
-                        wt.commit_all(worktree, f"{tid}: work in progress (stand down)")
-                    except wt.GitError as error:
-                        self.store.log("task", f"{tid}: uncommitted work preserved: {error}", task=tid)
-                if self.store.read(f"/plan/tasks/{tid}/status") == "merged":
-                    continue
-                self.tracking.mark_task_state(tid, "paused")
-                head = wt.head(worktree, "HEAD")
-                if head:
-                    self.tracking.record_commit(tid, head)
-                try:
-                    self.tracking.release(tid, reason="abandon", abandon=True, repository=self.repo)
-                except Exception as error:
-                    self.store.log("lease", f"{tid}: uncommitted work and lease preserved: {error}", task=tid)
-                self._task_update(tid, status="paused")
+                # Verifier S1: the task thread's finally can release a paused lease at any time. Hold
+                # the lock from the lease check to the release, so the two never interleave.
+                with self._lock:
+                    self._stand_down_task(tid)
         if mode == "kill":
             self._kill_now()
         else:

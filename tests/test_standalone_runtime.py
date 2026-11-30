@@ -239,6 +239,31 @@ class NeutralDispatch(unittest.TestCase):
         restored = wt.restore_worktree(self.repo, "t1", self.base, self.worktree.parent, expected_head=sha)
         self.assertEqual(wt.head(restored, "HEAD"), sha)
 
+    def test_standdown_survives_a_release_between_the_lease_check_and_the_record(self):
+        """Verifier S1 (verify-0afe1dd.receipt): the task thread released a paused lease after the
+        stand-down lease check. record_commit then raised, and the rest of _stop never ran."""
+        self.sup._task_lease("t1", self.worktree)
+        (self.worktree / "src").mkdir(exist_ok=True)
+        (self.worktree / "src" / "t1.txt").write_text("work\n")
+        sha = wt.commit_all(self.worktree, "t1 work")
+        self.sup.tracking.record_commit("t1", sha)
+        self.sup._running["t1"] = object()
+        self.sup.tmux.kill_server = lambda: None
+        self.sup._wait_sessions = lambda timeout: None
+        self.sup._signal_sessions = lambda sig, groups_too: None
+        stopped = []
+        self.sup.hooks.stopped = lambda mode: stopped.append(mode)
+        original = self.sup.tracking.mark_task_state
+        def release_in_the_gap(tid, state):
+            original(tid, state)
+            if tid == "t1" and any(r["released_at"] is None for r in self.sup.tracking.fleet()["leases"]):
+                self.sup.tracking.release("t1", reason="abandon", abandon=True, repository=self.repo)
+        self.sup.tracking.mark_task_state = release_in_the_gap
+        self.addCleanup(lambda: setattr(self.sup.tracking, "mark_task_state", original))
+        self.sup._stop("standdown")
+        self.assertEqual(stopped, ["standdown"])
+        self.assertEqual(self.sup.tracking.get_task("t1")["head_commit"], sha)
+
     def test_a_failed_first_attempt_does_not_resume_as_consecutive_user_messages(self):
         from unittest import mock
         from tests.test_lite_process import FakeEndpoint, SECRET, final
