@@ -127,6 +127,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     resume.add_argument("--open", action="store_true", help="open the dashboard in the default browser")
     resume.add_argument("--no-menu", action="store_true", help="do not show the interactive control menu")
     resume.add_argument("--if-exists", action="store_true", help="exit 0 cleanly when no stored run exists")
+    from . import spec_cli
+    spec_cli.add_parser(sub)
     budget = sub.add_parser("budget", help="set or show one CPU and memory budget for a whole process tree")
     budget_sub = budget.add_subparsers(dest="budget_command")
     budget_set = budget_sub.add_parser("set", help="set the budget on a process and its whole tree")
@@ -1044,6 +1046,9 @@ def main(argv: list[str] | None = None) -> int:
         return resume_command(args)
     if args.command == "recover":
         return recover_command(args)
+    if args.command == "spec":
+        from . import spec_cli
+        return spec_cli.run(args)
     if args.command == "budget":
         from . import budget
         return budget.main(args)
