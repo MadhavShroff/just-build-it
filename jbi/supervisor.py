@@ -1201,6 +1201,9 @@ class Supervisor:
                     f"{len(reclaimed.branches_removed)} jbi/* branch(es) before dispatch",
                 )
         self._restore_handovers()
+        for tid, task in ((self.store.read("/plan") or {}).get("tasks") or {}).items():
+            if isinstance(task, dict) and task.get("status") == "paused":
+                self._release_paused_lease(tid)   # a restart leaves no session behind a pause
         self._scheduler = threading.Thread(target=self._schedule, name="jbi-scheduler", daemon=True)
         self._scheduler.start()
 
@@ -1294,6 +1297,7 @@ class Supervisor:
                 pass
         finally:
             self._end_task_services(tid)        # a lease never outlives its task
+            self._release_paused_lease(tid)     # a paused task holds no lease once its session ends
 
     def _stage_provider(self, tid: str, stage: str, attempt: int) -> str | None:
         """The provider that ran one stage, read from its session record.
@@ -1970,7 +1974,7 @@ class Supervisor:
                     if self.store.read(f"/plan/tasks/{tid}") is not None:
                         self.store.commit(
                             "task.override",
-                            Changes().replace("plan", "tasks", tid, "owns", combined),
+                            Changes().set("plan", "tasks", tid, "owns", combined),
                             {"task": tid},
                         )
                     self.store.log("lease", f"{tid}: auto-widened owns with {', '.join(widened)}", task=tid)
@@ -2546,20 +2550,62 @@ class Supervisor:
 
     def control(self, task: str, action: str) -> None:
         if action == "pause":
-            self._task_update(task, status="paused")
+            # `paused_by` keeps a user pause across a restart (F3); `paused_from` keeps the
+            # lease of a task that was merging (F2).
+            prior = self.store.read(f"/plan/tasks/{task}/status")
+            self._task_update(task, status="paused", paused_by="user", paused_from=prior)
+            self._release_paused_lease(task)
         elif action == "skip":
             self._task_update(task, status="skipped")
             self._block_dependents(task)
         elif action == "resume":
             # Continue from the stage after the last completed one, with the same attempts.
-            self._task_update(task, status="ready")
+            # A released lease is taken again the normal way when the scheduler admits the task.
+            self._task_update(task, status="ready", paused_by=None, paused_from=None)
         else:
             # Retry: back to implement. Attempts and attempt_history stay for escalation;
             # consecutive stage_stall_count and retry_attempts_anchor reset so a user retry gets a fresh window.
             cur_attempts = int((self.store.read(f"/plan/tasks/{task}") or {}).get("attempts", 0) or 0)
             self._task_update(task, status="ready", stage=None, resume_after=None,
-                              stage_stall_count=0, retry_attempts_anchor=cur_attempts)
+                              stage_stall_count=0, retry_attempts_anchor=cur_attempts,
+                              paused_by=None, paused_from=None)
         self.wake()
+
+    def _release_paused_lease(self, tid: str) -> bool:
+        """Release the live lease of a paused task that has no running session.
+
+        A paused lease blocks every sibling that needs one of its paths, and nothing
+        resumes the paused task by itself, so the sibling waits forever (2026-11-30:
+        W02-B4, R01-B4a twice). A task with a live session thread keeps its lease; the
+        thread calls this again when it ends. A task that was merging, or that holds a
+        CI handover, keeps its lease. A dirty worktree keeps its lease, and the refusal
+        is logged. Return True when a lease was released."""
+        with self._lock:
+            task = self.store.read(f"/plan/tasks/{tid}") or {}
+            if task.get("status") != "paused" or task.get("paused_from") == "merging":
+                return False
+            thread = self._running.get(tid)
+            if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+                return False
+            if tid in self._handovers:
+                return False
+            if (self.tracking.get_task(tid) or {}).get("state") in ("merging", "merged"):
+                return False
+            if not any(row["task_id"] == tid and row["released_at"] is None
+                       for row in self.tracking.fleet()["leases"]):
+                return False
+            worktree = self.run_dir / "worktrees" / tid
+            head = wt.head(worktree, "HEAD") if (worktree / ".git").exists() else None
+            try:
+                if head:
+                    self.tracking.record_commit(tid, head)
+                self.tracking.release(tid, reason="abandon", abandon=True, repository=self.repo)
+            except Exception as error:
+                self.store.log("lease", f"{tid}: paused, but its lease stays: {error}", task=tid)
+                return False
+            self.store.log("lease", f"{tid}: paused with no session; lease released", task=tid)
+        self.wake()
+        return True
 
     # ---- stop modes ------------------------------------------------------------------
 
