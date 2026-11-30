@@ -2,6 +2,7 @@
 and a user pause survives a restart (F3)."""
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
 import threading
@@ -142,6 +143,34 @@ class F3PauseSurvivesRestart(unittest.TestCase):
         cli.prepare_resume(store, offline=True)
         self.assertEqual(store.read("/plan/tasks/A/status"), "paused")
         self.assertEqual(store.read("/plan/tasks/S/status"), "ready")
+
+
+class OldPauseCarry(unittest.TestCase):
+    """2026-11-30: a run paused before F3 carries no paused_by. The operator lists those
+    tasks in <run>/keep-paused.json; one resume keeps them paused and marks them, and
+    the file is gone after it, so the rule applies one time."""
+
+    def test_listed_old_pauses_stay_paused_and_the_file_is_used_once(self):
+        tmp = Path(tempfile.mkdtemp(prefix="jbi-r2b-keep-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        _origin, repo, _base = _make_repo_with_origin(tmp)
+        sup, store = _make_supervisor(tmp, repo, [
+            {"id": "A", "title": "A", "goal": "G", "deps": [], "owns": ["src/a.ts"], "acceptance": "true"},
+            {"id": "B", "title": "B", "goal": "G", "deps": [], "owns": ["src/b.ts"], "acceptance": "true"},
+        ], rigor_level="vibe", name="keep-paused")
+        self.addCleanup(store.close)
+        self.addCleanup(sup.tracking.close)
+        sup._task_update("A", status="paused")        # an old user pause: no paused_by
+        sup._task_update("B", status="paused")        # an old pause that is not listed
+        keep = Path(store.path).parent / "keep-paused.json"
+        keep.write_text(json.dumps(["A"]), encoding="utf-8")
+        cli.prepare_resume(store, offline=True)
+        self.assertEqual(store.read("/plan/tasks/A/status"), "paused")
+        self.assertEqual(store.read("/plan/tasks/A/paused_by"), "user")
+        self.assertEqual(store.read("/plan/tasks/B/status"), "ready")
+        self.assertFalse(keep.exists())
+        cli.prepare_resume(store, offline=True)       # a later restart keeps A by paused_by
+        self.assertEqual(store.read("/plan/tasks/A/status"), "paused")
 
 
 if __name__ == "__main__":
