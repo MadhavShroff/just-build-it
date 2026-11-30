@@ -104,7 +104,15 @@ A DAG task lists its services:
  "services": ["backend"]}
 ```
 
-The brief tells the agent which services exist. The agent uses a seventh tool:
+JBI starts every listed service before the first agent stage of the task, from the commit
+that the task worktree is on, and passes the lease to each agent stage. Agent bash sees
+`JBI_SVC_*` and each `export` name with no tool call. The timeline shows one line for each
+start and stop: `<task>: services up: a, b` and `<task>: services down: a, b`. The services
+stop when the task leaves the running state: before the merge, on a failure, on a skip, on a
+pause by the user or by a request, and at run stop.
+
+The brief tells the agent which services exist. To restart a service on its uncommitted
+files, the agent uses a seventh tool:
 
 - `services {"action": "up", "names": ["backend"]}` builds a snapshot of the agent's
   current files (the uncommitted work too), starts `mongo`, `redis` and `backend` in
@@ -139,8 +147,8 @@ Acceptance and agent bash both see the mapped names.
 
 ## Lifecycle
 
-A lease belongs to one task. It stops on `down`, after an idle TTL, at task end, at run
-stop and at resume. JBI records each GATE job id under `/gate_jobs` in the run state, and
+A lease belongs to one task. JBI opens it before the first agent stage. It stops on `down`,
+after an idle TTL, at task end (merge, failure, skip, pause), at run stop and at resume. JBI records each GATE job id under `/gate_jobs` in the run state, and
 resume stops each one through `gatectl stop`. Resume also removes any container with the
 run's `ai.jbi.run` label, because `gatectl stop` stops a container's unit, not the
 container that dockerd owns.

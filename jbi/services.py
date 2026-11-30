@@ -822,6 +822,11 @@ class ServiceManager:
         shutil.rmtree(lease.root, ignore_errors=True)
         shutil.rmtree(lease.sock_dir, ignore_errors=True)
 
+    def running(self) -> dict[str, list[str]]:
+        """Each task that holds a running service, with the names that run, in start order."""
+        with self._lock:
+            return {t: list(lease.running) for t, lease in self.leases.items() if lease.running}
+
     def env_for(self, task: str) -> dict[str, str]:
         with self._lock:
             lease = self.leases.get(task)

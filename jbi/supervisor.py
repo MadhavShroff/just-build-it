@@ -685,10 +685,29 @@ class Supervisor:
         # The lease directory exists before the agent starts, so the path in its spec is fixed.
         return str(channel.path), str(self.services.pin(tid))
 
+    def _start_task_services(self, tid: str, worktree: Path) -> None:
+        """Start every service that `tid` lists, before an agent stage runs (row I).
+
+        The source is the commit that the worktree is on now. A service that already runs
+        stays up; `up` starts only the missing ones. One timeline line names what started."""
+        names = self._task_services(self.store.read(f"/plan/tasks/{tid}") or {})
+        if not names or self.services_config is None:
+            return
+        head = wt.head(worktree, "HEAD")
+        if not head:
+            raise services_mod.ServiceError("the task worktree has no commit to build services from")
+        before = set(self.services.running().get(tid) or ())
+        lease = self.services.up(tid, names, f"commit:{head}", config=self.services_config, worktree=worktree)
+        started = [n for n in lease.running if n not in before]
+        if started:
+            self.store.log("services", f"{tid}: services up: {', '.join(started)}", task=tid)
+
     def _end_task_services(self, tid: str) -> None:
         """Stop every service lease of `tid` and close its channel. Never raises."""
         try:
-            self.services.end_task(tid)
+            stopped = self.services.end_task(tid)
+            if stopped:
+                self.store.log("services", f"{tid}: services down: {', '.join(stopped)}", task=tid)
         except Exception as error:
             self.store.log("services", f"{tid}: service stop failed: {error}", task=tid)
         with self._lock:
@@ -801,6 +820,8 @@ class Supervisor:
             spec["home_allow"] = list(self.services_config.home_allow)
         channel = self._open_service_channel(task_id, cwd, self._task_services(task))
         if channel is not None:
+            # The services that JBI started before the stage (row I) are in this lease. The fence
+            # prelude exports their env (JBI_SVC_* and each export map) from the lease manifest.
             spec["services_channel"], spec["services_dir"] = channel
         base.mkdir(parents=True, exist_ok=True)
         path = base / "spec.json"
@@ -1402,6 +1423,13 @@ class Supervisor:
                         implement_commits.add(str(hit.commit))
                 self.store.log("task", f"{tid}: {detail}", task=tid)
             else:
+                if stage.role == "merge":
+                    self._end_task_services(tid)        # a merging task holds no service
+                elif stage.role != "acceptance":
+                    try:
+                        self._start_task_services(tid, worktree)
+                    except (services_mod.ServiceError, services_mod.ServicesConfigError) as error:
+                        self.store.log("services", f"{tid}: services did not start: {error}", task=tid)
                 ok, detail, model = self._run_stage(task, stage, level, worktree, findings)
             if self._stopping in ("quit", "kill", "standdown"):
                 return
@@ -2555,9 +2583,11 @@ class Supervisor:
             prior = self.store.read(f"/plan/tasks/{task}/status")
             self._task_update(task, status="paused", paused_by="user", paused_from=prior)
             self._release_paused_lease(task)
+            self._end_idle_task_services(task)
         elif action == "skip":
             self._task_update(task, status="skipped")
             self._block_dependents(task)
+            self._end_idle_task_services(task)
         elif action == "resume":
             # Continue from the stage after the last completed one, with the same attempts.
             # A released lease is taken again the normal way when the scheduler admits the task.
@@ -2570,6 +2600,14 @@ class Supervisor:
                               stage_stall_count=0, retry_attempts_anchor=cur_attempts,
                               paused_by=None, paused_from=None)
         self.wake()
+
+    def _end_idle_task_services(self, tid: str) -> None:
+        """Stop the services of a task that has no live session thread. A live thread stops
+        them itself when its current stage ends (`_run_task` finally)."""
+        thread = self._running.get(tid)
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            return
+        self._end_task_services(tid)
 
     def _release_paused_lease(self, tid: str) -> bool:
         """Release the live lease of a paused task that has no running session.
@@ -2687,8 +2725,11 @@ class Supervisor:
         else:
             self._signal_sessions(signal.SIGTERM, groups_too=True)
             self._wait_sessions(10.0)
+        live = self.services.running()
         try:
             self.services.stop_all()           # every lease stops with the run
+            for tid, names in live.items():
+                self.store.log("services", f"{tid}: services down: {', '.join(names)}", task=tid)
         except Exception as error:
             self.store.log("services", f"service stop on run stop failed: {error}")
         for tid in list(self._service_channels):
