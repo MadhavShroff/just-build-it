@@ -307,6 +307,8 @@ class Engine:
     def _task_override(self, ctype: str, payload: dict) -> None:
         self._task(payload["task"])
         override = {k: payload[k] for k in ("rigor", "profile", "model", "pin") if payload.get(k)}
+        # A task field write uses set (a JSON-patch add): a plan built before the field
+        # existed has no such key, and a replace of a missing key fails the command.
         changes = Changes()
         parts = [f"{k} {v}" for k, v in override.items()]
         # Validate services first: a refusal must leave owns and every other field unchanged.
@@ -319,13 +321,13 @@ class Engine:
                     owns = self.runtime.update_task_owns(payload["task"], owns)
                 except Exception as exc:
                     raise ProtocolError("conflict", str(exc), task=payload["task"]) from exc
-            changes.replace("plan", "tasks", payload["task"], "owns", owns)
+            changes.set("plan", "tasks", payload["task"], "owns", owns)
             parts.append(f"owns ({len(owns)} paths)")
         if "services" in payload:
-            changes.replace("plan", "tasks", payload["task"], "services", names)
+            changes.set("plan", "tasks", payload["task"], "services", names)
             parts.append(f"services ({', '.join(names) or 'none'})")
         if override or not ({"owns", "services"} & set(payload)):
-            changes.replace("plan", "tasks", payload["task"], "override", override)
+            changes.set("plan", "tasks", payload["task"], "override", override)
         text = ", ".join(parts) or "defaults"
         self.store.log("config", f"{payload['task']}: {text}",
                        extra=changes, etype="task.override", task=payload["task"])
