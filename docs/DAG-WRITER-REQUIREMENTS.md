@@ -1,0 +1,118 @@
+# DAG writer, DAG specification and outcome deck: requirements
+
+Status: OPEN. Owner: work6. Started 2026-11-30.
+Research input: `~/.tangram-dev/evidence/dag-writer-research-20261130/dag-writer-design.md` (526 lines,
+failure classification of run r-20261126-095102, recommended pipeline, schema outline, presentation).
+Each requirement quotes the founder's words (voice input; obvious transcription errors are corrected in
+brackets). A requirement is closed only when the named check proves it.
+
+## R1. A JSON Schema for the DAG, enforced
+Founder: "let us build the JSON schema for the DAG and enforce its requirement".
+- `jbi/data/dag.schema.json` (draft 2020-12). `dag_loader.load` refuses a DAG that does not match it.
+- Every section is required. An unused section holds `{"none": "<reason>"}`; an empty list is refused.
+- Every owned path declares its kind: `edit`, `create`, `append` or `generated`.
+- Check: a schema test suite with one refusal arm per required field.
+
+## R2. dag-lint inside the DAG specification process and inside JBI
+Founder: "build dag lint into the DAG specification process. This should also be a feature of JBI."
+- The writer runs `jbi dag-lint` and fixes every finding before hand-over. JBI runs it again at load.
+- Content checks against the base commit: L001 owned path absent, L002 overlapping owns not ordered by deps,
+  L003 acceptance path absent (built, commit 043bd48). More rules: design section 6.1.
+- Check: tests/test_dag_lint.py; a red run on the real wave 6/7 files.
+
+## R3. Named unit test descriptors that a verifier picks up deterministically
+Founder: "This specification should also include names of unit tests that a verifier can deterministically
+and programatically pick up, to verify that all the changes and features or fixes in behaviour that is
+specified in the DAG specification are actually implemented and work as intended."
+Founder: "a DAG [should] include unit test descriptors, that describe the behavior that we want to have of
+the system, and the implementors could write the tests and validate their correctness, ie write the test
+body, and implementation and run them to ensure they pass."
+- A descriptor carries: behaviour id, exact test file, exact test title with the case id, runner and
+  selector, given/when/then, assertion targets, the expected failure on the base commit, named mutants.
+- The implementer writes the test body and the implementation, and runs both until they pass.
+- Guards against a vacuous or bent test (design section 5.2): the test must FAIL on the base commit for the
+  stated reason, PASS on the head, and FAIL under each named mutant. The acceptance command is generated
+  from the descriptors.
+- Check: a verifier manifest per task maps each behaviour to proven / failing / pending from runner output.
+
+## R4. A template generator instead of copying
+Founder: "let us go with idea two as well a template generator instead of copying".
+- `jbi dag new-task` writes a task with every section and a one-line rule per section. No wave file is a
+  template for the next one.
+- Check: a generated task fails lint until every section is filled or marked `none: <reason>`.
+
+## R5. As deterministic and verifiable as possible; detailed behaviour and implementation plans
+Founder: "make as much of the DAG specification writing process as deterministic as possible and as
+verifiable as we can possibly make it ... detail behaviour specification as well as implementation plans
+also in detail should be included in the template".
+- Facts that the current tree settles (owns, callers, registries, census pins, acceptance command) come from
+  tools, never from a model.
+
+## R6. The correctness limit of writing before the code exists
+Founder: "any agent that is tasked with writing [a] DAG is not likely to be able to specify implementation
+at very detailed level when the [application] is not built ... How do we consider this issue?"
+- Freeze up front only what the SPEC and the current tree settle: architecture, contracts, behaviours,
+  test descriptors, owns.
+- Write the step plan just in time, after the task's deps merge, against the real tree; a step lint checks
+  every file and symbol the steps name (design section 2 and 3).
+
+## R7. Executable by the smallest model, with no large decision left to it
+Founder: "the DAG that is given to it is executable by the smallest language model ... we cannot or should
+not delegate ... any large scale decisions about architecture or any large spanning decisions ... like
+abstractions [to] a small not so intelligent language model. However, smallish implementation changes and
+edits can be given to a small model".
+- Every cross-file decision is made in a strong-model stage. A small model that meets a mismatch returns
+  `SPEC_DEFECT` and stops; JBI does not retry a `SPEC_DEFECT`.
+
+## R8. The shape of the DAG writer
+Founder: "Does it also span a hierarchy of agents that would be tasked with different aspects of writing a
+DAG, in a structured shape, or just a naive single agent being given a spec and having it write one."
+- Recommendation from the research: a staged pipeline of one-output agents with deterministic tools
+  between them (design section 3.2). The repo has no A/B evidence yet; run the comparison on wave 8 (Q-4).
+
+## R9. Presentation: an animated outcome deck
+Founder: "how the DAG once written would be presented to the user, how they can be shown what is going to
+be built as the node progresses through the system." "This should be sorta like a powerpoint presentation,
+or a deck that is animated or even a sorta web component that acts like a visual descriptor and visualizer
+of what happens when the DAG completes."
+- Two modes over one data source: review mode before dispatch, live mode during the run (design section 8).
+- A behaviour lights up only when its named tests are proven by the verifier, never on stage progress alone.
+
+## R10. The architecture visualisation inside the deck
+Founder: "The animated viz should be showing me the state of the application, visually, using boxes and
+lines representing different resources in our deployed architecture, requests, networking things,
+endpoints, and shape of outputs, roughly, ie simple things like { user: User, name: String} kinda format,
+new abstractions that are created and how they fit into our arch, and the existing abstraction hierarchy,
+all those kinda high level changes, made into a sort of video that I can click through to study the
+changes being made to the website."
+- Boxes: deployed resources (services, pods, stores, queues), endpoints and routes.
+- Lines: requests and network paths between resources.
+- Data shapes on each endpoint and line, in a short typed form: `{ user: User, name: String }`.
+- The existing abstraction hierarchy, with each NEW abstraction drawn where it fits; changed parts are
+  marked as added, changed or removed.
+- A click-through sequence of steps, played one after the next like a video.
+- Data source: the DAG `architecture` and `contracts` sections, joined with a tree index of the existing
+  architecture. The deck renders this data; it computes and invents nothing. Gap: the research design
+  covers behaviour scenes only, so the DAG must gain an architecture-delta section for this view.
+
+## R11. Notes at every step, sent back to the DAG writer
+Founder: "a small notes section where I can watch this sorta animated deck do animation one after the next,
+and at any step, I can write out some notes, and proceed. Finally, all notes would go back to the DAG
+Writer for fixes and changes as i have asked."
+- A notes field on every step. A note is stored with the step id, the DAG digest and the time.
+- At the end, the notes go to the DAG writer as one revision request. The writer revises the DAG, lint runs
+  again, and the deck is rebuilt under a new digest URL.
+- Hosted on the Tailscale address, so the founder can use it from his Mac.
+
+## R12. Show the session's work on screen with the todo list tool
+Founder: "Lets also re enable the claude todolist tool, so you can use it effectively, and so I can see
+those items on screen."
+- Done 2026-11-30: `~/.claude/settings.json` no longer denies TaskCreate, TaskGet, TaskUpdate, TaskList and
+  TodoWrite, and `todoFeatureEnabled` is true. A running client loads its tools at start, so each
+  session gets the tool at its next start.
+
+## Fixes in JBI that the research found (no DAG writer can make them)
+- An HTTP 429 must pause the account until its reset time, not count as an attempt (93 attempts).
+- A `SPEC_DEFECT` status must stop the retries (20 attempts on D07-B5).
+- The receipt path must be inside the fence (104 attempts report that it is not).
+- `~/.tangram-dev/jbi-preview.json` names a loopback address, which is not a link the founder can open.
