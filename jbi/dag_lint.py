@@ -216,8 +216,11 @@ def lint_tasks(tasks_list: list[dict[str, Any]], tree: Tree) -> list[Finding]:
             if b in anc[a] or a in anc[b]:
                 continue
             if _owns_overlap(tasks[a].get("owns") or (), tasks[b].get("owns") or ()):
-                findings.append(Finding("L002", a, f"owns overlap with '{b}', and deps do not order "
-                                        "the two tasks", b))
+                shared = sorted({x for x in tasks[a].get("owns") or () for y in tasks[b].get("owns") or ()
+                                 if _paths_overlap(x, y)})
+                shown = ", ".join(shared[:3]) + (f" and {len(shared) - 3} more" if len(shared) > 3 else "")
+                findings.append(Finding("L002", a, f"owns overlap with '{b}' on {shown}, and deps do not "
+                                        "order the two tasks", b))
     return findings
 
 

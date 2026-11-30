@@ -134,9 +134,21 @@ class Planner(unittest.TestCase):
         self.assertIn("L002", prompts[1].context["error"])
         self.assertEqual([t["deps"] for t in result.tasks], [[], ["A"]])
 
-    def test_planner_fallback_plan_is_not_refused_by_lint(self):
+    def test_planner_fails_clearly_when_the_repair_turn_leaves_a_lint_error(self):
+        # Founder (R13): an unfixed lint error is a clear failure, never the owns "**" fallback plan.
         def completer(prompt):
             return LLMResult(text=json.dumps(self.PLAN))      # the repair keeps the same error
+
+        with self.assertRaises(planner.PlanLintFailed) as caught:
+            planner.finish(completer, {"intake": {"messages": []}, "plan": {}})
+        self.assertIn("L002", str(caught.exception))
+        self.assertIn("src/x.py", str(caught.exception))
+
+    def test_planner_keeps_the_fallback_when_no_model_answers(self):
+        from jbi.llm import CompletionError
+
+        def completer(prompt):
+            raise CompletionError("no provider answered")
 
         result = planner.finish(completer, {"intake": {"messages": []}, "plan": {}})
         self.assertTrue(all(t["owns"] == ["**"] for t in result.tasks))

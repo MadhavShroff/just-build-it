@@ -248,6 +248,13 @@ def _try_plan(completer: Completer, prompt: Prompt, state: dict) -> tuple[Result
     return Result(rough or state.get("plan", {}).get("rough_prd") or prd["problem"], prd, tasks), "", text
 
 
+class PlanLintFailed(CompletionError):
+    """The model's plan still fails dag-lint after the repair turn (docs/DAG-WRITER-REQUIREMENTS.md R13).
+
+    The founder's rule: an unfixed lint error is a clear failure, never the owns-"**" fallback plan.
+    The message holds fixed sentences, rule ids and paths only, so the timeline may show it in full."""
+
+
 def finish(completer: Completer, state: dict) -> Result:
     result, error, raw = None, "", ""
     try:
@@ -258,6 +265,9 @@ def finish(completer: Completer, state: dict) -> Result:
         pass                                    # no model answered: use the deterministic plan
     if result:
         return result
+    if error.startswith("dag-lint:"):
+        raise PlanLintFailed("The plan still fails dag-lint after the repair turn, so no plan was "
+                             "written. " + error)
     prd = normalize_prd(None, state)
     prd["assumptions"].append("The plan was derived from the feature list because the model plan was unusable.")
     return Result(state.get("plan", {}).get("rough_prd") or prd["problem"], prd, fallback_plan(prd))
