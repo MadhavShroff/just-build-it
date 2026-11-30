@@ -28,6 +28,8 @@
       }
     },
     "completed_deps": {"type": "array", "items": {"$ref": "#/$defs/id"}},
+    "pending_deps": {"type": "array", "items": {"$ref": "#/$defs/id"},
+                     "description": "Outside tasks that have not merged yet. A task that depends on one, and every task after it, starts paused with a hold."},
     "nodes": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/node"}}
   },
   "$defs": {

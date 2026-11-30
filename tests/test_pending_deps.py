@@ -24,6 +24,17 @@ class PendingDeps(unittest.TestCase):
         self.assertEqual(tasks["A"]["upstream_deps"], ["OUT-1"])
         self.assertEqual(tasks["A"]["deps"], [])
 
+    def test_a_v2_dag_may_name_pending_deps(self):
+        # Verifier LOW finding: the v2 schema refused the field.
+        from pathlib import Path
+        doc = json.loads((Path(__file__).parent / "fixtures" / "dag_v2_valid.json").read_text())
+        doc["pending_deps"] = ["OUT-1"]
+        doc["nodes"][0]["tasks"][0]["deps"] = ["OUT-1"]
+        plan = dag_loader.load(json.dumps(doc))
+        task = next(iter(plan["tasks"].values()))
+        self.assertEqual(task["status"], "paused")
+        self.assertIn("OUT-1", task["hold"])
+
     def test_the_scheduler_never_offers_a_held_task(self):
         plan = dag_loader.load(dag(completed_deps=["DONE-1"], pending_deps=["OUT-1"]))
         self.assertEqual(waves.ready_tasks(plan), ["C"])

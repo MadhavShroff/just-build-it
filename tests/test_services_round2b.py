@@ -145,6 +145,30 @@ class F3PauseSurvivesRestart(unittest.TestCase):
         self.assertEqual(store.read("/plan/tasks/S/status"), "ready")
 
 
+class HoldSurvivesRestart(unittest.TestCase):
+    """Verifier finding H1 (2026-11-30): a pending_deps hold carries no paused_by, so a restart set the
+    held task to ready and the scheduler offered it before its outside task merged."""
+
+    def test_a_held_task_stays_paused_after_a_restart_until_the_user_resumes_it(self):
+        tmp = Path(tempfile.mkdtemp(prefix="jbi-r2b-hold-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        _origin, repo, _base = _make_repo_with_origin(tmp)
+        sup, store = _make_supervisor(tmp, repo, [
+            {"id": "A", "title": "A", "goal": "G", "deps": [], "owns": ["src/a.ts"], "acceptance": "true"},
+        ], rigor_level="vibe", name="hold-restart")
+        self.addCleanup(store.close)
+        self.addCleanup(sup.tracking.close)
+        sup._task_update("A", status="paused", hold="waits for OUT-1 to merge")
+        cli.prepare_resume(store, offline=True)
+        self.assertEqual(store.read("/plan/tasks/A/status"), "paused")
+        sup.control("A", "resume")                    # the outside task merged; the user releases the hold
+        self.assertEqual(store.read("/plan/tasks/A/status"), "ready")
+        self.assertIsNone(store.read("/plan/tasks/A/hold"))
+        sup._task_update("A", status="paused")        # a later stand-down pause is not a hold
+        cli.prepare_resume(store, offline=True)
+        self.assertEqual(store.read("/plan/tasks/A/status"), "ready")
+
+
 class OldPauseCarry(unittest.TestCase):
     """2026-11-30: a run paused before F3 carries no paused_by. The operator lists those
     tasks in <run>/keep-paused.json; one resume keeps them paused and marks them, and

@@ -111,6 +111,35 @@ class Writer(unittest.TestCase):
         self.assertIn("ghost", str(caught.exception))
 
 
+class Server(unittest.TestCase):
+    def post(self, out, length, body):
+        import http.client
+        import threading
+        from http.server import ThreadingHTTPServer
+        handler = type("H", (w._Handler,), {"out_dir": out, "log_message": lambda *a: None})
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a, **k: handler(*a, directory=str(out), **k))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+            conn.putrequest("POST", "/notes")
+            conn.putheader("Content-Length", str(length))
+            conn.endheaders()
+            conn.send(body)
+            return conn.getresponse().status
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_a_negative_or_oversized_body_length_is_refused(self):
+        # Verifier finding M1: Content-Length -1 read the whole body past the 64 KiB cap.
+        with tempfile.TemporaryDirectory() as tmp:
+            out = w.build(Path(tmp) / "out", DAG_TEXT, "N01", SCRIPT)
+            body = json.dumps({"scene": "S01", "text": "x" * 200000, "dag_digest": DIGEST}).encode()
+            self.assertEqual(self.post(out, -1, body), 400)
+            self.assertEqual(self.post(out, 70000, body[:70000]), 413)
+            self.assertNotIn("S01", json.loads((out / "notes.json").read_text())["notes"])
+
+
 class Notes(unittest.TestCase):
     def test_build_refuses_a_failing_script(self):
         bad = copy.deepcopy(SCRIPT)

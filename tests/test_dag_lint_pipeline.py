@@ -227,6 +227,21 @@ class Resume(unittest.TestCase):
             self.assertTrue(any("did not run: KeyError" in e["text"] for e in store.read("/timeline")))
             store.close()
 
+    def test_resume_skips_merged_tasks(self):
+        # Verifier LOW finding: a finished task has status "merged"; the live plan gave 45 false L005 lines.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            git_repo(root)
+            store = new_store(Path(tmp), target=str(root))
+            store.commit("t", __import__("jbi.store", fromlist=["Changes"]).Changes()
+                         .replace("plan", {"tasks": {"T1": {"id": "T1", "deps": [], "owns": [WRONG],
+                                                            "acceptance": "true", "status": "merged"}},
+                                           "order": ["T1"], "waves": [["T1"]], "revision": 1})
+                         .set("bootstrap", "base_branch", "main"), {})
+            self.assertIsNone(cli._lint_open_tasks(store))
+            store.close()
+
     def test_resume_skips_finished_tasks(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
