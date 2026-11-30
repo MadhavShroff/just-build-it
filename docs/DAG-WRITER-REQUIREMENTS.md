@@ -206,6 +206,22 @@ ie after it does that, not at the same time."
   scene that names an id the DAG does not hold, and a DAG item that no scene shows.
 - The player is a pausable sequence of animations: play, pause, step forward and back, with a notes field
   on each scene (R11).
+- BUILT 2026-11-30 (`jbi/walkthrough.py`, `jbi/data/walkthrough.html`, `tests/test_walkthrough.py`):
+  - `walkthrough.write(completer, node, dag_text)`: the writer's second step. One write turn, the
+    deterministic check, one verify turn by the same writer, and one revision turn. A script that still
+    fails raises `WalkthroughFailed`. Both prompts carry effort "max".
+  - The check (codes W000 to W009) refuses: a schema error, a different node, a stale DAG digest, bad
+    scene ids, a first scene that is not "before" or a last scene that is not "after", an unknown id,
+    a focus id that is not on screen, an unknown `when`, a DAG item in no scene, and a task scene that
+    comes before a task it depends on. A request has no id in the DAG, so it is named `<from>-><to>`.
+  - `python3 -m jbi.walkthrough build <dag> <node> <script> <out>` refuses a failing script, then writes
+    a self-contained player (anime.js 4.5.0 is vendored, MIT). `serve <out> --bind <tailscale ip>`
+    stores each note in `notes.json`, keyed by scene and DAG digest. "Send all notes" writes
+    `revision.md`, the one revision request for the writer (`revision <out>` prints it).
+  - The player: resources in request order (page, endpoint, service, data) as boxes; requests as lines
+    with `in`/`out` data shapes; the abstraction hierarchy beside them, with each new part under its
+    existing parent. Added, changed, removed and existing parts have their own colour. Play, pause,
+    arrow keys and the timeline of tasks. Writing a note pauses the sequence.
 
 ## Decision on the stored format (founder, 2026-11-30: "Yeah implement those recommendations")
 - The DAG stays a JSON file checked by `jbi/data/dag.schema.json`.

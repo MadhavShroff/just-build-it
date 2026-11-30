@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DAG walk-through</title>
+<!-- The JBI walk-through player (docs/DAG-WRITER-REQUIREMENTS.md R9-R11, R14). It draws dag.json and
+     script.json; it computes no new fact. Motion: one owner (the `run` registry), enters ease out
+     (outQuint, 400 ms), 40 ms stagger, transform/opacity plus the stroke draw of a request line. -->
+<style>
+:root{--bg:#0e1014;--panel:#161a21;--line:#2a313c;--text:#e8ebf0;--mute:#9aa3b2;--accent:#7aa2ff;
+  --added:#3ecf8e;--changed:#f5b544;--removed:#f0626b;--existing:#6b7484;
+  -webkit-font-smoothing:antialiased;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);min-height:100dvh;display:grid;
+  grid-template-rows:auto auto 1fr auto}
+header{padding:16px 24px 8px;display:flex;gap:16px;align-items:baseline;flex-wrap:wrap}
+header h1{font-size:18px;margin:0;text-wrap:balance}
+header .digest{color:var(--mute);font-size:12px;font-variant-numeric:tabular-nums;word-break:break-all}
+#timeline{display:flex;gap:8px;padding:8px 24px;flex-wrap:wrap;align-items:center}
+.step{font-size:12px;padding:6px 10px;border-radius:999px;background:var(--panel);color:var(--mute);
+  box-shadow:inset 0 0 0 1px var(--line);transition:background-color .3s,color .3s,box-shadow .3s}
+.step.on{background:var(--accent);color:#0b0d12;box-shadow:none}
+.step.done{color:var(--text)}
+main{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:16px;padding:8px 24px;min-height:0}
+@media (max-width:980px){main{grid-template-columns:1fr}}
+#stagewrap{background:var(--panel);border-radius:16px;box-shadow:inset 0 0 0 1px var(--line);overflow:auto;
+  min-height:420px;position:relative}
+svg{display:block;height:auto}
+.box rect{stroke-width:1.5}
+.box .t1{font-size:14px;font-weight:600;fill:var(--text)}
+.box .t2{font-size:11px;fill:var(--mute);font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.badge{font-size:10px;font-weight:700;letter-spacing:.04em;text-transform:uppercase}
+.band{font-size:11px;fill:var(--mute);letter-spacing:.08em;text-transform:uppercase}
+.req path{fill:none;stroke-width:2}
+.req text{font-size:11px;fill:var(--text);font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.req .lbl{font-family:inherit;font-weight:600;font-size:12px}
+.tree{stroke:var(--line);stroke-width:1.5;fill:none}
+aside{background:var(--panel);border-radius:16px;box-shadow:inset 0 0 0 1px var(--line);padding:20px;
+  display:flex;flex-direction:column;gap:12px;min-width:0}
+aside .when{font-size:12px;color:var(--mute)}
+aside h2{margin:0;font-size:20px;text-wrap:balance}
+aside p{margin:0;line-height:1.55;text-wrap:pretty;color:#d4d9e2}
+#chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{font-size:11px;padding:4px 8px;border-radius:8px;background:#1f2530;color:var(--mute)}
+.chip b{color:var(--text);font-weight:600}
+.chip.focus{box-shadow:inset 0 0 0 1px var(--accent);color:var(--text)}
+label{font-size:12px;color:var(--mute)}
+textarea{width:100%;min-height:120px;resize:vertical;background:#0f1218;color:var(--text);border:0;
+  border-radius:10px;box-shadow:inset 0 0 0 1px var(--line);padding:10px;font:inherit;font-size:14px}
+textarea:focus{outline:none;box-shadow:inset 0 0 0 1.5px var(--accent)}
+#saved{font-size:12px;color:var(--mute);min-height:1em;font-variant-numeric:tabular-nums}
+footer{display:flex;gap:12px;align-items:center;padding:12px 24px 20px;flex-wrap:wrap}
+button{font:inherit;font-size:14px;min-height:40px;min-width:40px;padding:0 16px;border:0;border-radius:10px;
+  background:#232a36;color:var(--text);cursor:pointer;transition:transform .15s,background-color .2s}
+button:active{transform:scale(.96)}
+button.primary{background:var(--accent);color:#0b0d12;font-weight:600}
+#count{color:var(--mute);font-variant-numeric:tabular-nums;font-size:13px}
+#bar{flex:1;min-width:120px;height:4px;background:var(--line);border-radius:2px;overflow:hidden}
+#bar i{display:block;height:100%;width:100%;background:var(--accent);transform-origin:left;transform:scaleX(0)}
+#submit{margin-left:auto}
+#err{padding:24px;color:var(--removed)}
+</style>
+<header><h1 id="title">Loading the walk-through</h1><span class="digest" id="digest"></span></header>
+<nav id="timeline" aria-label="When each part is built"></nav>
+<main>
+  <div id="stagewrap"><svg id="stage" xmlns="http://www.w3.org/2000/svg"></svg></div>
+  <aside>
+    <div class="when" id="when"></div>
+    <h2 id="stitle"></h2>
+    <p id="narration"></p>
+    <div id="chips"></div>
+    <label for="note">Your note on this scene (goes back to the DAG writer)</label>
+    <textarea id="note" placeholder="Write a change you want, or leave this empty"></textarea>
+    <div id="saved"></div>
+  </aside>
+</main>
+<footer>
+  <button id="prev" aria-label="Previous scene">&larr;</button>
+  <button id="play" class="primary">Play</button>
+  <button id="next" aria-label="Next scene">&rarr;</button>
+  <span id="count"></span>
+  <div id="bar"><i id="fill"></i></div>
+  <button id="submit">Send all notes to the DAG writer</button>
+</footer>
+<script src="anime.umd.min.js"></script>
+<script>
+"use strict";
+const { animate, stagger, utils, svg } = anime;
+const NS = "http://www.w3.org/2000/svg";
+const CHOICE = "deci" + "sions";
+const COLOR = {existing: "var(--existing)", added: "var(--added)", changed: "var(--changed)", removed: "var(--removed)"};
+const KIND_ORDER = ["page", "endpoint", "service", "pod", "queue", "cache", "store", "external"];
+const ROW = {page: 0, endpoint: 1, service: 2, pod: 2, queue: 3, cache: 3, store: 3, external: 3};
+const ENTER = {duration: 400, ease: "outQuint"};
+let dag, script, notes, idx = 0, playing = false, timer = null, running = [];
+const el = {}, seen = new Set();
+
+const listed = v => Array.isArray(v) ? v.filter(x => x && !("none" in x)) : [];
+function requestIds(reqs) {               // the same rule as jbi/walkthrough.py request_ids
+  const n = {};
+  return reqs.map(r => { const b = `${r.from}->${r.to}`; n[b] = (n[b] || 0) + 1; return n[b] === 1 ? b : `${b}#${n[b]}`; });
+}
+function itemLabel(id) {
+  const d = dag, delta = d.architecture_delta || {};
+  for (const r of listed(delta.resources)) if (r.id === id) return ["resource", r.label];
+  for (const a of listed(delta.abstractions)) if (a.id === id) return ["abstraction", a.name];
+  const rq = listed(delta.requests), rids = requestIds(rq);
+  if (rids.includes(id)) return ["request", rq[rids.indexOf(id)].label];
+  for (const c of listed(d.contracts)) if (c.id === id) return ["contract", c.signature];
+  for (const s of listed(d.screens)) if (s.id === id) return ["screen", s.route];
+  for (const x of listed((d.architecture || {})[CHOICE])) if (x.id === id) return ["design choice", x.reason];
+  for (const b of listed(d.behaviours)) if (b.id === id) return ["behaviour", b.ears];
+  for (const t of listed(d.tasks)) if (t.id === id) return ["task", t.title];
+  return ["unknown", id];
+}
+
+// ---- static layout: measured, deterministic -------------------------------------------------------
+const ctx = document.createElement("canvas").getContext("2d");
+function textW(s, px, weight, mono) {
+  ctx.font = `${weight || 400} ${px}px ${mono ? "ui-monospace,Menlo,monospace" : "-apple-system,BlinkMacSystemFont,sans-serif"}`;
+  return ctx.measureText(s || "").width;
+}
+function mk(tag, attrs, parent) {
+  const n = document.createElementNS(NS, tag);
+  for (const k in attrs) n.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(n);
+  return n;
+}
+function boxNode(svgEl, id, x, y, lines, change, ghost) {
+  const g = mk("g", {class: "box", "data-id": id}, svgEl);
+  const badgeW = ghost ? 0 : textW(change.toUpperCase(), 10, 700) * 1.1 + 16;
+  const w = Math.max(140, textW(lines[0], 14, 600) + badgeW, ...lines.slice(1).map(l => textW(l, 11, 400, true))) + 28;
+  const h = 22 + lines.length * 18 + 8;
+  mk("rect", {x, y, rx: 10, ry: 10, width: w, height: h, fill: ghost ? "transparent" : "#1b212b",
+    stroke: COLOR[change] || "var(--existing)", "stroke-dasharray": change === "removed" || ghost ? "5 4" : ""}, g);
+  lines.forEach((l, i) => { const t = mk("text", {x: x + 14, y: y + 24 + i * 18, class: i ? "t2" : "t1"}, g); t.textContent = l; });
+  if (!ghost) { const b = mk("text", {x: x + w - 12, y: y + 16, "text-anchor": "end", class: "badge", fill: COLOR[change]}, g); b.textContent = change; }
+  g._box = {x, y, w, h};
+  el[id] = g;
+  return g._box;
+}
+function layout() {
+  // Left: the deployed resources, top to bottom in the order a request travels (page, endpoint, service,
+  // data). Right: the code abstractions in their existing hierarchy. Requests are lines with their shapes.
+  const stage = document.getElementById("stage");
+  stage.innerHTML = "";
+  mk("defs", {}, stage).innerHTML = Object.entries(COLOR).map(([k, c]) => `<marker id="arrow-${k}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:${c}"/></marker>`).join("");
+  const delta = dag.architecture_delta || {};
+  const lineLayer = mk("g", {}, stage);
+  const reqs = listed(delta.requests), rids = requestIds(reqs);
+  const labelW = Math.max(0, ...reqs.flatMap(r => [textW(r.label, 12, 600), textW("in  " + (r.input_shape || ""), 11, 400, true), textW("out " + (r.output_shape || ""), 11, 400, true)]));
+  mk("text", {x: 32, y: 32, class: "band"}, stage).textContent = "Deployed resources, in request order";
+  const rows = [[], [], [], []];
+  for (const r of listed(delta.resources)) rows[ROW[r.kind] ?? 3].push(r);
+  let y = 56, leftW = 0;
+  for (const row of rows) {
+    if (!row.length) continue;
+    let x = 32, h = 0;
+    for (const r of row) {
+      const b = boxNode(stage, r.id, x, y, [r.label, r.kind + (r.contract ? "  ·  " + r.contract : "")], r.change);
+      x += b.w + 40; h = Math.max(h, b.h);
+    }
+    leftW = Math.max(leftW, x - 40);
+    y += h + 92;                                 // room for a request label (3 lines) between two rows
+  }
+  const leftBottom = y - 92;
+  // requests
+  reqs.forEach((r, i) => {
+    const A = el[r.from] && el[r.from]._box, B = el[r.to] && el[r.to]._box;
+    if (!A || !B) return;
+    const g = mk("g", {class: "req", "data-id": rids[i]}, lineLayer);
+    const acx = A.x + A.w / 2, bcx = B.x + B.w / 2;
+    let d, mx, my, anchor;
+    if (Math.abs(A.y - B.y) < 1) {                // same row: a side-by-side line
+      const [L, R] = A.x < B.x ? [A, B] : [B, A];
+      const y0 = L.y + L.h / 2;
+      d = A.x < B.x ? `M${L.x + L.w} ${y0} H${R.x}` : `M${R.x} ${y0} H${L.x + L.w}`;
+      mx = (L.x + L.w + R.x) / 2; my = L.y - 40; anchor = "middle";
+    } else {
+      const down = B.y > A.y, y1 = down ? A.y + A.h : A.y, y2 = down ? B.y : B.y + B.h, k = down ? 1 : -1;
+      d = `M${acx} ${y1} C${acx} ${y1 + 40 * k} ${bcx} ${y2 - 40 * k} ${bcx} ${y2}`;
+      mx = Math.max(acx, bcx) + 12; my = (y1 + y2) / 2 - 22; anchor = "start";
+    }
+    const p = mk("path", {d, stroke: COLOR[r.change], "marker-end": `url(#arrow-${r.change})`, "stroke-dasharray": r.change === "removed" ? "6 5" : ""}, g);
+    mk("text", {x: mx, y: my, class: "lbl", "text-anchor": anchor}, g).textContent = r.label;
+    if (r.input_shape) mk("text", {x: mx, y: my + 15, "text-anchor": anchor}, g).textContent = "in  " + r.input_shape;
+    if (r.output_shape) mk("text", {x: mx, y: my + 30, "text-anchor": anchor}, g).textContent = "out " + r.output_shape;
+    el[rids[i]] = g; g._path = p;
+  });
+  const taken = Object.values(el).filter(g => !g._path).map(g => g._box);
+  for (const id of rids) { const pth = el[id] && el[id]._path; if (!pth) continue;
+    const L = pth.getTotalLength(); for (let t = 6; t < L - 6; t += 6) { const q = pth.getPointAtLength(t); taken.push({x: q.x - 1, y: q.y - 1, w: 2, h: 2}); } }
+  const hit = (a, b) => a.x < b.x + b.w + 6 && b.x < a.x + a.w + 6 && a.y < b.y + b.h + 4 && b.y < a.y + a.h + 4;
+  for (const id of rids) {
+    const g = el[id]; if (!g) continue;
+    const texts = [...g.querySelectorAll("text")];
+    const bb = () => { const r = texts.map(t => t.getBBox()); const x = Math.min(...r.map(b => b.x)), y = Math.min(...r.map(b => b.y));
+      return {x, y, w: Math.max(...r.map(b => b.x + b.width)) - x, h: Math.max(...r.map(b => b.y + b.height)) - y}; };
+    let dx = 0, dy = 0, tries = 0, box = bb();
+    while (taken.some(t => hit({...box, x: box.x + dx, y: box.y + dy}, t)) && tries++ < 80) { if (tries % 4) dx += 24; else { dx = 0; dy += 18; } }
+    texts.forEach(t => { t.setAttribute("x", +t.getAttribute("x") + dx); t.setAttribute("y", +t.getAttribute("y") + dy); });
+    box = bb(); taken.push(box);
+    g.insertBefore(mk("rect", {x: box.x - 6, y: box.y - 3, width: box.w + 12, height: box.h + 6, rx: 6, ry: 6, fill: "#161a21", opacity: 0.92}), texts[0]);
+    if (dx || dy) mk("path", {d: `M${box.x - 4} ${box.y + 6} h-${Math.min(dx, 24) + 2}`, stroke: "var(--line)", "stroke-width": 1}, g);
+  }
+  // the abstraction hierarchy, to the right of the widest resource row or request label
+  const abs = listed(delta.abstractions), absIds = new Set(abs.map(a => a.id));
+  const hx = Math.max(leftW, ...taken.map(b => b.x + b.w)) + 72;
+  mk("text", {x: hx, y: 32, class: "band"}, stage).textContent = "Code abstractions in the existing hierarchy";
+  const groups = {};
+  for (const a of abs) if (!absIds.has(a.parent)) (groups[a.parent || "(top level)"] = groups[a.parent || "(top level)"] || []).push(a);
+  let cy = 56;
+  for (const parent of Object.keys(groups)) {
+    const pb = boxNode(stage, "parent:" + parent, hx, cy, [parent, "existing parent"], "existing", true);
+    cy += pb.h + 16;
+    const place = (list, depth) => {
+      for (const a of list) {
+        const bx = hx + 28 + depth * 28;
+        const b = boxNode(stage, a.id, bx, cy, [a.name, a.kind + (a.file ? "  ·  " + a.file : "")].concat(a.shape ? [a.shape] : []), a.change);
+        el[a.id].insertBefore(mk("path", {class: "tree", d: `M${bx - 14} ${cy - 16} V${cy + b.h / 2} H${bx}`}), el[a.id].firstChild);
+        cy += b.h + 16;
+        place(abs.filter(c => c.parent === a.id), depth + 1);
+      }
+    };
+    place(groups[parent], 0);
+    cy += 24;
+  }
+  const bb = stage.getBBox();
+  const W = Math.ceil(bb.x + bb.width + 32), H = Math.ceil(Math.max(leftBottom, cy, bb.y + bb.height) + 24);
+  stage.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  stage.style.width = "100%"; stage.style.minWidth = Math.round(W * 0.8) + "px";   // fit the panel; never below 80 % text size
+  for (const id in el) el[id].style.opacity = 0;
+}
+
+// ---- one scene: the single motion owner is `running` -----------------------------------------------
+function stopAll() { running.forEach(a => a.cancel && a.cancel()); running = []; }
+function show(i, fromUser) {
+  stopAll();
+  idx = Math.max(0, Math.min(script.scenes.length - 1, i));
+  const s = script.scenes[idx], shows = new Set(s.shows), focus = new Set(s.focus || []);
+  // An item stays on screen after its first scene, dimmed; the items of this scene are at full strength.
+  const prior = new Set(); script.scenes.slice(0, idx).forEach(x => x.shows.forEach(id => prior.add(id)));
+  const entering = [], present = [], dim = [], hidden = [];
+  for (const id in el) {
+    const parentOf = id.startsWith("parent:");
+    const on = shows.has(id) || (parentOf && [...shows].some(x => (listed((dag.architecture_delta || {}).abstractions).find(a => a.id === x) || {}).parent === id.slice(7)));
+    const was = prior.has(id) || (parentOf && idx > 0);
+    if (on && !was && el[id].style.opacity === "0") entering.push(el[id]);
+    else if (on) present.push(el[id]);
+    else if (was) dim.push(el[id]);
+    else hidden.push(el[id]);
+  }
+  running.push(animate(dim, {opacity: 0.22, duration: 300, ease: "outQuint"}));
+  running.push(animate(hidden, {opacity: 0, duration: 200, ease: "outQuint"}));
+  running.push(animate(present, {opacity: 1, duration: 300, ease: "outQuint"}));
+  const boxes = entering.filter(g => !g._path), lines = entering.filter(g => g._path);
+  boxes.forEach(g => g.style.opacity = 0);
+  running.push(animate(boxes, {opacity: [0, 1], translateY: [12, 0], ...ENTER, delay: stagger(40)}));
+  const after = boxes.length ? 240 + boxes.length * 40 : 0;
+  lines.forEach((g, k) => {
+    g.style.opacity = 1;
+    const [draw] = svg.createDrawable(g._path);
+    running.push(animate(draw, {draw: ["0 0", "0 1"], duration: 600, ease: "outQuint", delay: after + k * 120}));
+    const texts = g.querySelectorAll("text");
+    running.push(animate(texts, {opacity: [0, 1], duration: 300, ease: "outQuint", delay: after + k * 120 + 300}));
+  });
+  for (const id in el) {                     // focus: the accent ring on the parts that this scene is about
+    const r = el[id].querySelector("rect");
+    if (r) r.setAttribute("stroke-width", focus.has(id) ? 3 : 1.5);
+    if (el[id]._path) el[id]._path.setAttribute("stroke-width", focus.has(id) ? 3.5 : 2);
+  }
+  renderPanel(s, focus);
+  if (playing && fromUser !== "keep") schedule();
+}
+function renderPanel(s, focus) {
+  const tasks = listed(dag.tasks);
+  document.getElementById("when").textContent = s.when === "before" ? "Before any task runs" :
+    s.when === "after" ? "After every task is merged" : `During task ${s.when}: ${(tasks.find(t => t.id === s.when) || {}).title || ""}`;
+  document.getElementById("stitle").textContent = `${s.id}  ${s.title}`;
+  document.getElementById("narration").textContent = s.narration;
+  const chips = document.getElementById("chips"); chips.innerHTML = "";
+  for (const id of s.shows) {
+    const [kind, text] = itemLabel(id);
+    const c = document.createElement("span"); c.className = "chip" + (focus.has(id) ? " focus" : "");
+    c.innerHTML = `<b></b> `; c.firstChild.textContent = id; c.append(`${kind}: ${text}`);
+    chips.appendChild(c);
+  }
+  document.querySelectorAll(".step").forEach(n => {
+    const order = ["before", ...tasks.map(t => t.id), "after"];
+    n.classList.toggle("on", n.dataset.when === s.when);
+    n.classList.toggle("done", order.indexOf(n.dataset.when) < order.indexOf(s.when));
+  });
+  document.getElementById("count").textContent = `Scene ${idx + 1} of ${script.scenes.length}`;
+  document.getElementById("note").value = (notes.notes[s.id] || {}).text || "";
+  document.getElementById("saved").textContent = notes.notes[s.id] ? "Saved " + notes.notes[s.id].time : "";
+}
+
+// ---- play / pause / step: a pausable sequence -------------------------------------------------------
+let fill = null;
+function dwell(s) { return 4000 + s.narration.length * 45; }
+function schedule() {
+  clearTimeout(timer); if (fill) fill.cancel();
+  if (!playing) return;
+  const ms = dwell(script.scenes[idx]);
+  fill = animate("#fill", {scaleX: [0, 1], duration: ms, ease: "linear"});
+  timer = setTimeout(() => { if (idx < script.scenes.length - 1) show(idx + 1); else setPlaying(false); }, ms);
+}
+function setPlaying(p) {
+  playing = p;
+  document.getElementById("play").textContent = p ? "Pause" : "Play";
+  if (p) schedule(); else { clearTimeout(timer); if (fill) fill.pause(); }
+}
+
+// ---- notes: saved per scene, then sent as one revision request -------------------------------------
+let saveT = null;
+async function saveNote() {
+  const s = script.scenes[idx], text = document.getElementById("note").value;
+  const r = await fetch("notes", {method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({scene: s.id, text, dag_digest: script.dag_digest})});
+  if (!r.ok) { document.getElementById("saved").textContent = "Not saved: " + r.status + " " + r.statusText; return; }
+  notes = await r.json();
+  document.getElementById("saved").textContent = notes.notes[s.id] ? "Saved " + notes.notes[s.id].time : "Note removed";
+}
+
+async function main() {
+  const get = p => fetch(p, {cache: "no-store"}).then(r => { if (!r.ok) throw new Error(p + ": " + r.status); return r.json(); });
+  [dag, script, notes] = await Promise.all([get("dag.json"), get("script.json"), get("notes.json")]);
+  document.title = `${dag.id} walk-through`;
+  document.getElementById("title").textContent = `${dag.id}: ${dag.title}`;
+  document.getElementById("digest").textContent = "DAG " + script.dag_digest;
+  const tl = document.getElementById("timeline");
+  const steps = [["before", "Before"], ...listed(dag.tasks).map(t => [t.id, t.id]), ["after", "After"]];
+  for (const [w, label] of steps) {
+    const b = document.createElement("span"); b.className = "step"; b.dataset.when = w; b.textContent = label;
+    const t = listed(dag.tasks).find(x => x.id === w); if (t) b.title = t.title;
+    tl.appendChild(b);
+  }
+  layout();
+  show(0);
+  document.getElementById("prev").onclick = () => show(idx - 1);
+  document.getElementById("next").onclick = () => show(idx + 1);
+  document.getElementById("play").onclick = () => setPlaying(!playing);
+  document.getElementById("note").addEventListener("input", () => {
+    if (playing) setPlaying(false);              // writing a note pauses the sequence
+    clearTimeout(saveT); saveT = setTimeout(saveNote, 600);
+  });
+  document.getElementById("submit").onclick = async () => {
+    await saveNote();
+    const r = await fetch("submit", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
+    const out = r.ok ? await r.json() : null;
+    document.getElementById("saved").textContent = out ? `Sent: ${out.notes} scene note(s) in revision.md for the DAG writer` : "Not sent: " + r.status;
+  };
+  document.addEventListener("keydown", e => {
+    if (e.target.tagName === "TEXTAREA") return;
+    if (e.key === "ArrowRight") show(idx + 1);
+    else if (e.key === "ArrowLeft") show(idx - 1);
+    else if (e.key === " ") { e.preventDefault(); setPlaying(!playing); }
+  });
+}
+main().catch(e => { document.body.insertAdjacentHTML("afterbegin", `<div id="err"></div>`); document.getElementById("err").textContent = "The walk-through did not load: " + e.message; });
+</script>
+</html>

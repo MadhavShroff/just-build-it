@@ -1,0 +1,118 @@
+{
+ "schemaVersion": 1,
+ "node": "N01",
+ "dag_digest": "sha256:b0affe8208096aba238e53f803e1451f8c4803eb0a17a3239a3f4fddea96c442",
+ "scenes": [
+  {
+   "id": "S01",
+   "title": "Where we start",
+   "when": "before",
+   "narration": "Today the backend reads contacts from the mongo contacts store, and the /contacts page lists them with no search. ContactsModule and ContactsPage are the existing parents that the new parts join.",
+   "shows": [
+    "api",
+    "db",
+    "ui"
+   ],
+   "focus": [
+    "api",
+    "db"
+   ]
+  },
+  {
+   "id": "S02",
+   "title": "The design choice",
+   "when": "before",
+   "narration": "Search reads the existing name-key index, so no new collection is made. This keeps every read inside the Project filter that the store already enforces.",
+   "shows": [
+    "D1",
+    "db",
+    "N01-C01"
+   ],
+   "focus": [
+    "D1"
+   ]
+  },
+  {
+   "id": "S03",
+   "title": "Task N01-1 adds the search route",
+   "when": "N01-1",
+   "narration": "N01-1 adds GET /contacts/search, which takes { projectId: Id, q: String } and returns { items: Contact[] }. ContactSearchService owns the query rules, and nameKey() normalises the text the same way the index does.",
+   "shows": [
+    "search",
+    "api",
+    "db",
+    "search->api",
+    "api->db",
+    "svc",
+    "key",
+    "N01-C01",
+    "N01-1",
+    "N01-B01"
+   ],
+   "focus": [
+    "search",
+    "search->api",
+    "api->db",
+    "svc",
+    "key"
+   ]
+  },
+  {
+   "id": "S04",
+   "title": "Task N01-2 adds a short cache",
+   "when": "N01-2",
+   "narration": "N01-2 puts a redis cache in front of the query. The service reads { key: String } first and gets { items: Contact[] } or null, so a repeated search does not hit mongo for 30 seconds.",
+   "shows": [
+    "cache",
+    "api->cache",
+    "api",
+    "N01-2",
+    "N01-B02"
+   ],
+   "focus": [
+    "cache",
+    "api->cache"
+   ]
+  },
+  {
+   "id": "S05",
+   "title": "Task N01-3 adds the search box",
+   "when": "N01-3",
+   "narration": "N01-3 adds ContactSearchBox to the /contacts page behind the contactSearch flag. As the user types, the page sends { q: String } and draws the items that come back.",
+   "shows": [
+    "ui",
+    "ui->search",
+    "box",
+    "contacts",
+    "N01-3",
+    "N01-B03"
+   ],
+   "focus": [
+    "ui->search",
+    "box",
+    "contacts"
+   ]
+  },
+  {
+   "id": "S06",
+   "title": "How it joins up",
+   "when": "after",
+   "narration": "A user types a name on /contacts; the request goes to the route, the service, the cache and then the index. Behaviour N01-B01 proves that only contacts of the current Project come back.",
+   "shows": [
+    "ui",
+    "search",
+    "api",
+    "cache",
+    "db",
+    "ui->search",
+    "search->api",
+    "api->cache",
+    "api->db",
+    "N01-B01"
+   ],
+   "focus": [
+    "N01-B01"
+   ]
+  }
+ ]
+}

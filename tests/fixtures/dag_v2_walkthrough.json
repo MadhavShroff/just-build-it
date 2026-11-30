@@ -1,0 +1,394 @@
+{
+ "schemaVersion": 2,
+ "project": "demo",
+ "repo": ".",
+ "mode": "existing",
+ "base": "0123456789abcdef0123456789abcdef01234567",
+ "writer": [
+  {
+   "stage": "architect",
+   "model": "claude-opus-5-5",
+   "receipt": "receipts/architect.receipt"
+  }
+ ],
+ "completed_deps": [],
+ "nodes": [
+  {
+   "id": "N01",
+   "title": "Contact search",
+   "spec": "docs/N01-SPEC.md",
+   "plan": "docs/N01-PLAN.md",
+   "user_summary": "A user types a name and sees the matching contacts of the current Project.",
+   "screens": [
+    {
+     "id": "contacts",
+     "route": "/contacts",
+     "state": "search results"
+    }
+   ],
+   "architecture": {
+    "components": [
+     "backend contacts module",
+     "contacts page"
+    ],
+    "decisions": [
+     {
+      "id": "D1",
+      "reason": "The index already holds the normalised name key.",
+      "decision": "Search reads the existing name-key index; no new collection.",
+      "files": [
+       "src/contacts/search.ts"
+      ]
+     }
+    ]
+   },
+   "architecture_delta": {
+    "resources": [
+     {
+      "id": "ui",
+      "kind": "page",
+      "label": "/contacts page",
+      "change": "changed"
+     },
+     {
+      "id": "search",
+      "kind": "endpoint",
+      "label": "GET /contacts/search",
+      "change": "added",
+      "contract": "N01-C01"
+     },
+     {
+      "id": "api",
+      "kind": "service",
+      "label": "backend",
+      "change": "existing"
+     },
+     {
+      "id": "cache",
+      "kind": "cache",
+      "label": "redis search cache",
+      "change": "added"
+     },
+     {
+      "id": "db",
+      "kind": "store",
+      "label": "mongo contacts",
+      "change": "existing"
+     }
+    ],
+    "requests": [
+     {
+      "from": "ui",
+      "to": "search",
+      "label": "type to search",
+      "change": "added",
+      "input_shape": "{ q: String }",
+      "output_shape": "{ items: Contact[] }"
+     },
+     {
+      "from": "search",
+      "to": "api",
+      "label": "route to service",
+      "change": "added",
+      "input_shape": "{ projectId: Id, q: String }"
+     },
+     {
+      "from": "api",
+      "to": "cache",
+      "label": "read cached result",
+      "change": "added",
+      "input_shape": "{ key: String }",
+      "output_shape": "{ items: Contact[] } | null"
+     },
+     {
+      "from": "api",
+      "to": "db",
+      "label": "name-key index query",
+      "change": "changed",
+      "input_shape": "{ projectId, nameKey: /^an/ }",
+      "output_shape": "Contact[]"
+     }
+    ],
+    "abstractions": [
+     {
+      "id": "svc",
+      "name": "ContactSearchService",
+      "kind": "class",
+      "parent": "ContactsModule",
+      "change": "added",
+      "reason": "One owner for the query rules.",
+      "shape": "search(projectId: Id, q: String): Contact[]",
+      "file": "src/contacts/search.ts"
+     },
+     {
+      "id": "key",
+      "name": "nameKey()",
+      "kind": "function",
+      "parent": "svc",
+      "change": "added",
+      "reason": "The same normalisation as the index.",
+      "shape": "nameKey(q: String): String",
+      "file": "src/contacts/name-key.ts"
+     },
+     {
+      "id": "box",
+      "name": "ContactSearchBox",
+      "kind": "component",
+      "parent": "ContactsPage",
+      "change": "added",
+      "reason": "The input and the result list.",
+      "shape": "<ContactSearchBox onResults />",
+      "file": "ui/contacts/SearchBox.tsx"
+     }
+    ]
+   },
+   "contracts": [
+    {
+     "id": "N01-C01",
+     "kind": "route",
+     "signature": "GET /contacts/search?q -> { items: Contact[] }",
+     "file": "src/contacts/search.ts",
+     "symbol": "searchContacts"
+    }
+   ],
+   "behaviours": [
+    {
+     "id": "N01-B01",
+     "case_id": "N01-T01",
+     "ears": "WHEN a user searches a name THE SYSTEM SHALL return only contacts of the current Project",
+     "user_visible": true,
+     "before": "No search box.",
+     "after": "Results appear as the user types.",
+     "screen": "contacts",
+     "contracts": [
+      "N01-C01"
+     ],
+     "tests": [
+      {
+       "id": "N01-B01-t1",
+       "case_id": "N01-T01",
+       "file": "src/contacts/__tests__/search.spec.ts",
+       "title": "N01-T01 search returns only contacts of the current Project",
+       "runner": "jest",
+       "given": "two Projects with a contact named Ana each",
+       "when": "Project A searches 'an'",
+       "then": "one result, from Project A",
+       "assert": [
+        {
+         "target": "result.items.length",
+         "op": "toBe",
+         "value": 1
+        }
+       ],
+       "base_failure": {
+        "kind": "not_implemented",
+        "match": "searchContacts"
+       },
+       "mutants": [
+        {
+         "file": "src/contacts/search.ts",
+         "symbol": "searchContacts",
+         "op": "drop-call"
+        }
+       ],
+       "fixtures": [
+        "mongo"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "N01-B02",
+     "case_id": "N01-T02",
+     "ears": "WHEN a user repeats a search within 30 seconds THE SYSTEM SHALL answer from the cache",
+     "user_visible": false,
+     "contracts": [
+      "N01-C01"
+     ],
+     "tests": [
+      {
+       "id": "N01-B02-t1",
+       "case_id": "N01-T02",
+       "file": "src/contacts/__tests__/search-cache.spec.ts",
+       "title": "N01-T02 a repeated search reads the cache",
+       "runner": "jest",
+       "given": "two Projects with a contact named Ana each",
+       "when": "Project A searches 'an'",
+       "then": "one result, from Project A",
+       "assert": [
+        {
+         "target": "result.items.length",
+         "op": "toBe",
+         "value": 1
+        }
+       ],
+       "base_failure": {
+        "kind": "not_implemented",
+        "match": "cachedSearch"
+       },
+       "mutants": [
+        {
+         "file": "src/contacts/search-cache.ts",
+         "symbol": "cachedSearch",
+         "op": "drop-call"
+        }
+       ],
+       "fixtures": [
+        "redis"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "N01-B03",
+     "case_id": "N01-T03",
+     "ears": "WHEN the contactSearch flag is on and a user types THE SYSTEM SHALL show the matching contacts under the box",
+     "user_visible": true,
+     "before": "The page lists every contact.",
+     "after": "A search box filters the list.",
+     "screen": "contacts",
+     "contracts": [
+      "N01-C01"
+     ],
+     "tests": [
+      {
+       "id": "N01-B03-t1",
+       "case_id": "N01-T03",
+       "file": "ui/contacts/__tests__/SearchBox.spec.tsx",
+       "title": "N01-T03 typing shows the matches",
+       "runner": "jest",
+       "given": "two Projects with a contact named Ana each",
+       "when": "Project A searches 'an'",
+       "then": "one result, from Project A",
+       "assert": [
+        {
+         "target": "result.items.length",
+         "op": "toBe",
+         "value": 1
+        }
+       ],
+       "base_failure": {
+        "kind": "not_implemented",
+        "match": "ContactSearchBox"
+       },
+       "mutants": [
+        {
+         "file": "ui/contacts/SearchBox.tsx",
+         "symbol": "ContactSearchBox",
+         "op": "drop-call"
+        }
+       ],
+       "fixtures": [
+        {
+         "none": "a UI test with no service"
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "feature_flag": {
+    "name": "contactSearch",
+    "default": false
+   },
+   "tasks": [
+    {
+     "id": "N01-1",
+     "title": "Contact search route",
+     "goal": "Add the search route and its service.",
+     "deps": [],
+     "behaviours": [
+      "N01-B01"
+     ],
+     "owns": [
+      {
+       "path": "src/contacts/search.ts",
+       "kind": "create",
+       "source": "hand"
+      }
+     ],
+     "services": [
+      "mongo"
+     ],
+     "acceptance": "jest --runTestsByPath src/contacts/__tests__/search.spec.ts",
+     "invariants": [
+      {
+       "none": "no auth or tenancy rule beyond the Project filter in B01"
+      }
+     ],
+     "complexity": "S",
+     "effort": "S",
+     "read_only": [
+      "src/contacts/__tests__/search.spec.ts"
+     ]
+    },
+    {
+     "id": "N01-2",
+     "title": "Search cache",
+     "goal": "Cache the search result for 30 seconds per Project and query.",
+     "deps": [
+      "N01-1"
+     ],
+     "behaviours": [
+      "N01-B02"
+     ],
+     "owns": [
+      {
+       "path": "src/contacts/search-cache.ts",
+       "kind": "create",
+       "source": "hand"
+      }
+     ],
+     "services": [
+      "redis"
+     ],
+     "acceptance": "jest src/contacts/__tests__/search-cache.spec.ts",
+     "invariants": [
+      {
+       "none": "no auth or tenancy rule beyond the Project filter in B01"
+      }
+     ],
+     "complexity": "S",
+     "effort": "S",
+     "read_only": [
+      "src/contacts/__tests__/search-cache.spec.ts"
+     ]
+    },
+    {
+     "id": "N01-3",
+     "title": "Search box on the contacts page",
+     "goal": "Add the search box and the result list behind the contactSearch flag.",
+     "deps": [
+      "N01-1"
+     ],
+     "behaviours": [
+      "N01-B03"
+     ],
+     "owns": [
+      {
+       "path": "ui/contacts/SearchBox.tsx",
+       "kind": "create",
+       "source": "hand"
+      }
+     ],
+     "services": [
+      {
+       "none": "UI only, no backing service"
+      }
+     ],
+     "acceptance": "jest ui/contacts/__tests__/SearchBox.spec.tsx",
+     "invariants": [
+      {
+       "none": "no auth or tenancy rule beyond the Project filter in B01"
+      }
+     ],
+     "complexity": "S",
+     "effort": "S",
+     "read_only": [
+      "ui/contacts/__tests__/SearchBox.spec.tsx"
+     ]
+    }
+   ]
+  }
+ ]
+}
