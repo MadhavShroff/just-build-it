@@ -16,6 +16,14 @@ Checks (each finding carries its code):
   L004 descriptor-file   A v2 test descriptor names a file that is not in the task's
                          `read_only` list, so no stage is set to create it and the
                          implementer could edit the test it must pass.
+  L005 owns-elsewhere    An owned path is absent at the base commit, and a file with the
+                         same name exists at another path (the R01-B4a case: the DAG named
+                         scripts/e01-census.mjs; the file is tangram-backend/nest-backend/scripts/).
+
+Severity (`severity`): an ERROR stops a load, an edit or a run start; a WARNING is reported.
+A v1 DAG cannot declare a created file, so on v1 only L005 is an error. On v2 every rule except
+L002 is an error. L002 is a warning in both: the scheduler's file lease already keeps two such tasks
+from running at once, and the finding reports the merge-order risk.
 
 An owned path that does not exist is legal only when an ancestor task owns it,
 or when the task declares it in `creates` (the task makes the file itself).
@@ -32,7 +40,6 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any, Iterable
 
-from . import dag_loader
 from .waves import _owns_overlap, _paths_overlap
 
 GLOB_CHARS = set("*?[")
@@ -53,6 +60,15 @@ class Finding:
         return f"{self.code} {self.task}{where}: {self.message}"
 
 
+ERROR, WARNING = "error", "warning"
+_V2_ERRORS = {"L001", "L003", "L004", "L005"}
+_V1_ERRORS = {"L005"}
+
+
+def severity(finding: "Finding", version: int) -> str:
+    return ERROR if finding.code in (_V2_ERRORS if version >= 2 else _V1_ERRORS) else WARNING
+
+
 class Tree:
     """The set of paths at one git commit, read once."""
 
@@ -65,6 +81,7 @@ class Tree:
         for d in list(self.dirs):
             parts = Path(d).parts
             self.dirs.update(str(Path(*parts[:i])) for i in range(1, len(parts)))
+        self._by_name: dict[str, list[str]] | None = None
 
     @classmethod
     def from_files(cls, files: Iterable[str]) -> "Tree":
@@ -75,7 +92,17 @@ class Tree:
         for f in tree.files:
             parts = Path(f).parts
             tree.dirs.update(str(Path(*parts[:i])) for i in range(1, len(parts)))
+        tree._by_name = None
         return tree
+
+    def same_name(self, path: str) -> list[str]:
+        """Files at other paths whose name equals the last segment of `path`."""
+        if self._by_name is None:
+            self._by_name = {}
+            for f in self.files:
+                self._by_name.setdefault(Path(f).name, []).append(f)
+        name = Path(path.rstrip("/")).name
+        return sorted(f for f in self._by_name.get(name, ()) if f != path)
 
     def exists(self, path: str) -> bool:
         p = path.rstrip("/")
@@ -142,7 +169,15 @@ def lint_tasks(tasks_list: list[dict[str, Any]], tree: Tree) -> list[Finding]:
     for tid in ids:
         task = tasks[tid]
         for own in task.get("owns") or ():
-            if _is_glob(own) or tree.exists(own) or _made_by(own, tid, tasks, anc):
+            if _is_glob(own) or tree.exists(own):
+                continue
+            elsewhere = tree.same_name(own)
+            if elsewhere:
+                shown = ", ".join(elsewhere[:3]) + (f" and {len(elsewhere) - 3} more" if len(elsewhere) > 3 else "")
+                findings.append(Finding("L005", tid, f"owned path is absent at the base commit; a file with "
+                                        f"the same name exists at {shown}", own))
+                continue
+            if _made_by(own, tid, tasks, anc):
                 continue
             findings.append(Finding("L001", tid, "owned path is absent at the base commit; no ancestor "
                                     "owns it and the task does not list it in 'creates'", own))
@@ -176,7 +211,36 @@ def lint_tasks(tasks_list: list[dict[str, Any]], tree: Tree) -> list[Finding]:
     return findings
 
 
+def check(tasks: list[dict[str, Any]], *, repo: str | Path, base: str, version: int) -> tuple[list[Finding], list[Finding]]:
+    """The one lint entry point for JBI's pipeline. Returns (errors, warnings).
+
+    `repo` must be a git repository that holds `base`; a caller with no tree passes a
+    `Tree.from_files` result to `lint_tasks` instead. Raises `TreeUnavailable` when the base
+    commit cannot be read, so a caller decides whether that stops it."""
+    try:
+        tree = Tree(Path(repo).expanduser(), base)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        detail = exc.stderr.decode().strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
+        raise TreeUnavailable(f"cannot read base '{base}' in {repo}: {detail}") from exc
+    findings = lint_tasks(tasks, tree)
+    errors = [f for f in findings if severity(f, version) == ERROR]
+    return errors, [f for f in findings if f not in errors]
+
+
+class TreeUnavailable(RuntimeError):
+    """The base commit cannot be read, so no content check can run."""
+
+
+def describe(errors: list[Finding], limit: int = 12) -> str:
+    """One message that names each rule id and path, for a refusal or a repair prompt."""
+    lines = [f.line() for f in errors[:limit]]
+    if len(errors) > limit:
+        lines.append(f"... {len(errors) - limit} more")
+    return f"dag-lint: {len(errors)} error(s):\n  " + "\n  ".join(lines)
+
+
 def lint(source: str | Path, *, repo: Path | None = None, base: str | None = None) -> list[Finding]:
+    from . import dag_loader                      # the loader imports this module
     doc = dag_loader.load_document(source)
     repo = Path(repo or doc.get("repo") or ".").expanduser()
     base = base or str(doc.get("base") or "HEAD")
@@ -190,6 +254,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base", help="commit to check against (default: the DAG 'base' field, else HEAD)")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
+    from . import dag_loader                      # the loader imports this module
     try:
         findings = lint(args.dag, repo=args.repo, base=args.base)
     except dag_loader.Invalid as exc:

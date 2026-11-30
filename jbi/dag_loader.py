@@ -359,6 +359,8 @@ def parse_dag_json(text: str) -> dict[str, Any]:
         doc["base"] = str(raw["base"]).strip()
     if str(raw.get("branch") or "").strip():
         doc["branch"] = str(raw["branch"]).strip()
+    if raw.get("schemaVersion") == 2:
+        doc["schemaVersion"] = 2
     if manual_groups is not None and waves_mode == "explicit":
         doc["wave_groups"] = manual_groups
     validated = validate(doc)
@@ -452,3 +454,31 @@ def load(source: str | Path, *, revision: int = 1, strict_spec: bool = False,
 
 
 load_plan = load
+
+
+def lint_document(doc: dict[str, Any], *, repo: str | Path | None = None, base: str | None = None,
+                  version: int | None = None) -> tuple[list, list]:
+    """Run dag-lint on a loaded document against its repo and base (docs/DAG-WRITER-REQUIREMENTS.md R2).
+
+    Returns (errors, warnings). A document whose repo is not a git repository, or that names no
+    base, returns ([], []): there is no tree to check against. A base that cannot be read raises
+    `Invalid`, because a DAG that names a base JBI cannot read is itself wrong."""
+    from . import dag_lint
+    target = Path(repo or doc.get("repo") or ".").expanduser()
+    commit = base or doc.get("base")
+    if not commit or not (target / ".git").exists():
+        return [], []
+    try:
+        return dag_lint.check(doc["tasks"], repo=target, base=str(commit),
+                              version=int(version or doc.get("schemaVersion") or 1))
+    except dag_lint.TreeUnavailable as exc:
+        raise Invalid(str(exc)) from exc
+
+
+def refuse_lint_errors(doc: dict[str, Any], **kwargs: Any) -> list:
+    """Raise `Invalid` naming each lint ERROR (rule id and path); return the warnings."""
+    from . import dag_lint
+    errors, warnings = lint_document(doc, **kwargs)
+    if errors:
+        raise Invalid(dag_lint.describe(errors), lint=[f.line() for f in errors])
+    return warnings

@@ -106,6 +106,33 @@ def _serialize_doc(doc: dict[str, Any], is_yaml: bool) -> str:
     return json.dumps(doc, indent=2) + "\n"
 
 
+def _lint_keys(text: str) -> set[tuple[str, str, str]]:
+    """The (rule, task, path) of each dag-lint ERROR in a DAG text; empty when there is no tree."""
+    errors, _ = dag_loader.lint_document(dag_loader.load_document(text))
+    return {(f.code, f.task, f.path) for f in errors}
+
+
+def _refuse_new_lint_errors(path: Path, text: str) -> None:
+    """Refuse an edit that ADDS a dag-lint error (docs/DAG-WRITER-REQUIREMENTS.md R2).
+
+    An error that the file already held is not the edit's fault, so the writer can still
+    work on a file with old errors; it cannot make the file worse."""
+    after = _lint_keys(text)
+    if not after:
+        return
+    before: set[tuple[str, str, str]] = set()
+    if path.exists():
+        try:
+            before = _lint_keys(path.read_text(encoding="utf-8"))
+        except dag_loader.Invalid:
+            before = set()          # the old file did not load; every error is new to a loadable file
+    added = sorted(after - before)
+    if added:
+        lines = [f"{code} {task}" + (f" [{p}]" if p else "") for code, task, p in added]
+        raise dag_loader.Invalid(f"dag-lint: the edit adds {len(added)} error(s):\n  " + "\n  ".join(lines),
+                                 lint=lines)
+
+
 def _validate_and_write(path: Path, doc: dict[str, Any], is_yaml: bool, *, allow_empty: bool = False) -> dict[str, Any] | None:
     text = _serialize_doc(doc, is_yaml)
     items = doc.get("nodes") if "nodes" in doc else doc.get("tasks")
@@ -121,6 +148,7 @@ def _validate_and_write(path: Path, doc: dict[str, Any], is_yaml: bool, *, allow
         plan = None
     else:
         plan = dag_loader.load(text)
+        _refuse_new_lint_errors(path, text)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(text, encoding="utf-8")

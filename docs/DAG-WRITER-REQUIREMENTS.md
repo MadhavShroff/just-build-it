@@ -19,6 +19,27 @@ Founder: "build dag lint into the DAG specification process. This should also be
 - Content checks against the base commit: L001 owned path absent, L002 overlapping owns not ordered by deps,
   L003 acceptance path absent (built, commit 043bd48). More rules: design section 6.1.
 - Check: tests/test_dag_lint.py; a red run on the real wave 6/7 files.
+- L005 owns-elsewhere: an owned path is absent and a file with the same name exists at another path
+  (the R01-B4a case). Severity: on v1 only L005 is an ERROR, because a v1 DAG cannot declare a created
+  file; on v2 every rule except L002 is an ERROR. L002 is a WARNING, because the file lease already keeps
+  two such tasks from running at once.
+
+### R2 acceptance: dag-lint in JBI's pipeline
+Founder (to main, 2026-11-30): "That dag lint should be built into jbi as well, and should be invoked in
+its pipeline for when a DAG is to be written." One named test per entry point in
+tests/test_dag_lint_pipeline.py; each test fails when its wiring is removed (checked 2026-11-30).
+- WHEN the planner model writes a plan with a lint error THE SYSTEM SHALL send the rule ids and paths
+  into the existing repair turn (`planner._lint_model_plan`). A plan has no tree yet, so only L002
+  applies. The deterministic fallback plan is not linted. Test: `test_planner_sends_a_lint_error_into_the_repair_turn`.
+- WHEN `plan.load` receives a DAG with a lint ERROR THE SYSTEM SHALL refuse it with `payload_invalid`,
+  naming each rule id and path, and store no plan. A WARNING is logged and the load continues.
+  Test: `test_plan_load_refuses_a_dag_with_a_lint_error_and_names_the_rule_and_path`.
+- WHEN a `dag_tool` edit command would ADD a lint ERROR THE SYSTEM SHALL refuse the edit and leave the
+  file unchanged. An error that the file already held does not block an edit.
+  Test: `test_dag_tool_refuses_an_edit_that_adds_a_lint_error_and_leaves_the_file_unchanged`.
+- WHEN a stored run resumes THE SYSTEM SHALL lint its unfinished tasks against the base branch tip as it
+  is now, and log each finding. A finding does not stop the resumed run, because a refusal could strand
+  merged work. Test: `test_resume_lints_the_stored_plan_against_the_current_base_tip`.
 
 ## R3. Named unit test descriptors that a verifier picks up deterministically
 Founder: "This specification should also include names of unit tests that a verifier can deterministically

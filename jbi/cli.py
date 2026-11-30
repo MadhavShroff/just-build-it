@@ -508,6 +508,7 @@ class Run:
         self.runtime = self._runtime()
         self.engine.runtime = self.runtime
         if resume_dir is not None:
+            self._lint_stored_plan()
             phase = self.store.read("/run/phase")
             if phase == "execute":
                 self.runtime.start_execution()
@@ -649,6 +650,25 @@ class Run:
             changes.set("accounts", name, account)
         self.store.commit("account.status", changes)
 
+    def _lint_stored_plan(self) -> None:
+        """On resume, re-run dag-lint on the unfinished tasks against the current base tip.
+
+        A finding is logged, never a stop: a resumed run may hold merged work, and a refusal
+        here would strand it. The log line names each rule id and path, so the founder sees
+        that the base moved under the plan."""
+        from . import dag_lint
+        result = _lint_open_tasks(self.store)
+        if result is None:
+            return
+        errors, warnings = result
+        if errors:
+            self.store.log("plan", "dag-lint on resume: the base moved under the plan. "
+                           + dag_lint.describe(errors, limit=5).replace("\n  ", "; "),
+                           etype="plan.updated", lint_errors=len(errors), lint_warnings=len(warnings))
+        elif warnings:
+            self.store.log("plan", f"dag-lint on resume: {len(warnings)} warning(s); first: {warnings[0].line()}",
+                           etype="plan.updated", lint_warnings=len(warnings))
+
     def _runtime(self):
         from .supervisor import Supervisor
         # The supervisor reads the repository from state.run.target, which the user sets in
@@ -763,6 +783,26 @@ def signal_handler(run: Run, kill=hard_kill):
             {"id": f"sig-{time.time_ns()}", "type": "run.stop", "payload": {"mode": "standdown"}}),
             name="jbi-standdown", daemon=True).start()
     return on_signal
+
+
+def _lint_open_tasks(store) -> tuple[list, list] | None:
+    """dag-lint the stored plan's unfinished tasks against the base branch tip as it is NOW.
+
+    A resumed run keeps its stored plan, but the base commit may have moved since the plan
+    loaded (docs/DAG-WRITER-REQUIREMENTS.md R2). Returns None when there is no tree to check."""
+    from . import dag_lint
+    plan = store.read("/plan") or {}
+    tasks = [t for t in (plan.get("tasks") or {}).values()
+             if isinstance(t, dict) and t.get("status") not in ("done", "skipped")]
+    repo = store.read("/run/target")
+    base = store.read("/bootstrap/base_branch") or "HEAD"
+    if not tasks or not repo or not (Path(repo) / ".git").exists():
+        return None
+    version = 2 if any("owns_spec" in t for t in tasks) else 1
+    try:
+        return dag_lint.check(tasks, repo=repo, base=base, version=version)
+    except dag_lint.TreeUnavailable:
+        return None
 
 
 def serve(args: argparse.Namespace, *, resume_dir: Path | None = None) -> int:

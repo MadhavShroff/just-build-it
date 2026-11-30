@@ -116,6 +116,7 @@ class Engine:
             doc = dag_loader.parse_dag_json(text) if is_json else dag_loader.validate(dag_loader.parse(text))
         else:
             doc = dag_loader.load_document(Path(payload["path"]))
+        self._lint_plan(doc, payload)
         revision = self.store.read("/plan/revision", 0) + 1
         plan = waves.compile_plan(doc, revision)
         name = doc.get("project") or self.store.read("/run/name")
@@ -137,6 +138,21 @@ class Engine:
         self._phase("execute", "Plan loaded")
         if payload.get("start", True) and self.runtime is not None:
             self.runtime.start_execution()
+
+    def _lint_plan(self, doc: dict, payload: dict) -> None:
+        """dag-lint before a plan enters the store (docs/DAG-WRITER-REQUIREMENTS.md R2).
+
+        An ERROR refuses the load with payload_invalid, naming each rule id and path. A
+        WARNING is logged and the load continues. The repo is the payload target, else the
+        DAG's repo; the base is the DAG's base."""
+        repo = payload.get("target") or doc.get("repo")
+        try:
+            warnings = dag_loader.refuse_lint_errors(doc, repo=repo)
+        except dag_loader.Invalid as exc:
+            raise ProtocolError("payload_invalid", exc.message, **(exc.details or {})) from exc
+        if warnings:
+            self.store.log("plan", f"dag-lint: {len(warnings)} warning(s); first: {warnings[0].line()}",
+                           etype="plan.updated", lint_warnings=len(warnings))
 
     def _intake_say(self, ctype: str, payload: dict) -> None:
         self._say("user", payload["text"])

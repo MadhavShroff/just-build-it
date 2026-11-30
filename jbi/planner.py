@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from . import waves
+from . import dag_lint, waves
 from .llm import Completer, CompletionError, Prompt
 from .protocol import TASK_ID, ProtocolError
 
@@ -213,6 +213,21 @@ def _plan_prompt(state: dict, repair: str | None = None, previous: str = "") -> 
                   context={"messages": state.get("intake", {}).get("messages", []), "error": repair})
 
 
+def _lint_model_plan(tasks: list[dict]) -> str:
+    """dag-lint on a model-written plan (docs/DAG-WRITER-REQUIREMENTS.md R2).
+
+    A plan written here has no repository tree yet, so only the rules that need no tree
+    apply: two tasks whose owns overlap must be ordered by deps (L002). In a model plan that
+    is an error, so the repair turn fixes it. The deterministic fallback plan is never linted
+    here: its tasks share "**", and the scheduler's file lease runs them one at a time."""
+    findings = dag_lint.lint_tasks(tasks, dag_lint.Tree.from_files([]))
+    unordered = [f for f in findings if f.code == "L002"]
+    if not unordered:
+        return ""
+    return (dag_lint.describe(unordered) + "\nTwo tasks that own the same path must be ordered: add one "
+            "task to the other's deps, or give each task its own paths.")
+
+
 def _try_plan(completer: Completer, prompt: Prompt, state: dict) -> tuple[Result | None, str, str]:
     """Ask once. Returns (result, error, raw_text); result is None when the plan is unusable."""
     text = completer(prompt).text              # a CompletionError reaches finish()
@@ -226,6 +241,9 @@ def _try_plan(completer: Completer, prompt: Prompt, state: dict) -> tuple[Result
         waves.validate(tasks)
     except (ProtocolError, TypeError, AttributeError) as error:
         return None, getattr(error, "message", str(error)), text
+    lint_error = _lint_model_plan(tasks)
+    if lint_error:
+        return None, lint_error, text           # the repair turn receives the rule ids and paths
     rough = data.get("rough_prd") if isinstance(data.get("rough_prd"), str) else ""
     return Result(rough or state.get("plan", {}).get("rough_prd") or prd["problem"], prd, tasks), "", text
 
