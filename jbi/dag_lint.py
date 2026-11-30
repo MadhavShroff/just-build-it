@@ -16,14 +16,19 @@ Checks (each finding carries its code):
   L004 descriptor-file   A v2 test descriptor names a file that is not in the task's
                          `read_only` list, so no stage is set to create it and the
                          implementer could edit the test it must pass.
-  L005 owns-elsewhere    An owned path is absent at the base commit, and a file with the
-                         same name exists at another path (the R01-B4a case: the DAG named
-                         scripts/e01-census.mjs; the file is tangram-backend/nest-backend/scripts/).
+  L005 owns-prefix       An owned path is absent at the base commit, and an existing file's
+                         path ENDS with "/<owned path>": the owned path lost a leading
+                         directory (the R01-B4a case: the DAG named scripts/e01-census.mjs;
+                         the file is tangram-backend/nest-backend/scripts/e01-census.mjs).
+  L006 owns-same-name    An owned path is absent, not created by the task or an ancestor, and
+                         a file with the same NAME exists elsewhere. Often a new file with a
+                         common name (harness.ts, page.tsx); sometimes a wrong path.
 
-Severity (`severity`): an ERROR stops a load, an edit or a run start; a WARNING is reported.
-A v1 DAG cannot declare a created file, so on v1 only L005 is an error. On v2 every rule except
-L002 is an error. L002 is a warning in both: the scheduler's file lease already keeps two such tasks
-from running at once, and the finding reports the merge-order risk.
+Severity (`severity`): an ERROR stops a load or an edit; a WARNING is reported.
+A v1 DAG cannot declare a created file, so on v1 only L005 is an error: it matched R01-B4a and none
+of the 37 same-name hits in waves 5 to 7 (measured 2026-11-30 against origin/develop). On v2 every
+rule except L002 is an error. L002 is a warning in both: the scheduler's file lease already keeps two
+such tasks from running at once, and the finding reports the merge-order risk.
 
 An owned path that does not exist is legal only when an ancestor task owns it,
 or when the task declares it in `creates` (the task makes the file itself).
@@ -61,7 +66,7 @@ class Finding:
 
 
 ERROR, WARNING = "error", "warning"
-_V2_ERRORS = {"L001", "L003", "L004", "L005"}
+_V2_ERRORS = {"L001", "L003", "L004", "L005", "L006"}
 _V1_ERRORS = {"L005"}
 
 
@@ -172,12 +177,17 @@ def lint_tasks(tasks_list: list[dict[str, Any]], tree: Tree) -> list[Finding]:
             if _is_glob(own) or tree.exists(own):
                 continue
             elsewhere = tree.same_name(own)
-            if elsewhere:
-                shown = ", ".join(elsewhere[:3]) + (f" and {len(elsewhere) - 3} more" if len(elsewhere) > 3 else "")
-                findings.append(Finding("L005", tid, f"owned path is absent at the base commit; a file with "
-                                        f"the same name exists at {shown}", own))
+            prefixed = [f for f in elsewhere if f.endswith("/" + own.rstrip("/"))]
+            if prefixed:
+                findings.append(Finding("L005", tid, "owned path is absent at the base commit; the file "
+                                        f"exists at {prefixed[0]} (a leading directory is missing)", own))
                 continue
             if _made_by(own, tid, tasks, anc):
+                continue
+            if elsewhere:
+                shown = ", ".join(elsewhere[:3]) + (f" and {len(elsewhere) - 3} more" if len(elsewhere) > 3 else "")
+                findings.append(Finding("L006", tid, "owned path is absent at the base commit and not "
+                                        f"declared as created; a file with the same name exists at {shown}", own))
                 continue
             findings.append(Finding("L001", tid, "owned path is absent at the base commit; no ancestor "
                                     "owns it and the task does not list it in 'creates'", own))

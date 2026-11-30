@@ -102,3 +102,32 @@ class DescriptorFile(unittest.TestCase):
         f = "app/x/__tests__/new.spec.ts"
         t = {**task("T1", acceptance=f"jest {f}"), "behaviours": [self.behaviour(f)], "read_only": [f]}
         self.assertEqual(codes([t]), [])
+
+
+class OwnsElsewhere(unittest.TestCase):
+    TREE = ["deep/scripts/census.mjs", "test/a01/helpers/harness.ts"]
+
+    def found(self, owns, **extra):
+        t = {**task("T1", owns=[owns]), **extra}
+        return [(f.code, f.path) for f in lint_tasks([t], Tree.from_files(self.TREE))]
+
+    def test_L005_a_path_that_lost_a_leading_directory_is_a_finding(self):
+        self.assertEqual(self.found("scripts/census.mjs"), [("L005", "scripts/census.mjs")])
+
+    def test_L005_fires_even_when_the_task_says_it_creates_the_file(self):
+        self.assertEqual(self.found("scripts/census.mjs", creates=["scripts/census.mjs"]),
+                         [("L005", "scripts/census.mjs")])
+
+    def test_L006_a_new_file_with_a_common_name_is_a_same_name_finding(self):
+        self.assertEqual(self.found("test/w04/helpers/harness.ts"), [("L006", "test/w04/helpers/harness.ts")])
+
+    def test_L006_is_quiet_when_the_task_declares_the_new_file(self):
+        self.assertEqual(self.found("test/w04/helpers/harness.ts", creates=["test/w04/helpers/harness.ts"]), [])
+
+    def test_severity_v1_errors_only_on_L005_v2_on_every_rule_but_L002(self):
+        from jbi.dag_lint import ERROR, WARNING, Finding, severity
+        f = lambda code: Finding(code, "T1", "m")
+        self.assertEqual([severity(f(c), 1) for c in ("L001", "L002", "L005", "L006")],
+                         [WARNING, WARNING, ERROR, WARNING])
+        self.assertEqual([severity(f(c), 2) for c in ("L001", "L002", "L005", "L006")],
+                         [ERROR, WARNING, ERROR, ERROR])

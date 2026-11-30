@@ -19,10 +19,13 @@ Founder: "build dag lint into the DAG specification process. This should also be
 - Content checks against the base commit: L001 owned path absent, L002 overlapping owns not ordered by deps,
   L003 acceptance path absent (built, commit 043bd48). More rules: design section 6.1.
 - Check: tests/test_dag_lint.py; a red run on the real wave 6/7 files.
-- L005 owns-elsewhere: an owned path is absent and a file with the same name exists at another path
-  (the R01-B4a case). Severity: on v1 only L005 is an ERROR, because a v1 DAG cannot declare a created
-  file; on v2 every rule except L002 is an ERROR. L002 is a WARNING, because the file lease already keeps
-  two such tasks from running at once.
+- L005 owns-prefix: an owned path is absent, and an existing path ends with "/<owned path>", so the
+  owned path lost a leading directory (the R01-B4a case). L006 owns-same-name: an owned path is absent,
+  not declared as created, and only the file NAME matches elsewhere (often a new harness.ts or page.tsx).
+- Severity: on v1 only L005 is an ERROR, because a v1 DAG cannot declare a created file. Measured
+  2026-11-30 against origin/develop: L005 matches R01-B4a and 0 of the 37 same-name hits in waves 5-7,
+  so the live wave files still load. On v2 every rule except L002 is an ERROR. L002 is a WARNING,
+  because the file lease already keeps two such tasks from running at once.
 
 ### R2 acceptance: dag-lint in JBI's pipeline
 Founder (to main, 2026-11-30): "That dag lint should be built into jbi as well, and should be invoked in
