@@ -234,6 +234,20 @@ class Guards(Base):
         with self.assertRaises(LeaseError):
             self.tr.release("t1", reason="x", abandon=True)
 
+    def test_a_released_task_keeps_its_parked_head(self):
+        """Main sb 29522 (ledger 55): stand-down recorded the detached base of a released task, so
+        restore_worktree found 0 parked refs for R01-B5 and L01-B7."""
+        path = self.make_task()
+        self.dispatch()
+        sha = self.commit_in(path)
+        self.tr.release("t1", reason="abandon", abandon=True, repository=self.repo)
+        with self.assertRaises(LeaseError):
+            self.tr.record_commit("t1", wt.head(path, "HEAD"))
+        self.assertEqual(self.tr.get_task("t1")["head_commit"], sha)
+        restored = wt.restore_worktree(self.repo, "t1", self.base, self.tmp / "wts", expected_head=sha)
+        self.assertEqual(wt.head(restored, "HEAD"), sha)
+        self.assertEqual(wt.current_branch(restored), "jbi/t1")
+
 
 class Messages(Base):
     def test_queued_fanout(self):

@@ -2788,6 +2788,9 @@ class Supervisor:
             self._wait_sessions(STANDDOWN_WAIT)
             for tid in list(self._running):
                 worktree = self.run_dir / "worktrees" / tid
+                if not any(row["task_id"] == tid and row["released_at"] is None
+                           for row in self.tracking.fleet()["leases"]):
+                    continue        # released and parked: the worktree is the detached base, not the work
                 if (worktree / ".git").exists():
                     task = self.tracking.get_task(tid) or {}
                     unsafe = [rel for rel in wt.dirty_paths(worktree)

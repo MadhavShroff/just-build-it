@@ -218,6 +218,27 @@ class NeutralDispatch(unittest.TestCase):
         self.assertIsNone(self.sup.tracking.fleet()["leases"][0]["released_at"])
         self.assertFalse(calls)
 
+    def test_standdown_keeps_the_parked_head_of_a_paused_released_task(self):
+        """Main sb 29522 (ledger 55): a task paused with no session released its lease and parked
+        its branch, but stayed in _running. Stand-down then recorded the detached base as its head,
+        so the next start found 0 parked refs for R01-B5 and L01-B7."""
+        self.sup._task_lease("t1", self.worktree)
+        (self.worktree / "src").mkdir(exist_ok=True)
+        (self.worktree / "src" / "t1.txt").write_text("work\n")
+        sha = wt.commit_all(self.worktree, "t1 work")
+        self.sup.tracking.record_commit("t1", sha)
+        self.sup.tracking.release("t1", reason="abandon", abandon=True, repository=self.repo)
+        self.assertEqual(wt.head(self.worktree, "HEAD"), self.base)
+        self.sup._running["t1"] = object()
+        self.sup.tmux.kill_server = lambda: None
+        self.sup._wait_sessions = lambda timeout: None
+        self.sup._signal_sessions = lambda sig, groups_too: None
+        self.sup.hooks.stopped = lambda mode: None
+        self.sup._stop("standdown")
+        self.assertEqual(self.sup.tracking.get_task("t1")["head_commit"], sha)
+        restored = wt.restore_worktree(self.repo, "t1", self.base, self.worktree.parent, expected_head=sha)
+        self.assertEqual(wt.head(restored, "HEAD"), sha)
+
     def test_a_failed_first_attempt_does_not_resume_as_consecutive_user_messages(self):
         from unittest import mock
         from tests.test_lite_process import FakeEndpoint, SECRET, final

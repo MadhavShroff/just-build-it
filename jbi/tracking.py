@@ -371,10 +371,16 @@ class Tracking:
         return clean
 
     def record_commit(self, task_id: str, sha: str) -> dict:
-        """Record the commit that the task branch must point at when release runs."""
+        """Record the commit that the task branch must point at when release runs.
+
+        Only a task with a live lease can move its head. After release, head_commit names the parked
+        ref; a later write (stand-down read the detached base, 2026-11-30, R01-B5 and L01-B7) made
+        restore_worktree find 0 parked refs."""
         _check_sha(sha, "task")
         with self._tx() as db:
             self._task(task_id, db)
+            if self._live_lease(task_id, db) is None:
+                raise LeaseError(f"task {task_id} has no live lease; its recorded head stays")
             db.execute("UPDATE tasks SET head_commit=?, updated_at=? WHERE id=?", (sha, _now(), task_id))
             return self._task(task_id, db)
 
