@@ -563,6 +563,21 @@ def _plain_newlines(cmd: str) -> str:
     return "".join(out)
 
 
+def _lex(command: str) -> list[str]:
+    """The fence's shell tokens of one command. It raises ValueError when the command is unparseable."""
+    text = _plain_newlines(command)
+    for pattern in ("\\;", "';'", '";"'):
+        text = text.replace(pattern, FIND_TERM)
+    lex = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    return list(lex)
+
+
+def normalize_acceptance(command: str | None) -> str:
+    """The acceptance command with each whitespace run collapsed to one space, stripped."""
+    return " ".join(str(command or "").split())
+
+
 def _strip_heredocs(cmd: str) -> str:
     lines, out, end = cmd.split("\n"), [], None
     for line in lines:
@@ -604,8 +619,15 @@ class BashGuard:
     """Conservative fence for shell commands: a parsed pre-check and a git-based post-check."""
 
     def __init__(self, workdir: Path, owns: Iterable[str], authorize: Callable[[str], bool] | None = None,
-                 allow_commits: bool = False):
+                 allow_commits: bool = False, acceptance: str | None = None):
         self.root = Path(os.path.realpath(workdir))
+        # The task's own acceptance command (written by the DAG author, not the agent). Only this exact
+        # command skips the interpreter script-file refusal; every other check still runs on it.
+        self.acceptance = normalize_acceptance(acceptance)
+        try:
+            self._acceptance_tokens: list[str] | None = _lex(self.acceptance) if self.acceptance else None
+        except ValueError:
+            self._acceptance_tokens = None
         self.owns = tuple(owns)
         self._ignored_backup: dict[str, tuple[str, os.stat_result | None, bytes | None, str | None]] = {}
         self.authorize = authorize
@@ -802,7 +824,8 @@ class BashGuard:
         return False
 
     def _segment(self, words: list[str], script_ok: bool = True,
-                 env_hostile: bool = False, path_hostile: bool = False) -> str | None:
+                 env_hostile: bool = False, path_hostile: bool = False,
+                 acceptance: bool = False) -> str | None:
         for word in words:
             if any(ch in word for ch in "`~"):
                 return "expanded shell commands and command options are refused"
@@ -1064,7 +1087,8 @@ class BashGuard:
             # is the only non-flag word a module form may carry.
             module_flag = next((a for a in args if a == "-m"), None)
             head = args[:args.index(module_flag)] if module_flag is not None else args
-            if any(not a.startswith("-") for a in head):
+            script_file = any(not a.startswith("-") for a in head)
+            if script_file and not acceptance:
                 return "interpreter script files cannot be checked; use shell commands"
             inline_prefixes = ("-c", "-e", "-p", "-r", "-f", "--eval", "--print", "--source",
                                "--file", "--exec", "--include")
@@ -1101,6 +1125,9 @@ class BashGuard:
                         or (stem / "__main__.py").exists():
                     return "an interpreter module must not resolve inside the workspace"
                 return None
+            if script_file:
+                # Only the task's own acceptance command reaches this line; every check above ran on it.
+                return None
             return "an interpreter without a script or module may read unchecked input"
         return None
 
@@ -1112,14 +1139,15 @@ class BashGuard:
         try:
             if re.search(r"<<-?\s*['\"]?", command):
                 return "shell heredocs are refused"
-            text = _plain_newlines(command)
-            for pattern in ("\\;", "';'", '";"'):
-                text = text.replace(pattern, FIND_TERM)
-            lex = shlex.shlex(text, posix=True, punctuation_chars=True)
-            lex.whitespace_split = True
-            tokens = list(lex)
+            tokens = _lex(command)
         except ValueError:
             return "command is unparseable"
+        # The whole top-level command must equal the acceptance command, text and tokens. A nested
+        # string (shell -c, a read script) never matches.
+        acceptance = (_script_ok is None and _env_hostile is None and _path_hostile is None
+                      and self._acceptance_tokens is not None
+                      and normalize_acceptance(command) == self.acceptance
+                      and tokens == self._acceptance_tokens)
         segment: list[str] = []
         segments: list[list[str]] = []
         redirect_seen = False
@@ -1172,7 +1200,7 @@ class BashGuard:
         path_hostile = _path_hostile or any(self._path_taints(words) for words in segments)
         for words in segments:
             reason = self._segment(words, script_ok=script_ok, env_hostile=env_hostile,
-                                   path_hostile=path_hostile)
+                                   path_hostile=path_hostile, acceptance=acceptance)
             if reason:
                 return reason
         return None
@@ -1416,7 +1444,8 @@ class ToolExecutor:
                  receipt: Path | None = None, bash_max_sec: int = 1800, allowed_commits: bool = False,
                  clock: Callable[[], float] = time.monotonic, shell_parent: Path | None = None,
                  services_channel: Path | None = None, services_dir: Path | None = None,
-                 home_allow: tuple[str, ...] = (), on_progress: Callable[[str], None] | None = None):
+                 home_allow: tuple[str, ...] = (), on_progress: Callable[[str], None] | None = None,
+                 acceptance: str | None = None):
         self.workdir = Path(workdir)
         # The run's `sandbox.home_allow` (fix1 F5): agent bash binds these HOME paths too.
         self.home_allow = tuple(home_allow)
@@ -1431,7 +1460,7 @@ class ToolExecutor:
         self.receipt = Path(receipt) if receipt else None
         self.clock = clock
         self._secrets = _secrets(dict(os.environ))
-        self.guard = BashGuard(self.root, self.owns, self._authorized, allowed_commits)
+        self.guard = BashGuard(self.root, self.owns, self._authorized, allowed_commits, acceptance=acceptance)
         parent = private_shell_parent(shell_parent) if shell_parent is not None else None
         self._shell_root = Path(tempfile.mkdtemp(prefix="jbi-lite-shell-", dir=parent))
         try:
@@ -1685,7 +1714,7 @@ class LiteHarness(ToolExecutor):
                  allowed_commits: bool = False, sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic,
                  services_channel: Path | None = None, services_dir: Path | None = None,
-                 home_allow: tuple[str, ...] = ()):
+                 home_allow: tuple[str, ...] = (), acceptance: str | None = None):
         # Order of 6c037ad: the transport and the checkpoint check come first, so a bad CLAUDE_MUX_HEADERS
         # or checkpoint leaks no shell temp dir.
         self.transport = transport or HttpTransport(timeout=timeout_sec)
@@ -1695,7 +1724,8 @@ class LiteHarness(ToolExecutor):
             raise ValueError("checkpoint path must be outside the workspace")
         super().__init__(workdir=workdir, task_id=task_id, tracking=tracking, owns=owns, receipt=receipt,
                          bash_max_sec=bash_max_sec, allowed_commits=allowed_commits, clock=clock,
-                         services_channel=services_channel, services_dir=services_dir, home_allow=home_allow)
+                         services_channel=services_channel, services_dir=services_dir, home_allow=home_allow,
+                         acceptance=acceptance)
         self.model = model
         self.max_turns, self.max_output_tokens, self.effort = max_turns, max_output_tokens, effort
         self.wrap_up_final_turn = wrap_up_final_turn

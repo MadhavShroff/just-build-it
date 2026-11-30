@@ -888,6 +888,9 @@ class Supervisor:
                 "usage_path": str(base / "usage.json")}
         if provider:
             spec["provider"] = provider
+        if str(task.get("acceptance") or "").strip():
+            # The agent fence lets this exact command run its interpreter script files (row G).
+            spec["acceptance"] = str(task["acceptance"])
         if self.services_config is not None and self.services_config.home_allow:
             spec["home_allow"] = list(self.services_config.home_allow)
         channel = self._open_service_channel(task_id, cwd, self._task_services(task))

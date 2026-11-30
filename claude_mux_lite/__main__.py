@@ -333,7 +333,8 @@ def parent_fence(spec: dict, tracking) -> BashGuard:
     that touches only owned paths stays, and a commit that touches an unowned path is an error."""
     task_id = spec["task_id"]
     return BashGuard(Path(spec["workdir"]), tuple(spec["owns"]),
-                     lambda rel: authorize_lease_write(tracking, task_id, rel), allow_commits=True)
+                     lambda rel: authorize_lease_write(tracking, task_id, rel), allow_commits=True,
+                     acceptance=spec.get("acceptance"))
 
 
 class Inbox:
@@ -801,6 +802,7 @@ def main(arguments: list[str]) -> int:
                     services_channel=Path(spec["services_channel"]) if spec.get("services_channel") else None,
                     services_dir=Path(spec["services_dir"]) if spec.get("services_dir") else None,
                     home_allow=tuple(str(x) for x in spec.get("home_allow") or ()),
+                    acceptance=spec.get("acceptance"),
                 )
                 result = harness.run(correction_note + spec["brief"])
                 history = harness.take_messages()

@@ -182,7 +182,8 @@ def build_executor(spec: dict, tracking: Any, shell_parent: Path | None = None) 
                         shell_parent=shell_parent,
                         services_channel=Path(spec["services_channel"]) if spec.get("services_channel") else None,
                         services_dir=Path(spec["services_dir"]) if spec.get("services_dir") else None,
-                        home_allow=tuple(str(x) for x in spec.get("home_allow") or ()))
+                        home_allow=tuple(str(x) for x in spec.get("home_allow") or ()),
+                        acceptance=spec.get("acceptance"))
 
 
 def main(arguments: list[str]) -> int:
