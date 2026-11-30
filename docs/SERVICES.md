@@ -92,8 +92,22 @@ Fields of one service:
 | `uri` | The endpoint that the agent and acceptance receive. |
 | `data_dir` | Container only. An in-container path that gets a tmpfs of `memory_gb`. |
 
-JBI validates the file at run start. A bad file, or a task that lists an unknown service,
-fails the start with the field name.
+JBI validates the file at run start. A bad file fails the start with the field name.
+
+A task that lists a service with no entry in the file, or that lists services when the file is
+absent, has a missing capability. The run still starts and logs the name. When the task starts,
+JBI pauses it at once with ONE request, `capability missing: <name>`, and counts no attempt.
+A service that does not start (a GATE refusal, a health timeout) pauses the task the same way:
+`capability missing: <name>: <first line of the error>`.
+
+When two failed attempts in a row fail with the same environment reason, JBI pauses the task
+with ONE request, `environment failure repeated: <reason>`, and does not retry. An environment
+reason is a failure line that names an unset or empty variable from a service `export` or `env`
+map, `ECONNREFUSED 127.0.0.1:<port>`, `services did not start` or `capability missing`
+(`jbi.services.environment_reason`).
+
+dag-lint rule L016 finds the cause before a run: a task whose acceptance command or named test
+file reads a variable that a service exports, while the task does not list that service.
 
 ## A task that uses services
 

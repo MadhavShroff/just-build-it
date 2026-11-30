@@ -319,6 +319,54 @@ def validate_task_services(config: ServicesConfig | None, tasks: dict) -> None:
         config.order(names)
 
 
+def missing_capabilities(config: ServicesConfig | None, names: Iterable[str]) -> list[str]:
+    """The listed names that `.jbi/services.json` does not declare. All of them when the file
+    is absent. A task with a missing capability cannot run, and a retry cannot help it."""
+    listed = [str(n) for n in names or ()]
+    if config is None:
+        return listed
+    return [n for n in listed if n not in config.services]
+
+
+def env_names(config: ServicesConfig | None) -> set[str]:
+    """Every variable name that a service exports or sets in its `env` map."""
+    if config is None:
+        return set()
+    return {key for spec in config.services.values() for key, _ in (*spec.export, *spec.env)}
+
+
+ECONNREFUSED_RE = re.compile(r"ECONNREFUSED 127\.0\.0\.1:(\d+)")
+UNSET_MARKERS = ("not set", "unset", "empty", "undefined", "not defined", "missing", "required",
+                 "keyerror", "no value")
+
+
+def environment_reason(output: str, names: Iterable[str]) -> str | None:
+    """The environment reason of a failure output, or None when the failure is not one.
+
+    A reason is one of: an unset or empty variable from `names`; a refused connection to
+    127.0.0.1:<port>; "services did not start"; "capability missing". The first matching line
+    decides. The reason text is stable across attempts, so two failures compare equal."""
+    words = sorted({n for n in names or () if n}, key=len, reverse=True)
+    patterns = [(n, re.compile(rf"(?<![A-Za-z0-9_]){re.escape(n)}(?![A-Za-z0-9_])")) for n in words]
+    for line in str(output or "").splitlines():
+        lower = line.lower()
+        if "capability missing" in lower:
+            return "capability missing"
+        if "services did not start" in lower:
+            return "services did not start"
+        refused = ECONNREFUSED_RE.search(line)
+        if refused:
+            return f"ECONNREFUSED 127.0.0.1:{refused.group(1)}"
+        for name, pattern in patterns:
+            found = pattern.search(line)
+            if not found:
+                continue
+            after = line[found.end():]
+            if any(m in lower for m in UNSET_MARKERS) or re.match(r"""=(?:\s|$|''|"")""", after):
+                return f"{name} is unset or empty"
+    return None
+
+
 def substitute(text: str, deps: dict[str, dict[str, str]], own: dict[str, str]) -> str:
     """Replace `{{svc.attr}}` with a dependency value and `{{attr}}` with an own value."""
     def ref(match: re.Match) -> str:
@@ -1167,4 +1215,5 @@ def call_control(path: Path | str, request: dict, *, on_beat: Callable[[str], No
 
 __all__ = ["ServiceManager", "ServicesConfig", "ServiceSpec", "ServicesConfigError", "ServiceError",
            "ControlServer", "call_control", "load_config", "parse_config", "validate_task_services",
+           "missing_capabilities", "env_names", "environment_reason",
            "snapshot_tree", "Gate", "Lease"]

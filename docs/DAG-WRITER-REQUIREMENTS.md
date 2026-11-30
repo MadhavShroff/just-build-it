@@ -26,6 +26,13 @@ Founder: "build dag lint into the DAG specification process. This should also be
   2026-11-30 against origin/develop: L005 matches R01-B4a and 0 of the 37 same-name hits in waves 5-7,
   so the live wave files still load. On v2 every rule except L002 is an ERROR. L002 is a WARNING,
   because the file lease already keeps two such tasks from running at once.
+- L016 service-unlisted (row H, 2026-11-30): the acceptance command, or a test file that the task
+  names (`read_only`, `behaviours[].tests[].file`) and that exists at the base commit, contains a
+  variable name that a service EXPORTS in `.jbi/services.json` at the base commit, and the task does
+  not list that service. The finding names the variable, the service and the file. With no
+  services.json, L016 is quiet. L016 is an ERROR on v1 and on v2. It is the wave 5 case: acceptance
+  read A01_MONGO_URI, no task listed `mongo`, and JBI retried the environment failure about 30 times.
+  Test: tests/test_dag_lint_services.py.
 
 ### R2 acceptance: dag-lint in JBI's pipeline
 Founder (to main, 2026-11-30): "That dag lint should be built into jbi as well, and should be invoked in

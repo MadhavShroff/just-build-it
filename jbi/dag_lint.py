@@ -24,11 +24,19 @@ Checks (each finding carries its code):
                          a file with the same NAME exists elsewhere. Often a new file with a
                          common name (harness.ts, page.tsx); sometimes a wrong path.
 
+  L016 service-unlisted  The acceptance command, or a test file that the task names (read_only,
+                         behaviours[].tests[].file) and that exists at the base commit, contains a
+                         variable name that a service EXPORTS in .jbi/services.json at the base
+                         commit, and the task does not list that service. With no services.json,
+                         L016 is quiet. This is the wave 5 case: acceptance read A01_MONGO_URI,
+                         no task listed `mongo`, and nothing set the name.
+
 Severity (`severity`): an ERROR stops a load or an edit; a WARNING is reported.
 A v1 DAG cannot declare a created file, so on v1 only L005 is an error: it matched R01-B4a and none
 of the 37 same-name hits in waves 5 to 7 (measured 2026-11-30 against origin/develop). On v2 every
 rule except L002 is an error. L002 is a warning in both: the scheduler's file lease already keeps two
-such tasks from running at once, and the finding reports the merge-order risk.
+such tasks from running at once, and the finding reports the merge-order risk. L016 is an error in
+both: a task that reads a service's variable and does not list the service cannot pass its acceptance.
 
 An owned path that does not exist is legal only when an ancestor task owns it,
 or when the task declares it in `creates` (the task makes the file itself).
@@ -66,8 +74,9 @@ class Finding:
 
 
 ERROR, WARNING = "error", "warning"
-_V2_ERRORS = {"L001", "L003", "L004", "L005", "L006"}
-_V1_ERRORS = {"L005"}
+_V2_ERRORS = {"L001", "L003", "L004", "L005", "L006", "L016"}
+_V1_ERRORS = {"L005", "L016"}
+SERVICES_FILE = ".jbi/services.json"
 
 
 def severity(finding: "Finding", version: int) -> str:
@@ -87,6 +96,35 @@ class Tree:
             parts = Path(d).parts
             self.dirs.update(str(Path(*parts[:i])) for i in range(1, len(parts)))
         self._by_name: dict[str, list[str]] | None = None
+        self._text: dict[str, str | None] = {}
+
+    def read(self, path: str) -> str | None:
+        """The text of `path` at the commit, or None when it is absent or not text."""
+        if path not in self._text:
+            text = None
+            if path in self.files and getattr(self, "commit", "(memory)") != "(memory)":
+                proc = subprocess.run(["git", "-C", str(self.repo), "cat-file", "blob", f"{self.commit}:{path}"],
+                                      capture_output=True)
+                if proc.returncode == 0:
+                    text = proc.stdout.decode("utf-8", errors="replace")
+            self._text[path] = text
+        return self._text[path]
+
+    def exports(self) -> dict[str, str]:
+        """Each variable name that a service exports in .jbi/services.json -> the service name.
+        Empty when the file is absent or unreadable (the run start reports a bad file)."""
+        try:
+            doc = json.loads(self.read(SERVICES_FILE) or "{}")
+        except ValueError:
+            return {}
+        out: dict[str, str] = {}
+        services = doc.get("services") if isinstance(doc, dict) else None
+        for name, body in (services or {}).items() if isinstance(services, dict) else ():
+            export = body.get("export") if isinstance(body, dict) else None
+            for key in export or () if isinstance(export, dict) else ():
+                if isinstance(key, str) and key:
+                    out.setdefault(key, str(name))
+        return out
 
     @classmethod
     def from_files(cls, files: Iterable[str]) -> "Tree":
@@ -98,6 +136,7 @@ class Tree:
             parts = Path(f).parts
             tree.dirs.update(str(Path(*parts[:i])) for i in range(1, len(parts)))
         tree._by_name = None
+        tree._text = {}
         return tree
 
     def same_name(self, path: str) -> list[str]:
@@ -165,11 +204,42 @@ def _cwd_prefixes(command: str) -> list[str]:
     return [a or b for a, b in found]
 
 
+def _test_files(task: dict[str, Any]) -> list[str]:
+    files = [str(p) for p in task.get("read_only") or () if isinstance(p, str)]
+    for behaviour in task.get("behaviours") or ():
+        for test in (behaviour.get("tests") or ()) if isinstance(behaviour, dict) else ():
+            if isinstance(test, dict) and isinstance(test.get("file"), str) and test["file"] not in files:
+                files.append(test["file"])
+    return files
+
+
+def unlisted_services(task: dict[str, Any], tree: Tree, exports: dict[str, str]) -> list[Finding]:
+    """L016: a variable that a service exports appears in the acceptance command or a named test
+    file at the base commit, and the task does not list that service."""
+    listed = {str(n) for n in task.get("services") or () if isinstance(n, str)}
+    wanted = {var: svc for var, svc in exports.items() if svc not in listed}
+    if not wanted:
+        return []
+    pattern = re.compile(r"(?<![A-Za-z0-9_])(" + "|".join(re.escape(v) for v in sorted(wanted, key=len, reverse=True))
+                         + r")(?![A-Za-z0-9_])")
+    sources = [("the acceptance command", str(task.get("acceptance") or ""))]
+    sources += [(f, tree.read(f)) for f in _test_files(task) if tree.exists(f)]
+    findings: list[Finding] = []
+    for where, text in sources:
+        for var in dict.fromkeys(pattern.findall(text or "")):
+            svc = wanted[var]
+            findings.append(Finding("L016", task["id"], f"{where} reads {var}, which service '{svc}' exports "
+                                    f"in {SERVICES_FILE}; the task does not list '{svc}' in services",
+                                    where if where != "the acceptance command" else var))
+    return findings
+
+
 def lint_tasks(tasks_list: list[dict[str, Any]], tree: Tree) -> list[Finding]:
     tasks = {t["id"]: t for t in tasks_list}
     anc = _ancestors(tasks)
     findings: list[Finding] = []
     ids = list(tasks)
+    exports = tree.exports()
 
     for tid in ids:
         task = tasks[tid]
@@ -212,6 +282,9 @@ def lint_tasks(tasks_list: list[dict[str, Any]], tree: Tree) -> list[Finding]:
                 if test.get("file") and test["file"] not in read_only:
                     findings.append(Finding("L004", tid, "the test descriptor file is not in the task's "
                                             "read_only list", test["file"]))
+
+        if exports:
+            findings.extend(unlisted_services(task, tree, exports))
 
     for i, a in enumerate(ids):
         for b in ids[i + 1:]:

@@ -658,7 +658,18 @@ class Supervisor:
         """Read and validate `.jbi/services.json` and every task's `services` list. A bad file
         fails the run start loudly; it is never ignored."""
         config = services_mod.load_config(self.repo)
-        services_mod.validate_task_services(config, (self.store.read("/plan") or {}).get("tasks") or {})
+        tasks = (self.store.read("/plan") or {}).get("tasks") or {}
+        for tid, task in tasks.items():
+            names = (task or {}).get("services")
+            if names and not (isinstance(names, list) and all(isinstance(n, str) and n for n in names)):
+                raise services_mod.ServicesConfigError(f"task {tid!r} field 'services' must be a list of names")
+            # A name that the file does not declare is a missing capability. The task pauses
+            # with one request when it starts (row H); the rest of the run still starts.
+            missing = services_mod.missing_capabilities(config, names or ())
+            if missing:
+                self.store.log("services", f"{tid}: capability missing: {', '.join(missing)}", task=tid)
+            elif names:
+                config.order(names)
         self.services_config = config
         if config is not None:
             self.services.home_allow = config.home_allow
@@ -685,22 +696,61 @@ class Supervisor:
         # The lease directory exists before the agent starts, so the path in its spec is fixed.
         return str(channel.path), str(self.services.pin(tid))
 
-    def _start_task_services(self, tid: str, worktree: Path) -> None:
+    def _start_task_services(self, tid: str, worktree: Path) -> str | None:
         """Start every service that `tid` lists, before an agent stage runs (row I).
 
         The source is the commit that the worktree is on now. A service that already runs
-        stays up; `up` starts only the missing ones. One timeline line names what started."""
+        stays up. The services start one by one in dependency order, so a failure names its
+        service. Return None on success, else the name and the first line of the error.
+        One timeline line names what started."""
         names = self._task_services(self.store.read(f"/plan/tasks/{tid}") or {})
         if not names or self.services_config is None:
-            return
+            return None
         head = wt.head(worktree, "HEAD")
-        if not head:
-            raise services_mod.ServiceError("the task worktree has no commit to build services from")
         before = set(self.services.running().get(tid) or ())
-        lease = self.services.up(tid, names, f"commit:{head}", config=self.services_config, worktree=worktree)
-        started = [n for n in lease.running if n not in before]
+        failed: str | None = None
+        for name in self.services_config.order(names):
+            try:
+                if not head:
+                    raise services_mod.ServiceError("the task worktree has no commit to build services from")
+                self.services.up(tid, [name], f"commit:{head}", config=self.services_config, worktree=worktree)
+            except (services_mod.ServiceError, services_mod.ServicesConfigError) as error:
+                first = (str(error).strip().splitlines() or [type(error).__name__])[0]
+                failed = f"{name}: {first}"
+                break
+        started = [n for n in self.services.running().get(tid) or () if n not in before]
         if started:
             self.store.log("services", f"{tid}: services up: {', '.join(started)}", task=tid)
+        return failed
+
+    def _pause_for_environment(self, tid: str, title: str, body: str) -> None:
+        """Pause `tid` with ONE request whose title names the environment problem (row H).
+        No attempt is counted: a retry cannot fix a missing capability."""
+        attempts = int((self.store.read(f"/plan/tasks/{tid}") or {}).get("attempts", 0) or 0)
+        requests = self.store.read("/requests") or {}
+        rid, n = f"r-{tid}-env-{attempts}", 1
+        while rid in requests:
+            n += 1
+            rid = f"r-{tid}-env-{attempts}-{n}"
+        self.store.commit("request.opened", Changes().set("requests", rid, {
+            "title": title[:300], "body": body[:4000], "options": ["retry", "skip", "pause"],
+            "status": "open", "owner": "runtime", "task": tid}), {"request": rid, "task": tid})
+        self._task_update(tid, status="request", resume_after=None)
+        self.store.log("task", f"{tid} paused: {title[:300]}", task=tid)
+
+    def _capability_preflight(self, tid: str) -> bool:
+        """True when every listed service has an entry in `.jbi/services.json`. Otherwise the task
+        pauses with one request "capability missing: <name>" and no attempt is counted."""
+        names = self._task_services(self.store.read(f"/plan/tasks/{tid}") or {})
+        missing = services_mod.missing_capabilities(self.services_config, names)
+        if not missing:
+            return True
+        where = (f"{services_mod.SERVICES_FILE} is absent" if self.services_config is None
+                 else f"{services_mod.SERVICES_FILE} declares {', '.join(sorted(self.services_config.services))}")
+        self._pause_for_environment(tid, f"capability missing: {', '.join(missing)}",
+                                    f"The task lists services {', '.join(names)}, but {where}. Add the entry "
+                                    "or change the task's services list, then retry.")
+        return False
 
     def _end_task_services(self, tid: str) -> None:
         """Stop every service lease of `tid` and close its channel. Never raises."""
@@ -1365,6 +1415,8 @@ class Supervisor:
                 self._progress()
                 return
             base = existing["base_commit"]
+        if not self._capability_preflight(tid):
+            return
         worktree = wt.restore_worktree(self.repo, tid, base, self.run_dir / "worktrees",
                                        expected_head=(existing or {}).get("head_commit"))
         wt.pin_git_metadata(worktree, self.repo)
@@ -1426,10 +1478,11 @@ class Supervisor:
                 if stage.role == "merge":
                     self._end_task_services(tid)        # a merging task holds no service
                 elif stage.role != "acceptance":
-                    try:
-                        self._start_task_services(tid, worktree)
-                    except (services_mod.ServiceError, services_mod.ServicesConfigError) as error:
-                        self.store.log("services", f"{tid}: services did not start: {error}", task=tid)
+                    failed = self._start_task_services(tid, worktree)
+                    if failed:
+                        self._pause_for_environment(tid, f"capability missing: {failed}",
+                                                    f"A service of the task did not start: {failed}")
+                        return
                 ok, detail, model = self._run_stage(task, stage, level, worktree, findings)
             if self._stopping in ("quit", "kill", "standdown"):
                 return
@@ -1530,11 +1583,21 @@ class Supervisor:
             stage_stall_count = _compute_stage_stall(
                 level, prev_history, latest_task.get("stage_stall_count"), stage.name
             )
-            history = [*prev_history, {"stage": stage.name, "findings": findings}]
+            env_reason = services_mod.environment_reason(detail, services_mod.env_names(self.services_config))
+            entry = {"stage": stage.name, "findings": findings}
+            if env_reason:
+                entry["env_reason"] = env_reason
+            history = [*prev_history, entry]
             self._task_update(tid, attempts=attempts, stage_stall_count=stage_stall_count,
                               findings=findings, attempt_history=history[-20:],
                               resume_after=None)
             stage_name = None
+            if env_reason and prev_history and (prev_history[-1] or {}).get("env_reason") == env_reason:
+                # Two failed attempts in a row with the same environment reason: a third
+                # attempt meets the same environment, so ask instead of retrying (row H).
+                self._pause_for_environment(tid, f"environment failure repeated: {env_reason}",
+                                            "\n".join(findings[:10]))
+                return
             if stage_stall_count >= rigor.DECISION_AFTER or (attempts - anchor) >= rigor.MAX_CUMULATIVE_ATTEMPTS:
                 self._open_request(tid, attempts, findings)
                 return
