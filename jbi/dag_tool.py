@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import dag_loader, dag_template, waves
+from . import dag_loader, dag_query, dag_template, waves
 
 
 def _split_csv(values: list[str] | None) -> list[str]:
@@ -445,6 +445,17 @@ def cmd_unfilled(args: argparse.Namespace) -> int:
     return 1 if open_fields else 0
 
 
+def cmd_query(args: argparse.Namespace) -> int:
+    """Run one named query (jbi.dag_query) on a DAG and print JSON."""
+    plan = dag_loader.load(Path(args.file))
+    try:
+        result = dag_query.run(plan, args.name, args.arg)
+    except KeyError as exc:
+        raise dag_loader.Invalid(exc.args[0]) from exc
+    sys.stdout.write(json.dumps(result, indent=1) + "\n")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="jbi.dag_tool", description="Construct, validate, and edit JBI DAG files.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -530,6 +541,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_unfilled = sub.add_parser("unfilled", help="List the unfilled fields of a schema v2 DAG")
     p_unfilled.add_argument("file")
     p_unfilled.set_defaults(func=cmd_unfilled)
+
+    p_query = sub.add_parser("query", help="Run a named query: " + ", ".join(dag_query.QUERIES))
+    p_query.add_argument("file")
+    p_query.add_argument("name", choices=sorted(dag_query.QUERIES))
+    p_query.add_argument("arg", nargs="?", default=None)
+    p_query.set_defaults(func=cmd_query)
 
     p_val = sub.add_parser("validate", help="Validate a DAG file")
     p_val.add_argument("file")
