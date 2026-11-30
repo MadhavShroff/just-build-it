@@ -371,7 +371,9 @@ SVC_HELPER = SVC_BIN_MOUNT + "/jbi-svc-port"
 # The command a fence runs before the caller's command when a lease is bound. It starts
 # one forwarder for each granted service, so 127.0.0.1:<port> reaches that service.
 # A failed forwarder start prints its reason and never blocks the command.
-SVC_PRELUDE = f"/usr/bin/python3 -I {SVC_HELPER} --all --quiet\n"
+# It then exports the lease env names (JBI_SVC_* and each service's export map).
+SVC_PRELUDE = (f"/usr/bin/python3 -I {SVC_HELPER} --all --quiet\n"
+               f"eval \"$(/usr/bin/python3 -I {SVC_HELPER} --exports)\"\n")
 
 
 def acceptance_argv(command: str, workdir: Path, *,

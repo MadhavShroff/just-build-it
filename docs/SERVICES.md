@@ -119,6 +119,10 @@ starts the forwarders for all running services first, so the env values are corr
 
 Acceptance starts the task's services from the committed head before the command runs and
 passes only their endpoints: `JBI_SVC_<NAME>_URI` and `JBI_SVC_<NAME>_PORT`.
+An optional per-service `export` map adds suite names, for example
+`{"A01_MONGO_URI": "{uri}", "L01_CLAMD_PORT": "{port}"}`. The placeholders are `{uri}`, `{host}`
+and `{port}`. A key must match `[A-Z][A-Z0-9_]*`, and two services cannot set the same key.
+Acceptance and agent bash both see the mapped names.
 
 ## Isolation of the services themselves
 

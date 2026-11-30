@@ -7,6 +7,7 @@ This helper starts one detached loopback forwarder per service and prints the po
   jbi-svc-port <name>        start (or reuse) the forwarder for <name>, print its port
   jbi-svc-port --all         start every forwarder that the lease lists
   jbi-svc-port --list        print each granted name, its port and its URI
+  jbi-svc-port --exports     print one shell `export` line per lease env name
 
 A forwarder listens on the port of the lease manifest, so the env values that the
 manager gave (for example MONGO_URI) are correct inside this fence. Standard library only.
@@ -15,7 +16,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import select
+import shlex
 import socket
 import sys
 import threading
@@ -120,6 +123,12 @@ def main(argv: list[str]) -> int:
     if args == ["--list"]:
         for name, entry in sorted(services.items()):
             print(f"{name} 127.0.0.1:{entry.get('port')} {entry.get('uri') or ''}".rstrip())
+        return 0
+    if args == ["--exports"]:
+        env = manifest().get("env")
+        for key, value in sorted((env if isinstance(env, dict) else {}).items()):
+            if isinstance(key, str) and re.fullmatch(r"[A-Z_][A-Z0-9_]*", key) and isinstance(value, str):
+                print(f"export {key}={shlex.quote(value)}")
         return 0
     if args == ["--all"]:
         failed = 0

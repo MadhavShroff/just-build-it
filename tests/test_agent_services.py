@@ -890,3 +890,78 @@ class T10TaskOverrideServices(unittest.TestCase):
         self.assertEqual(channel.allowed, {"db"})
         sup._open_service_channel("T1", sockets, ["api"])
         self.assertEqual(channel.allowed, {"db", "api"})
+
+
+class T11ExportMapConfig(unittest.TestCase):
+    """Round 2 R2: an optional per-service `export` map of suite env names."""
+
+    @staticmethod
+    def doc(**exports):
+        services = {name: {"kind": "process", "start": "x", "port": 1000 + i, "export": exp}
+                    for i, (name, exp) in enumerate(exports.items())}
+        return {"services": services}
+
+    def test_a_good_map_parses_and_renders_in_lease_env(self):
+        config = S.parse_config(self.doc(db={"A01_MONGO_URI": "{uri}", "L01_DB_PORT": "{port}",
+                                             "L01_DB_HOST": "{host}"}))
+        spec = config.services["db"]
+        lease = S.Lease("t", "l", Path("/tmp"), Path("/tmp"))
+        lease.running["db"] = S.Running(spec, "1", Path("/tmp/x"), Path("/tmp/x"), uri="mongodb://127.0.0.1:1000/x")
+        env = lease.env()
+        self.assertEqual(env["A01_MONGO_URI"], "mongodb://127.0.0.1:1000/x")
+        self.assertEqual(env["L01_DB_PORT"], "1000")
+        self.assertEqual(env["L01_DB_HOST"], "127.0.0.1")
+        self.assertEqual(env["JBI_SVC_DB_URI"], "mongodb://127.0.0.1:1000/x")
+
+    def test_a_bad_map_fails_loudly(self):
+        cases = [
+            (self.doc(db={"a01_mongo": "{uri}"}), "must match"),
+            (self.doc(db={"1BAD": "{uri}"}), "must match"),
+            (self.doc(db={"A01_MONGO_URI": "{url}"}), "unknown placeholder {url}"),
+            (self.doc(db={"SAME_NAME": "{uri}"}, kv={"SAME_NAME": "{uri}"}), "also sets"),
+            (self.doc(db=["A01_MONGO_URI"]), "must map env names"),
+        ]
+        for doc, needle in cases:
+            with self.subTest(needle=needle):
+                with self.assertRaises(S.ServicesConfigError) as caught:
+                    S.parse_config(doc)
+                self.assertIn(needle, str(caught.exception))
+
+
+@unittest.skipUnless(HAS_BWRAP, "bwrap is required")
+class T11ExportMapReach(Base):
+    PROBE = ("import os\nfor k in ('A01_MONGO_URI', 'L01_CLAMD_PORT', 'L01_CLAMD_HOST', 'JBI_SVC_API_PORT'):\n"
+             "    print(k, os.environ.get(k, 'MISSING'))\n")
+
+    def lease(self):
+        port = free_port()
+        doc = stub_services(port)
+        doc["services"]["api"]["export"] = {"A01_MONGO_URI": "{uri}/suite", "L01_CLAMD_PORT": "{port}",
+                                            "L01_CLAMD_HOST": "{host}"}
+        repo = make_repo(self.tmp, doc)
+        (repo / "probe.py").write_text(self.PROBE)
+        config = S.load_config(repo)
+        mgr, _gate, _ = self.manager()
+        return repo, port, mgr.up("t1", ["api"], "worktree", config=config, worktree=repo)
+
+    def expect(self, out: str, port: int):
+        self.assertIn(f"A01_MONGO_URI tcp://127.0.0.1:{port}/suite", out)
+        self.assertIn(f"L01_CLAMD_PORT {port}", out)
+        self.assertIn("L01_CLAMD_HOST 127.0.0.1", out)
+        self.assertIn(f"JBI_SVC_API_PORT {port}", out)
+
+    def test_acceptance_sees_the_mapped_names(self):
+        repo, port, lease = self.lease()
+        env = agents.child_env(None, dict(os.environ), extra=lease.env())
+        result = subprocess.run(sandbox.acceptance_argv("python3 -I probe.py", repo, services_dir=lease.sock_dir),
+                                capture_output=True, text=True, env=env, timeout=60)
+        self.expect(result.stdout, port)
+
+    def test_agent_bash_sees_the_mapped_names(self):
+        repo, port, lease = self.lease()
+        work = self.tmp / "agent"
+        shutil.copytree(repo, work, symlinks=True)
+        # Agent bash gets no lease env from its parent: the names come from the fence prelude.
+        with sandbox.LinuxSandbox(work, services_dir=lease.sock_dir) as fence:
+            result = run_fenced(fence.argv("python3 -I probe.py"))
+        self.expect(result.stdout, port)

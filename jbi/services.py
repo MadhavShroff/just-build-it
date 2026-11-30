@@ -44,12 +44,15 @@ SERVICES_FILE = ".jbi/services.json"
 NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,30}\Z")
 ENV_NAME_RE = re.compile(r"[A-Z_][A-Z0-9_]{0,63}\Z")
 REF_RE = re.compile(r"\{\{\s*([a-z][a-z0-9-]{0,30})\.(uri|host|port|name)\s*\}\}")
+EXPORT_NAME_RE = re.compile(r"[A-Z][A-Z0-9_]*\Z")
+EXPORT_RE = re.compile(r"\{([a-z]+)\}")
+EXPORT_FIELDS = ("uri", "host", "port")
 OWN_RE = re.compile(r"\{\{\s*(host|port|name|data)\s*\}\}")
 IMAGE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]{0,199}\Z")
 KINDS = ("process", "container")
 HEALTH_KINDS = ("tcp", "http", "cmd")
 SERVICE_KEYS = {"kind", "build", "start", "image", "args", "env", "port", "health", "ready_timeout_s",
-                "memory_gb", "cpus", "depends_on", "uri", "data_dir"}
+                "memory_gb", "cpus", "depends_on", "uri", "data_dir", "export"}
 ROOT_KEYS = {"version", "services", "sandbox", "idle_ttl_s"}
 DEFAULT_IDLE_TTL = 1800.0
 MAX_MEMORY_GB = 64.0
@@ -102,6 +105,8 @@ class ServiceSpec:
     depends_on: tuple[str, ...] = ()
     uri: str = "tcp://{{host}}:{{port}}"
     data_dir: str = ""
+    # Suite env names set from this service's endpoint: name -> template of {uri} {host} {port}.
+    export: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -163,6 +168,28 @@ def _health(raw: Any, where: str, kind_of_service: str) -> Health:
     return Health(kind, path, str(command or ""), interval)
 
 
+def _export(raw: Any, where: str) -> tuple[tuple[str, str], ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, dict):
+        raise ServicesConfigError(f"{where} must map env names to templates")
+    for key, template in raw.items():
+        if not isinstance(key, str) or not EXPORT_NAME_RE.match(key):
+            raise ServicesConfigError(f"{where} key {key!r} must match {EXPORT_NAME_RE.pattern}")
+        if not isinstance(template, str) or not template:
+            raise ServicesConfigError(f"{where}.{key} must be a non-empty string")
+        for placeholder in EXPORT_RE.findall(template):
+            if placeholder not in EXPORT_FIELDS:
+                raise ServicesConfigError(f"{where}.{key} uses unknown placeholder {{{placeholder}}}; "
+                                          f"use {', '.join('{' + f + '}' for f in EXPORT_FIELDS)}")
+    return tuple(sorted(raw.items()))
+
+
+def render_export(template: str, uri: str, host: str, port: int) -> str:
+    values = {"uri": uri, "host": host, "port": str(port)}
+    return EXPORT_RE.sub(lambda m: values[m.group(1)], template)
+
+
 def _spec(name: str, raw: Any) -> ServiceSpec:
     where = f"services.{name}"
     if not isinstance(raw, dict):
@@ -216,7 +243,7 @@ def _spec(name: str, raw: Any) -> ServiceSpec:
                                 low=0.0, high=MAX_READY),
         memory_gb=memory, cpus=_number(raw.get("cpus", 1), f"{where}.cpus", low=0.0, high=MAX_CPUS),
         depends_on=_strings(raw["depends_on"], f"{where}.depends_on") if "depends_on" in raw else (),
-        uri=uri, data_dir=data_dir)
+        uri=uri, data_dir=data_dir, export=_export(raw.get("export"), f"{where}.export"))
 
 
 def parse_config(doc: Any) -> ServicesConfig:
@@ -245,6 +272,13 @@ def parse_config(doc: Any) -> ServicesConfig:
             if ref not in spec.depends_on:
                 raise ServicesConfigError(
                     f"services.{spec.name} uses {{{{{ref}.*}}}} but does not list {ref!r} in depends_on")
+    exported: dict[str, str] = {}
+    for spec in specs.values():
+        for key, _template in spec.export:
+            if key in exported:
+                raise ServicesConfigError(f"services.{spec.name}.export sets {key!r}, which "
+                                          f"services.{exported[key]}.export also sets")
+            exported[key] = spec.name
     ServicesConfig(specs).order(specs)           # raises on a cycle
     sandbox_doc = doc.get("sandbox", {})
     if not isinstance(sandbox_doc, dict) or sorted(set(sandbox_doc) - {"home_allow"}):
@@ -574,6 +608,8 @@ class Lease:
             key = name.upper().replace("-", "_")
             out[f"JBI_SVC_{key}_URI"] = r.uri
             out[f"JBI_SVC_{key}_PORT"] = str(r.spec.port)
+            for env_name, template in r.spec.export:
+                out[env_name] = render_export(template, r.uri, "127.0.0.1", r.spec.port)
         return out
 
 
@@ -813,7 +849,9 @@ class ServiceManager:
     def _write_manifest(self, lease: Lease) -> None:
         doc = {"lease": lease.lease_id, "task": lease.task,
                "services": {n: {"port": r.spec.port, "socket": r.socket.name, "uri": r.uri}
-                            for n, r in lease.running.items()}}
+                            for n, r in lease.running.items()},
+               # The fence prelude exports these names, so agent bash sees what acceptance sees.
+               "env": lease.env()}
         tmp = lease.sock_dir / ".manifest.tmp"
         try:
             tmp.write_text(json.dumps(doc), encoding="utf-8")
