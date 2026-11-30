@@ -91,6 +91,7 @@ def flatten(doc: dict[str, Any]) -> list[dict[str, Any]]:
                 "owns": [o["path"] for o in owns_spec],
                 "owns_spec": owns_spec,
                 "creates": [o["path"] for o in owns_spec if o["kind"] == "create"],
+                "distinct_from": {o["path"]: o["distinct_from"] for o in owns_spec if o.get("distinct_from")},
                 "node": node["id"],
                 "spec": node["spec"],
                 "path": node["plan"],

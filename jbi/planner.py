@@ -257,17 +257,22 @@ class PlanLintFailed(CompletionError):
 
 def finish(completer: Completer, state: dict) -> Result:
     result, error, raw = None, "", ""
+    lint_error = ""                             # the last dag-lint error of EITHER turn
     try:
         result, error, raw = _try_plan(completer, _plan_prompt(state), state)
+        if error.startswith("dag-lint:"):
+            lint_error = error
         if result is None:
             result, error, raw = _try_plan(completer, _plan_prompt(state, error, raw), state)
+            if error.startswith("dag-lint:"):
+                lint_error = error
     except CompletionError:
         pass                                    # no model answered: use the deterministic plan
     if result:
         return result
-    if error.startswith("dag-lint:"):
+    if lint_error:                              # a lint error was seen: never the owns-"**" fallback
         raise PlanLintFailed("The plan still fails dag-lint after the repair turn, so no plan was "
-                             "written. " + error)
+                             "written. " + lint_error)
     prd = normalize_prd(None, state)
     prd["assumptions"].append("The plan was derived from the feature list because the model plan was unusable.")
     return Result(state.get("plan", {}).get("rough_prd") or prd["problem"], prd, fallback_plan(prd))

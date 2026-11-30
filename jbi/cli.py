@@ -807,6 +807,9 @@ def _lint_open_tasks(store) -> tuple[list, list] | None:
         return dag_lint.check(tasks, repo=repo, base=base, version=version)
     except dag_lint.TreeUnavailable:
         return None
+    except Exception as error:                  # a lint defect must never strand a resumed run
+        store.log("plan", f"dag-lint on resume did not run: {type(error).__name__}", etype="plan.updated")
+        return None
 
 
 def serve(args: argparse.Namespace, *, resume_dir: Path | None = None) -> int:

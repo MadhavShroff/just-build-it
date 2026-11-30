@@ -149,6 +149,7 @@ export interface Owned {
   kind: "edit" | "create" | "append" | "generated";
   source: "closure" | "hand";
   reason?: Text;
+  distinct_from?: Relpath;
 }
 
 export interface Task {

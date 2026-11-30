@@ -144,6 +144,18 @@ class Planner(unittest.TestCase):
         self.assertIn("L002", str(caught.exception))
         self.assertIn("src/x.py", str(caught.exception))
 
+    def test_planner_fails_clearly_when_the_first_turn_has_a_lint_error_and_the_repair_has_no_json(self):
+        # Verifier finding F2 (2026-11-30): the turn-1 lint error was overwritten by the turn-2
+        # "no JSON" error, so finish() returned the owns "**" fallback plan.
+        replies = [json.dumps(self.PLAN), "I cannot answer that."]
+
+        def completer(prompt):
+            return LLMResult(text=replies.pop(0))
+
+        with self.assertRaises(planner.PlanLintFailed) as caught:
+            planner.finish(completer, {"intake": {"messages": []}, "plan": {}})
+        self.assertIn("L002", str(caught.exception))
+
     def test_planner_keeps_the_fallback_when_no_model_answers(self):
         from jbi.llm import CompletionError
 
@@ -168,6 +180,51 @@ class Resume(unittest.TestCase):
                          .set("bootstrap", "base_branch", "main"), {})
             errors, _ = cli._lint_open_tasks(store)
             self.assertEqual([f.code for f in errors], ["L005"])
+            store.close()
+
+    def test_a_resumed_run_logs_the_lint_finding_of_its_stored_plan(self):
+        # Verifier finding F1 (2026-11-30): the tests called _lint_open_tasks directly, so removing
+        # the call in Run.__init__ left every test green. This test resumes a real Run.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            git_repo(root)
+            run_dir = Path(tmp) / "r-resume"
+            run_dir.mkdir()
+            state = protocol.initial_state("r-resume", now(), name="demo", mode="existing",
+                                           target=str(root), max_sessions=1, lanes=1, tmux="")
+            state["run"]["phase"] = "plan"
+            state["bootstrap"]["branch"] = "main"
+            state["bootstrap"]["base_branch"] = "main"
+            state["plan"] = {"tasks": {"T1": {"id": "T1", "deps": [], "owns": [WRONG], "acceptance": "true",
+                                              "status": "ready"}},
+                             "order": ["T1"], "waves": [["T1"]], "revision": 1}
+            Store(run_dir / "run.db", state).close()
+            args = cli.parse_args(["resume", str(run_dir), "--offline", "--no-tailscale", "--no-menu"])
+            run = cli.Run(args, resume_dir=run_dir)
+            try:
+                lines = [e["text"] for e in run.store.read("/timeline") or []]
+                self.assertTrue(any("dag-lint on resume" in t and "L005" in t for t in lines), lines)
+            finally:
+                run.close()
+
+    def test_a_lint_crash_on_resume_is_logged_and_never_stops_the_run(self):
+        # Verifier finding F4: only TreeUnavailable was caught.
+        from unittest import mock
+        from jbi import dag_lint
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            git_repo(root)
+            store = new_store(Path(tmp), target=str(root))
+            store.commit("t", __import__("jbi.store", fromlist=["Changes"]).Changes()
+                         .replace("plan", {"tasks": {"T1": {"id": "T1", "deps": [], "owns": [WRONG],
+                                                            "acceptance": "true", "status": "ready"}},
+                                           "order": ["T1"], "waves": [["T1"]], "revision": 1})
+                         .set("bootstrap", "base_branch", "main"), {})
+            with mock.patch.object(dag_lint, "check", side_effect=KeyError("boom")):
+                self.assertIsNone(cli._lint_open_tasks(store))
+            self.assertTrue(any("did not run: KeyError" in e["text"] for e in store.read("/timeline")))
             store.close()
 
     def test_resume_skips_finished_tasks(self):

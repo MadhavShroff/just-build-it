@@ -118,6 +118,15 @@ class OwnsElsewhere(unittest.TestCase):
         self.assertEqual(self.found("scripts/census.mjs", creates=["scripts/census.mjs"]),
                          [("L005", "scripts/census.mjs")])
 
+    def test_L005_clears_only_when_the_task_names_the_existing_file_it_is_not(self):
+        # Verifier finding F3: a real new file at a path whose deeper twin exists had no way to clear
+        # L005. `creates` alone still does not clear it (R01-B4a); distinct_from must name the twin.
+        self.assertEqual(self.found("scripts/census.mjs", creates=["scripts/census.mjs"],
+                                    distinct_from={"scripts/census.mjs": "deep/scripts/census.mjs"}), [])
+        self.assertEqual(self.found("scripts/census.mjs", creates=["scripts/census.mjs"],
+                                    distinct_from={"scripts/census.mjs": "other/scripts/census.mjs"}),
+                         [("L005", "scripts/census.mjs")])
+
     def test_L006_a_new_file_with_a_common_name_is_a_same_name_finding(self):
         self.assertEqual(self.found("test/w04/helpers/harness.ts"), [("L006", "test/w04/helpers/harness.ts")])
 

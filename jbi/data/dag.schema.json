@@ -222,8 +222,12 @@
         "path": {"$ref": "#/$defs/relpath"},
         "kind": {"enum": ["edit", "create", "append", "generated"]},
         "source": {"enum": ["closure", "hand"]},
-        "reason": {"$ref": "#/$defs/text"}
-      }
+        "reason": {"$ref": "#/$defs/text"},
+        "distinct_from": {"$ref": "#/$defs/relpath",
+                          "description": "Only with kind create: the existing file whose path ends with this path. Naming it states that the new file is a different file, and clears L005."}
+      },
+      "if": {"required": ["distinct_from"]},
+      "then": {"properties": {"kind": {"const": "create"}}}
     },
     "task": {
       "type": "object", "additionalProperties": false,

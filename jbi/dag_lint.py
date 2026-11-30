@@ -178,7 +178,9 @@ def lint_tasks(tasks_list: list[dict[str, Any]], tree: Tree) -> list[Finding]:
                 continue
             elsewhere = tree.same_name(own)
             prefixed = [f for f in elsewhere if f.endswith("/" + own.rstrip("/"))]
-            if prefixed:
+            # `creates` alone never clears L005 (R01-B4a declared a create on the wrong path). A v2 task
+            # clears it only by naming the exact existing file that it is not: owns[].distinct_from.
+            if prefixed and (task.get("distinct_from") or {}).get(own) not in prefixed:
                 findings.append(Finding("L005", tid, "owned path is absent at the base commit; the file "
                                         f"exists at {prefixed[0]} (a leading directory is missing)", own))
                 continue
