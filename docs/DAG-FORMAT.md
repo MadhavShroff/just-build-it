@@ -29,6 +29,7 @@ The loader validates file syntax, schema fields, identifier syntax, owned paths,
 | `tasks` | YAML, JSON | `list[object]` | Required in YAML; alternative to `nodes` in JSON | Ordered list of task definitions. |
 | `nodes` | JSON | `list[object]` | Required in `.planning` `dag.json` when `tasks` is absent | Ordered list of planning node definitions. |
 | `completed_deps` | JSON | `list[str]` | Optional | Upstream node or task IDs already satisfied by earlier waves. Recorded on `task.upstream_deps` during single-wave compilation. |
+| `pending_deps` | JSON | `list[str]` | Optional | Upstream task IDs outside this file that have NOT merged yet. A task that depends on one, and every task after it, starts `paused` with a `hold` that names the IDs. Release it with `task.resume` after the outside task merges. An ID may not be in both lists. |
 
 ### 2.2 Task and Node Fields
 

@@ -44,6 +44,7 @@ OPTIONAL_TASK_META = (
     # creates, the behaviours with their test descriptors, the test files the implementer may
     # not edit, and the just-in-time steps file. The brief and the verifier read them.
     "owns_spec", "creates", "behaviours", "read_only", "steps", "tier2",
+    "hold",
 )
 
 
@@ -192,7 +193,8 @@ def compile_plan(tasks: list[dict] | dict, revision: int = 1) -> dict:
         for tid in wave:
             normalized[tid]["wave"] = number
     for task in normalized.values():
-        task["status"] = "ready" if not task["deps"] else "blocked"
+        # A task held by a pending outside dependency starts paused (dag_loader._apply_pending_deps).
+        task["status"] = "paused" if task.get("hold") else ("ready" if not task["deps"] else "blocked")
     return {"revision": revision, "tasks": normalized, "order": [t["id"] for t in tasks], "waves": waves}
 
 

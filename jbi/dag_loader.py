@@ -328,6 +328,7 @@ def parse_dag_json(text: str) -> dict[str, Any]:
                             existing_upstream.append(dep)
                     task["upstream_deps"] = existing_upstream
                     task["deps"] = [d for d in deps if d not in completed_set or d in active_ids]
+    _apply_pending_deps(raw, tasks)
     explicit_waves = raw.get("wave_groups") if "wave_groups" in raw else raw.get("waves")
     # A subtask-expanded doc never keeps manual waves: the groups name parent ids
     # the expansion replaced, so the plan recomputes its waves (auto).
@@ -367,6 +368,49 @@ def parse_dag_json(text: str) -> dict[str, Any]:
     if manual_groups is not None and "wave_groups" not in validated:
         validated["wave_groups"] = manual_groups
     return validated
+
+
+def _apply_pending_deps(raw: dict[str, Any], tasks: list[dict[str, Any]]) -> None:
+    """Hold every task that waits on a task outside this file that has not merged yet.
+
+    `pending_deps` lists such ids. A dependency on one of them resolves (so the file loads), and
+    the task and every task after it start as "paused" with a `hold` naming the ids. The
+    scheduler never offers a paused task (`waves.ready_tasks`); `task.resume` releases it once the
+    outside task has merged. Without this, a writer must either list an unmerged task as completed
+    (the wave could start before it lands) or cut the task and its whole downstream chain."""
+    pending = raw.get("pending_deps")
+    if pending is None:
+        return
+    if not isinstance(pending, list) or not all(isinstance(d, str) and d for d in pending):
+        raise Invalid("field 'pending_deps' must be a list of task ids")
+    pending_set = set(pending)
+    active_ids = {str(t.get("id") or "") for t in tasks if isinstance(t, dict)}
+    clash = sorted(pending_set & active_ids)
+    if clash:
+        raise Invalid(f"'pending_deps' names a task in this file: {', '.join(clash)}")
+    completed = set(raw.get("completed_deps") or ())
+    both = sorted(pending_set & completed)
+    if both:
+        raise Invalid(f"a task id is in both 'pending_deps' and 'completed_deps': {', '.join(both)}")
+    by_id = {t["id"]: t for t in tasks}
+    held: dict[str, set[str]] = {}
+    for task in tasks:
+        waits = [d for d in task.get("deps") or () if d in pending_set]
+        if waits:
+            held[task["id"]] = set(waits)
+            task["upstream_deps"] = list(dict.fromkeys([*(task.get("upstream_deps") or ()), *waits]))
+            task["deps"] = [d for d in task["deps"] if d not in pending_set]
+    changed = True
+    while changed:                                  # a hold travels to every later task
+        changed = False
+        for task in tasks:
+            inherited = set().union(*(held.get(d, set()) for d in task.get("deps") or ()))
+            if inherited - held.get(task["id"], set()):
+                held[task["id"]] = held.get(task["id"], set()) | inherited
+                changed = True
+    for tid, waits in held.items():
+        by_id[tid]["status"] = "paused"
+        by_id[tid]["hold"] = "waits for " + ", ".join(sorted(waits)) + " to merge"
 
 
 def _read_source(source: str | Path) -> tuple[str, bool]:
