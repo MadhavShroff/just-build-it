@@ -679,6 +679,9 @@ class Supervisor:
                 channel = services_mod.ControlServer(self.services, tid, sock, config=self.services_config,
                                                      worktree=worktree, allowed=self.services_config.order(names))
                 self._service_channels[tid] = channel
+            else:
+                # A task.override of `services` takes effect here, at the next session.
+                channel.allowed = set(self.services_config.order(names))
         # The lease directory exists before the agent starts, so the path in its spec is fixed.
         return str(channel.path), str(self.services.pin(tid))
 

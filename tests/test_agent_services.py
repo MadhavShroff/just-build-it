@@ -814,3 +814,79 @@ class T9ChildEnv(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class T10TaskOverrideServices(unittest.TestCase):
+    """Round 2 R1: task.override takes an optional `services` list."""
+
+    def engine(self, config):
+        from jbi import protocol, waves
+        from jbi.engine import Engine
+        from jbi.store import Changes, Store, now
+        tmp = Path(tempfile.mkdtemp(prefix="jbi-ovr-"))
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        store = Store(tmp / "run.db", protocol.initial_state("r-ovr", now(), name="d", mode="new", target="",
+                                                             max_sessions=1, lanes=1, tmux=""))
+        self.addCleanup(store.close)
+        plan = waves.compile_plan([{"id": "T1", "title": "T1", "goal": "G", "deps": [], "acceptance": "true",
+                                    "owns": ["src"], "services": ["api"]}], 1)
+        store.commit("plan.updated", Changes().replace("plan", plan).replace("run", "phase", "configure"))
+
+        class Runtime:
+            services_config = config
+            repo = None
+        return Engine(store, completer=None, runtime=Runtime()), store
+
+    def send(self, engine, payload, cid):
+        return engine.submit({"id": cid, "type": "task.override", "payload": {"task": "T1", **payload}})
+
+    def test_an_accepted_override_sets_the_services_field(self):
+        engine, store = self.engine(S.parse_config(json.loads(json.dumps(T4ConfigValidation.GOOD))))
+        self.send(engine, {"services": ["db"]}, "c1")
+        self.assertEqual(store.read("/plan/tasks/T1/services"), ["db"])
+        self.assertEqual(store.read("/plan/tasks/T1/owns"), ["src"])
+
+    def test_an_unknown_name_is_refused_and_changes_nothing(self):
+        from jbi.protocol import ProtocolError
+        engine, store = self.engine(S.parse_config(json.loads(json.dumps(T4ConfigValidation.GOOD))))
+        seq = store.seq
+        with self.assertRaises(ProtocolError) as caught:
+            self.send(engine, {"services": ["nope"], "owns": ["other"], "rigor": "fast"}, "c2")
+        self.assertEqual(caught.exception.code, "payload_invalid")
+        self.assertEqual(store.read("/plan/tasks/T1/services"), ["api"])
+        self.assertEqual(store.read("/plan/tasks/T1/owns"), ["src"])
+        self.assertEqual(store.seq, seq)
+
+    def test_a_run_with_no_services_config_refuses_a_list(self):
+        from jbi.protocol import ProtocolError
+        engine, store = self.engine(None)
+        with self.assertRaises(ProtocolError) as caught:
+            self.send(engine, {"services": ["api"]}, "c3")
+        self.assertEqual(caught.exception.code, "payload_invalid")
+        self.assertEqual(store.read("/plan/tasks/T1/services"), ["api"])
+
+    def test_an_empty_list_clears_the_field(self):
+        engine, store = self.engine(None)
+        self.send(engine, {"services": []}, "c4")
+        self.assertEqual(store.read("/plan/tasks/T1/services"), [])
+
+    def test_the_next_session_open_applies_the_new_grant(self):
+        from jbi import supervisor
+        config = S.parse_config(json.loads(json.dumps(T4ConfigValidation.GOOD)))
+        sup = supervisor.Supervisor.__new__(supervisor.Supervisor)
+        sup.services_config = config
+        sup._service_channels = {}
+        import threading
+        sup._lock = threading.Lock()
+        sockets = Path(tempfile.mkdtemp(prefix="jst-", dir="/tmp"))
+        self.addCleanup(lambda: shutil.rmtree(sockets, ignore_errors=True))
+        mgr = S.ServiceManager(sockets / "run", run_id="r-ovr", gate=LocalGate(), record=lambda _r: None,
+                               socket_root=sockets)
+        self.addCleanup(mgr.stop_all)
+        sup.services = mgr
+        sup._open_service_channel("T1", sockets, ["db"])
+        channel = sup._service_channels["T1"]
+        self.addCleanup(channel.close)
+        self.assertEqual(channel.allowed, {"db"})
+        sup._open_service_channel("T1", sockets, ["api"])
+        self.assertEqual(channel.allowed, {"db", "api"})

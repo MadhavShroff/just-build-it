@@ -309,6 +309,9 @@ class Engine:
         override = {k: payload[k] for k in ("rigor", "profile", "model", "pin") if payload.get(k)}
         changes = Changes()
         parts = [f"{k} {v}" for k, v in override.items()]
+        # Validate services first: a refusal must leave owns and every other field unchanged.
+        names = (self._task_services_override(payload["task"], payload["services"])
+                 if "services" in payload else None)
         if "owns" in payload:
             owns = list(payload["owns"])
             if self.runtime and callable(getattr(self.runtime, "update_task_owns", None)):
@@ -318,13 +321,30 @@ class Engine:
                     raise ProtocolError("conflict", str(exc), task=payload["task"]) from exc
             changes.replace("plan", "tasks", payload["task"], "owns", owns)
             parts.append(f"owns ({len(owns)} paths)")
-        if override or "owns" not in payload:
+        if "services" in payload:
+            changes.replace("plan", "tasks", payload["task"], "services", names)
+            parts.append(f"services ({', '.join(names) or 'none'})")
+        if override or not ({"owns", "services"} & set(payload)):
             changes.replace("plan", "tasks", payload["task"], "override", override)
         text = ", ".join(parts) or "defaults"
         self.store.log("config", f"{payload['task']}: {text}",
                        extra=changes, etype="task.override", task=payload["task"])
         if self.runtime and self.store.read("/run/phase") == "execute":
             self.runtime.wake()
+
+    def _task_services_override(self, tid: str, names: list) -> list[str]:
+        """Validate a `services` override against the run's services config. The new list
+        applies to the next session of the task; a running session keeps its grants."""
+        from . import services as services_mod
+        config = getattr(self.runtime, "services_config", None) if self.runtime else None
+        repo = getattr(self.runtime, "repo", None) if self.runtime else None
+        try:
+            if config is None and repo is not None:
+                config = services_mod.load_config(repo)
+            services_mod.validate_task_services(config, {tid: {"services": list(names)}})
+        except services_mod.ServicesConfigError as exc:
+            raise ProtocolError("payload_invalid", str(exc), field="services", task=tid) from exc
+        return [str(n) for n in names]
 
     def _task_control(self, ctype: str, payload: dict) -> None:
         self._task(payload["task"])
