@@ -853,6 +853,7 @@ class T10TaskOverrideServices(unittest.TestCase):
         with self.assertRaises(ProtocolError) as caught:
             self.send(engine, {"services": ["nope"], "owns": ["other"], "rigor": "fast"}, "c2")
         self.assertEqual(caught.exception.code, "payload_invalid")
+        self.assertIn("unknown service 'nope'", str(caught.exception))
         self.assertEqual(store.read("/plan/tasks/T1/services"), ["api"])
         self.assertEqual(store.read("/plan/tasks/T1/owns"), ["src"])
         self.assertEqual(store.seq, seq)
@@ -863,6 +864,7 @@ class T10TaskOverrideServices(unittest.TestCase):
         with self.assertRaises(ProtocolError) as caught:
             self.send(engine, {"services": ["api"]}, "c3")
         self.assertEqual(caught.exception.code, "payload_invalid")
+        self.assertIn(".jbi/services.json is absent", str(caught.exception))
         self.assertEqual(store.read("/plan/tasks/T1/services"), ["api"])
 
     def test_an_empty_list_clears_the_field(self):
