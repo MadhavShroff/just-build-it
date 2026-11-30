@@ -329,6 +329,8 @@ def prepare_resume(store: Store, *, offline: bool = False) -> list[str]:
         if not isinstance(task, dict):
             continue
         status = task.get("status")
+        if status == "paused" and task.get("paused_by") == "user":
+            continue                          # a user pause survives a restart (F3)
         if status in ("running", "verifying", "queued", "merging", "paused"):
             resume_after = task.get("resume_after")
             if resume_after is None:

@@ -1,0 +1,148 @@
+"""Round 2b: a services override on an old plan (F1), a paused task holds no lease (F2),
+and a user pause survives a restart (F3)."""
+from __future__ import annotations
+
+import shutil
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+from jbi import cli, protocol, waves
+from jbi import worktrees as wt
+from jbi.engine import Engine
+from jbi.store import Changes, Store, now
+
+from tests.test_autonomous_hardening import _make_repo_with_origin, _make_supervisor
+
+
+def _live(sup, tid):
+    return [r for r in sup.tracking.fleet()["leases"] if r["task_id"] == tid and r["released_at"] is None]
+
+
+class F1OverrideOnAnOldPlan(unittest.TestCase):
+    def setUp(self):
+        tmp = Path(tempfile.mkdtemp(prefix="jbi-r2b-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.store = Store(tmp / "run.db", protocol.initial_state("r-r2b", now(), name="d", mode="new",
+                                                                  target="", max_sessions=1, lanes=1, tmux=""))
+        self.addCleanup(self.store.close)
+        plan = waves.compile_plan([{"id": "T1", "title": "T1", "goal": "G", "deps": [],
+                                    "acceptance": "true", "owns": ["src"]}], 1)
+        # A plan built before the fields existed: no `services`, no `override`.
+        plan["tasks"]["T1"].pop("services", None)
+        plan["tasks"]["T1"].pop("override", None)
+        self.store.commit("plan.updated", Changes().replace("plan", plan).replace("run", "phase", "configure"))
+
+        class Runtime:
+            services_config = None
+            repo = None
+        self.engine = Engine(self.store, completer=None, runtime=Runtime())
+
+    def test_a_task_with_no_services_key_takes_the_override(self):
+        self.assertNotIn("services", self.store.read("/plan/tasks/T1"))
+        self.engine.submit({"id": "c1", "type": "task.override", "payload": {"task": "T1", "services": []}})
+        self.assertEqual(self.store.read("/plan/tasks/T1/services"), [])
+        lines = [e.get("text", "") for e in self.store.read("/timeline") or []]
+        self.assertTrue(any("T1: services (none)" in ln for ln in lines), lines)
+
+    def test_a_task_with_no_override_key_takes_a_rigor_override(self):
+        self.assertNotIn("override", self.store.read("/plan/tasks/T1"))
+        self.engine.submit({"id": "c2", "type": "task.override", "payload": {"task": "T1", "rigor": "vibe"}})
+        self.assertEqual(self.store.read("/plan/tasks/T1/override"), {"rigor": "vibe"})
+
+
+class F2PausedLease(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="jbi-r2b-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        _origin, self.repo, self.base = _make_repo_with_origin(self.tmp)
+        self.sup, self.store = _make_supervisor(self.tmp, self.repo, [
+            {"id": "A", "title": "A", "goal": "G", "deps": [], "owns": ["src/x.ts"], "acceptance": "true"},
+            {"id": "B", "title": "B", "goal": "G", "deps": [], "owns": ["src/x.ts"], "acceptance": "true"},
+        ], rigor_level="vibe", name="paused-lease")
+        self.addCleanup(self.store.close)
+        self.addCleanup(self.sup.tracking.close)
+
+    def lease(self, tid):
+        tree = wt.restore_worktree(self.repo, tid, self.base, self.sup.run_dir / "worktrees",
+                                   expected_head=(self.sup.tracking.get_task(tid) or {}).get("head_commit"))
+        wt.pin_git_metadata(tree, self.repo)
+        self.sup._task_lease(tid, tree)
+        self.sup.tracking.record_commit(tid, wt.head(tree, "HEAD"))
+        return tree
+
+    def test_a_paused_task_with_no_session_frees_its_paths(self):
+        self.lease("A")
+        self.sup.control("A", "pause")
+        self.assertEqual(_live(self.sup, "A"), [])
+        self.lease("B")
+        self.assertEqual(len(_live(self.sup, "B")), 1)
+
+    def test_a_resumed_task_waits_for_the_sibling_then_takes_the_path(self):
+        self.lease("A")
+        self.sup.control("A", "pause")
+        b_tree = self.lease("B")
+        self.sup.control("A", "resume")
+        self.assertEqual(self.store.read("/plan/tasks/A/status"), "ready")
+        a_tree = wt.restore_worktree(self.repo, "A", self.base, self.sup.run_dir / "worktrees",
+                                     expected_head=self.sup.tracking.get_task("A")["head_commit"])
+        result = {}
+        waiter = threading.Thread(target=lambda: result.update(ok=self.sup._acquire_task_lease_or_wait("A", a_tree)))
+        waiter.start()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if any("waiting on sibling lease from B" in e.get("text", "") for e in self.store.read("/timeline") or []):
+                break
+            time.sleep(0.02)
+        self.assertEqual(_live(self.sup, "A"), [])
+        self.sup.tracking.release("B", reason="abandon", abandon=True, repository=self.repo)
+        self.sup.wake()
+        waiter.join(timeout=5)
+        self.assertTrue(result.get("ok"))
+        self.assertEqual(len(_live(self.sup, "A")), 1)
+        self.assertTrue(b_tree.exists())
+
+    def test_a_paused_task_with_a_live_session_keeps_its_lease_until_the_session_ends(self):
+        self.lease("A")
+        ended = threading.Event()
+        self.sup._run_task_body = lambda tid: ended.wait(5)
+        thread = threading.Thread(target=self.sup._run_task, args=("A",), daemon=True)
+        self.sup._running["A"] = thread
+        thread.start()
+        self.sup.control("A", "pause")
+        self.assertEqual(len(_live(self.sup, "A")), 1)
+        ended.set()
+        thread.join(timeout=5)
+        self.assertEqual(_live(self.sup, "A"), [])
+
+    def test_a_merging_task_keeps_its_lease_when_paused(self):
+        self.lease("A")
+        self.sup._task_update("A", status="merging")
+        self.sup.control("A", "pause")
+        self.assertEqual(self.store.read("/plan/tasks/A/status"), "paused")
+        self.assertEqual(len(_live(self.sup, "A")), 1)
+
+
+class F3PauseSurvivesRestart(unittest.TestCase):
+    def test_a_user_pause_is_still_paused_after_a_restart(self):
+        tmp = Path(tempfile.mkdtemp(prefix="jbi-r2b-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        _origin, repo, _base = _make_repo_with_origin(tmp)
+        sup, store = _make_supervisor(tmp, repo, [
+            {"id": "A", "title": "A", "goal": "G", "deps": [], "owns": ["src/a.ts"], "acceptance": "true"},
+            {"id": "S", "title": "S", "goal": "G", "deps": [], "owns": ["src/s.ts"], "acceptance": "true"},
+        ], rigor_level="vibe", name="pause-restart")
+        self.addCleanup(store.close)
+        self.addCleanup(sup.tracking.close)
+        sup._task_update("A", status="running")
+        sup.control("A", "pause")
+        sup._task_update("S", status="paused")        # a stand-down pause, not a user pause
+        cli.prepare_resume(store, offline=True)
+        self.assertEqual(store.read("/plan/tasks/A/status"), "paused")
+        self.assertEqual(store.read("/plan/tasks/S/status"), "ready")
+
+
+if __name__ == "__main__":
+    unittest.main()
