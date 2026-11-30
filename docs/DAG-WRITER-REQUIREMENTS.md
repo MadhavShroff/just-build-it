@@ -136,6 +136,38 @@ those items on screen."
   TodoWrite, and `todoFeatureEnabled` is true. A running client loads its tools at start, so each
   session gets the tool at its next start.
 
+## R13. Start JBI from anywhere, interview for the SPEC, write the DAG on the frontier model
+Founder (to main, 2026-11-30, voice): "JBI should be able to kick off from anywhere as a CLI or a skill
+call or something that would start the [DAG] write process, or an MCP or something. the UX I want is:
+user from a coding session or from a shell, can start jbi with flags to create a new DAG of work, and
+then is quizzed on the requirement spec. [It] can be a long running conversation where the user in
+maximal detail explains how much ever of the app they want to, but at the least they must specify parts
+that are absolutely required to be specified. Ie, we must require the user to give key decisions but
+small implementation level details, can and should be left to the DAG writer llm, which by the way
+should be enforced as a frontier model. Nothing less than the best model available at its max thinking
+mode should be used to write a DAG's nodes. ie from the template we enforced. So we go from coding agent
+session/CLI to a chat that creates a SPEC document -> That goes into the dag writer, which writes the
+dag -> which goes to the executor to build and verify the dag nodes are built".
+- Pipeline: entry point -> spec interview -> SPEC.md -> DAG writer (v2 template, R4) -> dag-lint loop
+  (R2) -> executor.
+- Entry points, all three start the same interview: a `jbi` CLI flag (for example `jbi new-dag`), a
+  skill, and an MCP tool, so a coding session or a shell can start it.
+- Spec interview: a long conversation with no turn limit. A REQUIRED-DECISIONS checklist blocks the SPEC
+  until each key decision has an answer from the user. The model may not answer a key decision for the
+  user. Small implementation details are left to the DAG writer.
+- Today JBI's intake chat sets `ready` from the model's own judgement (`jbi/planner.py` CHAT_SYSTEM).
+  R13 replaces that: `ready` is true only when the checklist is complete.
+- DAG writer model: the best available model at its maximum reasoning effort. JBI refuses to start the
+  DAG writer on a lower model. No deterministic fallback plan (today `fallback_plan`, every task owning
+  `**`) is allowed for a DAG node; a writer failure is reported, not replaced.
+- Open question for the founder: which model is "the best available". `jbi/data/models.json` names
+  claude-opus-5-5 as the XL Claude tier. The fleet rules permit Fable 5.2 only where the founder names it
+  for the task. Recommended default: a setting `dag_writer_model` that defaults to the XL tier of the
+  strongest provider, with the founder able to name Fable for DAG writing.
+- Open question: the list of required key decisions. Recommended default: data model and stores, auth
+  and tenancy, public contracts (routes, events), the user-visible behaviours with their EARS lines,
+  external services and spend, and the non-goals.
+
 ## Fixes in JBI that the research found (no DAG writer can make them)
 - An HTTP 429 must pause the account until its reset time, not count as an attempt (93 attempts).
 - A `SPEC_DEFECT` status must stop the retries (20 attempts on D07-B5).
