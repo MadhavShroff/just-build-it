@@ -189,6 +189,29 @@ should be focused on by the frontier model dag writer".
 - The DAG writer brief comes from main (~/.tangram-dev/evidence/dag-writer-brief-20261130/). The writer
   stage of R13 waits for that brief; the interview stage does not.
 
+## R14. The animated walk-through: written by the DAG writer after the DAG
+Founder (2026-11-30): "The page you are linking me to for a DAG, does it include that animation I asked
+for? I want it to be an animated walk through of the changes that will be made, when and how and how it all
+would piece together, guiding me through the backend. Should be a pausable sequence of animations. Also
+this should be written and verified by the frontier model dag writer when it is tasked with writing the DAG,
+ie after it does that, not at the same time."
+- The walk-through is R9-R11 (outcome deck, architecture boxes and lines, notes back to the writer). The
+  brief page of 2026-11-30 is text only; it is not the walk-through.
+- WHEN the DAG writer has finished a DAG and the DAG passes lint THE SYSTEM SHALL start a SECOND writer step
+  that writes the walk-through script from that DAG. The DAG is never written in the same step.
+- The script is an ordered list of scenes: what changes, in what order (task order from deps), and how the
+  parts join (resources, requests with data shapes, abstractions in the hierarchy). Each scene names the
+  DAG ids it shows.
+- The same frontier writer then verifies the script against the DAG; a deterministic check also refuses a
+  scene that names an id the DAG does not hold, and a DAG item that no scene shows.
+- The player is a pausable sequence of animations: play, pause, step forward and back, with a notes field
+  on each scene (R11).
+
+## Decision on the stored format (founder, 2026-11-30: "Yeah implement those recommendations")
+- The DAG stays a JSON file checked by `jbi/data/dag.schema.json`.
+- TypeScript types are generated from the schema (`jbi/data/dag.d.ts`); a test refuses a stale file.
+- Named queries: `python3 -m jbi.dag_tool query <file> <query>` for owners, shared files, trace and deps.
+
 ## Fixes in JBI that the research found (no DAG writer can make them)
 - An HTTP 429 must pause the account until its reset time, not count as an attempt (93 attempts).
 - A `SPEC_DEFECT` status must stop the retries (20 attempts on D07-B5).
