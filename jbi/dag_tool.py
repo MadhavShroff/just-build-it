@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import dag_loader, waves
+from . import dag_loader, dag_template, waves
 
 
 def _split_csv(values: list[str] | None) -> list[str]:
@@ -388,6 +388,35 @@ def cmd_show(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_new_v2(args: argparse.Namespace) -> int:
+    """Write a schema v2 skeleton. Every model-written field holds its rule as a `todo`."""
+    path = Path(args.file)
+    if path.exists() and not args.force:
+        raise dag_loader.Invalid(f"{path} exists; pass --force to overwrite it")
+    repo = Path(args.repo).expanduser()
+    try:
+        base = dag_template.resolve_base(repo, args.base)
+    except ValueError as exc:
+        raise dag_loader.Invalid(str(exc)) from exc
+    doc = dag_template.document(project=args.project, repo=args.repo, base=base, node_id=args.node,
+                                title=args.title, behaviours=args.behaviours, writer_model=args.model or "")
+    path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    count = sum(1 for _ in dag_template.todos(doc))
+    sys.stdout.write(f"wrote {path}: node {args.node}, base {base[:12]}, {count} field(s) to fill\n"
+                     f"next: fill each todo, then run `python3 -m jbi.dag_tool todos {path}`\n")
+    return 0
+
+
+def cmd_todos(args: argparse.Namespace) -> int:
+    """List every unfilled field with its rule. Exit 1 while any field is unfilled."""
+    doc = json.loads(Path(args.file).read_text(encoding="utf-8"))
+    open_fields = list(dag_template.todos(doc))
+    for where, rule in open_fields:
+        sys.stdout.write(f"{where}: {rule}\n")
+    sys.stdout.write(f"{len(open_fields)} field(s) to fill\n" if open_fields else "every field is filled\n")
+    return 1 if open_fields else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="jbi.dag_tool", description="Construct, validate, and edit JBI DAG files.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -457,6 +486,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_lsub.add_argument("--node", default=None)
     p_lsub.add_argument("--json", action="store_true")
     p_lsub.set_defaults(func=cmd_list_subtasks)
+
+    p_new2 = sub.add_parser("new-v2", help="Write a schema v2 DAG skeleton for one node")
+    p_new2.add_argument("file")
+    p_new2.add_argument("--node", required=True, help="node id, e.g. S01")
+    p_new2.add_argument("--title", required=True)
+    p_new2.add_argument("--repo", default=".")
+    p_new2.add_argument("--base", default="HEAD", help="git ref; stored as its full sha")
+    p_new2.add_argument("--project", default="dag")
+    p_new2.add_argument("--behaviours", type=int, default=1, help="number of behaviour skeletons")
+    p_new2.add_argument("--model", default=None, help="the writer model id")
+    p_new2.add_argument("--force", action="store_true")
+    p_new2.set_defaults(func=cmd_new_v2)
+
+    p_todos = sub.add_parser("todos", help="List the unfilled fields of a schema v2 DAG")
+    p_todos.add_argument("file")
+    p_todos.set_defaults(func=cmd_todos)
 
     p_val = sub.add_parser("validate", help="Validate a DAG file")
     p_val.add_argument("file")

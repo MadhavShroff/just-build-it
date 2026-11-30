@@ -116,6 +116,6 @@ def load(raw: dict[str, Any]) -> list[dict[str, Any]]:
         problems = cross_check(raw)
     if problems:
         shown = problems[:20]
-        more = f" (and {len(problems) - 20} more)" if len(problems) > 20 else ""
-        raise Invalid(f"DAG schema v2: {len(problems)} problem(s){more}:\n  " + "\n  ".join(shown))
+        which = f", the first {len(shown)} shown" if len(problems) > len(shown) else ""
+        raise Invalid(f"DAG schema v2: {len(problems)} problem(s){which}:\n  " + "\n  ".join(shown))
     return flatten(raw)
