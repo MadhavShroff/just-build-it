@@ -336,24 +336,33 @@ def env_names(config: ServicesConfig | None) -> set[str]:
 
 
 ECONNREFUSED_RE = re.compile(r"ECONNREFUSED 127\.0\.0\.1:(\d+)")
-UNSET_MARKERS = ("not set", "unset", "empty", "undefined", "not defined", "missing", "required",
-                 "no value")
-_MARK = "|".join(re.escape(m) for m in UNSET_MARKERS)
-# A marker counts only when it is tied to the variable name: right after it ("X is not set",
-# "X: required", "X (empty)") or right before it ("missing env X", "required variable X"), at most
-# 3 short words away. A line that gives the variable a value ("X=mongodb://...") never counts.
-# Verifier finding F1 (2026-11-30): a marker anywhere in the line made "To run the required cases:
-# A01_MONGO_URI=mongodb://..." an environment failure.
+# The exact error forms that mean "variable X is unset or empty" (verifier findings F1, 2026-11-30).
+# Free agent prose ("I set X and the required tests fail") is never read for these forms: the
+# supervisor passes `acceptance_output=True` only for the acceptance command's own output, which is
+# machine text. Each form is anchored to the name; "{n}" is the escaped variable name.
+UNSET_FORMS = (
+    r"{n}\s+(?:is|was)\s+(?:not\s+set|unset|empty|undefined|not\s+defined|required|missing|blank)\b",
+    r"{n}\s+must\s+be\s+(?:set|defined|provided)\b",
+    r"{n}\s*:\s*(?:unbound\s+variable|parameter\s+not\s+set|required|missing|not\s+set|undefined)\b",
+    r"(?:missing|required|undefined|unset)\s+(?:env(?:ironment)?\s+)?(?:variable|var|env)\s*:?\s*['\"`]?{n}\b",
+    r"(?:please\s+)?set\s+(?:the\s+)?(?:env(?:ironment)?\s+variable\s+)?['\"`]?{n}['\"`]?\s+(?:to|before|in)\b",
+    r"KeyError:\s*['\"]{n}['\"]",
+    r"environ\[['\"]{n}['\"]\]",
+    r"process\.env\.{n}\b[^\n]*\b(?:undefined|not\s+set|is\s+required)\b",
+    r"{n}\s*=\s*(?:['\"]{{2}})?\s*(?:\(empty\))?\s*$",
+)
 
 
-def environment_reason(output: str, names: Iterable[str]) -> str | None:
+def environment_reason(output: str, names: Iterable[str], *, acceptance_output: bool = True) -> str | None:
     """The environment reason of a failure output, or None when the failure is not one.
 
-    A reason is one of: an unset or empty variable from `names`; a refused connection to
-    127.0.0.1:<port>; "services did not start"; "capability missing". The first matching line
-    decides. The reason text is stable across attempts, so two failures compare equal."""
+    A reason is one of: "capability missing" or "services did not start" (JBI's own phrases); a
+    refused connection to 127.0.0.1:<port>; and, only when `acceptance_output` is true, a variable
+    from `names` in one of the exact UNSET_FORMS. The first matching line decides. The reason text
+    is stable across attempts, so two failures compare equal."""
     words = sorted({n for n in names or () if n}, key=len, reverse=True)
-    patterns = [(n, re.compile(rf"(?<![A-Za-z0-9_]){re.escape(n)}(?![A-Za-z0-9_])")) for n in words]
+    forms = [(n, re.compile("|".join(f.format(n=rf"(?<![A-Za-z0-9_]){re.escape(n)}(?![A-Za-z0-9_])")
+                                     for f in UNSET_FORMS), re.I)) for n in words] if acceptance_output else []
     for line in str(output or "").splitlines():
         lower = line.lower()
         if "capability missing" in lower:
@@ -363,22 +372,8 @@ def environment_reason(output: str, names: Iterable[str]) -> str | None:
         refused = ECONNREFUSED_RE.search(line)
         if refused:
             return f"ECONNREFUSED 127.0.0.1:{refused.group(1)}"
-        for name, pattern in patterns:
-            found = pattern.search(line)
-            if not found:
-                continue
-            before, after = line[:found.start()], line[found.end():]
-            if re.match(r"""\s*=\s*(?:$|''|""|\s|\(empty\))""", after):
-                return f"{name} is unset or empty"            # "X=" or "X= (empty)"
-            if re.match(r"\s*=\S", after):
-                continue                                       # the line sets X to a value
-            # the words between X and the marker hold no clause break (; , .), so "X is set; the
-            # missing piece" is not tied to X
-            if re.match(rf"""['"]?\s*\]?['"]?\s*:?\s*(?:[^\s;,.]+\s+){{0,3}}?\(?(?:{_MARK})\b""", after, re.I):
-                return f"{name} is unset or empty"
-            if re.search(rf"""\b(?:{_MARK})\b[\s:]*(?:\S+\s+){{0,2}}?['"`(]?$""", before, re.I):
-                return f"{name} is unset or empty"
-            if re.search(r"KeyError:?\s*['\"]?$", before):
+        for name, form in forms:
+            if form.search(line):
                 return f"{name} is unset or empty"
     return None
 

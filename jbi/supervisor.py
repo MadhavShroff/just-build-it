@@ -1583,7 +1583,10 @@ class Supervisor:
             stage_stall_count = _compute_stage_stall(
                 level, prev_history, latest_task.get("stage_stall_count"), stage.name
             )
-            env_reason = services_mod.environment_reason(detail, services_mod.env_names(self.services_config))
+            # Variable forms are read only from the acceptance command's own output; an agent stage's
+            # text is free prose and gives only JBI's own phrases and a refused local connection (F1).
+            env_reason = services_mod.environment_reason(detail, services_mod.env_names(self.services_config),
+                                                         acceptance_output=stage.role == "acceptance")
             entry = {"stage": stage.name, "findings": findings}
             if env_reason:
                 entry["env_reason"] = env_reason

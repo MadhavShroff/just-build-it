@@ -58,6 +58,29 @@ class EnvironmentReason(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIsNone(self.reason(text))
 
+    def test_the_verifier_lines_of_6c5bc97_give_the_right_result(self):
+        # Verifier F1 re-check (2026-11-30): 10 of 51 lines were wrong with a word-window matcher.
+        for text in ("A01_MONGO_URI must be set", "Please set A01_MONGO_URI to a Mongo URI",
+                     "bash: A01_MONGO_URI: unbound variable",
+                     "TypeError: process.env.A01_MONGO_URI is undefined", "    os.environ['A01_MONGO_URI']"):
+            with self.subTest(text=text):
+                self.assertEqual(self.reason(text), "A01_MONGO_URI is unset or empty")
+        for text in ("I set A01_MONGO_URI and the required tests now fail on an empty response",
+                     "with A01_MONGO_URI the query returns empty results",
+                     "Required tests use A01_MONGO_URI and all passed except one",
+                     "console.log A01_MONGO_URI mongodb://x  received: undefined",
+                     "assert not missing in A01_MONGO_URI handling"):
+            with self.subTest(text=text):
+                self.assertIsNone(self.reason(text))
+
+    def test_an_agent_stage_gives_no_variable_reason(self):
+        # Agent text is free prose: only JBI's own phrases and a refused local connection count.
+        self.assertIsNone(S.environment_reason("A01_MONGO_URI is required", NAMES, acceptance_output=False))
+        self.assertEqual(S.environment_reason("connect ECONNREFUSED 127.0.0.1:27017", NAMES, acceptance_output=False),
+                         "ECONNREFUSED 127.0.0.1:27017")
+        self.assertEqual(S.environment_reason("capability missing: mongo", NAMES, acceptance_output=False),
+                         "capability missing")
+
     def test_the_names_come_from_export_and_env_maps(self):
         config = S.parse_config({"version": 1, "services": {
             "db": {"kind": "process", "start": "x", "port": 1, "export": {"A01_MONGO_URI": "{uri}"},
