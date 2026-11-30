@@ -111,20 +111,43 @@ class VariantsStayRefused(AcceptanceBase):
             self.assertIsNotNone(guard.check(command), command)
 
 
-class AChainIsAllowedOnlyWhole(AcceptanceBase):
+class AChainIsAllowedWholeOrByExactPart(AcceptanceBase):
+    """Main, 2026-11-30 (L01-B7): each exact part of a plain `&&`/`||`/`;` acceptance passes alone;
+    no part with other text, and no new chain, passes."""
     CHAIN = ("node --import tsx --test scripts/v1-launch/r01-check.test.ts && "
              "node --import tsx --test scripts/v1-launch/other.test.ts")
+    L01 = ("yarn --cwd tangram-backend/nest-backend jest --config test/jest-l01.json --runInBand && "
+           "node --import tsx scripts/v1-launch/check-l01-library.ts --help")
 
     def test_the_whole_chain_verbatim_passes(self):
         self.assertIsNone(self.accepting(self.CHAIN).check(self.CHAIN))
 
-    def test_one_segment_alone_or_with_other_text_is_refused(self):
+    def test_each_exact_part_passes_alone(self):
         guard = self.accepting(self.CHAIN)
-        for command in (R01, "node --import tsx --test scripts/v1-launch/other.test.ts",
-                        R01 + " && node evil.js", "node evil.js && " + R01,
+        self.assertIsNone(guard.check(R01))
+        self.assertIsNone(guard.check("node --import tsx --test scripts/v1-launch/other.test.ts"))
+
+    def test_the_l01_b7_node_part_passes_alone(self):
+        (self.repo / "scripts" / "v1-launch" / "check-l01-library.ts").write_text("export {};\n")
+        guard = self.accepting(self.L01)
+        self.assertIsNone(guard.check("node --import tsx scripts/v1-launch/check-l01-library.ts --help"))
+        self.assertEqual(self.accepting(R01).check("node --import tsx scripts/v1-launch/check-l01-library.ts --help"),
+                         SCRIPT_REFUSAL)
+
+    def test_a_part_with_other_text_or_a_new_chain_is_refused(self):
+        guard = self.accepting(self.CHAIN)
+        for command in (R01 + " && node evil.js", "node evil.js && " + R01, R01 + " --watch",
                         self.CHAIN + " && node evil.js", self.CHAIN.replace("&&", ";"),
-                        self.CHAIN.replace("&&", "||")):
-            self.assertIsNotNone(guard.check(command), command)
+                        self.CHAIN.replace("&&", "||"), R01 + "\r",
+                        "node --import tsx --test scripts/v1-launch/other.test.ts && " + R01):
+            with self.subTest(command=command):
+                self.assertIsNotNone(guard.check(command))
+
+    def test_a_pipe_or_a_quoted_separator_gives_no_parts(self):
+        from claude_mux_lite.harness import acceptance_parts
+        self.assertEqual(list(acceptance_parts("node a.ts | node b.ts")), ["node a.ts | node b.ts"])
+        self.assertEqual(list(acceptance_parts("echo 'a && b' && node x.ts")), ["echo 'a && b' && node x.ts"])
+        self.assertEqual(list(acceptance_parts("(node a.ts) && node b.ts")), ["(node a.ts) && node b.ts"])
 
 
 class AnAcceptanceWithARefusedConstructStaysRefused(AcceptanceBase):

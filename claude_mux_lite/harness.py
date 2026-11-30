@@ -588,6 +588,51 @@ def normalize_acceptance(command: str | None) -> str:
     return text if _ACCEPTANCE_SAFE.fullmatch(text) else ""
 
 
+_SEQUENCE_SEPARATORS = ("&&", "||", ";")
+
+
+def acceptance_parts(acceptance: str) -> dict[str, list[str]]:
+    """Exact text -> tokens for the whole acceptance and, when it is a plain sequence, each part.
+
+    Main, 2026-11-30 (L01-B7): an agent must be able to run one part of its task's own acceptance
+    chain, for example only `node --import tsx scripts/v1-launch/check-l01-library.ts --help`.
+    A part is the author's exact text between two top-level `&&`, `||` or `;` (outer spaces and
+    tabs stripped). A part is kept only when it lexes to exactly its own tokens and holds no
+    separator. An acceptance with a pipe, `&`, a subshell or `|&` gives only the whole command,
+    because those parts are not separate commands. Every other fence check still runs on a match."""
+    if not acceptance:
+        return {}
+    try:
+        whole = _lex(acceptance)
+    except ValueError:
+        return {}
+    out: dict[str, list[str]] = {acceptance: whole}
+    if not any(t in _SEQUENCE_SEPARATORS for t in whole):
+        return out
+    if any(t in SEPARATORS and t not in _SEQUENCE_SEPARATORS for t in whole):
+        return out
+    # Split the raw text at each top-level separator: walk the text and the tokens together. A token
+    # that is a separator lexes from the same characters, so find it after the previous part.
+    expected: list[list[str]] = [[]]
+    for t in whole:
+        if t in _SEQUENCE_SEPARATORS:
+            expected.append([])
+        else:
+            expected[-1].append(t)
+    pattern = re.compile(r"\s*(?:&&|\|\||;)\s*")
+    pieces = pattern.split(acceptance)
+    if len(pieces) != len(expected):
+        return out                                  # a separator inside quotes: no parts, whole only
+    for text, tokens in zip(pieces, expected):
+        part = text.strip(" \t")
+        try:
+            if part and normalize_acceptance(part) == part and _lex(part) == tokens and tokens:
+                out[part] = tokens
+        except ValueError:
+            continue
+    return out
+
+
 def _strip_heredocs(cmd: str) -> str:
     lines, out, end = cmd.split("\n"), [], None
     for line in lines:
@@ -634,10 +679,9 @@ class BashGuard:
         # The task's own acceptance command (written by the DAG author, not the agent). Only this exact
         # command skips the interpreter script-file refusal; every other check still runs on it.
         self.acceptance = normalize_acceptance(acceptance)
-        try:
-            self._acceptance_tokens: list[str] | None = _lex(self.acceptance) if self.acceptance else None
-        except ValueError:
-            self._acceptance_tokens = None
+        # The whole acceptance and, for a plain `&&`/`||`/`;` sequence, each exact part (L01-B7).
+        self._acceptance_parts: dict[str, list[str]] = acceptance_parts(self.acceptance)
+        self._acceptance_tokens: list[str] | None = self._acceptance_parts.get(self.acceptance)
         self.owns = tuple(owns)
         self._ignored_backup: dict[str, tuple[str, os.stat_result | None, bytes | None, str | None]] = {}
         self.authorize = authorize
@@ -1154,10 +1198,10 @@ class BashGuard:
             return "command is unparseable"
         # The whole top-level command must equal the acceptance command, text and tokens. A nested
         # string (shell -c, a read script) never matches.
+        exact = normalize_acceptance(command)
         acceptance = (_script_ok is None and _env_hostile is None and _path_hostile is None
-                      and self._acceptance_tokens is not None
-                      and bool(self.acceptance) and normalize_acceptance(command) == self.acceptance
-                      and tokens == self._acceptance_tokens)
+                      and bool(exact) and exact in self._acceptance_parts
+                      and tokens == self._acceptance_parts[exact])
         segment: list[str] = []
         segments: list[list[str]] = []
         redirect_seen = False
