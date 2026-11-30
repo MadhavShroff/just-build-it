@@ -179,7 +179,9 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
     ] if services else []
     tail_blocks = [
         *service_blocks,
-        "## Acceptance", f"`{task.get('acceptance') or 'none'}` must exit 0.", "",
+        "## Acceptance", f"`{task.get('acceptance') or 'none'}` must exit 0.",
+        *([f"Run the acceptance exactly as written: `{task['acceptance']}`. Add no pipe, redirect or `cd`; "
+           "the bash fence allows only that text."] if task.get("acceptance") else []), "",
         "## Receipt", f"Write {receipt}.",
         f"First line: `BRIEF {task['id']} | <commit sha or uncommitted> | PASS` or `... | FAIL`.",
         "Then one finding per line.",

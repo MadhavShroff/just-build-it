@@ -589,6 +589,10 @@ def normalize_acceptance(command: str | None) -> str:
 
 
 _SEQUENCE_SEPARATORS = ("&&", "||", ";")
+# Wrappers an agent may put around its own acceptance (main sb 29526). Exact text, ASCII only.
+_CD_PREFIX = re.compile(r"cd ([A-Za-z0-9_./-]+) && ")
+_FILTER_SUFFIX = re.compile(r"(?: \| (?:tail|head|grep)(?: [A-Za-z0-9_./,:=+-]+)*)+$")
+_STDERR_SUFFIX = re.compile(r" 2>&1$")
 
 # Builtins whose effect lasts past their own part: the directory, the environment, options, functions.
 _STATE_BUILTINS = frozenset({"cd", "pushd", "popd", "export", "unset", "set", "shopt", "source", ".",
@@ -1206,6 +1210,43 @@ class BashGuard:
             return "an interpreter without a script or module may read unchecked input"
         return None
 
+    def _acceptance_match(self, command: str, tokens: list[str]) -> bool:
+        """True when the command runs the task's own acceptance, whole or one exact part.
+
+        Main, 2026-11-30 (sb 29526, R01-B5 attempt 47): agents add `cd <worktree> && `, ` 2>&1` and
+        ` | tail|head|grep ...`. Only those wrappers are removed, as exact text. The `cd` must name
+        the worktree root itself (no state change, verifier P1). The core text that remains must
+        equal the acceptance or one part exactly, and lex to the same tokens (verifier F1: no inner
+        normalising; a CR or a Unicode space never matches). Filter stages carry no separator,
+        redirect or quote, and still get every other fence check."""
+        text = normalize_acceptance(command)
+        if not self._acceptance_parts or not text:
+            return False
+        m = _CD_PREFIX.match(text)
+        if m:
+            if not self._is_root(m.group(1)):
+                return False
+            text = text[m.end():]
+        m = _FILTER_SUFFIX.search(text)
+        if m:
+            text = text[:m.start()]
+        m = _STDERR_SUFFIX.search(text)
+        if m:
+            text = text[:m.start()]
+        if text not in self._acceptance_parts:
+            return False
+        try:
+            return _lex(text) == self._acceptance_parts[text]
+        except ValueError:
+            return False
+
+    def _is_root(self, word: str) -> bool:
+        """True when a literal `cd` target names the worktree root itself."""
+        if not word or any(ch in word for ch in "$`~*?[{\\"):
+            return False
+        target = Path(word) if word.startswith("/") else self.root / word
+        return os.path.realpath(target) == str(self.root)
+
     def check(self, command: str, _script_ok: bool | None = None,
               _env_hostile: bool | None = None, _path_hostile: bool | None = None) -> str | None:
         """Return None when the command passes the fence, else the refusal reason."""
@@ -1219,10 +1260,8 @@ class BashGuard:
             return "command is unparseable"
         # The whole top-level command must equal the acceptance command, text and tokens. A nested
         # string (shell -c, a read script) never matches.
-        exact = normalize_acceptance(command)
         acceptance = (_script_ok is None and _env_hostile is None and _path_hostile is None
-                      and bool(exact) and exact in self._acceptance_parts
-                      and tokens == self._acceptance_parts[exact])
+                      and self._acceptance_match(command, tokens))
         segment: list[str] = []
         segments: list[list[str]] = []
         redirect_seen = False
@@ -1268,8 +1307,12 @@ class BashGuard:
             inner = _inner_command_string(words)
             if inner is not None and _writes_inside(self.root, inner):
                 nested_writes = True
+        # A matched acceptance may start with `cd <root>`: a no-op on the tree, never a writer.
+        writer_segments = segments[1:] if (acceptance and segments and len(segments[0]) == 2
+                                           and segments[0][0] == "cd" and self._is_root(segments[0][1])) \
+            else segments
         writes = redirect_seen or nested_writes \
-            or any(_segment_writer(w) for w in segments)
+            or any(_segment_writer(w) for w in writer_segments)
         script_ok = (_script_ok if _script_ok is not None else True) and not writes
         env_hostile = _env_hostile or any(self._env_taints(words) for words in segments)
         path_hostile = _path_hostile or any(self._path_taints(words) for words in segments)

@@ -166,6 +166,52 @@ class AChainIsAllowedWholeOrByExactPart(AcceptanceBase):
         self.assertEqual(list(acceptance_parts(chain)), [chain, "CI=1 node a.ts", "node b.ts"])
 
 
+class AgentWrappersAroundTheAcceptance(AcceptanceBase):
+    """Main sb 29526 (R01-B5 attempt 47, ledger 57): agents add `cd <worktree> &&`, `2>&1` and a pipe
+    into tail, head or grep. Those wrappers pass; any other wrapper is refused."""
+    L01 = AChainIsAllowedWholeOrByExactPart.L01
+    NODE = "node --import tsx scripts/v1-launch/check-l01-library.ts --help"
+
+    def test_main_reported_forms_pass(self):
+        guard = self.accepting(R01)
+        root = str(guard.root)
+        for command in (R01 + " 2>&1 | tail -20", R01 + " 2>&1", R01 + " | tail -50",
+                        R01 + " 2>&1 | grep -E fail | head -40",
+                        f"cd {root} && " + R01, f"cd {root} && " + R01 + " 2>&1 | tail -20",
+                        "cd . && " + R01):
+            with self.subTest(command=command):
+                self.assertIsNone(guard.check(command))
+
+    def test_a_wrapped_part_passes(self):
+        (self.repo / "scripts" / "v1-launch" / "check-l01-library.ts").write_text("export {};\n")
+        guard = self.accepting(self.L01)
+        self.assertIsNone(guard.check(self.NODE + " 2>&1 | tail -20"))
+        self.assertIsNone(guard.check(f"cd {guard.root} && " + self.NODE))
+
+    def test_other_wrappers_are_refused(self):
+        (self.repo / "src").mkdir(exist_ok=True)
+        guard = self.accepting(R01)
+        for command in (R01 + " 2>&1 | node evil.js", R01 + " | tee out.txt", R01 + " | sh",
+                        R01 + " | grep -E 'a|b'", R01 + "  2>&1 | tail", R01 + " 2>&1  | tail",
+                        R01 + " > out.txt", R01 + " 2>/tmp/x", R01 + " | tail -20 > out.txt",
+                        R01 + " | tail -20 && node evil.js", R01 + " | xargs node",
+                        "cd src && " + R01, "cd .. && " + R01, "cd /tmp && " + R01, "cd $HOME && " + R01,
+                        "cd ~ && " + R01, "cd && " + R01, "cd src/.. ; " + R01,
+                        R01 + " 2>&1\r | tail", R01 + " --watch 2>&1 | tail",
+                        "node evil.js 2>&1 | tail -20", "cd . && node evil.js"):
+            with self.subTest(command=command):
+                self.assertIsNotNone(guard.check(command))
+
+    def test_a_filter_stage_gets_the_same_fence_as_alone(self):
+        """A filter stage gains nothing from the match: its verdict equals the same command alone."""
+        guard, plain = self.accepting(R01), self.accepting(None)
+        for stage in ("tail -20 $HOME/x", "grep -f /etc/shadow", "head -5"):
+            with self.subTest(stage=stage):
+                alone = plain.check(stage)
+                piped = guard.check(R01 + " | " + stage)
+                self.assertEqual(piped is None, alone is None)
+
+
 class AnAcceptanceWithARefusedConstructStaysRefused(AcceptanceBase):
     def assert_refused_as_acceptance(self, acceptance: str) -> None:
         self.assertIsNotNone(self.accepting(acceptance).check(acceptance), acceptance)
@@ -278,3 +324,21 @@ class TheSpecCarriesTheAcceptanceToTheGuard(AcceptanceBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TheBriefNamesTheExactAcceptance(unittest.TestCase):
+    """Main sb 29526 (ledger 57): the brief tells the agent to run the acceptance as written."""
+
+    def test_the_brief_carries_the_exact_acceptance_line(self):
+        from jbi import briefs
+        task = {"id": "R01-B5", "title": "t", "goal": "g", "owns": ["scripts/v1-launch"], "acceptance": R01}
+        text = briefs.render(task=task, role="implement", stage="implement", attempt=0,
+                             receipt=Path("/tmp/r.receipt"))
+        self.assertIn(f"Run the acceptance exactly as written: `{R01}`. Add no pipe", text)
+
+    def test_no_line_without_an_acceptance(self):
+        from jbi import briefs
+        task = {"id": "t", "title": "t", "goal": "g", "owns": ["src"], "acceptance": ""}
+        text = briefs.render(task=task, role="implement", stage="implement", attempt=0,
+                             receipt=Path("/tmp/r.receipt"))
+        self.assertNotIn("Run the acceptance exactly as written", text)
