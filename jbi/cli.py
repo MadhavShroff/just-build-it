@@ -324,11 +324,25 @@ def prepare_resume(store: Store, *, offline: bool = False) -> list[str]:
     tasks = plan.get("tasks") or {}
     resumed_tasks: list[str] = []
 
+    # One-time carry of older user pauses (2026-11-30). A run paused before F3 has no
+    # paused_by field, and its event log does not record who paused. The operator lists
+    # those task ids in <run>/keep-paused.json before the restart; this resume marks each
+    # listed paused task paused_by=user, then deletes the file, so it applies one time.
+    keep_file = Path(store.path).parent / "keep-paused.json"
+    keep: set[str] = set()
+    if keep_file is not None and keep_file.is_file():
+        try:
+            keep = {str(t) for t in json.loads(keep_file.read_text(encoding="utf-8"))}
+        except (OSError, ValueError, TypeError) as error:
+            raise SystemExit(f"jbi: {keep_file} is unreadable: {error}") from error
     for tid in plan.get("order") or list(tasks):
         task = tasks.get(tid)
         if not isinstance(task, dict):
             continue
         status = task.get("status")
+        if status == "paused" and tid in keep and task.get("paused_by") != "user":
+            changes.set("plan", "tasks", tid, "paused_by", "user")
+            continue
         if status == "paused" and task.get("paused_by") == "user":
             continue                          # a user pause survives a restart (F3)
         if status in ("running", "verifying", "queued", "merging", "paused"):
@@ -354,8 +368,11 @@ def prepare_resume(store: Store, *, offline: bool = False) -> list[str]:
                 changes.set("plan", "tasks", tid, "status", "ready")
                 resumed_tasks.append(tid)
 
-    store.log("run", f"Run resumed ({len(resumed_tasks)} task(s) ready)",
+    store.log("run", f"Run resumed ({len(resumed_tasks)} task(s) ready)"
+              + (f"; kept paused by the operator list: {', '.join(sorted(keep))}" if keep else ""),
               extra=changes, etype="run.config")
+    if keep_file is not None and keep_file.is_file():
+        keep_file.unlink()                    # one time only: a later restart reads paused_by
     return resumed_tasks
 
 
