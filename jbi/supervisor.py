@@ -2561,14 +2561,14 @@ class Supervisor:
         elif action == "resume":
             # Continue from the stage after the last completed one, with the same attempts.
             # A released lease is taken again the normal way when the scheduler admits the task.
-            self._task_update(task, status="ready", paused_by=None, paused_from=None)
+            self._task_update(task, status="ready", paused_by=None, paused_from=None, hold=None)
         else:
             # Retry: back to implement. Attempts and attempt_history stay for escalation;
             # consecutive stage_stall_count and retry_attempts_anchor reset so a user retry gets a fresh window.
             cur_attempts = int((self.store.read(f"/plan/tasks/{task}") or {}).get("attempts", 0) or 0)
             self._task_update(task, status="ready", stage=None, resume_after=None,
                               stage_stall_count=0, retry_attempts_anchor=cur_attempts,
-                              paused_by=None, paused_from=None)
+                              paused_by=None, paused_from=None, hold=None)
         self.wake()
 
     def _release_paused_lease(self, tid: str) -> bool:

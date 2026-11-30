@@ -127,6 +127,16 @@ class OwnsElsewhere(unittest.TestCase):
                                     distinct_from={"scripts/census.mjs": "other/scripts/census.mjs"}),
                          [("L005", "scripts/census.mjs")])
 
+    def test_distinct_from_reaches_the_flat_task(self):
+        # Verifier finding M2: no test reddened when flatten dropped distinct_from.
+        import json as _json
+        from jbi import dag_v2
+        doc = _json.loads((Path(__file__).parent / "fixtures" / "dag_v2_valid.json").read_text())
+        own = doc["nodes"][0]["tasks"][0]["owns"][0]
+        own["distinct_from"] = "deep/" + own["path"]
+        flat = dag_v2.load(doc)[0]
+        self.assertEqual(flat["distinct_from"], {own["path"]: "deep/" + own["path"]})
+
     def test_L006_a_new_file_with_a_common_name_is_a_same_name_finding(self):
         self.assertEqual(self.found("test/w04/helpers/harness.ts"), [("L006", "test/w04/helpers/harness.ts")])
 

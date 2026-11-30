@@ -300,9 +300,12 @@ class _Handler(SimpleHTTPRequestHandler):
     out_dir: Path
 
     def do_POST(self) -> None:                                  # noqa: N802 (http.server name)
-        size = int(self.headers.get("Content-Length") or 0)
-        if size > 65536:
-            self.send_error(413)
+        try:
+            size = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            size = -1
+        if size < 0 or size > 65536:
+            self.send_error(413 if size > 65536 else 400)
             return
         try:
             body = json.loads(self.rfile.read(size) or b"{}")

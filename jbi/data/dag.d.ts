@@ -188,5 +188,6 @@ export interface Dag {
     receipt: Text;
   }>;
   completed_deps: Array<Id>;
+  pending_deps?: Array<Id>;
   nodes: Array<Node>;
 }

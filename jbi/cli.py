@@ -345,6 +345,8 @@ def prepare_resume(store: Store, *, offline: bool = False) -> list[str]:
             continue
         if status == "paused" and task.get("paused_by") == "user":
             continue                          # a user pause survives a restart (F3)
+        if status == "paused" and task.get("hold"):
+            continue                          # a pending_deps hold waits for its outside task, also across a restart
         if status in ("running", "verifying", "queued", "merging", "paused"):
             resume_after = task.get("resume_after")
             if resume_after is None:
@@ -814,7 +816,7 @@ def _lint_open_tasks(store) -> tuple[list, list] | None:
     from . import dag_lint
     plan = store.read("/plan") or {}
     tasks = [t for t in (plan.get("tasks") or {}).values()
-             if isinstance(t, dict) and t.get("status") not in ("done", "skipped")]
+             if isinstance(t, dict) and t.get("status") not in ("merged", "done", "skipped")]
     repo = store.read("/run/target")
     base = store.read("/bootstrap/base_branch") or "HEAD"
     if not tasks or not repo or not (Path(repo) / ".git").exists():
