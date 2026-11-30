@@ -590,6 +590,20 @@ def normalize_acceptance(command: str | None) -> str:
 
 _SEQUENCE_SEPARATORS = ("&&", "||", ";")
 
+# Builtins whose effect lasts past their own part: the directory, the environment, options, functions.
+_STATE_BUILTINS = frozenset({"cd", "pushd", "popd", "export", "unset", "set", "shopt", "source", ".",
+                             "alias", "unalias", "declare", "typeset", "local", "readonly", "umask",
+                             "eval", "exec", "trap", "hash", "enable", "builtin", "command", "ulimit"})
+
+
+def _changes_shell_state(tokens: list[str]) -> bool:
+    """True when the part can change state that a later part reads: a state builtin, or a bare
+    `NAME=value` assignment with no command after it."""
+    i = _first_command_index(tokens)
+    if i >= len(tokens):
+        return bool(tokens)                         # assignments only: they set shell variables
+    return os.path.basename(tokens[i]) in _STATE_BUILTINS
+
 
 def acceptance_parts(acceptance: str) -> dict[str, list[str]]:
     """Exact text -> tokens for the whole acceptance and, when it is a plain sequence, each part.
@@ -623,6 +637,13 @@ def acceptance_parts(acceptance: str) -> dict[str, list[str]]:
     pieces = pattern.split(acceptance)
     if len(pieces) != len(expected):
         return out                                  # a separator inside quotes: no parts, whole only
+    # Verifier P1 (2026-11-30): a later part depends on the state an earlier part sets. `node b.ts` from
+    # `cd sub && node b.ts` runs ./b.ts at the root, and from `cp x b.ts && node b.ts` it loses the
+    # writer taint the whole command gets. So a chain with a state change, a writer or a redirect
+    # gives only the whole command.
+    if any(_changes_shell_state(tokens) or _segment_writer(tokens) or any(t in REDIRECTS for t in tokens)
+           for tokens in expected):
+        return out
     for text, tokens in zip(pieces, expected):
         part = text.strip(" \t")
         try:

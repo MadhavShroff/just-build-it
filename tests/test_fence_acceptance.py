@@ -149,6 +149,22 @@ class AChainIsAllowedWholeOrByExactPart(AcceptanceBase):
         self.assertEqual(list(acceptance_parts("echo 'a && b' && node x.ts")), ["echo 'a && b' && node x.ts"])
         self.assertEqual(list(acceptance_parts("(node a.ts) && node b.ts")), ["(node a.ts) && node b.ts"])
 
+    def test_a_chain_with_a_state_change_writer_or_redirect_gives_no_parts(self):
+        """Verifier P1: a later part needs the state an earlier part sets, so it never runs alone."""
+        from claude_mux_lite.harness import acceptance_parts
+        for chain in ("cd sub && node b.ts", "export X=1 && node b.ts", "X=1 && node b.ts",
+                      "source env.sh && node b.ts", ". env.sh; node b.ts", "set -e; node b.ts",
+                      "cp x.ts b.ts && node b.ts", "node a.ts > out.txt && node b.ts",
+                      "node a.ts && cd sub", "pushd sub && node b.ts"):
+            with self.subTest(chain=chain):
+                self.assertEqual(list(acceptance_parts(chain)), [chain])
+                self.assertIsNotNone(self.accepting(chain).check("node b.ts"))
+
+    def test_an_env_prefix_on_a_command_is_not_a_state_change(self):
+        from claude_mux_lite.harness import acceptance_parts
+        chain = "CI=1 node a.ts && node b.ts"
+        self.assertEqual(list(acceptance_parts(chain)), [chain, "CI=1 node a.ts", "node b.ts"])
+
 
 class AnAcceptanceWithARefusedConstructStaysRefused(AcceptanceBase):
     def assert_refused_as_acceptance(self, acceptance: str) -> None:
