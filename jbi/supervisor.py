@@ -741,15 +741,37 @@ class Supervisor:
     def _capability_preflight(self, tid: str) -> bool:
         """True when every listed service has an entry in `.jbi/services.json`. Otherwise the task
         pauses with one request "capability missing: <name>" and no attempt is counted."""
-        names = self._task_services(self.store.read(f"/plan/tasks/{tid}") or {})
+        task = self.store.read(f"/plan/tasks/{tid}") or {}
+        names = self._task_services(task)
         missing = services_mod.missing_capabilities(self.services_config, names)
         if not missing:
-            return True
+            return self._unlisted_service_preflight(tid, task)
         where = (f"{services_mod.SERVICES_FILE} is absent" if self.services_config is None
                  else f"{services_mod.SERVICES_FILE} declares {', '.join(sorted(self.services_config.services))}")
         self._pause_for_environment(tid, f"capability missing: {', '.join(missing)}",
                                     f"The task lists services {', '.join(names)}, but {where}. Add the entry "
                                     "or change the task's services list, then retry.")
+        return False
+
+    def _unlisted_service_preflight(self, tid: str, task: dict) -> bool:
+        """The run-time half of dag-lint L016 (row H, 2026-11-30). When the acceptance command or a
+        test file the task names reads a variable that a service exports, and the task does not list
+        that service, acceptance cannot pass: pause once with "capability missing: <service>" and
+        count no attempt. This reads files at the base tip, never failure output, so a test title or
+        a code frame that mentions a variable can never trigger it. A lint error never stops a task."""
+        from . import dag_lint
+        try:
+            tree = dag_lint.Tree(self.repo, self.store.read("/bootstrap/base_branch") or self.base_branch)
+            found = dag_lint.unlisted_services(task, tree, tree.exports())
+        except Exception as error:                      # a lint defect must never strand a task
+            self.store.log("services", f"{tid}: service check did not run: {type(error).__name__}", task=tid)
+            return True
+        if not found:
+            return True
+        services = sorted({f.message.split("service '", 1)[1].split("'", 1)[0] for f in found})
+        self._pause_for_environment(tid, f"capability missing: {', '.join(services)}",
+                                    "\n".join(f.line() for f in found[:10]) + "\nAdd the service to the "
+                                    "task's services list (task.override), then retry.")
         return False
 
     def _end_task_services(self, tid: str) -> None:

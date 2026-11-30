@@ -336,33 +336,19 @@ def env_names(config: ServicesConfig | None) -> set[str]:
 
 
 ECONNREFUSED_RE = re.compile(r"ECONNREFUSED 127\.0\.0\.1:(\d+)")
-# The exact error forms that mean "variable X is unset or empty" (verifier findings F1, 2026-11-30).
-# Free agent prose ("I set X and the required tests fail") is never read for these forms: the
-# supervisor passes `acceptance_output=True` only for the acceptance command's own output, which is
-# machine text. Each form is anchored to the name; "{n}" is the escaped variable name.
-UNSET_FORMS = (
-    r"{n}\s+(?:is|was)\s+(?:not\s+set|unset|empty|undefined|not\s+defined|required|missing|blank)\b",
-    r"{n}\s+must\s+be\s+(?:set|defined|provided)\b",
-    r"{n}\s*:\s*(?:unbound\s+variable|parameter\s+not\s+set|required|missing|not\s+set|undefined)\b",
-    r"(?:missing|required|undefined|unset)\s+(?:env(?:ironment)?\s+)?(?:variable|var|env)\s*:?\s*['\"`]?{n}\b",
-    r"(?:please\s+)?set\s+(?:the\s+)?(?:env(?:ironment)?\s+variable\s+)?['\"`]?{n}['\"`]?\s+(?:to|before|in)\b",
-    r"KeyError:\s*['\"]{n}['\"]",
-    r"environ\[['\"]{n}['\"]\]",
-    r"process\.env\.{n}\b[^\n]*\b(?:undefined|not\s+set|is\s+required)\b",
-    r"{n}\s*=\s*(?:['\"]{{2}})?\s*(?:\(empty\))?\s*$",
-)
-
-
-def environment_reason(output: str, names: Iterable[str], *, acceptance_output: bool = True) -> str | None:
+def environment_reason(output: str, names: Iterable[str] = (), *, acceptance_output: bool = True) -> str | None:
     """The environment reason of a failure output, or None when the failure is not one.
 
-    A reason is one of: "capability missing" or "services did not start" (JBI's own phrases); a
-    refused connection to 127.0.0.1:<port>; and, only when `acceptance_output` is true, a variable
-    from `names` in one of the exact UNSET_FORMS. The first matching line decides. The reason text
-    is stable across attempts, so two failures compare equal."""
-    words = sorted({n for n in names or () if n}, key=len, reverse=True)
-    forms = [(n, re.compile("|".join(f.format(n=rf"(?<![A-Za-z0-9_]){re.escape(n)}(?![A-Za-z0-9_])")
-                                     for f in UNSET_FORMS), re.I)) for n in words] if acceptance_output else []
+    A reason is one of three fixed texts: "capability missing" and "services did not start" (JBI's
+    own phrases) and a refused connection to 127.0.0.1:<port>. The first matching line decides, and
+    the reason text is stable across attempts, so two failures compare equal.
+
+    No variable name is read from output (verifier findings F1, 2026-11-30): free agent prose, jest
+    titles and code frames such as `throw new Error('X is required')` made every text rule give false
+    reasons. A variable that a task reads and does not get is found BEFORE the task runs, from its
+    files (`Supervisor._unlisted_service_preflight`, dag-lint L016). `names` and `acceptance_output`
+    stay for callers and have no effect."""
+    del names, acceptance_output
     for line in str(output or "").splitlines():
         lower = line.lower()
         if "capability missing" in lower:
@@ -372,9 +358,6 @@ def environment_reason(output: str, names: Iterable[str], *, acceptance_output: 
         refused = ECONNREFUSED_RE.search(line)
         if refused:
             return f"ECONNREFUSED 127.0.0.1:{refused.group(1)}"
-        for name, form in forms:
-            if form.search(line):
-                return f"{name} is unset or empty"
     return None
 
 

@@ -30,15 +30,19 @@ class EnvironmentReason(unittest.TestCase):
     def reason(self, text):
         return S.environment_reason(text, NAMES)
 
-    def test_an_unset_or_empty_exported_variable_is_a_reason(self):
-        self.assertEqual(self.reason("Error: A01_MONGO_URI is not set"), "A01_MONGO_URI is unset or empty")
-        self.assertEqual(self.reason("KeyError: 'L01_CLAMD_PORT'"), "L01_CLAMD_PORT is unset or empty")
-        self.assertEqual(self.reason("env MONGODB_URI= (empty)"), "MONGODB_URI is unset or empty")
-        self.assertEqual(self.reason("MONGODB_URI="), "MONGODB_URI is unset or empty")
-        self.assertEqual(self.reason("missing env A01_MONGO_URI"), "A01_MONGO_URI is unset or empty")
-        self.assertEqual(self.reason("Error: required variable A01_MONGO_URI"), "A01_MONGO_URI is unset or empty")
-        self.assertEqual(self.reason("A01_MONGO_URI: required"), "A01_MONGO_URI is unset or empty")
-        self.assertEqual(self.reason("process.env.A01_MONGO_URI is undefined"), "A01_MONGO_URI is unset or empty")
+    def test_no_variable_reason_is_read_from_output(self):
+        # Verifier F1 (three rounds, 2026-11-30): every text rule for variables gave false reasons on
+        # agent prose, jest titles and code frames. A variable gap is found before the task runs.
+        for text in ("Error: A01_MONGO_URI is not set", "KeyError: 'L01_CLAMD_PORT'", "MONGODB_URI=",
+                     "bash: A01_MONGO_URI: unbound variable", "A01_MONGO_URI is required",
+                     "I set A01_MONGO_URI and the required tests now fail on an empty response",
+                     "  \u2715 rejects when A01_MONGO_URI is required (4 ms)",
+                     "  \u25cf guard \u203a fails fast when A01_MONGO_URI is not set",
+                     "  > 11 |   throw new Error('A01_MONGO_URI is required')",
+                     "    os.environ[\"A01_MONGO_URI\"]",
+                     "set A01_MONGO_URI to mongodb://x; required case passes"):
+            with self.subTest(text=text):
+                self.assertIsNone(self.reason(text))
 
     def test_a_refused_loopback_connection_is_a_reason_with_its_port(self):
         self.assertEqual(self.reason("connect ECONNREFUSED 127.0.0.1:27017\n    at x"),
@@ -47,39 +51,6 @@ class EnvironmentReason(unittest.TestCase):
     def test_the_two_service_phrases_are_reasons(self):
         self.assertEqual(self.reason("exit 1\nservices did not start: GATE refused"), "services did not start")
         self.assertEqual(self.reason("capability missing: mongo"), "capability missing")
-
-    def test_ordinary_failures_are_not_reasons(self):
-        for text in ("expect(received).toBe(expected)", "A01_MONGO_URI=mongodb://x connected",
-                     # verifier finding F1: a marker elsewhere in a line that names a set variable
-                     "To run the required cases: A01_MONGO_URI=mongodb://127.0.0.1:27017/x yarn jest",
-                     "A01_MONGO_URI is set; the missing piece is the reporter",
-                     "required-cases: 3 of 4 (A01_MONGO_URI used)",
-                     "OTHER_VAR is not set", "ECONNREFUSED 10.0.0.5:80", "MY_A01_MONGO_URI_X is unset", ""):
-            with self.subTest(text=text):
-                self.assertIsNone(self.reason(text))
-
-    def test_the_verifier_lines_of_6c5bc97_give_the_right_result(self):
-        # Verifier F1 re-check (2026-11-30): 10 of 51 lines were wrong with a word-window matcher.
-        for text in ("A01_MONGO_URI must be set", "Please set A01_MONGO_URI to a Mongo URI",
-                     "bash: A01_MONGO_URI: unbound variable",
-                     "TypeError: process.env.A01_MONGO_URI is undefined", "    os.environ['A01_MONGO_URI']"):
-            with self.subTest(text=text):
-                self.assertEqual(self.reason(text), "A01_MONGO_URI is unset or empty")
-        for text in ("I set A01_MONGO_URI and the required tests now fail on an empty response",
-                     "with A01_MONGO_URI the query returns empty results",
-                     "Required tests use A01_MONGO_URI and all passed except one",
-                     "console.log A01_MONGO_URI mongodb://x  received: undefined",
-                     "assert not missing in A01_MONGO_URI handling"):
-            with self.subTest(text=text):
-                self.assertIsNone(self.reason(text))
-
-    def test_an_agent_stage_gives_no_variable_reason(self):
-        # Agent text is free prose: only JBI's own phrases and a refused local connection count.
-        self.assertIsNone(S.environment_reason("A01_MONGO_URI is required", NAMES, acceptance_output=False))
-        self.assertEqual(S.environment_reason("connect ECONNREFUSED 127.0.0.1:27017", NAMES, acceptance_output=False),
-                         "ECONNREFUSED 127.0.0.1:27017")
-        self.assertEqual(S.environment_reason("capability missing: mongo", NAMES, acceptance_output=False),
-                         "capability missing")
 
     def test_the_names_come_from_export_and_env_maps(self):
         config = S.parse_config({"version": 1, "services": {
@@ -96,11 +67,11 @@ class EnvironmentReason(unittest.TestCase):
 
 
 class CapabilityBase(Base):
-    def build(self, services_doc, task_services, *, rigor_level="fast", refuse=None):
+    def build(self, services_doc, task_services, *, rigor_level="fast", refuse=None, acceptance="true"):
         repo = make_repo(self.tmp, services_doc)
         run_dir = self.tmp / "run"
         run_dir.mkdir()
-        task = {"id": "T1", "title": "T1", "goal": "G", "deps": [], "owns": ["src"], "acceptance": "true"}
+        task = {"id": "T1", "title": "T1", "goal": "G", "deps": [], "owns": ["src"], "acceptance": acceptance}
         if task_services is not None:
             task["services"] = task_services
         state = protocol.initial_state("r-cap", "now", name="demo", mode="existing", target=str(repo),
@@ -176,6 +147,30 @@ class CapabilityMissing(CapabilityBase):
         self.assertEqual(self.requests(store), [])
 
 
+class UnlistedServicePreflight(CapabilityBase):
+    """The wave 5 case: acceptance reads A01_MONGO_URI, which service 'api' exports, and the task does
+    not list 'api'. The task pauses at once, before any stage, and no output is read."""
+
+    def doc(self):
+        doc = stub_services(free_port())
+        doc["services"]["api"]["export"] = {"A01_MONGO_URI": "{uri}"}
+        return doc
+
+    def test_acceptance_that_reads_an_unlisted_service_variable_pauses_at_once(self):
+        sup, store = self.build(self.doc(), None, acceptance='test -n "$A01_MONGO_URI"')
+        sup._run_task("T1")
+        req = self.assert_one_request(store, "capability missing: api")
+        self.assertIn("A01_MONGO_URI", req["body"])
+        self.assertEqual(self.calls, [])
+        self.assertEqual(int(store.read("/plan/tasks/T1/attempts") or 0), 0)
+
+    def test_a_task_that_does_not_read_the_variable_runs(self):
+        sup, store = self.build(self.doc(), None, rigor_level="vibe", acceptance="true")
+        sup._run_task("T1")
+        self.assertEqual(store.read("/plan/tasks/T1/status"), "merged")
+        self.assertEqual(self.requests(store), [])
+
+
 class EnvironmentStopRule(CapabilityBase):
     def doc(self):
         doc = stub_services(free_port())
@@ -184,10 +179,10 @@ class EnvironmentStopRule(CapabilityBase):
 
     def test_two_failures_with_the_same_environment_reason_pause_the_task(self):
         sup, store = self.build(self.doc(), None)
-        self.outcome = lambda stage: ((False, "exit 1\nError: A01_MONGO_URI is not set", None)
+        self.outcome = lambda stage: ((False, "exit 1\nservices did not start: health timeout", None)
                                       if stage.name == "acceptance" else (True, "ok", "sim"))
         sup._run_task("T1")
-        self.assert_one_request(store, "environment failure repeated: A01_MONGO_URI is unset or empty")
+        self.assert_one_request(store, "environment failure repeated: services did not start")
         self.assertEqual(int(store.read("/plan/tasks/T1/attempts")), 2)
         self.assertEqual(self.calls.count("acceptance"), 2)
 
@@ -201,7 +196,7 @@ class EnvironmentStopRule(CapabilityBase):
 
     def test_two_different_environment_reasons_do_not_pause(self):
         sup, store = self.build(self.doc(), None)
-        outputs = iter(["exit 1\nError: A01_MONGO_URI is not set", "exit 1\nconnect ECONNREFUSED 127.0.0.1:1",
+        outputs = iter(["exit 1\nservices did not start: x", "exit 1\nconnect ECONNREFUSED 127.0.0.1:1",
                         "exit 0\nok"])
         self.outcome = lambda stage: ((lambda o: (o.startswith("exit 0"), o, None))(next(outputs))
                                       if stage.name == "acceptance" else (True, "ok", "sim"))
