@@ -40,6 +40,10 @@ OPTIONAL_TASK_META = (
     "effort", "eta_s", "estimated_seconds", "consumers", "prTag", "prTitle", "number",
     "upstream_deps", "spec_details", "contracts", "invariants", "test_cases", "done_criteria",
     "complexity", "services",
+    # Schema v2 (docs/DAG-WRITER-REQUIREMENTS.md): the owned-path kinds, the files a task
+    # creates, the behaviours with their test descriptors, the test files the implementer may
+    # not edit, and the just-in-time steps file. The brief and the verifier read them.
+    "owns_spec", "creates", "behaviours", "read_only", "steps", "tier2",
 )
 
 

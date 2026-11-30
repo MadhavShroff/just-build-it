@@ -16,7 +16,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-from . import waves
+from . import dag_v2, waves
 from .protocol import ProtocolError
 
 WAVE_COMPILER_PATH = Path(
@@ -294,15 +294,23 @@ def parse_dag_json(text: str) -> dict[str, Any]:
         raise Invalid(f"invalid DAG JSON: {error.args[0]}") from error
     if not isinstance(raw, dict):
         raise Invalid("DAG JSON root must be an object")
-    raw_items = raw.get("nodes") if "nodes" in raw else raw.get("tasks")
-    if isinstance(raw_items, dict):
-        order = raw.get("order") if isinstance(raw.get("order"), list) else list(raw_items)
-        items = [raw_items[tid] for tid in order if tid in raw_items]
-    elif isinstance(raw_items, list):
-        items = raw_items
+    if raw.get("schemaVersion") == 2:
+        # Schema v2 (docs/DAG-WRITER-REQUIREMENTS.md R1): the schema is enforced,
+        # then the nodes flatten to the task list the scheduler runs.
+        try:
+            tasks, expanded = dag_v2.load(raw), False
+        except dag_v2.Invalid as exc:
+            raise Invalid(str(exc)) from exc
     else:
-        raise Invalid("DAG JSON must contain a 'nodes' or 'tasks' list")
-    tasks, expanded = expand_node_subtasks(items)
+        raw_items = raw.get("nodes") if "nodes" in raw else raw.get("tasks")
+        if isinstance(raw_items, dict):
+            order = raw.get("order") if isinstance(raw.get("order"), list) else list(raw_items)
+            items = [raw_items[tid] for tid in order if tid in raw_items]
+        elif isinstance(raw_items, list):
+            items = raw_items
+        else:
+            raise Invalid("DAG JSON must contain a 'nodes' or 'tasks' list")
+        tasks, expanded = expand_node_subtasks(items)
     raw_completed = raw.get("completed_deps") if "completed_deps" in raw else raw.get("satisfied_deps")
     if raw_completed is not None:
         if not isinstance(raw_completed, list) or not all(isinstance(d, str) for d in raw_completed):

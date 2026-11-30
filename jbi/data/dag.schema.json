@@ -1,0 +1,258 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://just-build-it.local/dag.schema.json",
+  "title": "just-build-it DAG, schema version 2",
+  "description": "Every section is required. A list that the node or task does not need holds exactly one {\"none\": \"<reason>\"} entry; an empty list is refused. In each model-written object the reasoning fields come before the conclusion fields. Requirements: docs/DAG-WRITER-REQUIREMENTS.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "project", "repo", "mode", "base", "writer", "completed_deps", "nodes"],
+  "properties": {
+    "schemaVersion": {"const": 2},
+    "project": {"$ref": "#/$defs/text"},
+    "repo": {"$ref": "#/$defs/text"},
+    "mode": {"enum": ["new", "existing"]},
+    "base": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "branch": {"$ref": "#/$defs/text"},
+    "index_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "writer": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["stage", "model", "receipt"],
+        "properties": {
+          "stage": {"enum": ["architect", "contracts", "behaviours", "splitter", "assess", "revise"]},
+          "model": {"$ref": "#/$defs/text"},
+          "brief": {"$ref": "#/$defs/text"},
+          "receipt": {"$ref": "#/$defs/text"}
+        }
+      }
+    },
+    "completed_deps": {"type": "array", "items": {"$ref": "#/$defs/id"}},
+    "nodes": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/node"}}
+  },
+  "$defs": {
+    "text": {"type": "string", "minLength": 1},
+    "id": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,39}$"},
+    "relpath": {"type": "string", "minLength": 1, "pattern": "^(?!/)(?!.*(^|/)\\.\\.(/|$))[^\\\\]+$"},
+    "none": {
+      "type": "object", "additionalProperties": false, "required": ["none"],
+      "properties": {"none": {"type": "string", "minLength": 12}}
+    },
+    "node": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "title", "spec", "plan", "user_summary", "screens", "architecture",
+                   "architecture_delta", "contracts", "behaviours", "feature_flag", "tasks"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "title": {"$ref": "#/$defs/text"},
+        "spec": {"$ref": "#/$defs/relpath"},
+        "plan": {"$ref": "#/$defs/relpath"},
+        "user_summary": {"type": "string", "minLength": 20, "maxLength": 400},
+        "screens": {"oneOf": [
+          {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/screen"}},
+          {"$ref": "#/$defs/none_list"}]},
+        "architecture": {
+          "type": "object", "additionalProperties": false, "required": ["components", "decisions"],
+          "properties": {
+            "components": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/text"}},
+            "decisions": {"oneOf": [
+              {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/decision"}},
+              {"$ref": "#/$defs/none_list"}]}
+          }
+        },
+        "architecture_delta": {"$ref": "#/$defs/architecture_delta"},
+        "contracts": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/contract"}},
+        "behaviours": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/behaviour"}},
+        "feature_flag": {"oneOf": [
+          {"type": "object", "additionalProperties": false, "required": ["name", "default"],
+           "properties": {"name": {"$ref": "#/$defs/text"}, "default": {"const": false}}},
+          {"$ref": "#/$defs/none"}]},
+        "tasks": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/task"}}
+      }
+    },
+    "none_list": {"type": "array", "minItems": 1, "maxItems": 1, "items": {"$ref": "#/$defs/none"}},
+    "screen": {
+      "type": "object", "additionalProperties": false, "required": ["id", "route", "state"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "route": {"$ref": "#/$defs/text"},
+        "state": {"$ref": "#/$defs/text"},
+        "evidence_path": {"$ref": "#/$defs/text"}
+      }
+    },
+    "decision": {
+      "type": "object", "additionalProperties": false, "required": ["id", "reason", "decision", "files"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "reason": {"$ref": "#/$defs/text"},
+        "decision": {"$ref": "#/$defs/text"},
+        "files": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/relpath"}}
+      }
+    },
+    "architecture_delta": {
+      "description": "Drawn by the outcome deck as boxes (resources, abstractions) and lines (requests). Requirement R10.",
+      "type": "object", "additionalProperties": false, "required": ["resources", "requests", "abstractions"],
+      "properties": {
+        "resources": {"oneOf": [
+          {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/resource"}},
+          {"$ref": "#/$defs/none_list"}]},
+        "requests": {"oneOf": [
+          {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/request"}},
+          {"$ref": "#/$defs/none_list"}]},
+        "abstractions": {"oneOf": [
+          {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/abstraction"}},
+          {"$ref": "#/$defs/none_list"}]}
+      }
+    },
+    "change": {"enum": ["existing", "added", "changed", "removed"]},
+    "resource": {
+      "type": "object", "additionalProperties": false, "required": ["id", "kind", "label", "change"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "kind": {"enum": ["service", "pod", "store", "queue", "cache", "endpoint", "page", "external"]},
+        "label": {"$ref": "#/$defs/text"},
+        "change": {"$ref": "#/$defs/change"},
+        "contract": {"$ref": "#/$defs/text"}
+      }
+    },
+    "request": {
+      "type": "object", "additionalProperties": false, "required": ["from", "to", "label", "change"],
+      "properties": {
+        "from": {"$ref": "#/$defs/id"},
+        "to": {"$ref": "#/$defs/id"},
+        "label": {"$ref": "#/$defs/text"},
+        "input_shape": {"$ref": "#/$defs/text"},
+        "output_shape": {"$ref": "#/$defs/text"},
+        "change": {"$ref": "#/$defs/change"},
+        "contract": {"$ref": "#/$defs/text"}
+      }
+    },
+    "abstraction": {
+      "type": "object", "additionalProperties": false, "required": ["id", "name", "kind", "parent", "change", "reason"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "name": {"$ref": "#/$defs/text"},
+        "kind": {"enum": ["module", "service", "class", "interface", "type", "function", "component"]},
+        "parent": {"type": ["string", "null"]},
+        "change": {"$ref": "#/$defs/change"},
+        "reason": {"$ref": "#/$defs/text"},
+        "shape": {"$ref": "#/$defs/text"},
+        "file": {"$ref": "#/$defs/relpath"}
+      }
+    },
+    "contract": {
+      "type": "object", "additionalProperties": false, "required": ["id", "kind", "signature", "file", "symbol"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[A-Z][0-9]{2}-C[0-9]{2}$"},
+        "kind": {"enum": ["type", "function", "route", "collection", "index", "event", "config"]},
+        "signature": {"$ref": "#/$defs/text"},
+        "file": {"$ref": "#/$defs/relpath"},
+        "symbol": {"$ref": "#/$defs/text"},
+        "consequences": {
+          "type": "object", "additionalProperties": false,
+          "required": ["callers", "registries", "census_pins", "generated", "digest"],
+          "properties": {
+            "callers": {"type": "array", "items": {"$ref": "#/$defs/relpath"}},
+            "registries": {"type": "array", "items": {"$ref": "#/$defs/relpath"}},
+            "census_pins": {"type": "array", "items": {"$ref": "#/$defs/relpath"}},
+            "generated": {"type": "array", "items": {"$ref": "#/$defs/relpath"}},
+            "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+          }
+        },
+        "frozen": {
+          "type": "object", "additionalProperties": false, "required": ["date", "by"],
+          "properties": {"date": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+                         "by": {"$ref": "#/$defs/text"}}
+        }
+      }
+    },
+    "behaviour": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "case_id", "ears", "user_visible", "contracts", "tests"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[A-Z][0-9]{2}-B[0-9]{2}$"},
+        "case_id": {"type": "string", "pattern": "^[A-Z][0-9]{2}-T[0-9]{2}[a-z]?$"},
+        "ears": {"type": "string", "pattern": "^WHEN .+ THE SYSTEM SHALL .+"},
+        "user_visible": {"type": "boolean"},
+        "before": {"$ref": "#/$defs/text"},
+        "after": {"$ref": "#/$defs/text"},
+        "screen": {"$ref": "#/$defs/id"},
+        "contracts": {"type": "array", "items": {"type": "string", "pattern": "^[A-Z][0-9]{2}-C[0-9]{2}$"}},
+        "tests": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/descriptor"}}
+      },
+      "if": {"properties": {"user_visible": {"const": true}}},
+      "then": {"required": ["before", "after", "screen"]}
+    },
+    "descriptor": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "case_id", "file", "title", "runner", "given", "when", "then", "assert",
+                   "base_failure", "mutants", "fixtures"],
+      "properties": {
+        "id": {"$ref": "#/$defs/text"},
+        "case_id": {"type": "string", "pattern": "^[A-Z][0-9]{2}-T[0-9]{2}[a-z]?$"},
+        "file": {"$ref": "#/$defs/relpath"},
+        "title": {"$ref": "#/$defs/text"},
+        "runner": {"enum": ["jest", "vitest", "playwright", "node-test", "pytest", "unittest"]},
+        "config": {"$ref": "#/$defs/relpath"},
+        "given": {"$ref": "#/$defs/text"},
+        "when": {"$ref": "#/$defs/text"},
+        "then": {"$ref": "#/$defs/text"},
+        "assert": {"type": "array", "minItems": 1, "items": {
+          "type": "object", "additionalProperties": false, "required": ["target", "op"],
+          "properties": {"target": {"$ref": "#/$defs/text"}, "op": {"$ref": "#/$defs/text"}, "value": {}}}},
+        "base_failure": {
+          "type": "object", "additionalProperties": false, "required": ["kind", "match"],
+          "properties": {"kind": {"enum": ["assertion", "not_implemented"]}, "match": {"$ref": "#/$defs/text"}}
+        },
+        "mutants": {"oneOf": [
+          {"type": "array", "minItems": 1, "items": {
+            "type": "object", "additionalProperties": false, "required": ["file", "symbol", "op"],
+            "properties": {"file": {"$ref": "#/$defs/relpath"}, "symbol": {"$ref": "#/$defs/text"},
+                           "op": {"enum": ["return-early", "negate-condition", "drop-call", "constant"]}}}},
+          {"$ref": "#/$defs/none_list"}]},
+        "fixtures": {"oneOf": [
+          {"type": "array", "minItems": 1, "items": {"enum": ["mongo", "redis", "clamd", "minio", "backend", "ui", "browser"]}},
+          {"$ref": "#/$defs/none_list"}]},
+        "surface": {"type": ["string", "null"]}
+      }
+    },
+    "owned": {
+      "type": "object", "additionalProperties": false, "required": ["path", "kind", "source"],
+      "properties": {
+        "path": {"$ref": "#/$defs/relpath"},
+        "kind": {"enum": ["edit", "create", "append", "generated"]},
+        "source": {"enum": ["closure", "hand"]},
+        "reason": {"$ref": "#/$defs/text"}
+      }
+    },
+    "task": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "title", "goal", "deps", "behaviours", "owns", "services", "acceptance",
+                   "invariants", "complexity", "effort"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "title": {"$ref": "#/$defs/text"},
+        "goal": {"type": "string", "minLength": 20},
+        "deps": {"type": "array", "items": {"$ref": "#/$defs/id"}},
+        "behaviours": {"type": "array", "minItems": 1, "items": {"type": "string", "pattern": "^[A-Z][0-9]{2}-B[0-9]{2}$"}},
+        "owns": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/owned"}},
+        "read_only": {"type": "array", "items": {"$ref": "#/$defs/relpath"}},
+        "services": {"oneOf": [
+          {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/text"}},
+          {"$ref": "#/$defs/none_list"}]},
+        "acceptance": {"$ref": "#/$defs/text"},
+        "invariants": {"oneOf": [
+          {"type": "array", "minItems": 1, "items": {
+            "type": "object", "additionalProperties": false, "required": ["text", "proven_by"],
+            "properties": {"text": {"$ref": "#/$defs/text"},
+                           "proven_by": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/text"}}}}},
+          {"$ref": "#/$defs/none_list"}]},
+        "steps": {"$ref": "#/$defs/relpath"},
+        "complexity": {"enum": ["S", "M", "L"]},
+        "effort": {"enum": ["XS", "S", "M", "L", "XL"]},
+        "eta_s": {"type": "integer", "minimum": 1},
+        "tier2": {"type": "boolean"}
+      }
+    }
+  }
+}

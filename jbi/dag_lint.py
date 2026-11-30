@@ -10,7 +10,12 @@ Checks (each finding carries its code):
   L002 owns-unordered    Two tasks own an overlapping path, and neither task reaches
                          the other through deps. Same wave or not, the order is undefined.
   L003 acceptance-path   A repo-relative path in the acceptance command does not exist
-                         at the base commit, and no earlier task owns it.
+                         at the base commit, no task up to this one owns it, and the task
+                         does not list it in `read_only` (a v2 test file that the test-writer
+                         stage creates before the implementer starts).
+  L004 descriptor-file   A v2 test descriptor names a file that is not in the task's
+                         `read_only` list, so no stage is set to create it and the
+                         implementer could edit the test it must pass.
 
 An owned path that does not exist is legal only when an ancestor task owns it,
 or when the task declares it in `creates` (the task makes the file itself).
@@ -149,10 +154,17 @@ def lint_tasks(tasks_list: list[dict[str, Any]], tree: Tree) -> list[Finding]:
             if any(tree.exists(c) for c in candidates):
                 continue
             if any(_made_by(c, tid, tasks, anc) or _owns_overlap([c], task.get("owns") or ())
-                   for c in candidates):
+                   or c in (task.get("read_only") or ()) for c in candidates):
                 continue
             findings.append(Finding("L003", tid, "acceptance names a path that is absent at the base "
                                     "commit and no task up to this one owns it", path))
+
+        read_only = set(task.get("read_only") or ())
+        for behaviour in task.get("behaviours") or ():
+            for test in behaviour.get("tests") or () if isinstance(behaviour, dict) else ():
+                if test.get("file") and test["file"] not in read_only:
+                    findings.append(Finding("L004", tid, "the test descriptor file is not in the task's "
+                                            "read_only list", test["file"]))
 
     for i, a in enumerate(ids):
         for b in ids[i + 1:]:

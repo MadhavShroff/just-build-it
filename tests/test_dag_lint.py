@@ -88,3 +88,17 @@ class GitTree(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DescriptorFile(unittest.TestCase):
+    def behaviour(self, file):
+        return {"id": "N01-B01", "tests": [{"file": file}]}
+
+    def test_L004_a_descriptor_file_outside_read_only_is_a_finding(self):
+        t = {**task("T1"), "behaviours": [self.behaviour("app/x/__tests__/new.spec.ts")]}
+        self.assertEqual(codes([t]), [("L004", "T1", "app/x/__tests__/new.spec.ts")])
+
+    def test_L004_and_L003_accept_a_read_only_descriptor_file(self):
+        f = "app/x/__tests__/new.spec.ts"
+        t = {**task("T1", acceptance=f"jest {f}"), "behaviours": [self.behaviour(f)], "read_only": [f]}
+        self.assertEqual(codes([t]), [])

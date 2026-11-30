@@ -1,0 +1,178 @@
+{
+  "schemaVersion": 2,
+  "project": "demo",
+  "repo": ".",
+  "mode": "existing",
+  "base": "0123456789abcdef0123456789abcdef01234567",
+  "writer": [
+    {
+      "stage": "architect",
+      "model": "claude-opus-5-5",
+      "receipt": "receipts/architect.receipt"
+    }
+  ],
+  "completed_deps": [],
+  "nodes": [
+    {
+      "id": "N01",
+      "title": "Contact search",
+      "spec": "docs/N01-SPEC.md",
+      "plan": "docs/N01-PLAN.md",
+      "user_summary": "A user types a name and sees the matching contacts of the current Project.",
+      "screens": [
+        {
+          "id": "contacts",
+          "route": "/contacts",
+          "state": "search results"
+        }
+      ],
+      "architecture": {
+        "components": [
+          "backend contacts module",
+          "contacts page"
+        ],
+        "decisions": [
+          {
+            "id": "D1",
+            "reason": "The index already holds the normalised name key.",
+            "decision": "Search reads the existing name-key index; no new collection.",
+            "files": [
+              "src/contacts/search.ts"
+            ]
+          }
+        ]
+      },
+      "architecture_delta": {
+        "resources": [
+          {
+            "id": "api",
+            "kind": "service",
+            "label": "backend",
+            "change": "existing"
+          },
+          {
+            "id": "search",
+            "kind": "endpoint",
+            "label": "GET /contacts/search",
+            "change": "added",
+            "contract": "N01-C01"
+          }
+        ],
+        "requests": [
+          {
+            "from": "api",
+            "to": "search",
+            "label": "search by name",
+            "change": "added",
+            "input_shape": "{ q: String }",
+            "output_shape": "{ items: Contact[] }"
+          }
+        ],
+        "abstractions": [
+          {
+            "id": "svc",
+            "name": "ContactSearchService",
+            "kind": "class",
+            "parent": "ContactsModule",
+            "change": "added",
+            "reason": "One owner for the query rules.",
+            "shape": "search(q: String): Contact[]",
+            "file": "src/contacts/search.ts"
+          }
+        ]
+      },
+      "contracts": [
+        {
+          "id": "N01-C01",
+          "kind": "route",
+          "signature": "GET /contacts/search?q -> { items: Contact[] }",
+          "file": "src/contacts/search.ts",
+          "symbol": "searchContacts"
+        }
+      ],
+      "behaviours": [
+        {
+          "id": "N01-B01",
+          "case_id": "N01-T01",
+          "ears": "WHEN a user searches a name THE SYSTEM SHALL return only contacts of the current Project",
+          "user_visible": true,
+          "before": "No search box.",
+          "after": "Results appear as the user types.",
+          "screen": "contacts",
+          "contracts": [
+            "N01-C01"
+          ],
+          "tests": [
+            {
+              "id": "N01-B01-t1",
+              "case_id": "N01-T01",
+              "file": "src/contacts/__tests__/search.spec.ts",
+              "title": "N01-T01 search returns only contacts of the current Project",
+              "runner": "jest",
+              "given": "two Projects with a contact named Ana each",
+              "when": "Project A searches 'an'",
+              "then": "one result, from Project A",
+              "assert": [
+                {
+                  "target": "result.items.length",
+                  "op": "toBe",
+                  "value": 1
+                }
+              ],
+              "base_failure": {
+                "kind": "not_implemented",
+                "match": "searchContacts"
+              },
+              "mutants": [
+                {
+                  "file": "src/contacts/search.ts",
+                  "symbol": "searchContacts",
+                  "op": "drop-call"
+                }
+              ],
+              "fixtures": [
+                "mongo"
+              ]
+            }
+          ]
+        }
+      ],
+      "feature_flag": {
+        "name": "contactSearch",
+        "default": false
+      },
+      "tasks": [
+        {
+          "id": "N01-1",
+          "title": "Contact search route",
+          "goal": "Add the search route and its service.",
+          "deps": [],
+          "behaviours": [
+            "N01-B01"
+          ],
+          "owns": [
+            {
+              "path": "src/contacts/search.ts",
+              "kind": "create",
+              "source": "hand"
+            }
+          ],
+          "services": [
+            "mongo"
+          ],
+          "acceptance": "jest --runTestsByPath src/contacts/__tests__/search.spec.ts",
+          "invariants": [
+            {
+              "none": "no auth or tenancy rule beyond the Project filter in B01"
+            }
+          ],
+          "complexity": "S",
+          "effort": "S",
+          "read_only": [
+            "src/contacts/__tests__/search.spec.ts"
+          ]
+        }
+      ]
+    }
+  ]
+}
