@@ -573,9 +573,19 @@ def _lex(command: str) -> list[str]:
     return list(lex)
 
 
+_ACCEPTANCE_SAFE = re.compile(r"[ -~\t]*")       # printable ASCII and tab only
+
+
 def normalize_acceptance(command: str | None) -> str:
-    """The acceptance command with each whitespace run collapsed to one space, stripped."""
-    return " ".join(str(command or "").split())
+    """The acceptance command as the exact text bash will run, or "" when it cannot match safely.
+
+    Only leading and trailing spaces and tabs are stripped. Nothing inside is changed: bash splits
+    words only on space, tab and newline, so a CR, VT, FF or a Unicode space is part of a word.
+    Verifier F1 (2026-11-30): collapsing whitespace with str.split() let `<acceptance>\r` match while
+    bash ran the file `...test.ts\r`, which the agent can create. A command with any byte outside
+    printable ASCII and tab (a newline included) never matches."""
+    text = str(command or "").strip(" \t")
+    return text if _ACCEPTANCE_SAFE.fullmatch(text) else ""
 
 
 def _strip_heredocs(cmd: str) -> str:
@@ -1146,7 +1156,7 @@ class BashGuard:
         # string (shell -c, a read script) never matches.
         acceptance = (_script_ok is None and _env_hostile is None and _path_hostile is None
                       and self._acceptance_tokens is not None
-                      and normalize_acceptance(command) == self.acceptance
+                      and bool(self.acceptance) and normalize_acceptance(command) == self.acceptance
                       and tokens == self._acceptance_tokens)
         segment: list[str] = []
         segments: list[list[str]] = []

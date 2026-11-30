@@ -36,10 +36,28 @@ class TheOwnAcceptanceCommandPasses(AcceptanceBase):
     def test_the_r01_b5_command_verbatim_passes_when_it_is_the_acceptance(self):
         self.assertIsNone(self.accepting().check(R01))
 
-    def test_whitespace_runs_are_normalised_on_both_sides(self):
-        guard = self.accepting("  node --import  tsx\t--test scripts/v1-launch/r01-check.test.ts \n")
+    def test_only_outer_spaces_and_tabs_are_stripped(self):
+        # Verifier F1 (2026-11-30): the match compares the exact text bash runs; inner whitespace is
+        # never collapsed, because bash keeps a CR, VT, FF or Unicode space inside a word.
+        guard = self.accepting("  " + R01 + "\t")
         self.assertIsNone(guard.check(R01))
-        self.assertIsNone(guard.check("node   --import tsx --test\tscripts/v1-launch/r01-check.test.ts  "))
+        self.assertIsNone(guard.check(" " + R01 + "  "))
+        self.assertEqual(guard.check(R01.replace(" ", "  ", 1)), SCRIPT_REFUSAL)
+
+    def test_a_control_byte_or_unicode_space_never_matches(self):
+        # The agent can create `r01-check.test.ts\r`; bash would run it for `<acceptance>\r`.
+        (self.repo / "scripts" / "v1-launch" / "r01-check.test.ts\r").write_text("export {};\n")
+        guard = self.accepting()
+        for text in (R01 + "\r", R01.replace(" ", "\r", 1), R01 + "\x0b", R01 + "\x0c", R01 + "\x00"):
+            with self.subTest(text=repr(text)):
+                self.assertIsNotNone(guard.check(text))
+        # A Unicode space never matches the acceptance. (The guard as a whole lets `node\u00a0--import`
+        # through at a0e96ef too, as one unknown command word that bash cannot find; that is not this fix.)
+        from claude_mux_lite.harness import normalize_acceptance
+        for text in (R01.replace(" ", "\u00a0", 1), R01.replace(" ", "\u2009", 1)):
+            with self.subTest(text=repr(text)):
+                self.assertNotEqual(normalize_acceptance(text), guard.acceptance)
+        self.assertEqual(self.accepting(R01 + "\r").acceptance, "")    # a stored acceptance with CR never matches
 
     def test_the_same_command_is_refused_with_no_acceptance(self):
         self.assertEqual(self.guard().check(R01), SCRIPT_REFUSAL)
