@@ -337,7 +337,13 @@ def env_names(config: ServicesConfig | None) -> set[str]:
 
 ECONNREFUSED_RE = re.compile(r"ECONNREFUSED 127\.0\.0\.1:(\d+)")
 UNSET_MARKERS = ("not set", "unset", "empty", "undefined", "not defined", "missing", "required",
-                 "keyerror", "no value")
+                 "no value")
+_MARK = "|".join(re.escape(m) for m in UNSET_MARKERS)
+# A marker counts only when it is tied to the variable name: right after it ("X is not set",
+# "X: required", "X (empty)") or right before it ("missing env X", "required variable X"), at most
+# 3 short words away. A line that gives the variable a value ("X=mongodb://...") never counts.
+# Verifier finding F1 (2026-11-30): a marker anywhere in the line made "To run the required cases:
+# A01_MONGO_URI=mongodb://..." an environment failure.
 
 
 def environment_reason(output: str, names: Iterable[str]) -> str | None:
@@ -361,8 +367,18 @@ def environment_reason(output: str, names: Iterable[str]) -> str | None:
             found = pattern.search(line)
             if not found:
                 continue
-            after = line[found.end():]
-            if any(m in lower for m in UNSET_MARKERS) or re.match(r"""=(?:\s|$|''|"")""", after):
+            before, after = line[:found.start()], line[found.end():]
+            if re.match(r"""\s*=\s*(?:$|''|""|\s|\(empty\))""", after):
+                return f"{name} is unset or empty"            # "X=" or "X= (empty)"
+            if re.match(r"\s*=\S", after):
+                continue                                       # the line sets X to a value
+            # the words between X and the marker hold no clause break (; , .), so "X is set; the
+            # missing piece" is not tied to X
+            if re.match(rf"""['"]?\s*\]?['"]?\s*:?\s*(?:[^\s;,.]+\s+){{0,3}}?\(?(?:{_MARK})\b""", after, re.I):
+                return f"{name} is unset or empty"
+            if re.search(rf"""\b(?:{_MARK})\b[\s:]*(?:\S+\s+){{0,2}}?['"`(]?$""", before, re.I):
+                return f"{name} is unset or empty"
+            if re.search(r"KeyError:?\s*['\"]?$", before):
                 return f"{name} is unset or empty"
     return None
 

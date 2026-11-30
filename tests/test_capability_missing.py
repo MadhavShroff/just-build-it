@@ -35,6 +35,10 @@ class EnvironmentReason(unittest.TestCase):
         self.assertEqual(self.reason("KeyError: 'L01_CLAMD_PORT'"), "L01_CLAMD_PORT is unset or empty")
         self.assertEqual(self.reason("env MONGODB_URI= (empty)"), "MONGODB_URI is unset or empty")
         self.assertEqual(self.reason("MONGODB_URI="), "MONGODB_URI is unset or empty")
+        self.assertEqual(self.reason("missing env A01_MONGO_URI"), "A01_MONGO_URI is unset or empty")
+        self.assertEqual(self.reason("Error: required variable A01_MONGO_URI"), "A01_MONGO_URI is unset or empty")
+        self.assertEqual(self.reason("A01_MONGO_URI: required"), "A01_MONGO_URI is unset or empty")
+        self.assertEqual(self.reason("process.env.A01_MONGO_URI is undefined"), "A01_MONGO_URI is unset or empty")
 
     def test_a_refused_loopback_connection_is_a_reason_with_its_port(self):
         self.assertEqual(self.reason("connect ECONNREFUSED 127.0.0.1:27017\n    at x"),
@@ -46,6 +50,10 @@ class EnvironmentReason(unittest.TestCase):
 
     def test_ordinary_failures_are_not_reasons(self):
         for text in ("expect(received).toBe(expected)", "A01_MONGO_URI=mongodb://x connected",
+                     # verifier finding F1: a marker elsewhere in a line that names a set variable
+                     "To run the required cases: A01_MONGO_URI=mongodb://127.0.0.1:27017/x yarn jest",
+                     "A01_MONGO_URI is set; the missing piece is the reporter",
+                     "required-cases: 3 of 4 (A01_MONGO_URI used)",
                      "OTHER_VAR is not set", "ECONNREFUSED 10.0.0.5:80", "MY_A01_MONGO_URI_X is unset", ""):
             with self.subTest(text=text):
                 self.assertIsNone(self.reason(text))
