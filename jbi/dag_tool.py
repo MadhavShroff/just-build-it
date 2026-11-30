@@ -389,7 +389,7 @@ def cmd_show(args: argparse.Namespace) -> int:
 
 
 def cmd_new_v2(args: argparse.Namespace) -> int:
-    """Write a schema v2 skeleton. Every model-written field holds its rule as a `todo`."""
+    """Write a schema v2 skeleton. Every model-written field holds its rule as a `fill` marker."""
     path = Path(args.file)
     if path.exists() and not args.force:
         raise dag_loader.Invalid(f"{path} exists; pass --force to overwrite it")
@@ -401,16 +401,16 @@ def cmd_new_v2(args: argparse.Namespace) -> int:
     doc = dag_template.document(project=args.project, repo=args.repo, base=base, node_id=args.node,
                                 title=args.title, behaviours=args.behaviours, writer_model=args.model or "")
     path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-    count = sum(1 for _ in dag_template.todos(doc))
+    count = sum(1 for _ in dag_template.unfilled(doc))
     sys.stdout.write(f"wrote {path}: node {args.node}, base {base[:12]}, {count} field(s) to fill\n"
-                     f"next: fill each todo, then run `python3 -m jbi.dag_tool todos {path}`\n")
+                     f"next: fill each field, then run `python3 -m jbi.dag_tool unfilled {path}`\n")
     return 0
 
 
-def cmd_todos(args: argparse.Namespace) -> int:
+def cmd_unfilled(args: argparse.Namespace) -> int:
     """List every unfilled field with its rule. Exit 1 while any field is unfilled."""
     doc = json.loads(Path(args.file).read_text(encoding="utf-8"))
-    open_fields = list(dag_template.todos(doc))
+    open_fields = list(dag_template.unfilled(doc))
     for where, rule in open_fields:
         sys.stdout.write(f"{where}: {rule}\n")
     sys.stdout.write(f"{len(open_fields)} field(s) to fill\n" if open_fields else "every field is filled\n")
@@ -499,9 +499,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_new2.add_argument("--force", action="store_true")
     p_new2.set_defaults(func=cmd_new_v2)
 
-    p_todos = sub.add_parser("todos", help="List the unfilled fields of a schema v2 DAG")
-    p_todos.add_argument("file")
-    p_todos.set_defaults(func=cmd_todos)
+    p_unfilled = sub.add_parser("unfilled", help="List the unfilled fields of a schema v2 DAG")
+    p_unfilled.add_argument("file")
+    p_unfilled.set_defaults(func=cmd_unfilled)
 
     p_val = sub.add_parser("validate", help="Validate a DAG file")
     p_val.add_argument("file")

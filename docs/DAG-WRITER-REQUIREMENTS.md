@@ -37,7 +37,8 @@ body, and implementation and run them to ensure they pass."
 
 ## R4. A template generator instead of copying
 Founder: "let us go with idea two as well a template generator instead of copying".
-- `jbi dag new-task` writes a task with every section and a one-line rule per section. No wave file is a
+- `python3 -m jbi.dag_tool new-v2` writes a node with every section. Each field a model must write holds
+  `{"fill": "<rule>"}`; `python3 -m jbi.dag_tool unfilled` lists them. No wave file is a
   template for the next one.
 - Check: a generated task fails lint until every section is filled or marked `none: <reason>`.
 

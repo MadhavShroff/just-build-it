@@ -1,5 +1,5 @@
 """The v2 template generator (R4). The template must write every field the schema requires and no field
-the schema refuses: filling each `todo` with a valid value must give a document the schema accepts."""
+the schema refuses: filling each `fill` marker with a valid value must give a document the schema accepts."""
 import copy
 import json
 import subprocess
@@ -10,7 +10,7 @@ from pathlib import Path
 from jbi import dag_loader, dag_template, dag_tool, schema_check
 
 BASE = "0123456789abcdef0123456789abcdef01234567"
-# One valid value for each rule the template writes, keyed by the field name at the todo's path.
+# One valid value for each rule the template writes, keyed by the field name at the marker's path.
 FILL = {
     "model": "claude-opus-5-5", "receipt": "receipts/w.receipt", "spec": "docs/S.md", "plan": "docs/P.md",
     "user_summary": "A user sees each contact's history on the contact page.",
@@ -34,7 +34,7 @@ FILL = {
 
 def fill(value, path=""):
     if isinstance(value, dict):
-        if set(value) == {"todo"}:
+        if set(value) == {"fill"}:
             key = path.rsplit(".", 1)[-1]
             return choose(key, path)
         return {k: fill(v, f"{path}.{k}") for k, v in value.items()}
@@ -65,12 +65,12 @@ class Template(unittest.TestCase):
 
     def test_a_fresh_skeleton_lists_every_unfilled_field_and_fails_the_schema(self):
         doc = self.doc()
-        self.assertGreater(len(list(dag_template.todos(doc))), 30)
+        self.assertGreater(len(list(dag_template.unfilled(doc))), 30)
         self.assertNotEqual(schema_check.errors(doc), [])
 
     def test_a_filled_skeleton_passes_the_schema_and_the_cross_checks(self):
         doc = fill(self.doc())
-        self.assertEqual(list(dag_template.todos(doc)), [])
+        self.assertEqual(list(dag_template.unfilled(doc)), [])
         self.assertEqual(schema_check.errors(doc), [])
         tasks = dag_loader.load(json.dumps(doc))["tasks"]
         self.assertEqual(list(tasks), ["N01-1"])
@@ -91,7 +91,7 @@ class Template(unittest.TestCase):
 
 
 class Commands(unittest.TestCase):
-    def test_new_v2_resolves_the_base_to_a_full_sha_and_todos_exits_1_until_filled(self):
+    def test_new_v2_resolves_the_base_to_a_full_sha_and_unfilled_exits_1_until_filled(self):
         with tempfile.TemporaryDirectory() as d:
             run = lambda *a: subprocess.run(["git", "-C", d, *a], check=True, capture_output=True)
             run("init", "-q")
@@ -102,9 +102,9 @@ class Commands(unittest.TestCase):
             self.assertEqual(dag_tool.main(["new-v2", str(out), "--node", "N01", "--title", "T", "--repo", d]), 0)
             doc = json.loads(out.read_text())
             self.assertRegex(doc["base"], r"^[0-9a-f]{40}$")
-            self.assertEqual(dag_tool.main(["todos", str(out)]), 1)
+            self.assertEqual(dag_tool.main(["unfilled", str(out)]), 1)
             out.write_text(json.dumps(fill(doc)))
-            self.assertEqual(dag_tool.main(["todos", str(out)]), 0)
+            self.assertEqual(dag_tool.main(["unfilled", str(out)]), 0)
             self.assertEqual(dag_tool.main(["new-v2", str(out), "--node", "N01", "--title", "T", "--repo", d]), 1)
 
 
