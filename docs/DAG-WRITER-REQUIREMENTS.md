@@ -154,7 +154,8 @@ dag -> which goes to the executor to build and verify the dag nodes are built".
   skill, and an MCP tool, so a coding session or a shell can start it.
 - Spec interview: a long conversation with no turn limit. A REQUIRED-DECISIONS checklist blocks the SPEC
   until each key decision has an answer from the user. The model may not answer a key decision for the
-  user. Small implementation details are left to the DAG writer.
+  user. Implementation details are left to the DAG writer (see the correction below: the required
+  decisions are about behaviour).
 - Today JBI's intake chat sets `ready` from the model's own judgement (`jbi/planner.py` CHAT_SYSTEM).
   R13 replaces that: `ready` is true only when the checklist is complete.
 - DAG writer model: the best available model at its maximum reasoning effort. JBI refuses to start the
@@ -164,9 +165,29 @@ dag -> which goes to the executor to build and verify the dag nodes are built".
   claude-opus-5-5 as the XL Claude tier. The fleet rules permit Fable 5.2 only where the founder names it
   for the task. Recommended default: a setting `dag_writer_model` that defaults to the XL tier of the
   strongest provider, with the founder able to name Fable for DAG writing.
-- Open question: the list of required key decisions. Recommended default: data model and stores, auth
-  and tenancy, public contracts (routes, events), the user-visible behaviours with their EARS lines,
-  external services and spend, and the non-goals.
+- Required key decisions (corrected 2026-11-30, see below): BEHAVIOUR only. Each required item is a
+  question about what the application does for the user, never about how it is built:
+  the users and their roles; the features; each user-visible behaviour (when X happens, the user sees
+  Y); the failure and edge cases the user cares about; who may see or change what, as behaviour; the
+  outside services the user wants used, and any money spent; the non-goals.
+- Correction, 2026-11-30. The first default above listed "data model and stores, auth and tenancy,
+  public contracts (routes, events)". Those are implementation choices, and the founder's word below
+  gives them to the DAG writer. They are no longer interview questions.
+
+Founder (to main, 2026-11-30, verbatim): "the user must not be forced to create or write the SPEC's
+implementation detail, they can and should be shown suggested solutions to how their behavior or change
+or requirement can be implemented. The focus of this is to extract from the user, the behavior they want
+of the applications, the features they want etc. The implementation, security, and things like that
+should be focused on by the frontier model dag writer".
+- WHEN the interview needs an implementation choice to make a behaviour concrete THE SYSTEM SHALL show
+  the user one or more suggested solutions, mark them as suggestions, and accept a reply that only
+  describes behaviour.
+- THE SYSTEM SHALL NOT block the SPEC on an implementation, security or architecture answer. The DAG
+  writer owns those, and the SPEC records them as "for the DAG writer".
+- The SPEC has two parts: the user's behaviour (required, from the interview) and the suggestions the
+  user saw with any preference the user gave (optional input to the DAG writer).
+- The DAG writer brief comes from main (~/.tangram-dev/evidence/dag-writer-brief-20261130/). The writer
+  stage of R13 waits for that brief; the interview stage does not.
 
 ## Fixes in JBI that the research found (no DAG writer can make them)
 - An HTTP 429 must pause the account until its reset time, not count as an attempt (93 attempts).
