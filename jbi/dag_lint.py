@@ -213,6 +213,62 @@ def _test_files(task: dict[str, Any]) -> list[str]:
     return files
 
 
+_JEST_SETUP_KEYS = ("globalSetup", "globalTeardown", "setupFiles", "setupFilesAfterEnv", "testEnvironment")
+
+
+def _jest_setup_files(command: str, tree: Tree) -> list[str]:
+    """The setup files of each jest JSON config that the acceptance command names (`--config X.json`).
+
+    A suite often reads a service variable only in its globalSetup (2026-11-30: A03-B6..B9 run
+    `jest --config test/jest-a03.json`, whose globalSetup reads A01_MONGO_URI). `rootDir` is relative
+    to the config file; `<rootDir>/` in a setup path is replaced by it. A path that is not in the
+    tree is skipped. Only JSON configs are read; a JS config is code and is not run here."""
+    found: list[str] = []
+    prefixes = [""] + [pre.rstrip("/") + "/" for pre in _cwd_prefixes(command)]
+    for path in acceptance_paths(command):
+        if not path.endswith(".json"):
+            continue
+        for pre in prefixes:
+            config_path = pre + path
+            text = tree.read(config_path) if tree.exists(config_path) else None
+            if text is None:
+                continue
+            try:
+                doc = json.loads(text)
+            except ValueError:
+                break
+            if not isinstance(doc, dict):
+                break
+            base = Path(config_path).parent
+            root = Path(*(base / str(doc.get("rootDir") or ".")).parts)
+            root_s = str(Path(*_normal(root.parts)))
+            for key in _JEST_SETUP_KEYS:
+                value = doc.get(key)
+                for item in (value if isinstance(value, list) else [value]):
+                    if not isinstance(item, str) or not item:
+                        continue
+                    rel = item.replace("<rootDir>", root_s)
+                    rel = str(Path(*_normal((rel if item.startswith("<rootDir>") else str(base / rel)).split("/"))))
+                    if tree.exists(rel) and rel not in found:
+                        found.append(rel)
+            break
+    return found
+
+
+def _normal(parts: Iterable[str]) -> list[str]:
+    """Resolve "." and ".." in a repo-relative path without touching the disk."""
+    out: list[str] = []
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if out:
+                out.pop()
+            continue
+        out.append(part)
+    return out or ["."]
+
+
 def unlisted_services(task: dict[str, Any], tree: Tree, exports: dict[str, str]) -> list[Finding]:
     """L016: a variable that a service exports appears in the acceptance command or a named test
     file at the base commit, and the task does not list that service."""
@@ -224,6 +280,8 @@ def unlisted_services(task: dict[str, Any], tree: Tree, exports: dict[str, str])
                          + r")(?![A-Za-z0-9_])")
     sources = [("the acceptance command", str(task.get("acceptance") or ""))]
     sources += [(f, tree.read(f)) for f in _test_files(task) if tree.exists(f)]
+    sources += [(f, tree.read(f)) for f in _jest_setup_files(str(task.get("acceptance") or ""), tree)
+                if f not in {w for w, _ in sources}]
     findings: list[Finding] = []
     for where, text in sources:
         for var in dict.fromkeys(pattern.findall(text or "")):

@@ -74,6 +74,25 @@ class L016ServiceUnlisted(unittest.TestCase):
         found = self.codes([task(behaviours=beh)], tree)
         self.assertEqual([p for _c, _t, p, _m in found], ["src/__tests__/b.spec.ts"])
 
+    def test_L016_follows_the_setup_files_of_a_jest_json_config(self):
+        # Verifier G2 (2026-11-30): A03-B6..B9 run `jest --config test/jest-a03.json`, and only its
+        # globalSetup reads A01_MONGO_URI. rootDir is relative to the config; --cwd moves both.
+        tree = self.tree({
+            "app/test/jest-x.json": json.dumps({"rootDir": "..", "globalSetup": "<rootDir>/test/setup.ts",
+                                                 "setupFiles": ["./fence.ts"]}),
+            "app/test/setup.ts": "const uri = process.env.A01_MONGO_URI;\n",
+            "app/test/fence.ts": "const h = process.env.L01_CLAMD_HOST;\n"})
+        found = self.codes([task(acceptance="yarn --cwd app jest --config test/jest-x.json --runInBand")], tree)
+        self.assertEqual(sorted(p for _, _, p, _ in found), ["app/test/fence.ts", "app/test/setup.ts"])
+        listed = self.codes([task(acceptance="yarn --cwd app jest --config test/jest-x.json",
+                                  services=["mongo", "clamd"])], tree)
+        self.assertEqual(listed, [])
+
+    def test_L016_skips_a_config_that_is_not_json_or_not_in_the_tree(self):
+        tree = self.tree({"app/jest.config.js": "module.exports = {globalSetup: 'A01_MONGO_URI'}"})
+        self.assertEqual(self.codes([task(acceptance="yarn --cwd app jest --config jest.config.js")], tree), [])
+        self.assertEqual(self.codes([task(acceptance="yarn --cwd app jest --config test/absent.json")], tree), [])
+
     def test_L016_is_quiet_when_the_task_lists_the_service(self):
         tree = self.tree({"src/__tests__/a.spec.ts": "process.env.A01_MONGO_URI\n"})
         self.assertEqual(self.codes([task(acceptance="echo $A01_MONGO_URI", services=["mongo"],
