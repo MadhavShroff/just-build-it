@@ -1,0 +1,90 @@
+"""dag-lint content checks. Each arm proves a finding fires on its own subject and stays quiet when the
+subject is legal, so a check that reads nothing cannot pass."""
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from jbi.dag_lint import Tree, acceptance_paths, lint_tasks
+
+FILES = ["src/a.ts", "src/b.ts", "app/x/__tests__/a.spec.ts", "scripts/check.sh"]
+
+
+def task(tid, deps=(), owns=(), acceptance="true", creates=()):
+    return {"id": tid, "deps": list(deps), "owns": list(owns), "acceptance": acceptance, "creates": list(creates)}
+
+
+def codes(tasks):
+    return sorted((f.code, f.task, f.path) for f in lint_tasks(tasks, Tree.from_files(FILES)))
+
+
+class OwnsMissing(unittest.TestCase):
+    def test_L001_absent_owned_path_is_a_finding(self):
+        self.assertEqual(codes([task("T1", owns=["src/typo.ts"])]), [("L001", "T1", "src/typo.ts")])
+
+    def test_L001_existing_path_glob_and_directory_are_clean(self):
+        self.assertEqual(codes([task("T1", owns=["src/a.ts", "src/**", "app/x"])]), [])
+
+    def test_L001_creates_declares_a_new_file(self):
+        self.assertEqual(codes([task("T1", owns=["src/new.ts"], creates=["src/new.ts"])]), [])
+
+    def test_L001_ancestor_owner_makes_the_path_legal(self):
+        tasks = [task("T1", owns=["src/new.ts"], creates=["src/new.ts"]),
+                 task("T2", deps=["T1"], owns=["src/new.ts"])]
+        self.assertEqual(codes(tasks), [])
+
+    def test_L001_a_sibling_owner_does_not_make_the_path_legal(self):
+        tasks = [task("T1", owns=["src/new.ts"], creates=["src/new.ts"]), task("T2", owns=["src/new.ts"])]
+        self.assertIn(("L001", "T2", "src/new.ts"), codes(tasks))
+
+
+class OwnsUnordered(unittest.TestCase):
+    def test_L002_overlap_without_deps_is_a_finding(self):
+        tasks = [task("T1", owns=["src/a.ts"]), task("T2", owns=["src/**"])]
+        self.assertEqual(codes(tasks), [("L002", "T1", "T2")])
+
+    def test_L002_transitive_deps_order_the_pair(self):
+        tasks = [task("T1", owns=["src/a.ts"]), task("T2", deps=["T1"], owns=["src/b.ts"]),
+                 task("T3", deps=["T2"], owns=["src/a.ts"])]
+        self.assertEqual(codes(tasks), [])
+
+    def test_L002_disjoint_owns_are_clean(self):
+        self.assertEqual(codes([task("T1", owns=["src/a.ts"]), task("T2", owns=["src/b.ts"])]), [])
+
+
+class AcceptancePath(unittest.TestCase):
+    def test_L003_missing_test_file_is_a_finding(self):
+        acc = "bash scripts/check.sh && node scripts/missing.mjs"
+        self.assertEqual(codes([task("T1", acceptance=acc)]), [("L003", "T1", "scripts/missing.mjs")])
+
+    def test_L003_cwd_prefix_resolves_relative_paths(self):
+        acc = "yarn --cwd app jest x/__tests__/a.spec.ts"
+        self.assertEqual(codes([task("T1", acceptance=acc)]), [])
+
+    def test_L003_a_path_the_task_owns_may_be_new(self):
+        acc = "jest app/x/__tests__/new.spec.ts"
+        self.assertEqual(codes([task("T1", acceptance=acc, owns=["app/x/__tests__/new.spec.ts"],
+                                     creates=["app/x/__tests__/new.spec.ts"])]), [])
+
+    def test_acceptance_paths_skips_flags_urls_and_globs(self):
+        self.assertEqual(acceptance_paths("jest --config=a/b.json http://x/y.js 'src/*.ts' -t name src/c.ts"),
+                         ["a/b.json", "src/c.ts"])
+
+
+class GitTree(unittest.TestCase):
+    def test_tree_reads_paths_at_the_named_commit_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            run = lambda *a: subprocess.run(["git", "-C", d, *a], check=True, capture_output=True)
+            run("init", "-q")
+            Path(d, "src").mkdir()
+            Path(d, "src/old.ts").write_text("x")
+            run("add", ".")
+            run("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "1")
+            Path(d, "src/later.ts").write_text("y")   # in the worktree, not in the commit
+            tree = Tree(Path(d), "HEAD")
+            self.assertTrue(tree.exists("src/old.ts") and tree.exists("src"))
+            self.assertFalse(tree.exists("src/later.ts"))
+
+
+if __name__ == "__main__":
+    unittest.main()
