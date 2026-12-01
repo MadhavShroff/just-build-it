@@ -753,8 +753,8 @@ class Supervisor:
                     raise services_mod.ServiceError("the task worktree has no commit to build services from")
                 self.services.up(tid, [name], f"commit:{head}", config=self.services_config, worktree=worktree)
             except (services_mod.ServiceError, services_mod.ServicesConfigError) as error:
-                first = (str(error).strip().splitlines() or [type(error).__name__])[0]
-                failed = f"{name}: {first}"
+                full = str(error).strip() or type(error).__name__
+                failed = f"{name}: {full}"
                 break
         started = [n for n in self.services.running().get(tid) or () if n not in before]
         if started:
@@ -1676,7 +1676,8 @@ class Supervisor:
                             return
                         failed = self._start_task_services(tid, worktree)
                     if failed:
-                        self._pause_for_environment(tid, f"capability missing: {failed}",
+                        headline = (failed.splitlines() or [failed])[0]
+                        self._pause_for_environment(tid, f"capability missing: {headline}",
                                                     f"A service of the task did not start: {failed}")
                         return
                 ok, detail, model = self._run_stage(task, stage, level, worktree, findings)
