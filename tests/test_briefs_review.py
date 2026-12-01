@@ -54,6 +54,29 @@ class ReviewBriefTests(unittest.TestCase):
         self.assertEqual(text.count("shared/b.ts"), 1)
         self.assertNotIn("## Shared Helpers (reuse, do not duplicate)", text)
 
+    def test_review_and_security_briefs_use_configured_base_branch(self) -> None:
+        task = self._task()
+        review_text = briefs.render(
+            task=task, role="review", stage="review-ds-1", attempt=0,
+            receipt=Path("/tmp/r.txt"), base_branch="develop",
+        )
+        self.assertIn("Review the diff against develop", review_text)
+        self.assertNotIn("against main", review_text)
+        self.assertIn("Diff base: `develop` (`git diff develop...HEAD`).", review_text)
+
+        sec_text = briefs.render(
+            task=task, role="security", stage="security", attempt=0,
+            receipt=Path("/tmp/r.txt"), base_branch="develop",
+        )
+        self.assertIn("Check the diff against develop for", sec_text)
+        self.assertIn("Diff base: `develop` (`git diff develop...HEAD`).", sec_text)
+
+        audit_text = briefs.render(
+            task=task, role="review", stage="test-audit", attempt=0,
+            receipt=Path("/tmp/r.txt"), base_branch="develop",
+        )
+        self.assertIn("Diff base: `develop` (`git diff develop...HEAD`).", audit_text)
+
 
 if __name__ == "__main__":
     unittest.main()

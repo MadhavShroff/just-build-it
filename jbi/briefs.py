@@ -63,9 +63,17 @@ ROLE_DIRECTIVES: dict[str, tuple[int, str]] = {
 }
 
 
-def step_directive(role: str, stage: str) -> tuple[int, str] | None:
+def step_directive(role: str, stage: str, base_branch: str | None = None) -> tuple[int, str] | None:
     """The one instruction that is true of this step alone, or None."""
-    return STAGE_DIRECTIVES.get(stage) or ROLE_DIRECTIVES.get(role)
+    entry = STAGE_DIRECTIVES.get(stage) or ROLE_DIRECTIVES.get(role)
+    if entry is None or not base_branch:
+        return entry
+    num, text = entry
+    if stage not in STAGE_DIRECTIVES and role == "review":
+        text = text.replace("against main", f"against {base_branch}", 1)
+    elif stage not in STAGE_DIRECTIVES and role == "security":
+        text = text.replace("the diff for", f"the diff against {base_branch} for", 1)
+    return num, text
 
 
 def common_lines() -> list[str]:
@@ -120,13 +128,14 @@ def discover_shared_helpers(repo: Path | None,
 def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
            findings: list[str] | None = None, goal: str | None = None,
            shared_helpers: list[str] | None = None,
-           checkpoint_note: str | None = None) -> str:
+           checkpoint_note: str | None = None,
+           base_branch: str | None = None) -> str:
     """The directive text for one step of one task, clipped to MAX_LINES.
 
     The common block is read once and the step block once, and the
     two are joined. Nothing is copied into the step block.
     """
-    step = step_directive(role, stage)
+    step = step_directive(role, stage, base_branch=base_branch)
     # Stable top: COMMON rules, then the shared spec sections. Identical across tasks
     # and attempts where the inputs match, so a provider cache can reuse the prefix.
     stable_blocks: list[str] = []
@@ -177,9 +186,10 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
     ] if services else []
     diff_only_stage = role in ("review", "security") and stage != "dry-run"
     if diff_only_stage:
+        diff_hint = f" Diff base: `{base_branch}` (`git diff {base_branch}...HEAD`)." if base_branch else ""
         acceptance_blocks = [
             "## Acceptance",
-            f"Already passed at HEAD in JBI's acceptance stage (`{task.get('acceptance') or 'none'}`).",
+            f"Already passed at HEAD in JBI's acceptance stage (`{task.get('acceptance') or 'none'}`).{diff_hint}",
             "Do not re-run the acceptance command; inspect the diff and files only and never fail for not executing it.",
             "",
         ]
@@ -228,7 +238,8 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
 def write(run_dir: Path, *, task: dict, role: str, stage: str, attempt: int,
           findings: list[str] | None = None, goal: str | None = None,
           shared_helpers: list[str] | None = None,
-          checkpoint_note: str | None = None) -> tuple[Path, Path]:
+          checkpoint_note: str | None = None,
+          base_branch: str | None = None) -> tuple[Path, Path]:
     """Write the brief for one stage. Returns (brief path, receipt path)."""
     path = brief_path(run_dir, task["id"], stage, attempt)
     receipt = receipt_path(run_dir, task["id"], stage, attempt)
@@ -237,7 +248,7 @@ def write(run_dir: Path, *, task: dict, role: str, stage: str, attempt: int,
     receipt.unlink(missing_ok=True)
     path.write_text(render(task=task, role=role, stage=stage, attempt=attempt, receipt=receipt,
                            findings=findings, goal=goal, shared_helpers=shared_helpers,
-                           checkpoint_note=checkpoint_note))
+                           checkpoint_note=checkpoint_note, base_branch=base_branch))
     return path, receipt
 
 

@@ -1978,9 +1978,11 @@ class Supervisor:
                     ckpt_note = f"Resuming after {data.get('reason', 'previous attempt')}."
             except (OSError, ValueError):
                 pass
+        base_branch = self._sync_base_branch(state.get("config", {}).get("rigor"))
         brief, receipt = briefs.write(self.run_dir, task=task, role=stage.role, stage=stage.name,
                                       attempt=attempt, findings=findings if stage.role == "implement" else None,
-                                      shared_helpers=shared, checkpoint_note=ckpt_note)
+                                      shared_helpers=shared, checkpoint_note=ckpt_note,
+                                      base_branch=base_branch)
         job = agents.AgentJob(choice.provider, choice.model, tid, stage.role, worktree, brief, receipt,
                               attempt, tuple(task.get("owns") or ()))
         if choice.provider != "simulator":
