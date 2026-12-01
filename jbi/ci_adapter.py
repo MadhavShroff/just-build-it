@@ -11,10 +11,12 @@ demands a green verdict, the exact pull request, the exact head, and a merge rec
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import subprocess
+import time
 from inspect import signature
 from dataclasses import dataclass
 from pathlib import Path
@@ -51,7 +53,15 @@ class HandoverResult:
 
 
 def default_runner(argv: list[str], cwd: Path, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(argv, cwd=str(cwd), capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env)
+    for attempt in range(4):
+        try:
+            return subprocess.run(argv, cwd=str(cwd), capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env)
+        except OSError as exc:
+            if exc.errno == errno.ETXTBSY and attempt < 3:
+                time.sleep(0.15 * (attempt + 1))
+                continue
+            raise
+    raise AssertionError("unreachable")
 
 
 def _full_sha(value: Any) -> bool:
