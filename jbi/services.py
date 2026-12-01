@@ -943,7 +943,9 @@ class ServiceManager:
         data, listen = work / "data", work / "listen"
         data.mkdir()
         listen.mkdir()
-        lines = ["set -e", f"cd {shlex.quote(str(snapshot))}"]
+        exit_file = f"{LISTEN_MOUNT}/{spec.name}.exit"
+        lines = ["set -e", f'trap \'jbi_rc=$?; printf "%s\\n" "$jbi_rc" > {shlex.quote(exit_file)}\' EXIT',
+                 f"cd {shlex.quote(str(snapshot))}"]
         if spec.depends_on:
             lines.append(sandbox.SVC_PRELUDE.strip())
         for step in spec.build:
@@ -952,7 +954,10 @@ class ServiceManager:
         lines.append(f"/usr/bin/python3 -I {shlex.quote(str(SVC_LISTEN))} {spec.port} "
                      f"{shlex.quote(LISTEN_MOUNT + '/' + spec.name + '.sock')} &")
         lines.append(f"echo {shlex.quote('[jbi] start: ' + substitute(spec.start, deps, own))}")
-        lines.append("exec " + substitute(spec.start, deps, own))
+        lines.append("trap 'kill \"$jbi_child\" 2>/dev/null || true' TERM INT")
+        lines.append(f"({substitute(spec.start, deps, own)}) &")
+        lines.append("jbi_child=$!")
+        lines.append('wait "$jbi_child"')
         script = work / "run.sh"
         script.write_text("\n".join(lines) + "\n", encoding="utf-8")
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(sandbox._home()),
@@ -982,9 +987,14 @@ class ServiceManager:
         self._register(gid, lease, spec, None)
         running = Running(spec, gid, log, public, uri)
         inner = listen / f"{spec.name}.sock"
+        exited = listen / f"{spec.name}.exit"
         try:
             deadline = self.clock() + spec.ready_timeout_s
             while not inner.exists():
+                if exited.exists():
+                    rc = exited.read_text(encoding="utf-8", errors="replace").strip()
+                    raise ServiceError(f"{spec.name}: exited before listening on port {spec.port} "
+                                       f"(rc={rc})\n{_tail(log, 40)}")
                 if self.clock() >= deadline:
                     raise ServiceError(f"{spec.name}: no listener on port {spec.port} after "
                                        f"{spec.ready_timeout_s:g}s\n{_tail(log, 40)}")
