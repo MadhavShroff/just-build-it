@@ -120,6 +120,7 @@ COMMANDS: dict[str, Command] = {c.type: c for c in (
     Command("task.pause", ("execute",), "Pause a task after its current stage.", {"task": _TASK}),
     Command("task.resume", ("execute",), "Resume a paused task.",
             {"task": _TASK, "resume_after": Field("string", required=False, max_length=64)}),
+    Command("task.skip", ("execute",), "Skip a task and block its dependents.", {"task": _TASK}),
     Command("ci.notice", ("execute",), "Deliver a structured CI verdict or failure notice.",
             {"task": Field("task", required=False),
              "schema": Field("string", required=False, max_length=80),

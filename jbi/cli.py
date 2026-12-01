@@ -96,6 +96,42 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     status = sub.add_parser("status", help="print the state document of a running dashboard")
     status.add_argument("run_dir", nargs="?", type=Path)
+    summary_cmd = sub.add_parser("summary", help="print a concise progress, active-session, cascade, and pause summary")
+    summary_cmd.add_argument("run_dir", nargs="?", type=Path)
+    summary_cmd.add_argument("--run-dir", dest="run_dir_opt", type=Path)
+    summary_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    blockers_cmd = sub.add_parser("blockers", help="list open requests, paused/failed tasks, lease conflicts, and quota pauses")
+    blockers_cmd.add_argument("run_dir", nargs="?", type=Path)
+    blockers_cmd.add_argument("--run-dir", dest="run_dir_opt", type=Path)
+    blockers_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    task_cmd = sub.add_parser("task", help="inspect one task's status, stages, findings, requests, and latest log")
+    task_cmd.add_argument("task_id", help="task identifier")
+    task_cmd.add_argument("run_dir", nargs="?", type=Path)
+    task_cmd.add_argument("--run-dir", dest="run_dir_opt", type=Path)
+    task_cmd.add_argument("--tail", type=int, default=15, help="lines to show from the task's latest session log (default: 15)")
+    task_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    pause_cmd = sub.add_parser("pause", help="pause one task after its current stage")
+    pause_cmd.add_argument("task_id", help="task identifier")
+    pause_cmd.add_argument("--run-dir", type=Path)
+    pause_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    unpause_cmd = sub.add_parser("unpause", help="resume a paused task")
+    unpause_cmd.add_argument("task_id", help="task identifier")
+    unpause_cmd.add_argument("--resume-after", dest="resume_after", default=None, help="optional stage name to resume after")
+    unpause_cmd.add_argument("--run-dir", type=Path)
+    unpause_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    retry_cmd = sub.add_parser("retry", help="retry a failed, paused, or blocked task")
+    retry_cmd.add_argument("task_id", help="task identifier")
+    retry_cmd.add_argument("--run-dir", type=Path)
+    retry_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    skip_cmd = sub.add_parser("skip", help="skip a task and block its dependents")
+    skip_cmd.add_argument("task_id", help="task identifier")
+    skip_cmd.add_argument("--run-dir", type=Path)
+    skip_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    answer_cmd = sub.add_parser("answer", help="answer an open request (e.g. retry, pause, skip)")
+    answer_cmd.add_argument("request_id", help="open request identifier")
+    answer_cmd.add_argument("answer", help="answer text or option (retry, pause, skip)")
+    answer_cmd.add_argument("--run-dir", type=Path)
+    answer_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     links = sub.add_parser("links", help="print fresh one-time sign-in links for a running dashboard")
     links.add_argument("run_dir", nargs="?", type=Path)
     fleet = sub.add_parser("fleet", help="print internal sessions, tasks, leases, CI, messages, and costs")
@@ -1016,7 +1052,7 @@ def _fleet_offline(run_dir: Path | None) -> int:
 
 
 def client_command(args: argparse.Namespace) -> int:
-    """`status`, `links`, `fleet` and `send`: one protocol call; machine-readable errors on stderr."""
+    """Pull-based inspection and control commands; machine-readable errors on stderr."""
     if args.command == "fleet" and args.offline:
         return _fleet_offline(getattr(args, "run_dir", None))
     if args.command == "send":
@@ -1024,7 +1060,8 @@ def client_command(args: argparse.Namespace) -> int:
             _check_send(args)
         except ClientError as error:
             return _fail(error.code, error.message)
-    client = run_client(getattr(args, "run_dir", None))
+    chosen_run_dir = getattr(args, "run_dir_opt", None) or getattr(args, "run_dir", None)
+    client = run_client(chosen_run_dir)
     try:
         if args.command == "fleet":
             print(json.dumps(client.fleet(), indent=2))
@@ -1033,6 +1070,46 @@ def client_command(args: argparse.Namespace) -> int:
                                                         "all_sessions": bool(args.all)})))
         elif args.command == "status":
             print(json.dumps(client.state(), indent=2))
+        elif args.command == "summary":
+            from . import inspect_cli
+            data = inspect_cli.build_summary(client.state())
+            print(json.dumps(data, indent=2) if args.json else inspect_cli.format_summary(data))
+        elif args.command == "blockers":
+            from . import inspect_cli
+            envelope = client.state()
+            try:
+                fleet_data = client.fleet()
+            except (ClientError, OSError):
+                fleet_data = None
+            data = inspect_cli.build_blockers(envelope, fleet=fleet_data)
+            print(json.dumps(data, indent=2) if args.json else inspect_cli.format_blockers(data))
+        elif args.command == "task":
+            from . import inspect_cli
+            envelope = client.state()
+            info_dir = (envelope.get("info") or {}).get("run_dir")
+            resolved_dir = chosen_run_dir or (Path(info_dir) if info_dir else None)
+            data = inspect_cli.build_task_detail(envelope, args.task_id, run_dir=resolved_dir, tail_lines=args.tail)
+            if data is None:
+                return _fail("not_found", f"No task {args.task_id!r} in the plan.")
+            print(json.dumps(data, indent=2) if args.json else inspect_cli.format_task_detail(data))
+        elif args.command in ("pause", "unpause", "retry", "skip"):
+            cmd_map = {"pause": "task.pause", "unpause": "task.resume", "retry": "task.retry", "skip": "task.skip"}
+            payload: dict = {"task": args.task_id}
+            if args.command == "unpause" and getattr(args, "resume_after", None):
+                payload["resume_after"] = args.resume_after
+            res = client.send(cmd_map[args.command], payload)
+            snap = client.state().get("state") or {}
+            task_status = ((snap.get("plan") or {}).get("tasks") or {}).get(args.task_id, {}).get("status")
+            if args.json:
+                print(json.dumps({**res, "command": cmd_map[args.command], "task": args.task_id, "status": task_status}, indent=2))
+            else:
+                print(f"{args.task_id}: {args.command} accepted -> status={task_status or '?'} (seq {res.get('seq')})")
+        elif args.command == "answer":
+            res = client.send("request.answer", {"request": args.request_id, "answer": args.answer})
+            if args.json:
+                print(json.dumps({**res, "request": args.request_id, "answer": args.answer}, indent=2))
+            else:
+                print(f"{args.request_id}: answered '{args.answer}' (seq {res.get('seq')})")
         elif args.command == "links":
             for link in client.links():
                 print(f"{link['label']:<10}{link['url']}")
@@ -1086,7 +1163,10 @@ def client_command(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.command in ("status", "links", "send", "fleet", "model"):
+    if args.command in (
+        "status", "summary", "blockers", "task", "pause", "unpause", "retry", "skip", "answer",
+        "links", "send", "fleet", "model",
+    ):
         return client_command(args)
     if args.command == "resume":
         return resume_command(args)

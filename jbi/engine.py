@@ -39,7 +39,7 @@ class Engine:
             "model.set": self._model_set,
             "run.start": self._run_start, "task.override": self._task_override,
             "task.retry": self._task_control, "task.pause": self._task_control,
-            "task.resume": self._task_control, "ci.notice": self._ci_notice,
+            "task.resume": self._task_control, "task.skip": self._task_control, "ci.notice": self._ci_notice,
             "request.answer": self._request_answer,
             "account.set": self._account_set, "account.probe": self._account_probe,
             "architecture.refresh": self._architecture_refresh, "run.stop": self._run_stop,

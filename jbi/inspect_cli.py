@@ -1,0 +1,471 @@
+"""Pull-based inspection and task-control CLI affordances for JBI.
+
+Lets any operator, Claude session, or AGY session inspect live run progress,
+blockers, paused tasks, open requests, exhaustion/cascade state, and per-task
+details, and pause/unpause/retry/skip tasks or answer requests directly via
+the `jbi` CLI without push relays or hand-written JSON payloads.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from . import models as models_mod, tracking as tracking_mod
+
+
+def _as_map(raw: Any) -> dict[str, dict]:
+    if isinstance(raw, dict):
+        return {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+    if isinstance(raw, list):
+        return {str(item["id"]): item for item in raw if isinstance(item, dict) and item.get("id")}
+    return {}
+
+
+def _bar(done: int, total: int, width: int = 20) -> str:
+    filled = round(width * done / total) if total else 0
+    pct = round(100 * done / total) if total else 0
+    return f"[{'#' * filled}{'-' * (width - filled)}] {done}/{total} ({pct}%)"
+
+
+def _open_requests_for_tasks(state: dict, tasks: dict[str, dict]) -> list[dict]:
+    """Strictly open requests on non-merged tasks, sorted by id."""
+    requests = _as_map(state.get("requests"))
+    out: list[dict] = []
+    for rid in sorted(requests):
+        req = requests[rid]
+        if req.get("status") != "open":
+            continue
+        if req.get("answer"):
+            continue
+        tid = str(req.get("task") or "")
+        if tid and tid in tasks and tasks[tid].get("status") == "merged":
+            continue
+        out.append({"id": rid, **req})
+    return out
+
+
+def _live_sessions_by_task(state: dict) -> dict[str, dict]:
+    sessions = _as_map(state.get("sessions"))
+    live: dict[str, dict] = {}
+    for sid, sess in sessions.items():
+        if sess.get("status") != "running":
+            continue
+        tid = str(sess.get("task") or "")
+        if not tid and sid.startswith("s-"):
+            parts = sid.split("-")
+            if len(parts) >= 3:
+                tid = f"{parts[1]}-{parts[2]}"
+        if tid:
+            live[tid] = {
+                "id": sid,
+                "role": sess.get("role") or (sid.split("-")[3] if len(sid.split("-")) >= 4 else ""),
+                "provider": sess.get("provider"),
+                "model": sess.get("model"),
+                "started": sess.get("started"),
+            }
+    return live
+
+
+def _cascade_snapshot(state: dict, info: dict | None = None) -> dict:
+    saved_cd = (state.get("config") or {}).get("cooldowns") or {}
+    cd = models_mod.ProviderCooldowns()
+    cd.restore(saved_cd)
+    for lane, secs in ((info or {}).get("cooldowns") or {}).items():
+        if isinstance(secs, (int, float)) and secs > 0 and not cd.cooling(lane):
+            cd.mark(str(lane), float(secs))
+    cs = models_mod.cascade_status(state, cd)
+    return {
+        "provider_cascade": (state.get("config") or {}).get("provider_cascade") or [],
+        "active_model": (
+            {"provider": cs.active.provider, "model": cs.active.model}
+            if cs.active is not None else None
+        ),
+        "all_exhausted": cs.all_exhausted,
+        "rungs": cs.rungs,
+        "cooldowns": cd.snapshot(),
+        "quota_pause": (state.get("run") or {}).get("quota_pause"),
+    }
+
+
+def build_summary(envelope: dict) -> dict:
+    """Build a structured run summary from a `client.state()` response envelope."""
+    state = envelope.get("state") or {}
+    info = envelope.get("info") or {}
+    run = state.get("run") or {}
+    tasks = _as_map((state.get("plan") or {}).get("tasks"))
+    live = _live_sessions_by_task(state)
+    open_reqs = _open_requests_for_tasks(state, tasks)
+    req_count: dict[str, int] = {}
+    for r in open_reqs:
+        tid = str(r.get("task") or "")
+        if tid:
+            req_count[tid] = req_count.get(tid, 0) + 1
+
+    total = len(tasks)
+    merged = sum(1 for t in tasks.values() if t.get("status") == "merged")
+    nodes: dict[str, dict[str, int]] = {}
+    for tid, t in sorted(tasks.items()):
+        prefix = tid.split("-", 1)[0] if "-" in tid else tid
+        rec = nodes.setdefault(prefix, {"merged": 0, "total": 0})
+        rec["total"] += 1
+        if t.get("status") == "merged":
+            rec["merged"] += 1
+
+    order = ["running", "verifying", "merging", "request", "waiting-model", "ready", "paused", "failed", "blocked", "skipped"]
+    extra = sorted({str(t.get("status") or "unknown") for t in tasks.values()} - set(order) - {"merged"})
+    by_status: dict[str, list[dict]] = {}
+    for st in order + extra:
+        entries = []
+        for tid in sorted(k for k, v in tasks.items() if v.get("status") == st):
+            t = tasks[tid]
+            item: dict[str, Any] = {"id": tid, "attempts": int(t.get("attempts") or 0)}
+            if tid in live:
+                item["session"] = live[tid]
+            if req_count.get(tid):
+                item["open_requests"] = req_count[tid]
+            if t.get("paused_by"):
+                item["paused_by"] = t["paused_by"]
+            if t.get("waiting_reason"):
+                item["waiting_reason"] = t["waiting_reason"]
+            entries.append(item)
+        if entries:
+            by_status[st] = entries
+
+    return {
+        "run_id": run.get("id"),
+        "name": run.get("name"),
+        "phase": run.get("phase"),
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "progress": {"merged": merged, "total": total, "percent": round(100 * merged / total) if total else 0},
+        "nodes": nodes,
+        "by_status": by_status,
+        "open_requests": len(open_reqs),
+        "cascade": _cascade_snapshot(state, info),
+    }
+
+
+def format_summary(data: dict) -> str:
+    """Render `build_summary()` as a compact, human-readable status block."""
+    prog = data["progress"]
+    lines = [
+        f"JBI {data.get('name') or data.get('run_id') or 'run'} ({data.get('phase') or '?'}), {data['timestamp']}",
+        f"Total  {_bar(prog['merged'], prog['total'], 20)}",
+    ]
+    nodes = data.get("nodes") or {}
+    if len(nodes) > 1:
+        for node in sorted(nodes):
+            rec = nodes[node]
+            lines.append(f"{node:<6} {_bar(rec['merged'], rec['total'], 10)}")
+
+    labels = {
+        "running": "Running",
+        "verifying": "In review",
+        "merging": "Merging",
+        "request": "Waits on an answer",
+        "waiting-model": "Waiting for model",
+        "ready": "Ready",
+        "paused": "Paused",
+        "failed": "Failed",
+        "blocked": "Blocked by dependency",
+        "skipped": "Skipped",
+    }
+    for st, items in (data.get("by_status") or {}).items():
+        parts = []
+        for item in items:
+            s = item["id"]
+            sess = item.get("session")
+            if sess:
+                s += f" ({sess.get('role') or '?'}, {sess.get('model') or '?'})"
+            if item.get("paused_by"):
+                s += f" [paused_by={item['paused_by']}]"
+            if item.get("open_requests"):
+                s += f" [{item['open_requests']} open req]"
+            if item.get("waiting_reason"):
+                s += f" [{item['waiting_reason']}]"
+            parts.append(s)
+        lines.append(f"{labels.get(st, st)} ({len(items)}): {', '.join(parts)}")
+
+    cas = data.get("cascade") or {}
+    rungs = cas.get("provider_cascade") or []
+    if rungs:
+        r_str = ", ".join(
+            f"{e['provider']}/{e['model']}" if e.get("model") else f"{e['provider']} (by tier)"
+            for e in rungs
+        )
+        active = cas.get("active_model")
+        active_str = f"{active['provider']}/{active['model']}" if active else "NONE (all exhausted)"
+        lines.append(f"Cascade: {r_str}  [active: {active_str}]")
+    qp = cas.get("quota_pause")
+    if isinstance(qp, dict) and qp.get("paused"):
+        lines.append(f"QUOTA PAUSE: {qp.get('reason') or 'all cascade models exhausted'}")
+    cooling = cas.get("cooldowns") or {}
+    if cooling:
+        c_parts = [
+            f"{k} ({'retired' if v.get('retired') else str(v.get('remaining_s')) + 's'})"
+            for k, v in sorted(cooling.items())
+        ]
+        lines.append(f"Cooling: {', '.join(c_parts)}")
+    return "\n".join(lines)
+
+
+def _lease_conflicts(tasks: dict[str, dict], fleet: dict | None) -> list[dict]:
+    if not isinstance(fleet, dict):
+        return []
+    live_leases = [
+        row for row in (fleet.get("leases") or [])
+        if isinstance(row, dict) and row.get("released_at") is None
+    ]
+    if not live_leases:
+        return []
+    out: list[dict] = []
+    for tid in sorted(tasks):
+        task = tasks[tid]
+        if task.get("status") != "ready":
+            continue
+        owns = task.get("owns") or []
+        if not owns:
+            continue
+        by_holder: dict[str, list[str]] = {}
+        for lease in live_leases:
+            holder = str(lease.get("task_id") or "")
+            if not holder or holder == tid:
+                continue
+            held_paths = lease.get("owns") or lease.get("paths") or []
+            for p in owns:
+                for hp in held_paths:
+                    if tracking_mod.paths_overlap(str(p), str(hp)):
+                        by_holder.setdefault(holder, []).append(str(p))
+                        break
+        for holder, paths in sorted(by_holder.items()):
+            out.append({"task": tid, "blocked_by": holder, "paths": sorted(set(paths))})
+    return out
+
+
+def build_blockers(envelope: dict, fleet: dict | None = None) -> dict:
+    """Collect every active blocker in the run (requests, pauses, failures, exhaustion, leases)."""
+    state = envelope.get("state") or {}
+    info = envelope.get("info") or {}
+    run = state.get("run") or {}
+    tasks = _as_map((state.get("plan") or {}).get("tasks"))
+    cas = _cascade_snapshot(state, info)
+
+    open_requests = [
+        {
+            "id": r["id"],
+            "task": r.get("task"),
+            "title": r.get("title") or "",
+            "options": r.get("options") or [],
+            "body": str(r.get("body") or "")[:500],
+        }
+        for r in _open_requests_for_tasks(state, tasks)
+    ]
+
+    paused_tasks = []
+    waiting_model_tasks = []
+    failed_tasks = []
+    for tid in sorted(tasks):
+        t = tasks[tid]
+        st = t.get("status")
+        findings = t.get("findings") or []
+        last_finding = str(findings[-1])[:300] if findings else ""
+        if st == "paused":
+            paused_tasks.append({
+                "id": tid,
+                "paused_by": t.get("paused_by"),
+                "stage": t.get("stage"),
+                "attempts": int(t.get("attempts") or 0),
+                "hold": t.get("hold"),
+                "last_finding": last_finding,
+            })
+        elif st == "waiting-model":
+            waiting_model_tasks.append({
+                "id": tid,
+                "waiting_reason": t.get("waiting_reason") or "",
+                "resume_after": t.get("resume_after"),
+                "attempts": int(t.get("attempts") or 0),
+            })
+        elif st == "failed":
+            failed_tasks.append({
+                "id": tid,
+                "stage": t.get("stage"),
+                "attempts": int(t.get("attempts") or 0),
+                "last_finding": last_finding,
+            })
+
+    leases = _lease_conflicts(tasks, fleet)
+    qp = cas.get("quota_pause")
+    qp_active = qp if (isinstance(qp, dict) and qp.get("paused")) else None
+    exhausted_lanes = cas.get("cooldowns") or {}
+
+    blocker_count = (
+        (1 if qp_active else 0)
+        + len(open_requests)
+        + len(paused_tasks)
+        + len(waiting_model_tasks)
+        + len(failed_tasks)
+        + len(leases)
+    )
+    return {
+        "run_id": run.get("id"),
+        "blocker_count": blocker_count,
+        "quota_pause": qp_active,
+        "exhausted_lanes": exhausted_lanes,
+        "open_requests": open_requests,
+        "paused_tasks": paused_tasks,
+        "waiting_model_tasks": waiting_model_tasks,
+        "failed_tasks": failed_tasks,
+        "lease_conflicts": leases,
+    }
+
+
+def format_blockers(data: dict) -> str:
+    """Render `build_blockers()` cleanly for operators and coding sessions."""
+    if data["blocker_count"] == 0 and not data.get("exhausted_lanes"):
+        return "No active blockers."
+    lines: list[str] = [f"Blockers ({data['blocker_count']}) for run {data.get('run_id') or '?'}:"]
+    qp = data.get("quota_pause")
+    if qp:
+        lines.append(f"  [QUOTA PAUSE] {qp.get('reason') or 'all cascade models exhausted'}")
+    if data.get("exhausted_lanes"):
+        lines.append("  Cooling / exhausted lanes:")
+        for lane, meta in sorted(data["exhausted_lanes"].items()):
+            state = "retired" if meta.get("retired") else (f"resets {meta['reset_at']}" if meta.get("reset_at") else f"{meta.get('remaining_s')}s")
+            reason = f" — {meta['reason']}" if meta.get("reason") else ""
+            lines.append(f"    - {lane}: {state}{reason}")
+    if data["open_requests"]:
+        lines.append(f"  Open requests ({len(data['open_requests'])}):")
+        for r in data["open_requests"]:
+            opts = "/".join(r.get("options") or [])
+            first_line = (r.get("body") or "").splitlines()[0][:140] if r.get("body") else ""
+            lines.append(f"    - {r['id']} ({r.get('task') or '?'}): {r['title']} [{opts}]")
+            if first_line:
+                lines.append(f"      {first_line}")
+    if data["paused_tasks"]:
+        lines.append(f"  Paused tasks ({len(data['paused_tasks'])}):")
+        for t in data["paused_tasks"]:
+            extra = f" paused_by={t['paused_by']}" if t.get("paused_by") else ""
+            lines.append(f"    - {t['id']}: stage={t.get('stage') or '-'} attempts={t['attempts']}{extra}")
+            if t.get("last_finding"):
+                lines.append(f"      {t['last_finding'][:160]}")
+    if data["waiting_model_tasks"]:
+        lines.append(f"  Waiting for model ({len(data['waiting_model_tasks'])}):")
+        for t in data["waiting_model_tasks"]:
+            lines.append(f"    - {t['id']}: {t.get('waiting_reason') or 'waiting'} (resume_after={t.get('resume_after') or 'start'})")
+    if data["failed_tasks"]:
+        lines.append(f"  Failed tasks ({len(data['failed_tasks'])}):")
+        for t in data["failed_tasks"]:
+            lines.append(f"    - {t['id']}: stage={t.get('stage') or '-'} attempts={t['attempts']}")
+            if t.get("last_finding"):
+                lines.append(f"      {t['last_finding'][:160]}")
+    if data["lease_conflicts"]:
+        lines.append(f"  Lease conflicts ({len(data['lease_conflicts'])}):")
+        for c in data["lease_conflicts"]:
+            lines.append(f"    - {c['task']} waits on {c['blocked_by']} ({', '.join(c['paths'][:4])})")
+    return "\n".join(lines)
+
+
+def _tail_latest_task_log(run_dir: Path | None, task_id: str, tail_lines: int) -> tuple[str | None, list[str]]:
+    if run_dir is None or tail_lines <= 0:
+        return None, []
+    sess_dir = run_dir / "sessions"
+    if not sess_dir.is_dir():
+        return None, []
+    logs = sorted(sess_dir.glob(f"s-{task_id}-*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not logs:
+        return None, []
+    latest = logs[0]
+    try:
+        lines = latest.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return str(latest), []
+    return str(latest), lines[-tail_lines:]
+
+
+def build_task_detail(envelope: dict, task_id: str, *, run_dir: Path | None = None, tail_lines: int = 15) -> dict | None:
+    """Build a detailed inspection record for one task, or None if not found."""
+    state = envelope.get("state") or {}
+    tasks = _as_map((state.get("plan") or {}).get("tasks"))
+    task = tasks.get(task_id)
+    if task is None:
+        return None
+    live = _live_sessions_by_task(state).get(task_id)
+    open_reqs = [r for r in _open_requests_for_tasks(state, tasks) if r.get("task") == task_id]
+    deps = [{"id": d, "status": (tasks.get(d) or {}).get("status", "unknown")} for d in (task.get("deps") or [])]
+    log_path, log_tail = _tail_latest_task_log(run_dir, task_id, tail_lines)
+    return {
+        "id": task_id,
+        "title": task.get("title") or "",
+        "status": task.get("status"),
+        "wave": task.get("wave"),
+        "stage": task.get("stage"),
+        "resume_after": task.get("resume_after"),
+        "attempts": int(task.get("attempts") or 0),
+        "paused_by": task.get("paused_by"),
+        "waiting_reason": task.get("waiting_reason"),
+        "branch": task.get("branch"),
+        "commit": task.get("commit"),
+        "deps": deps,
+        "services": task.get("services") or [],
+        "override": task.get("override") or {},
+        "owns_count": len(task.get("owns") or []),
+        "owns": list(task.get("owns") or []),
+        "acceptance": task.get("acceptance") or "",
+        "stages": task.get("stages") or {},
+        "findings": list(task.get("findings") or [])[-10:],
+        "live_session": live,
+        "open_requests": [
+            {"id": r["id"], "title": r.get("title") or "", "options": r.get("options") or [], "body": r.get("body") or ""}
+            for r in open_reqs
+        ],
+        "latest_log": log_path,
+        "log_tail": log_tail,
+    }
+
+
+def format_task_detail(data: dict) -> str:
+    """Render `build_task_detail()` for operators and coding sessions."""
+    lines = [
+        f"Task {data['id']}: {data['title']}",
+        f"  Status: {data['status']}  Wave: {data.get('wave')}  Stage: {data.get('stage') or '-'}  Attempts: {data['attempts']}",
+    ]
+    if data.get("paused_by"):
+        lines.append(f"  Paused by: {data['paused_by']}")
+    if data.get("waiting_reason"):
+        lines.append(f"  Waiting: {data['waiting_reason']}")
+    if data.get("resume_after"):
+        lines.append(f"  Resume after: {data['resume_after']}")
+    if data.get("live_session"):
+        s = data["live_session"]
+        lines.append(f"  Live session: {s['id']} ({s.get('role')}, {s.get('provider')}/{s.get('model')})")
+    if data.get("deps"):
+        dep_str = ", ".join(f"{d['id']}={d['status']}" for d in data["deps"])
+        lines.append(f"  Deps: {dep_str}")
+    if data.get("services"):
+        lines.append(f"  Services: {', '.join(data['services'])}")
+    if data.get("override"):
+        lines.append(f"  Override: {json.dumps(data['override'])}")
+    lines.append(f"  Owns ({data['owns_count']}): {', '.join(data['owns'][:8])}{' ...' if data['owns_count'] > 8 else ''}")
+    lines.append(f"  Acceptance: {data['acceptance']}")
+    if data.get("stages"):
+        lines.append("  Stages:")
+        for name, st in data["stages"].items():
+            if isinstance(st, dict):
+                lines.append(f"    - {name}: {st.get('status')} ({st.get('model') or '-'})")
+    if data.get("open_requests"):
+        lines.append("  Open requests:")
+        for r in data["open_requests"]:
+            lines.append(f"    - {r['id']}: {r['title']} [{'/'.join(r.get('options') or [])}]")
+            if r.get("body"):
+                lines.append(f"      {str(r['body']).splitlines()[0][:200]}")
+    if data.get("findings"):
+        lines.append("  Recent findings:")
+        for f in data["findings"][-5:]:
+            lines.append(f"    {str(f)[:200]}")
+    if data.get("log_tail"):
+        lines.append(f"  Latest log ({Path(data['latest_log']).name if data.get('latest_log') else '?'}):")
+        for ln in data["log_tail"]:
+            lines.append(f"    {ln[:200]}")
+    return "\n".join(lines)
