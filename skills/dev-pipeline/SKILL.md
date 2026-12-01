@@ -46,5 +46,10 @@ When building an execution DAG from `.planning` `PLAN.md` and `SPEC.md` document
    - Independent batches across nodes must be placed in the same wave for maximum parallelism.
 4. **Mandatory Verification Audit Before Handoff**:
    - Run a verification pass comparing the generated DAG against every source `PLAN.md`:
-     - Verify every batch, every file in the plan's file table, every EARS test case (`T01..Tnn`), and every frame correction/amendment is present in the DAG.
-     - Run `python3 -m jbi.dag_tool validate <dag-file>` and `python3 -m jbi.dag_tool show <dag-file>` and confirm zero validation errors.
+     - Verify every batch, every file in the plan's file table (including `Main`-owned and `infra/` files), every EARS test case (`T01..Tnn`), and every frame correction/amendment is accounted for in the DAG.
+     - Verify that no test-only task (`owns` limited to test, spec, or e2e paths) requires or tests a missing production route, worker, or config file that no earlier dependency task owns or creates.
+     - Run `python3 -m jbi.dag_tool validate <dag-file>`, `python3 -m jbi.dag_lint <dag-file>`, and `python3 -m jbi.dag_tool show <dag-file>`, and confirm zero errors (including zero `L016` service-unlisted and `L017` test-only-unowned-prod-ref findings).
+5. **Ownership-Gap Prevention Rules (Founder 2026-12-01)**:
+   - Never drop a `Main`-owned, `all-admin`, or `infra/` row from a `PLAN.md` file table while still assigning a downstream test batch to verify that surface.
+   - Check every route or worker a proof batch exercises before splitting the batch: if production only accepts (`202 pending`) without a finalizer or worker, add an explicit prerequisite production task in `deps`.
+   - When a running task opens an `ownership_gap` request (`OUT_OF_SCOPE [<path>]: <reason>`), fix the DAG or land the missing production prerequisite before retrying the task.

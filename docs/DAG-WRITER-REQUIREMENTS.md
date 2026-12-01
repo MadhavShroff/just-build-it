@@ -33,6 +33,12 @@ Founder: "build dag lint into the DAG specification process. This should also be
   services.json, L016 is quiet. L016 is an ERROR on v1 and on v2. It is the wave 5 case: acceptance
   read A01_MONGO_URI, no task listed `mongo`, and JBI retried the environment failure about 30 times.
   Test: tests/test_dag_lint_services.py.
+- L017 test-only-unowned-prod-ref (2026-12-01): a test-only task (`owns` contains only test, spec, or
+  e2e paths) references a missing production file in `goal`, `notes`, `acceptance`, `behaviours`, or
+  `test_cases` that does not exist at the base commit and is not owned or created by any ancestor task.
+  L017 is an ERROR on v2 and a WARNING on v1. It prevents the Wave 5 A03-B6 catch-22 where a test-only
+  task could not pass methodology-audit because required production files were omitted from earlier batches.
+  Test: tests/test_ownership_gap_guard.py.
 
 ### R2 acceptance: dag-lint in JBI's pipeline
 Founder (to main, 2026-11-30): "That dag lint should be built into jbi as well, and should be invoked in
