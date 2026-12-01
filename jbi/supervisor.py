@@ -146,6 +146,16 @@ def _is_summary_failure_line(line: str) -> bool:
     return any(marker in line for marker in SUMMARY_FAILURE_MARKERS) or bool(_SUMMARY_TS_RE.search(line))
 
 
+_LITE_HEARTBEAT_RE = re.compile(r"^\[jbi\.lite\]\s+task=\S+\s+model=\S+\s+active\.\.\.$")
+
+
+def _clean_stderr_excerpt(raw: str, max_chars: int = 2000) -> str:
+    """Drop repetitive `[jbi.lite] ... active...` heartbeat lines before slicing the tail."""
+    lines = [ln for ln in str(raw or "").splitlines() if not _LITE_HEARTBEAT_RE.match(ln.strip())]
+    cleaned = "\n".join(lines).strip()
+    return cleaned[-max_chars:] if len(cleaned) > max_chars else cleaned
+
+
 def _summarize_findings(detail: str, max_lines: int = 100) -> list[str]:
     """Extract up to `max_lines` of head, failure-marker context, and tail lines in order."""
     if max_lines <= 0:
@@ -1061,8 +1071,9 @@ class Supervisor:
                 try:
                     from . import providers as _providers
                     raw_log = log_path.read_text(encoding="utf-8", errors="replace").strip()
-                    if raw_log:
-                        session.status["stderr_excerpt"] = _providers.redact(raw_log[-2000:])
+                    cleaned_log = _clean_stderr_excerpt(raw_log, max_chars=2000)
+                    if cleaned_log:
+                        session.status["stderr_excerpt"] = _providers.redact(cleaned_log)
                 except OSError:
                     pass
         finally:
@@ -2260,6 +2271,10 @@ class Supervisor:
             else:
                 detail = f"no valid receipt (exit {code}, agent produced no stderr)"
             self._maybe_cool_lane(tid, choice, session, detail)
+            if stage.role == "implement" and findings:
+                note = f"Prior implement attempt ended without a receipt (exit {code}{f', {reason}' if reason else ''}); continue fixing the remaining findings below:"
+                preserved = [f for f in findings if not f.startswith("Prior implement attempt ended without a receipt")]
+                detail = "\n".join([note, *preserved[:80]])
             return False, detail, choice.model
         return result.passed, "\n".join(result.findings), choice.model
 

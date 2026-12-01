@@ -11,7 +11,11 @@ from unittest import mock
 
 from jbi import briefs, dag_lint
 from jbi.dag_lint import Tree, lint_tasks
-from jbi.supervisor import _extract_ownership_gap_findings, _extract_widenable_paths
+from jbi.supervisor import (
+    _clean_stderr_excerpt,
+    _extract_ownership_gap_findings,
+    _extract_widenable_paths,
+)
 from tests.test_runtime import RunFixture, task as make_task
 
 
@@ -188,6 +192,18 @@ class DagLintL017Test(unittest.TestCase):
         ]
         found = [f for f in lint_tasks(tasks, tree) if f.code == "L017"]
         self.assertEqual(found, [])
+
+    def test_clean_stderr_excerpt_strips_lite_active_heartbeats(self):
+        raw = "\n".join([
+            "[jbi.lite] task=A03-B6 turn=19 tools=bash",
+            "[jbi.lite] task=A03-B6 model=gemini-4-neon-high active...",
+            "[jbi.lite] task=A03-B6 model=gemini-4-neon-high active...",
+            "real error line",
+            "[jbi.lite] task=A03-B6 model=gemini-4-neon-high active...",
+        ])
+        cleaned = _clean_stderr_excerpt(raw)
+        self.assertNotIn("active...", cleaned)
+        self.assertIn("real error line", cleaned)
 
 
 if __name__ == "__main__":
