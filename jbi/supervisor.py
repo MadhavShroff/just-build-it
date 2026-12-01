@@ -1904,6 +1904,10 @@ class Supervisor:
             "not enough",
             "cpus: free",
             "memory: free",
+            "free cpu",
+            "free memory",
+            "exceeds free",
+            "committed ",
             "capacity",
         ))
 
