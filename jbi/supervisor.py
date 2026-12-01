@@ -558,6 +558,7 @@ class Supervisor:
             for item in raw_pool if isinstance(item, dict) and item.get("provider")
         ) if raw_pool else None
         self._task_cache = taskkey.WorkCache(self.run_dir, str(run_id or "run"))
+        self._gate_retry_interval: float = 20.0
         self._wake = threading.Event()
         self._stopping: str | None = None
         self._running: dict[str, threading.Thread] = {}
@@ -1594,10 +1595,24 @@ class Supervisor:
                         implement_commits.add(str(hit.commit))
                 self.store.log("task", f"{tid}: {detail}", task=tid)
             else:
-                if stage.role == "merge":
-                    self._end_task_services(tid)        # a merging task holds no service
+                diff_only_stage = stage.role in ("review", "security") and stage.name != rigor.DRY_RUN_STAGE
+                if stage.role == "merge" or diff_only_stage:
+                    self._end_task_services(tid)        # diff-only reviews and merge hold no service
                 elif stage.role != "acceptance":
                     failed = self._start_task_services(tid, worktree)
+                    while failed and self._is_transient_gate_refusal(failed) and not self._stopping:
+                        self.store.log("services", f"{tid}: waiting for GATE capacity ({failed[:160]})", task=tid)
+                        waited = 0.0
+                        while waited < self._gate_retry_interval and not self._stopping:
+                            step = min(0.25, self._gate_retry_interval - waited)
+                            time.sleep(step)
+                            waited += step
+                        if self._stopping:
+                            return
+                        if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
+                            self._task_update(tid, resume_after=stage_name)
+                            return
+                        failed = self._start_task_services(tid, worktree)
                     if failed:
                         self._pause_for_environment(tid, f"capability missing: {failed}",
                                                     f"A service of the task did not start: {failed}")
@@ -1877,6 +1892,20 @@ class Supervisor:
         if stage.name == rigor.REVIEW_CASCADE_STAGE:
             return self._parallel_gate_fanout(task, level, worktree, findings)
         return self._agent_stage(task, stage, worktree, findings)
+
+    @staticmethod
+    def _is_transient_gate_refusal(detail: str) -> bool:
+        low = str(detail or "").lower()
+        if "gate refused" not in low:
+            return False
+        return any(tok in low for tok in (
+            "held for a higher-priority",
+            "insufficient",
+            "not enough",
+            "cpus: free",
+            "memory: free",
+            "capacity",
+        ))
 
     def _commit_exists(self, worktree: Path, sha: str | None) -> bool:
         if not sha:

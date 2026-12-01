@@ -144,6 +144,53 @@ class ParallelGateExecutionTests(RunFixture):
         self.assertEqual(stages["security"]["provider"], "reused")
         self.assertEqual(stages["methodology-audit"]["provider"], "reused")
 
+    def test_diff_only_stages_do_not_start_services_and_transient_gate_refusal_retries(self) -> None:
+        sup = self.make([task("a")], rigor="high")
+        sup._gate_retry_interval = 0.02
+        events: list[tuple[str, str]] = []
+        refusal_once = {"n": 1}
+        orig_run_stage = sup._run_stage
+
+        def fake_start(tid: str, worktree: Path) -> str | None:
+            events.append(("start", tid))
+            if refusal_once["n"] > 0:
+                refusal_once["n"] -= 1
+                return "mongo: GATE refused job: rejected: held for a higher-priority waiting job (CPUs: free 2)"
+            return None
+
+        def fake_end(tid: str) -> None:
+            events.append(("end", tid))
+
+        def track_stage(task_, stage, level, worktree, findings):
+            events.append(("stage", stage.name))
+            return orig_run_stage(task_, stage, level, worktree, findings)
+
+        sup._start_task_services = fake_start
+        sup._end_task_services = fake_end
+        sup._run_stage = track_stage
+        sup.start_execution()
+        self.assertTrue(self.hooks.merged_event.wait(90), self.store.read("/timeline"))
+        self.assertEqual(refusal_once["n"], 0)
+        # Expected sequence: start (refused), start (ok), stage implement, stage acceptance,
+        # end (before parallel diff-only barrier), stage review-cascade, start (for dry-run),
+        # stage dry-run, end (before merge), stage merge.
+        self.assertEqual(
+            events[:10],
+            [
+                ("start", "a"),
+                ("start", "a"),
+                ("stage", "implement"),
+                ("stage", "acceptance"),
+                ("end", "a"),
+                ("stage", "review-cascade"),
+                ("start", "a"),
+                ("stage", "dry-run"),
+                ("end", "a"),
+                ("stage", "merge"),
+            ],
+        )
+        self.assertEqual(sup.store.read("/requests") or {}, {})
+
 
 if __name__ == "__main__":
     unittest.main()
