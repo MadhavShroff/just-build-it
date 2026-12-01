@@ -35,12 +35,14 @@ STAGE_DIRECTIVES: dict[str, tuple[int, str]] = {
     "test-audit": (
         5,
         "Review the tests the app produced and confirm they actually prove the behaviour, "
-        "not just that they pass. Do not edit files."
+        "not just that they pass. Do not edit files. "
+        "Tag any finding whose fix requires unowned files as OUT_OF_SCOPE [<path>]: <reason>."
     ),
     "methodology-audit": (
         6,
         "Check the built app against the governed repository test, specification and CI "
-        "evidence. Do not edit files."
+        "evidence. Do not edit files. "
+        "Tag any finding whose fix requires unowned files as OUT_OF_SCOPE [<path>]: <reason>."
     ),
     "dry-run": (
         7,
@@ -52,7 +54,9 @@ STAGE_DIRECTIVES: dict[str, tuple[int, str]] = {
 
 ROLE_DIRECTIVES: dict[str, tuple[int, str]] = {
     "implement": (8, "Write the code for this task inside the owned paths. "
-                     "Keep the change small and clear."),
+                     "Keep the change small and clear. "
+                     "If a requirement or finding needs edits to unowned files, stop and report "
+                     "OUT_OF_SCOPE [<path>]: <reason> in a FAIL receipt instead of adding workarounds."),
     "verify": (9, "Check the result against the goal and acceptance from outside. "
                   "Do not edit any file."),
     "review": (10, "Review the diff against main for correctness, quality and readability. "

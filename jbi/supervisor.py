@@ -244,9 +244,16 @@ _PATH_TOKEN_RE = re.compile(
     r"[A-Za-z0-9_./@\[\]()-]+/[A-Za-z0-9_./@\[\]()-]+|[A-Za-z0-9_.-]+\.(?:spec|test|e2e-spec|p02-rows|module)\.ts\b"
 )
 _LINE_LEASE_GAP_RE = re.compile(
-    r"(?:\[BLOCKED\]\[(?:LEASE|HIGH)\]|LEASE GAP:|MISSING_LEASE:|blocked on unleased|refused the write|does not own|lease excludes|outside (?:the |this )?(?:current )?(?:owns\b|write[- ]lease\b|lease\b)|unleased\b|Read-only file system|EROFS)",
+    r"(?:\[BLOCKED\]\[(?:LEASE|HIGH)\]|OUT_OF_SCOPE\b|LEASE GAP:|MISSING_LEASE:|blocked on unleased|refused the write|does not own|lease excludes|outside (?:the |this |[A-Za-z0-9._-]+\s+)?(?:current )?(?:owned\s+paths?\b|owns\b|write[- ]lease\b|lease\b)|unleased\b|Read-only file system|EROFS)",
     re.I,
 )
+_OUT_OF_SCOPE_HEAD_RE = re.compile(r"^OUT_OF_SCOPE(?:\s*\[([^\]]+)\])?\s*:\s*(.+)$")
+_BLOCKED_OWNERSHIP_HEAD_RE = re.compile(r"^BLOCKED(?:\s*\[[^\]]+\])?\s*:\s*(.+)$")
+_OWNERSHIP_PHRASE_RE = re.compile(
+    r"(?:outside\s+(?:the\s+|this\s+|[A-Za-z0-9._-]+\s+)?(?:current\s+)?(?:owned\s+paths?\b|owns\b|write[- ]lease\b|lease\b)|unowned\s+(?:path|file)s?\b|not\s+in\s+(?:the\s+)?(?:task'?s\s+)?owns\b|unleased\s+(?:path|file)s?\b)",
+    re.I,
+)
+_STAGE_PREFIX_RE = re.compile(r"^[a-z0-9-]+:\s+")
 _CREATABLE_SOURCE_SUFFIXES = (
     ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
     ".py", ".sql", ".md", ".css", ".scss", ".yaml", ".yml",
@@ -366,6 +373,61 @@ def _extract_widenable_paths(detail: str, worktree: Path, current_owns: Iterable
                 found.append(norm)
                 break
     return found
+
+
+def _extract_ownership_gap_findings(detail: str, current_owns: Iterable[str]) -> list[str]:
+    """Return receipt/finding lines declaring an unresolved out-of-scope ownership gap.
+
+    Matches structured `OUT_OF_SCOPE [<path>]: <reason>` lines and explicit
+    `BLOCKED [...]: ... outside <task> owned paths` lines. If a line names specific
+    repo-relative paths and every named path is already covered by `current_owns`
+    (for example after safe auto-widening), that line is considered resolved and
+    omitted.
+    """
+    text = str(detail or "")
+    if not text:
+        return []
+    owns_list = list(current_owns)
+    gaps: list[str] = []
+    seen: set[str] = set()
+    for raw_line in text.splitlines():
+        line = re.sub(r"^(?:\s*>)+", "", raw_line).strip()
+        line = re.sub(r"^[-*]\s+", "", line).strip()
+        if not line:
+            continue
+        # Strip optional `<stage-name>: ` prefix added by parallel gate aggregation.
+        body = _STAGE_PREFIX_RE.sub("", line, count=1).strip() if not line.startswith(("OUT_OF_SCOPE", "BLOCKED")) else line
+        m_oos = _OUT_OF_SCOPE_HEAD_RE.match(body)
+        m_blk = _BLOCKED_OWNERSHIP_HEAD_RE.match(body)
+        if not m_oos and not (m_blk and _OWNERSHIP_PHRASE_RE.search(body)):
+            continue
+        named_paths: list[str] = []
+        if m_oos and m_oos.group(1):
+            bracket_raw = m_oos.group(1).strip().strip("`\"'")
+            if "/" in bracket_raw:
+                try:
+                    named_paths.append(tracking_mod.normalize_path(bracket_raw))
+                except Exception:
+                    pass
+        if not named_paths:
+            for tok in _PATH_TOKEN_RE.findall(body):
+                cleaned = tok.strip("`\"'.,;:()[]")
+                if not cleaned or cleaned.startswith(("http://", "https://")) or "/" not in cleaned:
+                    continue
+                if any(c in cleaned for c in "*?["):
+                    continue
+                try:
+                    named_paths.append(tracking_mod.normalize_path(cleaned))
+                except Exception:
+                    continue
+        if named_paths and all(wt.path_owned(p, owns_list) for p in named_paths):
+            continue
+        if body not in seen:
+            seen.add(body)
+            gaps.append(body)
+    return gaps
+
+
 STANDDOWN_WAIT = 20.0
 TICK = 1.0
 CLOSE_WAIT = 10.0                 # a window close is verified within this time, not assumed
@@ -1719,6 +1781,7 @@ class Supervisor:
             candidates = _extract_widenable_paths(
                 detail, worktree, (self.store.read(f"/plan/tasks/{tid}/owns") or []), repo=self.repo
             )
+            widened_any = False
             if candidates:
                 _widened, sibling_conflicts = self._widen_unleased_or_collect_conflicts(tid, candidates)
                 if sibling_conflicts:
@@ -1736,10 +1799,14 @@ class Supervisor:
                     stage_name = None
                     continue
                 if _widened:
-                    findings = _summarize_findings(detail)
-                    self._task_update(tid, findings=findings, resume_after=None)
-                    stage_name = None
-                    continue
+                    widened_any = True
+            current_owns_after = self.store.read(f"/plan/tasks/{tid}/owns") or []
+            ownership_gaps = _extract_ownership_gap_findings(detail, current_owns_after)
+            if widened_any and not ownership_gaps:
+                findings = _summarize_findings(detail)
+                self._task_update(tid, findings=findings, resume_after=None)
+                stage_name = None
+                continue
             latest_task = self.store.read(f"/plan/tasks/{tid}") or task
             attempts = int(latest_task.get("attempts", 0) or 0) + 1
             anchor = int(latest_task.get("retry_attempts_anchor", 0) or 0)
@@ -1755,11 +1822,18 @@ class Supervisor:
             entry = {"stage": stage.name, "findings": findings}
             if env_reason:
                 entry["env_reason"] = env_reason
+            if ownership_gaps:
+                entry["ownership_gaps"] = ownership_gaps[:10]
             history = [*prev_history, entry]
             self._task_update(tid, attempts=attempts, stage_stall_count=stage_stall_count,
                               findings=findings, attempt_history=history[-20:],
                               resume_after=None)
             stage_name = None
+            if ownership_gaps:
+                # Unresolvable out-of-scope ownership gap (cannot be safely auto-widened):
+                # pause immediately with a targeted request instead of burning retries.
+                self._open_ownership_gap_request(tid, stage.name, attempts, ownership_gaps, findings)
+                return
             if env_reason and prev_history and (prev_history[-1] or {}).get("env_reason") == env_reason:
                 # Two failed attempts in a row with the same environment reason: a third
                 # attempt meets the same environment, so ask instead of retrying (row H).
@@ -2879,6 +2953,23 @@ class Supervisor:
             "options": ["retry", "skip", "pause"], "status": "open", "owner": "runtime", "task": tid}),
             {"request": rid, "task": tid})
         self._task_update(tid, status="request")
+
+    def _open_ownership_gap_request(
+        self, tid: str, stage_name: str, attempts: int, gap_lines: list[str], findings: list[str]
+    ) -> None:
+        rid = f"r-{tid}-ownership-{attempts}"
+        self.store.commit("request.opened", Changes().set("requests", rid, {
+            "title": f"{tid} blocked by ownership gap at {stage_name}",
+            "body": "\n".join(gap_lines[:10]),
+            "options": ["retry", "skip", "pause"],
+            "status": "open",
+            "owner": "runtime",
+            "task": tid,
+            "kind": "ownership_gap",
+        }), {"request": rid, "task": tid})
+        self.store.log("ownership_gap", f"{tid}: {gap_lines[0][:240]}", task=tid)
+        self._task_update(tid, status="request", hold="ownership_gap", findings=findings, resume_after=None)
+        self._end_idle_task_services(tid)
 
     def answer(self, request_id: str, answer: str) -> None:
         tid = self.store.read(f"/requests/{request_id}/task")

@@ -1,0 +1,179 @@
+"""Tests for JBI ownership-gap guards across briefs, supervisor, and dag_lint."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from jbi import briefs, dag_lint
+from jbi.dag_lint import Tree, lint_tasks
+from jbi.supervisor import _extract_ownership_gap_findings
+from tests.test_runtime import RunFixture, task as make_task
+
+
+def _init_repo(root: Path) -> None:
+    subprocess.run(["git", "init", "-b", "main"], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@t"], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=root, check=True, capture_output=True)
+    (root / "tests").mkdir(exist_ok=True)
+    (root / "tests" / "a.spec.ts").write_text("export const x = 1;\n")
+    (root / "src").mkdir(exist_ok=True)
+    (root / "src" / "app.ts").write_text("export const app = 1;\n")
+    subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
+
+
+class OwnershipGapBriefsTest(unittest.TestCase):
+    def test_directives_instruct_out_of_scope_tagging_without_repeating_common(self):
+        for stage in ("test-audit", "methodology-audit"):
+            _num, text = briefs.STAGE_DIRECTIVES[stage]
+            self.assertIn("OUT_OF_SCOPE [<path>]: <reason>", text)
+        _num, impl_text = briefs.ROLE_DIRECTIVES["implement"]
+        self.assertIn("OUT_OF_SCOPE [<path>]: <reason>", impl_text)
+
+
+class OwnershipGapExtractorTest(unittest.TestCase):
+    def test_extracts_structured_out_of_scope_and_blocked_outside_owns(self):
+        detail = "\n".join([
+            "methodology-audit: OUT_OF_SCOPE [all-admin/app/beta-invitations/page.tsx]: missing route",
+            "BLOCKED [test-only-waf-rule]: infra/cloudflare/a03-signup-waf-rule.json is outside A03-B6 owned paths.",
+            "BLOCKED [regular-bug]: assertion failed in tests/a.spec.ts",
+            "CLEAN: worktree is clean.",
+        ])
+        gaps = _extract_ownership_gap_findings(detail, ["tests/**"])
+        self.assertEqual(len(gaps), 2)
+        self.assertIn("all-admin/app/beta-invitations/page.tsx", gaps[0])
+        self.assertIn("infra/cloudflare/a03-signup-waf-rule.json", gaps[1])
+
+    def test_resolved_when_named_paths_are_now_owned(self):
+        detail = "OUT_OF_SCOPE [src/app.ts]: missing export"
+        self.assertEqual(_extract_ownership_gap_findings(detail, ["src/app.ts"]), [])
+        self.assertEqual(len(_extract_ownership_gap_findings(detail, ["tests/**"])), 1)
+
+
+class OwnershipGapSupervisorTest(RunFixture):
+    def test_ownership_gap_pauses_immediately_on_first_attempt(self):
+        sup = self.make([make_task("a", owns=["tests/**"])], rigor="high")
+        calls: list[str] = []
+
+        def fake_agent_stage(task_, stage, worktree, findings, *, discard=True, forced_choice=None, delta_from=None):
+            calls.append(stage.name)
+            return (
+                False,
+                "OUT_OF_SCOPE [all-admin/app/beta-invitations/page.tsx]: missing production route",
+                "test-model",
+            )
+
+        sup._agent_stage = fake_agent_stage
+        sup.start_execution()
+        self.assertTrue(self._wait_for(lambda: self.store.read("/plan/tasks/a/status") == "request", 30))
+        self.assertEqual(calls, ["implement"])
+        t = self.store.read("/plan/tasks/a")
+        self.assertEqual(t["hold"], "ownership_gap")
+        self.assertEqual(t["attempts"], 1)
+        requests = self.store.read("/requests") or {}
+        self.assertEqual(len(requests), 1)
+        req = next(iter(requests.values()))
+        self.assertEqual(req["kind"], "ownership_gap")
+        self.assertIn("all-admin/app/beta-invitations/page.tsx", req["body"])
+
+    def test_parallel_gate_out_of_scope_pauses_without_retrying_implement(self):
+        sup = self.make([make_task("a", owns=["tests/**"])], rigor="high")
+        calls: list[str] = []
+        original = sup._agent_stage
+
+        def fake_agent_stage(task_, stage, worktree, findings, *, discard=True, forced_choice=None, delta_from=None):
+            calls.append(stage.name)
+            if stage.name == "methodology-audit":
+                return (
+                    False,
+                    "OUT_OF_SCOPE [infra/cloudflare/a03-signup-waf-rule.json]: missing WAF deployment config",
+                    "test-model",
+                )
+            return original(task_, stage, worktree, findings, discard=discard,
+                            forced_choice=forced_choice, delta_from=delta_from)
+
+        sup._agent_stage = fake_agent_stage
+        sup.start_execution()
+        self.assertTrue(self._wait_for(lambda: self.store.read("/plan/tasks/a/status") == "request", 30))
+        self.assertEqual(calls.count("implement"), 1)
+        t = self.store.read("/plan/tasks/a")
+        self.assertEqual(t["hold"], "ownership_gap")
+        requests = self.store.read("/requests") or {}
+        req = next(iter(requests.values()))
+        self.assertEqual(req["kind"], "ownership_gap")
+        self.assertIn("infra/cloudflare/a03-signup-waf-rule.json", req["body"])
+
+    def _wait_for(self, predicate, timeout_s: float) -> bool:
+        import time
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.05)
+        return False
+
+
+class DagLintL017Test(unittest.TestCase):
+    def test_l017_flags_test_only_task_referencing_missing_prod_file(self):
+        tree = Tree.from_files(["src/existing.ts", "tests/a.spec.ts", "docs/PLAN.md"])
+        tasks = [
+            {
+                "id": "T1",
+                "title": "Proof suite",
+                "goal": (
+                    "Verify all-admin/app/beta-invitations/page.tsx and "
+                    "infra/cloudflare/a03-signup-waf-rule.json plus src/existing.ts and docs/PLAN.md"
+                ),
+                "acceptance": "yarn jest tests/a.spec.ts",
+                "owns": ["tests/**"],
+                "deps": [],
+            }
+        ]
+        found = [f for f in lint_tasks(tasks, tree) if f.code == "L017"]
+        self.assertEqual(
+            sorted(f.path for f in found),
+            ["all-admin/app/beta-invitations/page.tsx", "infra/cloudflare/a03-signup-waf-rule.json"],
+        )
+        self.assertEqual(dag_lint.severity(found[0], 2), dag_lint.ERROR)
+        self.assertEqual(dag_lint.severity(found[0], 1), dag_lint.WARNING)
+
+    def test_l017_quiet_when_dependency_owns_prod_file_or_task_not_test_only(self):
+        tree = Tree.from_files(["tests/a.spec.ts"])
+        tasks = [
+            {
+                "id": "B1",
+                "title": "Build admin route",
+                "goal": "Create route",
+                "acceptance": "true",
+                "owns": ["all-admin/app/beta-invitations/page.tsx"],
+                "creates": ["all-admin/app/beta-invitations/page.tsx"],
+                "deps": [],
+            },
+            {
+                "id": "B2",
+                "title": "Test admin route",
+                "goal": "Verify all-admin/app/beta-invitations/page.tsx",
+                "acceptance": "yarn jest tests/a.spec.ts",
+                "owns": ["tests/**"],
+                "deps": ["B1"],
+            },
+            {
+                "id": "B3",
+                "title": "Prod + test task",
+                "goal": "Create and verify infra/cloudflare/a03-signup-waf-rule.json",
+                "acceptance": "true",
+                "owns": ["src/app.ts", "tests/**"],
+                "deps": [],
+            },
+        ]
+        found = [f for f in lint_tasks(tasks, tree) if f.code == "L017"]
+        self.assertEqual(found, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

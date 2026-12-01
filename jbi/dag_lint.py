@@ -30,6 +30,11 @@ Checks (each finding carries its code):
                          commit, and the task does not list that service. With no services.json,
                          L016 is quiet. This is the wave 5 case: acceptance read A01_MONGO_URI,
                          no task listed `mongo`, and nothing set the name.
+  L017 test-only-unowned-prod-ref
+                         A test-only task (every path in `owns` is a test/spec/e2e path) names a
+                         missing production file in its goal, notes, acceptance, behaviours, or
+                         test_cases that does not exist at the base commit and is not owned or
+                         created by any ancestor dependency task.
 
 Severity (`severity`): an ERROR stops a load or an edit; a WARNING is reported.
 A v1 DAG cannot declare a created file, so on v1 only L005 is an error: it matched R01-B4a and none
@@ -74,9 +79,20 @@ class Finding:
 
 
 ERROR, WARNING = "error", "warning"
-_V2_ERRORS = {"L001", "L003", "L004", "L005", "L006", "L016"}
+_V2_ERRORS = {"L001", "L003", "L004", "L005", "L006", "L016", "L017"}
 _V1_ERRORS = {"L005", "L016"}
 SERVICES_FILE = ".jbi/services.json"
+
+_TEST_DIR_SEGMENTS = frozenset({"test", "tests", "__tests__", "e2e", "__mocks__", "fixtures"})
+_TEST_FILE_SUFFIXES = (
+    ".spec.ts", ".spec.tsx", ".spec.js", ".spec.cjs", ".spec.mjs",
+    ".test.ts", ".test.tsx", ".test.js", ".test.cjs", ".test.mjs",
+    ".e2e-spec.ts", ".e2e-spec.js",
+)
+_TEST_CONFIG_NAMES = re.compile(r"^(?:jest[^/]*\.json|playwright\.config\.[^/]+|vitest\.config\.[^/]+)$")
+_DOC_PREFIXES = ("docs/", ".planning/")
+_DOC_SUFFIXES = (".md", ".html", ".txt")
+_INLINE_PATH_RE = re.compile(r"[`\"'(]*([A-Za-z0-9_.@-][A-Za-z0-9_./@-]*/[A-Za-z0-9_.@-]+\.[A-Za-z0-9]+)[`\"').,:;]*")
 
 
 def severity(finding: "Finding", version: int) -> str:
@@ -269,6 +285,91 @@ def _normal(parts: Iterable[str]) -> list[str]:
     return out or ["."]
 
 
+def _is_test_path(path: str) -> bool:
+    clean = path.strip().lstrip("./")
+    if not clean:
+        return False
+    parts = [p for p in clean.split("/") if p]
+    if any(seg in _TEST_DIR_SEGMENTS for seg in parts[:-1]):
+        return True
+    name = parts[-1]
+    if name in _TEST_DIR_SEGMENTS:
+        return True
+    return name.endswith(_TEST_FILE_SUFFIXES) or bool(_TEST_CONFIG_NAMES.match(name))
+
+
+def _is_doc_path(path: str) -> bool:
+    clean = path.strip().lstrip("./")
+    return clean.startswith(_DOC_PREFIXES) or clean.endswith(_DOC_SUFFIXES)
+
+
+def _is_test_only_task(task: dict[str, Any]) -> bool:
+    owns = [str(p) for p in (task.get("owns") or ()) if isinstance(p, str) and p.strip()]
+    return bool(owns) and all(_is_test_path(p) for p in owns)
+
+
+def _referenced_text_paths(task: dict[str, Any]) -> list[str]:
+    blobs: list[str] = []
+    for key in ("goal", "notes", "acceptance"):
+        val = task.get(key)
+        if isinstance(val, str) and val:
+            blobs.append(val)
+    for beh in task.get("behaviours") or ():
+        if isinstance(beh, dict):
+            for key in ("description", "summary", "text", "name"):
+                val = beh.get(key)
+                if isinstance(val, str) and val:
+                    blobs.append(val)
+    for tc in task.get("test_cases") or ():
+        if isinstance(tc, str) and tc:
+            blobs.append(tc)
+        elif isinstance(tc, dict):
+            for val in tc.values():
+                if isinstance(val, str) and val:
+                    blobs.append(val)
+    seen: list[str] = []
+    for blob in blobs:
+        for match in _INLINE_PATH_RE.finditer(blob):
+            cand = match.group(1).lstrip("./")
+            # Skip URLs (e.g., https://example.com/a/b.json matched after //)
+            start = match.start(1)
+            if start >= 3 and blob[max(0, start - 8):start].endswith("://"):
+                continue
+            if cand.startswith(("-", "/", "$")) or _is_glob(cand):
+                continue
+            if _PATH_TOKEN.match(cand) and cand not in seen:
+                seen.append(cand)
+    return seen
+
+
+def test_only_unowned_prod_refs(
+    task: dict[str, Any], tasks: dict[str, dict], anc: dict[str, set[str]], tree: Tree
+) -> list[Finding]:
+    """L017: a test-only task references a missing production path that no ancestor owns or creates."""
+    if not _is_test_only_task(task):
+        return []
+    tid = task["id"]
+    acc = str(task.get("acceptance") or "")
+    prefixes = [""] + [p.rstrip("/") + "/" for p in _cwd_prefixes(acc)]
+    owns = task.get("owns") or ()
+    findings: list[Finding] = []
+    for path in _referenced_text_paths(task):
+        if _is_test_path(path) or _is_doc_path(path):
+            continue
+        candidates = [pre + path for pre in prefixes]
+        if any(tree.exists(c) for c in candidates):
+            continue
+        if any(_made_by(c, tid, tasks, anc) or _owns_overlap([c], owns) for c in candidates):
+            continue
+        findings.append(Finding(
+            "L017",
+            tid,
+            "test-only task references a missing production path that no dependency owns or creates",
+            path,
+        ))
+    return findings
+
+
 def unlisted_services(task: dict[str, Any], tree: Tree, exports: dict[str, str]) -> list[Finding]:
     """L016: a variable that a service exports appears in the acceptance command or a named test
     file at the base commit, and the task does not list that service."""
@@ -343,6 +444,8 @@ def lint_tasks(tasks_list: list[dict[str, Any]], tree: Tree) -> list[Finding]:
 
         if exports:
             findings.extend(unlisted_services(task, tree, exports))
+
+        findings.extend(test_only_unowned_prod_refs(task, tasks, anc, tree))
 
     for i, a in enumerate(ids):
         for b in ids[i + 1:]:
