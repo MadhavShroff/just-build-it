@@ -688,6 +688,7 @@ class Supervisor:
         self._wake = threading.Event()
         self._stopping: str | None = None
         self._running: dict[str, threading.Thread] = {}
+        self._waiting_for_lease: set[str] = set()
         self._merge_done: dict[str, threading.Event] = {}
         self._merge_ok: dict[str, bool] = {}
         self._merge_notes: dict[str, list[str]] = {}
@@ -1550,14 +1551,15 @@ class Supervisor:
             if admit_err:
                 return
             running = [t for t, th in self._running.items() if th.is_alive()]
+            active_running = [t for t in running if t not in self._waiting_for_lease]
             live_lease_tasks = [
                 str(row["task_id"])
                 for row in self.tracking.fleet()["leases"]
                 if row.get("released_at") is None and str(row.get("task_id") or "") in plan["tasks"]
             ]
-            active_holders = list(dict.fromkeys([*running, *live_lease_tasks]))
+            active_holders = list(dict.fromkeys([*active_running, *live_lease_tasks]))
             for tid in waves.prioritize_ready(plan, config=config):
-                if len(running) >= config["max_sessions"]:
+                if len(active_running) >= config["max_sessions"]:
                     break
                 task_doc = plan["tasks"][tid]
                 merge_only = self._is_merge_only(tid, task_doc, config)
@@ -1581,6 +1583,8 @@ class Supervisor:
                 thread = threading.Thread(target=self._run_task, args=(tid,), name=f"jbi-{tid}", daemon=True)
                 self._running[tid] = thread
                 running.append(tid)
+                active_running.append(tid)
+                active_holders.append(tid)
                 thread.start()
 
     # ---- one task --------------------------------------------------------------------
@@ -2394,24 +2398,30 @@ class Supervisor:
     def _acquire_task_lease_or_wait(self, tid: str, worktree: Path) -> bool:
         """Acquire `tid`'s initial task lease, waiting cleanly if a sibling lease overlaps."""
         logged: set[tuple[str, str]] = set()
-        while not self._stopping:
-            if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
-                return False
-            try:
-                self._task_lease(tid, worktree)
-                return True
-            except tracking_mod.LeaseError:
-                owns = list(self.store.read(f"/plan/tasks/{tid}/owns") or [])
-                conflicts = self._initial_lease_conflicts(tid, owns)
-                if not conflicts:
-                    raise
-                for item in conflicts:
-                    if item not in logged:
-                        logged.add(item)
-                        path, other_tid = item
-                        self.store.log("lease", f"waiting on sibling lease from {other_tid} for {path}", task=tid)
-                self.store.wait(self.store.seq, self.sibling_lease_poll_interval)
-        return False
+        try:
+            while not self._stopping:
+                if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
+                    return False
+                try:
+                    self._task_lease(tid, worktree)
+                    return True
+                except tracking_mod.LeaseError:
+                    owns = list(self.store.read(f"/plan/tasks/{tid}/owns") or [])
+                    conflicts = self._initial_lease_conflicts(tid, owns)
+                    if not conflicts:
+                        raise
+                    with self._lock:
+                        self._waiting_for_lease.add(tid)
+                    for item in conflicts:
+                        if item not in logged:
+                            logged.add(item)
+                            path, other_tid = item
+                            self.store.log("lease", f"waiting on sibling lease from {other_tid} for {path}", task=tid)
+                    self.store.wait(self.store.seq, self.sibling_lease_poll_interval)
+            return False
+        finally:
+            with self._lock:
+                self._waiting_for_lease.discard(tid)
 
     def _widen_unleased_or_collect_conflicts(
         self, tid: str, candidates: Iterable[str]
