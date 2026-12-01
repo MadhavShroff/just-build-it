@@ -100,6 +100,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     summary_cmd.add_argument("run_dir", nargs="?", type=Path)
     summary_cmd.add_argument("--run-dir", dest="run_dir_opt", type=Path)
     summary_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    summary_cmd.add_argument("-w", "--watch", action="store_true", help="open the live auto-updating TUI")
+    summary_cmd.add_argument("--interval", type=float, default=2.0, help="TUI refresh interval in seconds (default: 2)")
+    watch_cmd = sub.add_parser("watch", help="open a live auto-updating terminal UI for a running JBI build")
+    watch_cmd.add_argument("run_dir", nargs="?", type=Path)
+    watch_cmd.add_argument("--run-dir", dest="run_dir_opt", type=Path)
+    watch_cmd.add_argument("--interval", type=float, default=2.0, help="refresh interval in seconds (default: 2)")
+    watch_cmd.add_argument("--once", action="store_true", help="render one TUI frame and exit")
+    watch_cmd.add_argument("--no-color", action="store_true", help="disable ANSI color escapes")
     blockers_cmd = sub.add_parser("blockers", help="list open requests, paused/failed tasks, lease conflicts, and quota pauses")
     blockers_cmd.add_argument("run_dir", nargs="?", type=Path)
     blockers_cmd.add_argument("--run-dir", dest="run_dir_opt", type=Path)
@@ -1055,6 +1063,16 @@ def client_command(args: argparse.Namespace) -> int:
     """Pull-based inspection and control commands; machine-readable errors on stderr."""
     if args.command == "fleet" and args.offline:
         return _fleet_offline(getattr(args, "run_dir", None))
+    if args.command == "watch" or (args.command == "summary" and getattr(args, "watch", False)):
+        from . import tui
+        chosen_run_dir = getattr(args, "run_dir_opt", None) or getattr(args, "run_dir", None)
+        return tui.run_watch(
+            lambda: run_client(chosen_run_dir),
+            run_dir=chosen_run_dir,
+            interval=getattr(args, "interval", 2.0),
+            once=bool(getattr(args, "once", False)),
+            color=(False if getattr(args, "no_color", False) else None),
+        )
     if args.command == "send":
         try:
             _check_send(args)
@@ -1164,7 +1182,7 @@ def client_command(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.command in (
-        "status", "summary", "blockers", "task", "pause", "unpause", "retry", "skip", "answer",
+        "status", "summary", "watch", "blockers", "task", "pause", "unpause", "retry", "skip", "answer",
         "links", "send", "fleet", "model",
     ):
         return client_command(args)
