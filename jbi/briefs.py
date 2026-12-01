@@ -56,9 +56,9 @@ ROLE_DIRECTIVES: dict[str, tuple[int, str]] = {
     "verify": (9, "Check the result against the goal and acceptance from outside. "
                   "Do not edit any file."),
     "review": (10, "Review the diff against main for correctness, quality and readability. "
-                   "Do not edit files."),
+                   "Do not edit files. JBI's acceptance stage already passed at HEAD; do not re-run the acceptance command."),
     "security": (11, "Check the diff for injection, secrets, authentication flaws and unsafe "
-                     "patterns. Do not edit files."),
+                     "patterns. Do not edit files. JBI's acceptance stage already passed at HEAD; do not re-run the acceptance command."),
     "bootstrap": (12, "Set up the repository only. Write no feature code."),
 }
 
@@ -146,8 +146,6 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
         stable_blocks += ["## Invariants", *(f"- {inv}" for inv in task["invariants"]), ""]
     if task.get("test_cases"):
         stable_blocks += ["## Required Test Cases", *(f"- {tc}" for tc in task["test_cases"]), ""]
-    if shared_helpers:
-        stable_blocks += ["## Shared Helpers (reuse, do not duplicate)", *(f"- {h}" for h in shared_helpers[:12]), ""]
 
     # Volatile task part: header, goal, step, done criteria, attempt state.
     header_blocks = [f"# Brief {task['id']} — {stage} (attempt {attempt + 1})", ""]
@@ -177,11 +175,23 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
         "Acceptance starts the same services from the committed head and passes their endpoints in env.",
         "",
     ] if services else []
+    diff_only_stage = role in ("review", "security") and stage != "dry-run"
+    if diff_only_stage:
+        acceptance_blocks = [
+            "## Acceptance",
+            f"Already passed at HEAD in JBI's acceptance stage (`{task.get('acceptance') or 'none'}`).",
+            "Do not re-run the acceptance command; inspect the diff and files only and never fail for not executing it.",
+            "",
+        ]
+    else:
+        acceptance_blocks = [
+            "## Acceptance", f"`{task.get('acceptance') or 'none'}` must exit 0.",
+            *([f"Run the acceptance exactly as written: `{task['acceptance']}`. Add no pipe, redirect or `cd`; "
+               "the bash fence allows only that text."] if task.get("acceptance") else []), "",
+        ]
     tail_blocks = [
-        *service_blocks,
-        "## Acceptance", f"`{task.get('acceptance') or 'none'}` must exit 0.",
-        *([f"Run the acceptance exactly as written: `{task['acceptance']}`. Add no pipe, redirect or `cd`; "
-           "the bash fence allows only that text."] if task.get("acceptance") else []), "",
+        *([] if diff_only_stage else service_blocks),
+        *acceptance_blocks,
         "## Receipt", f"Write {receipt}.",
         f"First line: `BRIEF {task['id']} | <commit sha or uncommitted> | PASS` or `... | FAIL`.",
         "Then one finding per line.",
