@@ -290,25 +290,41 @@ class Engine:
         changes = Changes().set("config", "provider_cascade", entries)
         if not self.store.read("/config/dry_run"):
             for entry in entries:
-                name = entry["provider"]
+                name = str(entry["provider"]).strip().lower()
                 account = self.store.read(f"/accounts/{name}") or providers.blank_account(name)
                 if not account.get("enabled"):
                     changes.set("accounts", name, {**account, "enabled": True})
+        clear_cd = bool(payload.get("clear_cooldowns", True))
+        if clear_cd:
+            saved_cd = self.store.read("/config/cooldowns")
+            if isinstance(saved_cd, dict) and saved_cd:
+                lanes_to_clear = set()
+                for entry in entries:
+                    prov = str(entry["provider"]).strip().lower()
+                    lanes_to_clear.add(prov)
+                    if entry.get("model"):
+                        lanes_to_clear.add(f"{prov}/{entry['model']}")
+                remaining_cd = {k: v for k, v in saved_cd.items() if k not in lanes_to_clear}
+                if len(remaining_cd) != len(saved_cd):
+                    changes.set("config", "cooldowns", remaining_cd)
         # A provider-only entry has no model: it resolves by tier at selection time.
         order = ", ".join(f"{e['provider']}/{e['model']}" if e.get("model") else f"{e['provider']} (by tier)"
                           for e in entries)
         self.store.log("config", f"Cascade updated: {order}", extra=changes, etype="run.config")
-        if payload.get("clear_cooldowns", True) and self.runtime is not None:
-            cooldowns = getattr(self.runtime, "cooldowns", None)
-            if cooldowns is not None and callable(getattr(cooldowns, "clear", None)):
-                lanes = []
-                for entry in entries:
-                    lanes.append(entry["provider"])
-                    if entry.get("model"):
-                        lanes.append(f"{entry['provider']}/{entry['model']}")
-                cooldowns.clear(lanes)
-        if self.runtime and self.store.read("/run/phase") == "execute":
-            self.runtime.wake()
+        if self.runtime is not None and callable(getattr(self.runtime, "on_cascade_updated", None)):
+            self.runtime.on_cascade_updated(entries, clear_cooldowns=clear_cd)
+        else:
+            if clear_cd and self.runtime is not None:
+                cooldowns = getattr(self.runtime, "cooldowns", None)
+                if cooldowns is not None and callable(getattr(cooldowns, "clear", None)):
+                    lanes = []
+                    for entry in entries:
+                        lanes.append(entry["provider"])
+                        if entry.get("model"):
+                            lanes.append(f"{entry['provider']}/{entry['model']}")
+                    cooldowns.clear(lanes)
+            if self.runtime and self.store.read("/run/phase") == "execute":
+                self.runtime.wake()
 
     def _run_start(self, ctype: str, payload: dict) -> None:
         self._phase("execute", "Build started")

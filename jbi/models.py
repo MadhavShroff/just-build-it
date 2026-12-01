@@ -8,9 +8,11 @@ call `select`, so they always agree on which model a stage uses.
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Iterable
@@ -46,47 +48,188 @@ class Choice:
     tier: str
 
 
-class ProviderCooldowns:
-    """Thread-safe per-provider rate-limit cooldown tracker (provider retry helper)."""
+def _iso_utc(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    def __init__(self, clock=time.monotonic) -> None:
+
+@dataclass(frozen=True)
+class CascadeStatus:
+    """Snapshot of the run's provider_cascade availability and refresh schedule."""
+    configured: bool
+    active: Choice | None
+    all_exhausted: bool
+    earliest_reset_s: float | None = None
+    earliest_reset_epoch: float | None = None
+    rungs: list[dict] = field(default_factory=list)
+
+
+class ProviderCooldowns:
+    """Thread-safe per-provider and per-lane cooldown/exhaustion tracker."""
+
+    def __init__(self, clock=time.monotonic, wall_clock=time.time) -> None:
         self._clock = clock
+        self._wall_clock = wall_clock
         self._lock = threading.Lock()
         self._until: dict[str, float] = {}
+        self._meta: dict[str, dict] = {}
 
-    def mark(self, provider: str, seconds: float) -> None:
+    def mark(
+        self,
+        provider: str,
+        seconds: float,
+        *,
+        exhausted: bool = False,
+        reason: str = "",
+        scope: str = "lane",
+    ) -> None:
         if seconds <= 0:
             return
         with self._lock:
-            self._until[provider] = max(self._until.get(provider, 0.0), self._clock() + seconds)
+            now_mono = self._clock()
+            now_wall = self._wall_clock()
+            new_until = math.inf if math.isinf(seconds) else (now_mono + seconds)
+            prev_until = self._until.get(provider, 0.0)
+            self._until[provider] = max(prev_until, new_until)
+            prev_meta = self._meta.get(provider) or {}
+            if math.isinf(seconds) or math.isinf(self._until[provider]):
+                until_epoch = None
+            else:
+                cand_epoch = now_wall + seconds
+                prev_epoch = prev_meta.get("until_epoch")
+                until_epoch = max(prev_epoch, cand_epoch) if isinstance(prev_epoch, (int, float)) else cand_epoch
+            self._meta[provider] = {
+                "until_epoch": until_epoch,
+                "exhausted": bool(exhausted or prev_meta.get("exhausted", False)),
+                "reason": str(reason or prev_meta.get("reason") or ""),
+                "scope": str(scope or prev_meta.get("scope") or "lane"),
+            }
 
     def cooling(self, provider: str) -> bool:
         with self._lock:
             until = self._until.get(provider, 0.0)
             if until <= self._clock():
                 self._until.pop(provider, None)
+                self._meta.pop(provider, None)
                 return False
             return True
 
     def remaining(self, provider: str) -> float:
         with self._lock:
-            return max(0.0, self._until.get(provider, 0.0) - self._clock())
+            until = self._until.get(provider, 0.0)
+            if math.isinf(until):
+                return math.inf
+            return max(0.0, until - self._clock())
+
+    def until_epoch(self, provider: str) -> float | None:
+        with self._lock:
+            until = self._until.get(provider, 0.0)
+            if until <= self._clock() or math.isinf(until):
+                return None
+            meta = self._meta.get(provider) or {}
+            ep = meta.get("until_epoch")
+            if isinstance(ep, (int, float)):
+                return float(ep)
+            return self._wall_clock() + max(0.0, until - self._clock())
+
+    def prune(self) -> list[str]:
+        """Remove expired cooldowns and return the sorted list of expired keys."""
+        with self._lock:
+            now = self._clock()
+            expired = sorted(lane for lane, until in self._until.items() if until <= now)
+            for lane in expired:
+                self._until.pop(lane, None)
+                self._meta.pop(lane, None)
+            return expired
 
     def lanes(self) -> dict[str, float]:
         """Every lane still cooling, with its remaining seconds. Never raises."""
         with self._lock:
             now = self._clock()
-            return {lane: round(max(0.0, until - now), 1)
-                    for lane, until in self._until.items() if until > now}
+            out: dict[str, float] = {}
+            for lane, until in self._until.items():
+                if until > now:
+                    out[lane] = math.inf if math.isinf(until) else round(max(0.0, until - now), 1)
+            return out
+
+    def snapshot(self) -> dict[str, dict]:
+        """Serializable snapshot of all active cooldowns/exhaustions for store persistence."""
+        with self._lock:
+            now_mono = self._clock()
+            now_wall = self._wall_clock()
+            out: dict[str, dict] = {}
+            for lane in sorted(self._until):
+                until = self._until[lane]
+                if until <= now_mono:
+                    continue
+                meta = self._meta.get(lane) or {}
+                if math.isinf(until):
+                    out[lane] = {
+                        "remaining_s": None,
+                        "until_epoch": None,
+                        "reset_at": None,
+                        "exhausted": bool(meta.get("exhausted", False)),
+                        "retired": True,
+                        "reason": str(meta.get("reason") or ""),
+                        "scope": str(meta.get("scope") or "lane"),
+                    }
+                else:
+                    rem = max(0.0, until - now_mono)
+                    ep = meta.get("until_epoch")
+                    epoch = float(ep) if isinstance(ep, (int, float)) else (now_wall + rem)
+                    out[lane] = {
+                        "remaining_s": round(rem, 1),
+                        "until_epoch": round(epoch, 3),
+                        "reset_at": _iso_utc(epoch),
+                        "exhausted": bool(meta.get("exhausted", False)),
+                        "retired": False,
+                        "reason": str(meta.get("reason") or ""),
+                        "scope": str(meta.get("scope") or "lane"),
+                    }
+            return out
+
+    def restore(self, saved: dict | None) -> int:
+        """Restore unexpired cooldowns from a persisted snapshot. Returns count restored."""
+        if not isinstance(saved, dict):
+            return 0
+        count = 0
+        now_wall = self._wall_clock()
+        for lane, entry in saved.items():
+            if not isinstance(lane, str) or not lane or not isinstance(entry, dict):
+                continue
+            if entry.get("retired"):
+                self.mark(
+                    lane, math.inf,
+                    exhausted=bool(entry.get("exhausted", False)),
+                    reason=str(entry.get("reason") or ""),
+                    scope=str(entry.get("scope") or "lane"),
+                )
+                count += 1
+                continue
+            ep = entry.get("until_epoch")
+            if not isinstance(ep, (int, float)) or isinstance(ep, bool):
+                continue
+            remaining = float(ep) - now_wall
+            if remaining <= 0:
+                continue
+            self.mark(
+                lane, remaining,
+                exhausted=bool(entry.get("exhausted", False)),
+                reason=str(entry.get("reason") or ""),
+                scope=str(entry.get("scope") or "lane"),
+            )
+            count += 1
+        return count
 
     def clear(self, lanes: Iterable[str] | None = None) -> None:
         """Clear cooldowns for the named lanes, or all lanes when lanes is None."""
         with self._lock:
             if lanes is None:
                 self._until.clear()
+                self._meta.clear()
                 return
             for lane in lanes:
                 self._until.pop(lane, None)
+                self._meta.pop(lane, None)
 
 
 class ProviderPool:
@@ -165,24 +308,119 @@ def _choice(provider: str, model: str, tier: str) -> Choice:
     return Choice(provider, model, tier)
 
 
+def _resolved_model(provider: str, model: str | None, tier: str) -> str:
+    if model:
+        return str(model)
+    return str(catalog()["providers"][provider]["models"][tier])
+
+
+def cascade_status(
+    state: dict,
+    cooldowns: ProviderCooldowns | None = None,
+    *,
+    role: str = "implement",
+    task: dict | None = None,
+    attempts: int = 0,
+) -> CascadeStatus:
+    """Evaluate the run's `provider_cascade` against enabled accounts and live cooldowns.
+
+    Reports the first available rung (`active`), whether every configured rung is
+    exhausted/unavailable (`all_exhausted`), and the earliest finite limit-refresh time.
+    """
+    cascade = (state.get("config") or {}).get("provider_cascade")
+    if not (isinstance(cascade, list) and cascade):
+        return CascadeStatus(configured=False, active=None, all_exhausted=False)
+
+    profile = (state.get("config") or {}).get("profile") or "balanced"
+    override = (task or {}).get("override") or {}
+    profile = override.get("profile") or profile
+    tier = rigor.tier_for(profile, role, attempts, complexity=(task or {}).get("complexity"))
+    up = [name for name in usable(state) if name in AGENT_PROVIDERS]
+    snap = cooldowns.snapshot() if cooldowns is not None else {}
+
+    active: Choice | None = None
+    earliest_s: float | None = None
+    earliest_ep: float | None = None
+    rungs: list[dict] = []
+
+    for want in cascade:
+        if not isinstance(want, dict):
+            continue
+        provider = str(want.get("provider") or "").strip().lower()
+        if not provider:
+            continue
+        raw_model = want.get("model")
+        model = _resolved_model(provider, raw_model, tier) if provider in catalog()["providers"] else str(raw_model or "")
+        lane = f"{provider}/{model}" if model else provider
+        is_usable = provider in up
+        lane_cooling = bool(cooldowns is not None and model and cooldowns.cooling(lane))
+        prov_cooling = bool(cooldowns is not None and cooldowns.cooling(provider))
+
+        if not is_usable:
+            rungs.append({"provider": provider, "model": model, "state": "disabled", "remaining_s": None, "reset_at": None, "reason": "provider disabled or probe failed"})
+            continue
+
+        if not lane_cooling and not prov_cooling:
+            if active is None:
+                active = _choice(provider, model, tier)
+            rungs.append({"provider": provider, "model": model, "state": "ready", "remaining_s": 0.0, "reset_at": None, "reason": ""})
+            continue
+
+        # A rung becomes available again only when BOTH its lane cooldown and provider cooldown clear.
+        rem_lane = cooldowns.remaining(lane) if (cooldowns is not None and lane_cooling) else 0.0
+        rem_prov = cooldowns.remaining(provider) if (cooldowns is not None and prov_cooling) else 0.0
+        effective_rem = max(rem_lane, rem_prov)
+        governing_key = lane if rem_lane >= rem_prov else provider
+        meta = snap.get(governing_key) or snap.get(lane) or snap.get(provider) or {}
+        if math.isinf(effective_rem):
+            rungs.append({
+                "provider": provider, "model": model, "state": "retired",
+                "remaining_s": None, "reset_at": None, "reason": meta.get("reason") or "retired",
+            })
+        else:
+            ep_lane = cooldowns.until_epoch(lane) if (cooldowns is not None and lane_cooling) else None
+            ep_prov = cooldowns.until_epoch(provider) if (cooldowns is not None and prov_cooling) else None
+            epochs = [e for e in (ep_lane, ep_prov) if isinstance(e, (int, float))]
+            effective_ep = max(epochs) if epochs else None
+            if earliest_s is None or effective_rem < earliest_s:
+                earliest_s = effective_rem
+                earliest_ep = effective_ep
+            rungs.append({
+                "provider": provider,
+                "model": model,
+                "state": "exhausted" if meta.get("exhausted") else "cooling",
+                "remaining_s": round(effective_rem, 1),
+                "reset_at": _iso_utc(effective_ep) if effective_ep is not None else meta.get("reset_at"),
+                "reason": meta.get("reason") or "",
+            })
+
+    return CascadeStatus(
+        configured=True,
+        active=active,
+        all_exhausted=active is None,
+        earliest_reset_s=round(earliest_s, 1) if earliest_s is not None else None,
+        earliest_reset_epoch=round(earliest_ep, 3) if earliest_ep is not None else None,
+        rungs=rungs,
+    )
+
+
 def select(state: dict, role: str, *, task: dict | None = None, attempts: int = 0,
            pool: ProviderPool | None = None, cooldowns: ProviderCooldowns | None = None) -> Choice:
     """The provider and model for one stage.
 
-    The scheduler picks a model in this order: the task pin, the task preference
-    list, the run cascade, the provider pool, then the enabled account preference.
+    The scheduler picks a model in this order: the task pin, the run cascade,
+    the task preference list, the provider pool, then the enabled account preference.
 
     pin      the task names ONE provider and model and runs on nothing else. The
              stage does not start until that model is available. `blocked()`
              answers that question for the supervisor.
+    cascade  the run names providers in order (`--cascade founder` or `jbi model`).
+             The first usable, non-cooling entry wins. When every entry in an
+             explicit cascade is cooling, `blocked()` pauses execution until a
+             limit refreshes rather than jumping to an unconfigured provider.
     prefer   the task names providers in order. The first usable one wins.
-    cascade  the run names providers in order (`--cascade founder`). The first
-             usable entry wins.
     pool     the weighted provider pool, when one is supplied.
     default  the first enabled provider in PREFERENCE order.
-
-    A `pin` is a hard rule. A task that pins a model waits rather than runs
-    somewhere else.
     """
     profile = state["config"]["profile"]
     override = (task or {}).get("override") or {}
@@ -204,10 +442,9 @@ def select(state: dict, role: str, *, task: dict | None = None, attempts: int = 
 
     # An explicit run cascade (`--cascade founder`) overrides soft task preferences
     # baked into a DAG file. Only a hard PIN outranks the run cascade.
-    # One entry is skipped while its provider is cooling, or while its own lane key
-    # `provider/model` cools: that is how Opus falls back to Neon and Neon to Carbon.
     cascade = (state.get("config") or {}).get("provider_cascade")
-    prefer = cascade if (isinstance(cascade, list) and cascade) else override.get("prefer")
+    has_cascade = isinstance(cascade, list) and bool(cascade)
+    prefer = cascade if has_cascade else override.get("prefer")
     if isinstance(prefer, list) and prefer:
         def lane_burned(want: dict, respect_provider_cooldown: bool) -> bool:
             provider = str(want.get("provider") or "").strip().lower()
@@ -228,14 +465,34 @@ def select(state: dict, role: str, *, task: dict | None = None, attempts: int = 
             if provider and provider in up and not lane_burned(want, True):
                 model = model or catalog()["providers"][provider]["models"][tier]
                 return _choice(provider, str(model), tier)
-        for want in prefer:
-            if not isinstance(want, dict):
-                continue
-            provider = str(want.get("provider") or "").strip().lower()
-            model = want.get("model")
-            if provider and provider in up and not lane_burned(want, False):
-                model = model or catalog()["providers"][provider]["models"][tier]
-                return _choice(provider, str(model), tier)
+        if has_cascade:
+            # Every usable entry in the explicit cascade is cooling: pick the least-cooled
+            # usable cascade entry (never fall off an explicit cascade to an unconfigured
+            # provider). The scheduler uses `blocked()` / `cascade_status()` to pause first.
+            usable_rungs: list[tuple[float, str, str]] = []
+            for want in prefer:
+                if not isinstance(want, dict):
+                    continue
+                provider = str(want.get("provider") or "").strip().lower()
+                if provider and provider in up:
+                    model = str(want.get("model") or catalog()["providers"][provider]["models"][tier])
+                    rem = max(
+                        cooldowns.remaining(f"{provider}/{model}") if cooldowns is not None else 0.0,
+                        cooldowns.remaining(provider) if cooldowns is not None else 0.0,
+                    )
+                    usable_rungs.append((rem, provider, model))
+            if usable_rungs:
+                _rem, provider, model = min(usable_rungs, key=lambda item: item[0])
+                return _choice(provider, model, tier)
+        else:
+            for want in prefer:
+                if not isinstance(want, dict):
+                    continue
+                provider = str(want.get("provider") or "").strip().lower()
+                model = want.get("model")
+                if provider and provider in up and not lane_burned(want, False):
+                    model = model or catalog()["providers"][provider]["models"][tier]
+                    return _choice(provider, str(model), tier)
         # None of the preferred providers is usable. Fall through to the pool or the account preference.
 
     if pool:
@@ -319,17 +576,47 @@ def parse_cascade(spec: str | list[dict]) -> list[dict[str, str]]:
     return entries
 
 
-def blocked(state: dict, task: dict | None = None) -> str | None:
+def blocked(
+    state: dict,
+    task: dict | None = None,
+    *,
+    cooldowns: ProviderCooldowns | None = None,
+    role: str = "implement",
+    attempts: int = 0,
+) -> str | None:
     """Why a task must wait, or None when it may start.
 
-    Only a hard PIN blocks. A pin runs on one model and nothing else, so a stage
-    waits for it rather than running somewhere the founder did not choose.
+    A hard PIN waits when its provider is unavailable or cooling/exhausted.
+    An explicit `provider_cascade` waits (pauses JBI) when every model in the
+    cascade is exhausted/cooling until the earliest limit refreshes.
     """
     override = (task or {}).get("override") or {}
     pinned = override.get("pin")
-    if not (isinstance(pinned, dict) and pinned.get("provider")):
+    if isinstance(pinned, dict) and pinned.get("provider"):
+        provider = str(pinned["provider"]).strip().lower()
+        model = str(pinned.get("model") or "?")
+        if provider not in usable(state):
+            return "pinned to %s / %s, which is not available" % (provider, model)
+        if cooldowns is not None:
+            lane = f"{provider}/{model}"
+            if cooldowns.cooling(lane) or cooldowns.cooling(provider):
+                rem = max(cooldowns.remaining(lane), cooldowns.remaining(provider))
+                if math.isinf(rem):
+                    return "pinned to %s / %s, which is retired" % (provider, model)
+                ep = max(
+                    (e for e in (cooldowns.until_epoch(lane), cooldowns.until_epoch(provider))
+                     if isinstance(e, (int, float))),
+                    default=None,
+                )
+                if ep is not None:
+                    return f"pinned to {provider} / {model}, exhausted until {_iso_utc(ep)}"
+                return f"pinned to {provider} / {model}, exhausted (resets in {int(rem)}s)"
         return None
-    provider = str(pinned["provider"]).strip().lower()
-    if provider in usable(state):
-        return None
-    return "pinned to %s / %s, which is not available" % (provider, pinned.get("model") or "?")
+
+    if cooldowns is not None:
+        cs = cascade_status(state, cooldowns, role=role, task=task, attempts=attempts)
+        if cs.all_exhausted:
+            if cs.earliest_reset_epoch is not None:
+                return f"all cascade models exhausted; paused until {_iso_utc(cs.earliest_reset_epoch)}"
+            return "all cascade models exhausted or unavailable; update cascade with 'jbi model'"
+    return None

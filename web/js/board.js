@@ -172,6 +172,14 @@ export function mountBoard(ctx, root, { onOpenTask }) {
     const cooling = Object.entries(info.cooldowns || {}).filter(([, s]) => Number(s) > 0)
       .sort((a, b) => a[0].localeCompare(b[0]));
     const rows = cooling.map(([lane, secs]) => ({ key: lane, name: lane, detail: `cooling ${Number(secs).toFixed(0)}s` }));
+    const qp = state.run?.quota_pause;
+    if (qp?.paused) {
+      rows.unshift({
+        key: '__quota_pause',
+        name: 'quota pause',
+        detail: qp.resume_at ? `all cascade models exhausted; resumes at ${qp.resume_at}` : (qp.reason || 'all cascade models exhausted'),
+      });
+    }
     if (queue.available && queue.text) rows.push({ key: '__ci', name: 'service queue', detail: queue.text });
     if (!rows.length) {
       setText(root.querySelector('.lanes-count'), '');

@@ -31,6 +31,7 @@ from . import (
     agents,
     briefs,
     ci_adapter as ci_mod,
+    exhaustion as exhaustion_mod,
     guards,
     models,
     providers,
@@ -93,58 +94,28 @@ def _transient_provider_error(detail: str) -> bool:
     return any(token in lower for token in TRANSIENT_PROVIDER_TOKENS)
 
 
-# An account quota names when it resets. The cooldown follows the stated reset
-# plus a margin, and never runs past the ceiling, so a garbled number cannot
-# retire a provider for good. Only the harness's own HTTP failure line counts:
-# claude_mux_lite writes it as "ERROR: HTTP <status>: <body>". Task output that
-# says "429" or "resets in 2h" never cools a lane (2026-11-28 review).
-QUOTA_FAILURE_LINE = re.compile(r"^ERROR: HTTP 429: (?P<body>.*)$", re.MULTILINE)
-QUOTA_RESET = re.compile(r"\bresets?\s+in\s+(?P<span>(?:\d+\s*(?:ms|[dhms])(?![a-z])\s*)+)", re.IGNORECASE)
-QUOTA_RESET_PART = re.compile(r"(\d+)\s*(ms|[dhms])(?![a-z])", re.IGNORECASE)
-QUOTA_RESET_UNITS = {"d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0, "ms": 0.001}
-# Z.ai code 1308 states a clock time: "Your limit will reset at 2026-11-29 02:45:22".
-# The clock is Z.ai local time, UTC+8. Proof: the request id of that reply starts
-# 20261129023029 for a call made at 2026-11-28T18:30:29Z.
-QUOTA_RESET_AT = re.compile(r"\breset\s+at\s+(?P<ts>\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})", re.IGNORECASE)
-QUOTA_RESET_AT_UTC_OFFSET_H = 8.0
-QUOTA_RESET_MARGIN_S = 300.0
-QUOTA_RESET_CEILING_S = 8 * 86400.0
-# claude_mux_lite appends the agent's last text after this marker. That text is task output,
-# so a lane cools only on the harness text before the first marker (defence in depth: the
-# harness also prefixes each agent line with "> ").
-AGENT_TEXT_MARKER = "\nLast agent text:"
+QUOTA_FAILURE_LINE = exhaustion_mod.QUOTA_FAILURE_LINE
+QUOTA_RESET = exhaustion_mod.QUOTA_RESET
+QUOTA_RESET_PART = exhaustion_mod.QUOTA_RESET_PART
+QUOTA_RESET_UNITS = exhaustion_mod.QUOTA_RESET_UNITS
+QUOTA_RESET_AT = exhaustion_mod.QUOTA_RESET_AT
+QUOTA_RESET_AT_UTC_OFFSET_H = exhaustion_mod.QUOTA_RESET_AT_UTC_OFFSET_H
+QUOTA_RESET_MARGIN_S = exhaustion_mod.QUOTA_RESET_MARGIN_S
+QUOTA_RESET_CEILING_S = exhaustion_mod.QUOTA_RESET_CEILING_S
+QUOTA_FALLBACK_COOLDOWN_S = exhaustion_mod.QUOTA_FALLBACK_COOLDOWN_S
+AGENT_TEXT_MARKER = exhaustion_mod.AGENT_TEXT_MARKER
 
 
 def _harness_text(detail: str) -> str:
     """The harness's own failure text: `detail` up to the first agent-text marker."""
-    return str(detail).split(AGENT_TEXT_MARKER, 1)[0]
+    return exhaustion_mod.harness_text(detail)
 
 
 def _quota_reset_seconds(detail: str, now: datetime | None = None) -> float | None:
     """Seconds until a provider quota resets, when the harness's HTTP 429 line states it. Else None.
 
-    `now` is an aware UTC datetime for the "reset at <clock time>" form (default: the real clock)."""
-    for line in QUOTA_FAILURE_LINE.finditer(str(detail)):
-        match = QUOTA_RESET.search(line.group("body"))
-        if match:
-            total = sum(int(n) * QUOTA_RESET_UNITS[u.lower()]
-                        for n, u in QUOTA_RESET_PART.findall(match.group("span")))
-            if total > 0:
-                return float(min(total, QUOTA_RESET_CEILING_S))
-            continue
-        at = QUOTA_RESET_AT.search(line.group("body"))
-        if not at:
-            continue
-        try:
-            stamp = datetime.fromisoformat(at.group("ts").replace(" ", "T"))
-            reset = (stamp - timedelta(hours=QUOTA_RESET_AT_UTC_OFFSET_H)).replace(tzinfo=timezone.utc)
-        except (ValueError, OverflowError):
-            # A garbled stamp (month 13, hour 24, year 0001) states no reset: never fail the task on it.
-            continue
-        total = (reset - (now or datetime.now(timezone.utc))).total_seconds()
-        if total > 0:
-            return float(min(total, QUOTA_RESET_CEILING_S))
-    return None
+    `now` is an aware UTC datetime for clock-time forms (default: the real clock)."""
+    return exhaustion_mod.quota_reset_seconds(detail, now=now or datetime.now(timezone.utc))
 
 
 SUMMARY_FAILURE_MARKERS: tuple[str, ...] = (
@@ -577,6 +548,10 @@ class Supervisor:
         self.base_branch: str = wt.MAIN
         self._lock = threading.RLock()
         self.cooldowns = models.ProviderCooldowns()
+        saved_cooldowns = store.read("/config/cooldowns")
+        if isinstance(saved_cooldowns, dict):
+            self.cooldowns.restore(saved_cooldowns)
+        self._persisted_cooldowns_sig: str = ""
         raw_pool = store.read("/config/provider_pool") or []
         self.provider_pool = models.ProviderPool(
             (item.get("provider"), item.get("model"))
@@ -1274,9 +1249,110 @@ class Supervisor:
             for model in sorted(named):
                 if live and model not in live:
                     lane = f"{provider}/{model}"
-                    self.cooldowns.mark(lane, math.inf)
+                    self.cooldowns.mark(lane, math.inf, reason="not in provider live model list", scope="lane")
                     self.store.log("cascade", f"preflight: {lane} is not in the provider's live "
                                               "model list; the lane cools for the whole run")
+        self._persist_cooldowns()
+
+    def _persist_cooldowns(self) -> None:
+        """Persist active cooldowns/exhaustions into `/config/cooldowns` so restarts remember reset times."""
+        snap = self.cooldowns.snapshot()
+        sig_payload = {
+            k: (v.get("until_epoch"), v.get("exhausted"), v.get("retired"), v.get("reason"), v.get("scope"))
+            for k, v in snap.items()
+        }
+        sig = json.dumps(sig_payload, sort_keys=True)
+        if sig == getattr(self, "_persisted_cooldowns_sig", ""):
+            return
+        try:
+            self.store.commit("run.config", Changes().set("config", "cooldowns", snap), {})
+            self._persisted_cooldowns_sig = sig
+        except Exception:
+            pass
+
+    def _reconcile_quota_pause(self) -> bool:
+        """Maintain run-level quota pause when every model in `provider_cascade` is exhausted.
+
+        Returns True while the run must stay paused waiting for limits to refresh.
+        Clears expired cooldowns and automatically resumes execution as soon as a
+        cascade rung refreshes (or after a runtime cascade update introduces a fresh rung).
+        """
+        expired = self.cooldowns.prune()
+        if expired:
+            self._persist_cooldowns()
+            self.store.log("cascade", f"Quota/cooldown refreshed for: {', '.join(expired)}")
+        state = self.store.snapshot()[1]
+        cs = models.cascade_status(state, self.cooldowns)
+        current_pause = (state.get("run") or {}).get("quota_pause")
+        was_paused = isinstance(current_pause, dict) and bool(current_pause.get("paused"))
+        if cs.all_exhausted:
+            resume_at = models._iso_utc(cs.earliest_reset_epoch) if cs.earliest_reset_epoch is not None else None
+            pause_doc = {
+                "paused": True,
+                "reason": (
+                    f"All cascade models exhausted; paused until {resume_at}"
+                    if resume_at else
+                    "All cascade models exhausted or unavailable; update cascade with 'jbi model'"
+                ),
+                "resume_at": resume_at,
+                "resume_at_epoch": cs.earliest_reset_epoch,
+                "rungs": cs.rungs,
+            }
+            changed = (
+                not was_paused
+                or current_pause.get("resume_at_epoch") != pause_doc["resume_at_epoch"]
+                or current_pause.get("reason") != pause_doc["reason"]
+            )
+            if changed:
+                self.store.commit("run.config", Changes().set("run", "quota_pause", pause_doc), {})
+                if not was_paused:
+                    self.store.log("cascade", f"JBI paused: {pause_doc['reason']}")
+            return True
+        if was_paused:
+            self.store.commit("run.config", Changes().set("run", "quota_pause", None), {})
+            if cs.active is not None:
+                self.store.log("cascade", f"Quota pause cleared: {cs.active.provider}/{cs.active.model} is available; resuming queued work")
+            else:
+                self.store.log("cascade", "Quota pause cleared; resuming queued work")
+        return False
+
+    def _pause_task_for_quota(self, tid: str, stage_name: str | None, reason: str) -> None:
+        """Park a task cleanly in `waiting-model` while preserving stage progress and attempt count."""
+        self._end_task_services(tid)
+        self._task_update(tid, status="waiting-model", waiting_reason=reason, resume_after=stage_name)
+        self.store.log("cascade", f"{tid}: paused ({reason}); progress kept at stage {stage_name or 'start'}", task=tid)
+        self._reconcile_quota_pause()
+
+    def on_cascade_updated(self, entries: list[dict], *, clear_cooldowns: bool = True) -> None:
+        """React to a runtime `model.set` cascade update: clear/persist cooldowns, re-probe failed
+        providers, clear quota pause if a non-exhausted model is now available, and wake scheduler."""
+        if clear_cooldowns:
+            lanes: list[str] = []
+            for entry in entries:
+                prov = str(entry.get("provider") or "").strip().lower()
+                if prov:
+                    lanes.append(prov)
+                    if entry.get("model"):
+                        lanes.append(f"{prov}/{entry['model']}")
+            self.cooldowns.clear(lanes)
+        if not self.store.read("/config/dry_run"):
+            seen: set[str] = set()
+            for entry in entries:
+                prov = str(entry.get("provider") or "").strip().lower()
+                if not prov or prov in seen or prov not in providers.catalog()["providers"]:
+                    continue
+                seen.add(prov)
+                account = self.store.read(f"/accounts/{prov}") or providers.blank_account(prov)
+                if account.get("status") in ("failed", "missing"):
+                    result = providers.probe(prov)
+                    updated = {**account, "enabled": True, "status": result.status, "detail": result.detail,
+                               "models": result.models or account.get("models") or []}
+                    self.store.commit("account.status", Changes().set("accounts", prov, updated), {"provider": prov})
+                    self.store.log("account", f"cascade update re-probed {prov}: {result.status} ({result.detail})")
+        self._persist_cooldowns()
+        self._reconcile_quota_pause()
+        if self.store.read("/run/phase") == "execute":
+            self.wake()
 
     def start_execution(self) -> None:
         self.branch = self.store.read("/bootstrap/branch") or self.branch
@@ -1324,10 +1400,19 @@ class Supervisor:
             seq = self.store.wait(seq, TICK)
             self._wake.clear()
 
+    def _is_merge_only(self, tid: str, task: dict, config: dict) -> bool:
+        """True when a task only needs to finish a pending CI merge (requires no LLM)."""
+        if tid not in self._handovers:
+            return False
+        level, _ = rigor.effective(task, config)
+        nxt = rigor.next_stage(level, task.get("resume_after"))
+        return nxt is None or nxt.role == "merge"
+
     def _admit(self) -> None:
         if self._stopping:
             return
         with self._lock:
+            quota_paused = self._reconcile_quota_pause()
             plan, config = self.store.read("/plan"), self.store.read("/config")
             state = self.store.snapshot()[1]
             admit_err = wt.host_admission_check(
@@ -1346,18 +1431,24 @@ class Supervisor:
             for tid in waves.prioritize_ready(plan, config=config):
                 if len(running) >= config["max_sessions"]:
                     break
+                task_doc = plan["tasks"][tid]
+                merge_only = self._is_merge_only(tid, task_doc, config)
+                if quota_paused and not merge_only:
+                    continue
                 others = [h for h in active_holders if h != tid]
                 if (
                     tid in running
                     or waves.owns_conflict(plan, tid, others)
-                    or self._initial_lease_conflicts(tid, plan["tasks"][tid].get("owns") or [])
+                    or self._initial_lease_conflicts(tid, task_doc.get("owns") or [])
                 ):
                     continue
-                # A task that waits for a pinned model is offered again on every
-                # pump. Skip it here while the pin still blocks, so a wait costs no
-                # thread and no write. The moment the provider is usable the task
-                # is admitted and starts.
-                if plan["tasks"][tid]["status"] == "waiting-model" and models.blocked(state, plan["tasks"][tid]):
+                # A task that waits for a pinned model or an exhausted cascade is offered
+                # again on every pump. Skip it here while still blocked, so a wait costs no
+                # thread and no write. The moment the provider/limit refreshes the task is
+                # admitted and resumes automatically. Pending CI merges always proceed.
+                if not merge_only and task_doc["status"] == "waiting-model" and models.blocked(
+                    state, task_doc, cooldowns=self.cooldowns
+                ):
                     continue
                 thread = threading.Thread(target=self._run_task, args=(tid,), name=f"jbi-{tid}", daemon=True)
                 self._running[tid] = thread
@@ -1412,7 +1503,9 @@ class Supervisor:
         # made and before the first stage runs, so a waiting task starts no agent
         # and leaves nothing behind. The task is not failed: the scheduler admits
         # it again on a later pump, once the provider is usable.
-        reason = models.blocked(self.store.snapshot()[1], task)
+        config_now = self.store.read("/config") or {}
+        reason = (None if self._is_merge_only(tid, task, config_now)
+                  else models.blocked(self.store.snapshot()[1], task, cooldowns=self.cooldowns))
         if reason:
             # Write only on a change. The scheduler offers a waiting task again on
             # every pump, and a write on each pump would wake the scheduler again
@@ -1456,6 +1549,7 @@ class Supervisor:
         stage_name: str | None = task.get("resume_after")
         permanent_reroutes = 0
         transient_reroutes = 0
+        exhaustion_reroutes = 0
         last_synced_attempt = -1
         implement_commits: set[str] = set()   # commits the implement stage made or a hit restored
         while not self._stopping or self._stopping == "finish":
@@ -1569,12 +1663,41 @@ class Supervisor:
                 # whose every lane is retired still escalates.
                 permanent_reroutes += 1
                 continue
-            if _transient_provider_error(detail) and transient_reroutes < 3:
-                # Rate limits (HTTP 429 / 529 / 503) already cooled the failing lane in
-                # `_maybe_cool_lane`; fall through to the next cascade rung without
-                # burning the task's attempt budget or halting on a request.
-                transient_reroutes += 1
-                continue
+            if not guard_failed:
+                exhausted_ev = exhaustion_mod.detect_exhaustion(detail, now=datetime.now(timezone.utc))
+                if exhausted_ev is not None:
+                    cur_state = self.store.snapshot()[1]
+                    cur_task = self.store.read(f"/plan/tasks/{tid}") or task
+                    block_reason = models.blocked(
+                        cur_state, cur_task, cooldowns=self.cooldowns,
+                        role=stage.role, attempts=cur_attempts,
+                    )
+                    if block_reason:
+                        # Every model in the cascade (or the pinned model) is exhausted:
+                        # pause JBI until the earliest limit refreshes without burning an attempt.
+                        self._pause_task_for_quota(tid, stage_name, block_reason)
+                        return
+                    cascade_len = len((cur_state.get("config") or {}).get("provider_cascade") or ())
+                    if exhaustion_reroutes < max(cascade_len + 2, 6):
+                        exhaustion_reroutes += 1
+                        continue
+            if not guard_failed and _transient_provider_error(detail):
+                cur_state = self.store.snapshot()[1]
+                cur_task = self.store.read(f"/plan/tasks/{tid}") or task
+                block_reason = models.blocked(
+                    cur_state, cur_task, cooldowns=self.cooldowns,
+                    role=stage.role, attempts=cur_attempts,
+                )
+                if block_reason:
+                    self._pause_task_for_quota(tid, stage_name, block_reason)
+                    return
+                cascade_len = len((cur_state.get("config") or {}).get("provider_cascade") or ())
+                if transient_reroutes < max(3, cascade_len):
+                    # Rate limits (HTTP 429 / 529 / 503) already cooled the failing lane in
+                    # `_maybe_cool_lane`; fall through to the next cascade rung without
+                    # burning the task's attempt budget or halting on a request.
+                    transient_reroutes += 1
+                    continue
             self._evict_failed_commits(tid, stage, worktree, implement_commits)
             candidates = _extract_widenable_paths(
                 detail, worktree, (self.store.read(f"/plan/tasks/{tid}/owns") or []), repo=self.repo
@@ -1931,32 +2054,70 @@ class Supervisor:
             return False, detail, choice.model
         return result.passed, "\n".join(result.findings), choice.model
 
-    def _maybe_cool_lane(self, tid: str, choice: models.Choice, session: Session, detail: str) -> None:
+    def _maybe_cool_lane(self, tid: str, choice: models.Choice, session: Session, detail: str) -> exhaustion_mod.ExhaustionEvent | None:
         """Cool a provider/model lane when dispatch failed before productive work or hit a provider limit.
 
-        A provider that no longer knows the model ("model not recognized",
-        "invalid_model") lost the lane for the whole run, not for two minutes: a
-        120-second cooldown just re-burns an attempt every time it thaws."""
+        Detects subscription-usage exhaustion (via `jbi.exhaustion`) separately from transient
+        rate-limiting, persists reset timestamps to the run store, and logs cascade failover
+        or run pause status.
+        """
         if choice.provider == "simulator":
-            return
+            return None
         code = session.status.get("exit_code")
         permanent = code not in (None, 0) and _permanent_model_error(detail)
         if code in (None, 0) and not permanent:
-            return
+            return None
         lower = detail.lower()
         # A before_run refusal ("workdir is not clean", a live lease) is the
         # environment's fault, never the provider's: cooling its lane would flip
         # the whole run onto the next rung for nothing.
         if "before_run refused" in lower or "prompt too large" in lower:
-            return
+            return None
         lane_key = f"{choice.provider}/{choice.model}"
         if permanent:
-            self.cooldowns.mark(lane_key, math.inf)
+            self.cooldowns.mark(lane_key, math.inf, reason="retired by provider", scope="lane")
+            if hasattr(self, "_persist_cooldowns"):
+                self._persist_cooldowns()
             self.store.log("cascade", f"{tid}: {lane_key} is retired by its provider; "
                                       "the lane cools for the whole run", task=tid)
-            return
-        # The provider tokens and the quota reset come from the harness text only, never
-        # from the agent text after the marker (task output never cools a lane).
+            return None
+        ev = exhaustion_mod.detect_exhaustion(
+            detail,
+            provider=choice.provider,
+            model=choice.model,
+            exit_code=code,
+            now=datetime.now(timezone.utc),
+        )
+        if ev is not None:
+            self.cooldowns.mark(lane_key, ev.cooldown_seconds, exhausted=True, reason=ev.reason, scope=ev.scope)
+            if ev.scope == "provider":
+                self.cooldowns.mark(choice.provider, ev.cooldown_seconds, exhausted=True, reason=ev.reason, scope="provider")
+            if hasattr(self, "_persist_cooldowns"):
+                self._persist_cooldowns()
+            next_note = ""
+            try:
+                snap = self.store.snapshot()
+                state = snap[1] if isinstance(snap, tuple) and len(snap) >= 2 and isinstance(snap[1], dict) else None
+                if isinstance(state, dict):
+                    cs = models.cascade_status(state, self.cooldowns)
+                    if cs.configured:
+                        if cs.active is not None:
+                            next_note = f"; switching cascade to {cs.active.provider}/{cs.active.model}"
+                        else:
+                            next_note = "; all cascade models exhausted — pausing until limits refresh"
+            except Exception:
+                pass
+            target_desc = f"{lane_key} and {choice.provider}" if ev.scope == "provider" else lane_key
+            reset_desc = "until the stated reset" if not ev.reset_estimated else "until next refresh probe"
+            self.store.log(
+                "cascade",
+                f"{tid}: {choice.provider} quota is spent; {target_desc} cool for {int(ev.cooldown_seconds)}s, "
+                f"{reset_desc}{next_note}",
+                task=tid,
+            )
+            return ev
+        # The provider tokens come from the harness text only, never from the agent text after
+        # the marker (task output never cools a lane).
         harness = _harness_text(detail)
         harness_lower = harness.lower()
         provider_error = any(tok in harness_lower for tok in (
@@ -1967,22 +2128,12 @@ class Supervisor:
             "retries exhausted",
         ))
         zero_turn_error = session.status.get("turns") == 0
-        reset_s = _quota_reset_seconds(harness)
-        if reset_s is not None:
-            # An account quota names its own reset ("Individual quota reached ...
-            # Resets in 113h33m28s"). It burns every model of the provider, so the
-            # provider cools with the lane: a 120-second cooldown re-burned one
-            # attempt per thaw for every task on the run (wave-5, 2026-11-28).
-            until = reset_s + QUOTA_RESET_MARGIN_S
-            self.cooldowns.mark(lane_key, until)
-            self.cooldowns.mark(choice.provider, until)
-            self.store.log("cascade", f"{tid}: {choice.provider} quota is spent; {lane_key} and "
-                                      f"{choice.provider} cool for {int(until)}s, until the stated reset",
-                           task=tid)
-            return
         if provider_error or zero_turn_error:
-            self.cooldowns.mark(lane_key, 120.0)
+            self.cooldowns.mark(lane_key, 120.0, exhausted=False, reason="transient dispatch error", scope="lane")
+            if hasattr(self, "_persist_cooldowns"):
+                self._persist_cooldowns()
             self.store.log("cascade", f"{tid}: {lane_key} cooled after dispatch error", task=tid)
+        return None
 
     # ---- lease widening and base sync -------------------------------------------------
 

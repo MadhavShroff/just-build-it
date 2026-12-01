@@ -60,9 +60,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     start.add_argument("--branch", default=None,
                        help="the branch where verified work lands. Default: the --base branch")
     start.add_argument("--cascade", default=None,
-                       help="'founder', or a JSON list of {provider, model} entries in failover "
-                            "order. The founder cascade is claude-opus-5-5, then Gemini Neon, "
-                            "then Carbon. A morph model is refused.")
+                       help="'founder', comma-separated provider/model entries, or a JSON list of "
+                            "{provider, model} entries in failover order. When a model's subscription "
+                            "usage is exhausted, JBI switches to the next rung and pauses when all "
+                            "rungs are exhausted until limits refresh. A morph model is refused.")
     start.add_argument("--ci-service", choices=("ci-conductor",), default="ci-conductor",
                        help="the only service that can merge a verified task")
     start.add_argument("--no-tailscale", action="store_true", help="listen on loopback only")
@@ -120,6 +121,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     recover = sub.add_parser("recover", help="reclaim orphans, re-probe models, re-sync CI, then resume a stored run")
     recover.add_argument("run_dir", nargs="?", type=Path)
     recover.add_argument("--port", type=int, default=0, help="the dashboard port (default: a free port)")
+    recover.add_argument("--cascade", default=None,
+                         help="replace provider_cascade before resuming ('founder', JSON list, or provider/model entries)")
     resume.add_argument("--ci-service", choices=("ci-conductor",), default=None,
                         help="the only service that can merge a verified task")
     resume.add_argument("--no-tailscale", action="store_true", help="listen on loopback only")
@@ -203,22 +206,17 @@ def apply_branch_flags(store: Store, repo: Path | None, base: str | None,
 
 
 def cascade_providers(cascade: str | None) -> set[str]:
-    """Every distinct provider an explicit --cascade names. 'founder' names claude and agy.
+    """Every distinct provider an explicit --cascade names.
 
-    A JSON cascade names its providers directly, and each one needs an enabled
-    account, or `models.select` silently falls back to the default provider.
-    Invalid JSON names nothing; `install_cascade` refuses the run for it later.
+    Accepts 'founder', JSON list, or comma-separated provider/model shorthand.
+    Invalid specs return an empty set; `install_cascade` refuses the run for them later.
     """
-    if cascade == "founder":
-        from . import models
-        return {str(entry["provider"]).strip().lower() for entry in models.FOUNDER_CASCADE}
     if not cascade:
         return set()
+    from . import models
     try:
-        entries = json.loads(cascade)
-    except json.JSONDecodeError:
-        return set()
-    if not isinstance(entries, list):
+        entries = models.parse_cascade(cascade)
+    except ValueError:
         return set()
     return {str(entry.get("provider")).strip().lower() for entry in entries
             if isinstance(entry, dict) and str(entry.get("provider") or "").strip()}
@@ -261,7 +259,10 @@ def install_cascade(store: Store, cascade: str | None, *, offline: bool = False)
         raise SystemExit(str(error))
     store.commit("config", Changes().set("config", "provider_cascade", entries), {})
     _enable_cascade_accounts(store, entries, offline=offline)
-    order = ", ".join(f"{entry.get('provider')}/{entry.get('model')}" for entry in entries)
+    order = ", ".join(
+        f"{entry['provider']}/{entry['model']}" if entry.get("model") else f"{entry['provider']} (by tier)"
+        for entry in entries
+    )
     store.log("config", f"Cascade installed: {order}", etype="run.config")
 
 
@@ -603,6 +604,12 @@ class Run:
         cooldowns = getattr(runtime, "cooldowns", None)
         if cooldowns is not None:
             info["cooldowns"] = cooldowns.lanes()
+            if callable(getattr(cooldowns, "snapshot", None)):
+                info["exhausted"] = cooldowns.snapshot()
+        try:
+            info["quota_pause"] = self.store.read("/run/quota_pause")
+        except Exception:
+            info["quota_pause"] = None
         try:
             run_id = self.store.read("/run/id")
             info["ci_notice_slot"] = (self.store.read("/config/ci_notice_slot")
@@ -1030,15 +1037,29 @@ def client_command(args: argparse.Namespace) -> int:
             for link in client.links():
                 print(f"{link['label']:<10}{link['url']}")
         elif args.command == "model":
+            from . import models as models_mod
             if args.show or not args.cascade:
                 snap = client.state()["state"]
-                print(json.dumps({
+                saved_cd = (snap.get("config") or {}).get("cooldowns") or {}
+                cd = models_mod.ProviderCooldowns()
+                cd.restore(saved_cd)
+                cs = models_mod.cascade_status(snap, cd)
+                out = {
                     "provider_cascade": (snap.get("config") or {}).get("provider_cascade") or [],
                     "enabled_accounts": sorted(
                         name for name, acc in (snap.get("accounts") or {}).items()
                         if acc.get("enabled")
                     ),
-                }, indent=2))
+                    "active_model": (
+                        {"provider": cs.active.provider, "model": cs.active.model}
+                        if cs.active is not None else None
+                    ),
+                    "all_exhausted": cs.all_exhausted,
+                    "rungs": cs.rungs,
+                    "cooldowns": cd.snapshot(),
+                    "quota_pause": (snap.get("run") or {}).get("quota_pause"),
+                }
+                print(json.dumps(out, indent=2))
             else:
                 res = client.send("model.set", {
                     "cascade": args.cascade,
@@ -1048,6 +1069,7 @@ def client_command(args: argparse.Namespace) -> int:
                 print(json.dumps({
                     **res,
                     "provider_cascade": (snap.get("config") or {}).get("provider_cascade") or [],
+                    "quota_pause": (snap.get("run") or {}).get("quota_pause"),
                 }, indent=2))
         else:
             try:
