@@ -11,7 +11,7 @@ from unittest import mock
 
 from jbi import briefs, dag_lint
 from jbi.dag_lint import Tree, lint_tasks
-from jbi.supervisor import _extract_ownership_gap_findings
+from jbi.supervisor import _extract_ownership_gap_findings, _extract_widenable_paths
 from tests.test_runtime import RunFixture, task as make_task
 
 
@@ -53,6 +53,21 @@ class OwnershipGapExtractorTest(unittest.TestCase):
         detail = "OUT_OF_SCOPE [src/app.ts]: missing export"
         self.assertEqual(_extract_ownership_gap_findings(detail, ["src/app.ts"]), [])
         self.assertEqual(len(_extract_ownership_gap_findings(detail, ["tests/**"])), 1)
+
+    def test_auto_widens_test_out_evidence_directory_and_resolves_gap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wt_dir = Path(tmp)
+            (wt_dir / "backend" / "test").mkdir(parents=True)
+            detail = (
+                "OUT_OF_SCOPE [backend/test/d07/.out]: "
+                "The bash write fence reverted Playwright output written to backend/test/d07/.out/browser/"
+            )
+            widened = _extract_widenable_paths(detail, wt_dir, ["backend/scripts/verify.mjs"])
+            self.assertEqual(widened, ["backend/test/d07/.out/**"])
+            self.assertEqual(
+                _extract_ownership_gap_findings(detail, ["backend/scripts/verify.mjs", *widened]),
+                [],
+            )
 
 
 class OwnershipGapSupervisorTest(RunFixture):

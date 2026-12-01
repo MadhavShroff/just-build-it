@@ -296,6 +296,53 @@ def _is_safe_widenable_path(rel: str) -> bool:
     return False
 
 
+def _evidence_out_glob(worktree: Path, norm: str) -> str | None:
+    """Return `<out_root>/**` when `norm` names a `.out` evidence dir inside test/e2e/__tests__."""
+    parts = [p for p in norm.strip("/").split("/") if p]
+    if ".out" not in parts:
+        return None
+    idx = parts.index(".out")
+    if idx < 1:
+        return None
+    if not any(seg in ("test", "e2e", "__tests__") for seg in parts[:idx]):
+        return None
+    out_root = "/".join(parts[: idx + 1])
+    if _is_protected_infra_path(out_root):
+        return None
+    wt_resolved = worktree.resolve()
+    target = wt_resolved / out_root
+    try:
+        if target.is_symlink() or target.is_file():
+            return None
+        if target.is_dir():
+            return f"{out_root}/**"
+        parent = target.parent
+        if parent.is_symlink():
+            return None
+        if parent.is_dir():
+            return f"{out_root}/**"
+        grandparent = parent.parent
+        if (
+            not parent.exists()
+            and grandparent != wt_resolved
+            and grandparent.is_dir()
+            and not grandparent.is_symlink()
+            and grandparent.name in ("test", "e2e", "__tests__")
+        ):
+            return f"{out_root}/**"
+    except OSError:
+        return None
+    return None
+
+
+def _path_or_dir_owned(path: str, owns_list: list[str]) -> bool:
+    """True if `path` is owned directly or covered as a directory prefix by a glob in `owns_list`."""
+    if wt.path_owned(path, owns_list):
+        return True
+    stripped = path.rstrip("/")
+    return bool(stripped and wt.path_owned(f"{stripped}/_probe", owns_list))
+
+
 def _is_widenable_worktree_target(worktree: Path, norm: str) -> bool:
     """True for an existing non-symlink file, or a non-existent source/test file in an existing subdirectory."""
     wt_resolved = worktree.resolve()
@@ -363,6 +410,13 @@ def _extract_widenable_paths(detail: str, worktree: Path, current_owns: Iterable
                     continue
                 if norm in seen or _is_protected_infra_path(norm):
                     continue
+                out_glob = _evidence_out_glob(worktree, norm)
+                if out_glob is not None:
+                    if out_glob in seen or _path_or_dir_owned(out_glob[:-3], owns_list):
+                        continue
+                    seen.add(out_glob)
+                    found.append(out_glob)
+                    break
                 if not explicit_lease_gap and not _is_safe_widenable_path(norm):
                     continue
                 if wt.path_owned(norm, owns_list):
@@ -420,7 +474,7 @@ def _extract_ownership_gap_findings(detail: str, current_owns: Iterable[str]) ->
                     named_paths.append(tracking_mod.normalize_path(cleaned))
                 except Exception:
                     continue
-        if named_paths and all(wt.path_owned(p, owns_list) for p in named_paths):
+        if named_paths and all(_path_or_dir_owned(p, owns_list) for p in named_paths):
             continue
         if body not in seen:
             seen.add(body)
