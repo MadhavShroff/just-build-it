@@ -86,6 +86,7 @@ class Health:
     path: str = "/"
     command: str = ""
     interval_s: float = 0.5
+    timeout_s: float = 15.0
 
 
 @dataclass(frozen=True)
@@ -152,7 +153,7 @@ def _health(raw: Any, where: str, kind_of_service: str) -> Health:
         return Health()
     if not isinstance(raw, dict):
         raise ServicesConfigError(f"{where} must be an object")
-    unknown = sorted(set(raw) - {"kind", "path", "command", "interval_s"})
+    unknown = sorted(set(raw) - {"kind", "path", "command", "interval_s", "timeout_s"})
     if unknown:
         raise ServicesConfigError(f"{where} has unknown field {unknown[0]!r}")
     kind = raw.get("kind", "tcp")
@@ -165,7 +166,8 @@ def _health(raw: Any, where: str, kind_of_service: str) -> Health:
     if kind == "cmd" and (not isinstance(command, str) or not command.strip()):
         raise ServicesConfigError(f"{where}.command is required for a cmd health check")
     interval = _number(raw.get("interval_s", 0.5), f"{where}.interval_s", low=0.0, high=60.0)
-    return Health(kind, path, str(command or ""), interval)
+    timeout = _number(raw.get("timeout_s", 15.0), f"{where}.timeout_s", low=0.5, high=180.0)
+    return Health(kind, path, str(command or ""), interval, timeout)
 
 
 def _export(raw: Any, where: str) -> tuple[tuple[str, str], ...]:
@@ -1044,7 +1046,7 @@ class ServiceManager:
             return dial()
         return dial_and_touch
 
-    def _healthy(self, r: Running) -> bool:
+    def _healthy(self, r: Running, deadline: float | None = None) -> bool:
         health = r.spec.health
         if health.kind == "cmd":
             # parse_config refuses a cmd check on a process service (fix1 L3).
@@ -1059,11 +1061,14 @@ class ServiceManager:
                 return False
         if health.kind == "tcp":
             return _connect(r.socket) is not None
-        head = _connect(r.socket, f"GET {health.path} HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n".encode(), 5.0)
+        probe_timeout = health.timeout_s
+        if deadline is not None:
+            probe_timeout = min(probe_timeout, max(1.0, deadline - self.clock()))
+        head = _connect(r.socket, f"GET {health.path} HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n".encode(), probe_timeout)
         return bool(head) and bool(re.match(rb"HTTP/\d\.\d [23]\d\d", head))
 
     def _wait_health(self, running: Running, deadline: float, beat) -> None:
-        while not self._healthy(running):
+        while not self._healthy(running, deadline):
             if self.clock() >= deadline:
                 raise ServiceError(f"{running.spec.name}: not healthy after {running.spec.ready_timeout_s:g}s"
                                    f"\n{_tail(running.log, 40)}")

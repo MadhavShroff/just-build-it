@@ -142,6 +142,7 @@ POST /api/v1/commands
 | `task.retry` | execute | `task`: id |
 | `task.pause` | execute | `task`: id |
 | `task.resume` | execute | `task`: id |
+| `task.skip` | execute | `task`: id |
 | `ci.notice` | execute | all optional: `task`: id, `schema`: string, `job_id`: string, `pr_number`: int, `head_sha`: string, `develop_sha`: string, `verdict`: `red` \| `void` \| `merge-blocked` \| `green` \| `merged`, `failed_gates`: list of strings, `evidence_url`: string, `first_failure_excerpt`: string, `owner_slot`: string, `retry_allowed`: bool, `merge_sha`: string, `data`: object |
 | `request.answer` | any | `request`: id (64 characters or fewer), `answer`: string (4000 characters or fewer) |
 | `message.send` | any | `target`: session id (64 characters or fewer), `text`: string, optional `all_sessions`: bool |

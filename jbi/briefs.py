@@ -129,13 +129,15 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
            findings: list[str] | None = None, goal: str | None = None,
            shared_helpers: list[str] | None = None,
            checkpoint_note: str | None = None,
-           base_branch: str | None = None) -> str:
+           base_branch: str | None = None,
+           delta_from: str | None = None) -> str:
     """The directive text for one step of one task, clipped to MAX_LINES.
 
     The common block is read once and the step block once, and the
     two are joined. Nothing is copied into the step block.
     """
-    step = step_directive(role, stage, base_branch=base_branch)
+    effective_base = delta_from[:10] if delta_from else base_branch
+    step = step_directive(role, stage, base_branch=effective_base)
     # Stable top: COMMON rules, then the shared spec sections. Identical across tasks
     # and attempts where the inputs match, so a provider cache can reuse the prefix.
     stable_blocks: list[str] = []
@@ -186,13 +188,28 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
     ] if services else []
     diff_only_stage = role in ("review", "security") and stage != "dry-run"
     if diff_only_stage:
-        diff_hint = f" Diff base: `{base_branch}` (`git diff {base_branch}...HEAD`)." if base_branch else ""
-        acceptance_blocks = [
-            "## Acceptance",
-            f"Already passed at HEAD in JBI's acceptance stage (`{task.get('acceptance') or 'none'}`).{diff_hint}",
-            "Do not re-run the acceptance command; inspect the diff and files only and never fail for not executing it.",
-            "",
-        ]
+        if delta_from:
+            short = delta_from[:10]
+            diff_hint = f" Delta review base: `{short}` (`git diff {short}..HEAD`)."
+            delta_line = (
+                f"Delta review mode: earlier pass already succeeded at `{short}`. "
+                f"Inspect only the fix delta (`git diff {short}..HEAD`) and touched files for regressions."
+            )
+            acceptance_blocks = [
+                "## Acceptance",
+                f"Already passed at HEAD in JBI's acceptance stage (`{task.get('acceptance') or 'none'}`).{diff_hint}",
+                delta_line,
+                "Do not re-run the acceptance command; inspect the diff and files only and never fail for not executing it.",
+                "",
+            ]
+        else:
+            diff_hint = f" Diff base: `{base_branch}` (`git diff {base_branch}...HEAD`)." if base_branch else ""
+            acceptance_blocks = [
+                "## Acceptance",
+                f"Already passed at HEAD in JBI's acceptance stage (`{task.get('acceptance') or 'none'}`).{diff_hint}",
+                "Do not re-run the acceptance command; inspect the diff and files only and never fail for not executing it.",
+                "",
+            ]
     else:
         acceptance_blocks = [
             "## Acceptance", f"`{task.get('acceptance') or 'none'}` must exit 0.",
@@ -239,7 +256,8 @@ def write(run_dir: Path, *, task: dict, role: str, stage: str, attempt: int,
           findings: list[str] | None = None, goal: str | None = None,
           shared_helpers: list[str] | None = None,
           checkpoint_note: str | None = None,
-          base_branch: str | None = None) -> tuple[Path, Path]:
+          base_branch: str | None = None,
+          delta_from: str | None = None) -> tuple[Path, Path]:
     """Write the brief for one stage. Returns (brief path, receipt path)."""
     path = brief_path(run_dir, task["id"], stage, attempt)
     receipt = receipt_path(run_dir, task["id"], stage, attempt)
@@ -248,7 +266,8 @@ def write(run_dir: Path, *, task: dict, role: str, stage: str, attempt: int,
     receipt.unlink(missing_ok=True)
     path.write_text(render(task=task, role=role, stage=stage, attempt=attempt, receipt=receipt,
                            findings=findings, goal=goal, shared_helpers=shared_helpers,
-                           checkpoint_note=checkpoint_note, base_branch=base_branch))
+                           checkpoint_note=checkpoint_note, base_branch=base_branch,
+                           delta_from=delta_from))
     return path, receipt
 
 

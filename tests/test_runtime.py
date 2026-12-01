@@ -415,81 +415,62 @@ class Runs(RunFixture):
             sup.start_execution()
             self.assertTrue(self.hooks.merged_event.wait(90), self.store.read("/timeline"))
         stages = self.store.read("/plan/tasks/a/stages")
-        # FOUNDER RULE 2026-11-16: the review step is four reviews run together,
-        # followed by security, test-audit, methodology-audit, and dry-run before merge.
-        self.assertEqual(list(stages), ["implement", "acceptance", "verify",
-                                        "review-cascade", "review-ds-1", "review-ds-2", "review-ds-3",
-                                        "security", "test-audit", "methodology-audit", "dry-run", "merge"])
+        # FOUNDER RULE 2026-12-01: parallel post-acceptance barrier (review-cascade,
+        # security, test-audit, methodology-audit) followed by dry-run and merge.
+        self.assertEqual(list(stages), ["implement", "acceptance",
+                                        "review-cascade", "security",
+                                        "test-audit", "methodology-audit", "dry-run", "merge"])
         self.assertTrue(all(s["status"] == "passed" for s in stages.values()))
-        models_by_stage = {"review-ds-1": "sim-s", "review-ds-2": "sim-xs", "review-ds-3": "sim-xl"}
-        for rname in ("review-cascade", "review-ds-1", "review-ds-2", "review-ds-3",
-                      "test-audit", "methodology-audit", "dry-run"):
-            # The stage record names the provider and the model that ran the step
-            # (founder order 2026-11-17): every reviewer ran a distinct model.
+        for rname in ("review-cascade", "security", "test-audit", "methodology-audit", "dry-run"):
             self.assertEqual(stages[rname], {"status": "passed", "detail": "simulated result",
-                                             "model": models_by_stage.get(rname, "sim-l"),
+                                             "model": "sim-l",
                                              "provider": "simulator"})
 
 
 class ReviewFanout(RunFixture):
-    """The four reviews run AT THE SAME TIME, not one after another.
+    """The four post-acceptance gates run AT THE SAME TIME, not one after another.
 
-    FOUNDER RULE 2026-11-16 and the founder's 2026-11-17 correction: stages 4, 5,
-    6 and 7 are one parallel group, so the pipeline is 9 sequential steps and not
-    12. A test that only checks the four stages were RECORDED proves nothing about
-    timing: four sequential calls record exactly the same four rows. This test
-    holds each review at a barrier until all four have arrived, so it can only
-    pass when all four are in flight together.
+    FOUNDER RULE 2026-12-01: review-cascade, security, test-audit, and
+    methodology-audit form one parallel barrier after acceptance, so the high
+    pipeline is 5 sequential steps (implement, acceptance, parallel gates,
+    dry-run, merge).
     """
 
     def test_all_four_reviews_are_in_flight_at_once(self):
         sup = self.make([task("a")], rigor="high")
-        # The reviewers read four ways only when data/models.json names distinct
-        # models for them; identical lanes read as duplicates and are skipped. The
-        # names below keep every reviewer on the offline simulator.
-        reviewers = {"review-ds-1": ("simulator", "sim-s"),
-                     "review-ds-2": ("simulator", "sim-xs"),
-                     "review-ds-3": ("simulator", "sim-xl")}
-        FANOUT = ("review-cascade", "review-ds-1", "review-ds-2", "review-ds-3")
+        FANOUT = ("review-cascade", "security", "test-audit", "methodology-audit")
         barrier = threading.Barrier(4, timeout=20)
         arrived, lock = [], threading.Lock()
         original = sup._agent_stage
 
-        def agent_stage(task_, stage, worktree, findings, *, discard=True, forced_choice=None):
-            # Only the four fan-out stages, not the later audits that also carry
-            # role "review": those are separate sequential steps, not this group.
+        def agent_stage(task_, stage, worktree, findings, *, discard=True, forced_choice=None, delta_from=None):
             if stage.name in FANOUT:
                 with lock:
                     arrived.append(stage.name)
-                # Blocks until FOUR reviews have reached this point. If the reviews
-                # ran one at a time, the first would time out here and the test fails.
                 barrier.wait()
             return original(task_, stage, worktree, findings, discard=discard,
-                            forced_choice=forced_choice)
+                            forced_choice=forced_choice, delta_from=delta_from)
 
         sup._agent_stage = agent_stage
-        with mock.patch.object(models, "reviewer_overrides", lambda: reviewers):
-            sup.start_execution()
-            self.assertTrue(self.hooks.merged_event.wait(120), self.store.read("/timeline"))
+        sup.start_execution()
+        self.assertTrue(self.hooks.merged_event.wait(120), self.store.read("/timeline"))
         self.assertEqual(sorted(set(arrived)), sorted(FANOUT),
-                         "not all four review stages ran: %r" % arrived)
+                         "not all four parallel gate stages ran: %r" % arrived)
 
     def test_a_review_group_is_one_sequential_step(self):
-        """The pipeline is 9 steps, because the four reviews are one step."""
+        """The high pipeline is 5 sequential steps because the 4 gates run in parallel."""
         from jbi import rigor
         stages = rigor.PIPELINES["high"]
         names = [s.name for s in stages]
-        self.assertEqual(len(names), 12, names)
-        review_names = [s.name for s in rigor.review_stages()]
-        self.assertEqual(review_names,
-                         ["review-cascade", "review-ds-1", "review-ds-2", "review-ds-3"])
-        # The four are adjacent in the pipeline: nothing sits between them, so they
-        # form the one group the supervisor fans out.
+        self.assertEqual(len(names), 8, names)
+        gate_names = [s.name for s in rigor.parallel_gate_stages("high")]
+        self.assertEqual(gate_names,
+                         ["review-cascade", "security", "test-audit", "methodology-audit"])
         first = names.index("review-cascade")
-        self.assertEqual(names[first:first + 4], review_names,
-                         "the review stages are not adjacent, so they cannot be one group")
-        self.assertEqual(len(names) - (len(review_names) - 1), 9,
-                         "the sequential step count is not 9")
+        self.assertEqual(names[first:first + 4], gate_names,
+                         "the parallel gate stages are not adjacent, so they cannot be one group")
+        self.assertEqual(len(names) - (len(gate_names) - 1), 5,
+                         "the sequential step count is not 5")
 
 
 class PinnedTaskWaits(RunFixture):

@@ -1623,20 +1623,22 @@ class Supervisor:
                     made = wt.head(worktree, "HEAD")
                     if made:
                         implement_commits.add(made)
-                # The four reviews run together inside the cascade stage, so the
-                # loop must skip past the three DeepSeek stages it already ran.
+                # Parallel post-acceptance gates run together inside the review-cascade
+                # barrier, so advance past the whole parallel group on pass.
                 stage_name, findings = stage.name, []
                 if stage.name == rigor.REVIEW_CASCADE_STAGE:
-                    stage_name = rigor.REVIEW_DEEPSEEK_STAGES[-1]
+                    gate_stages = rigor.parallel_gate_stages(level)
+                    if gate_stages:
+                        stage_name = gate_stages[-1].name
                 cur_doc = self.store.read(f"/plan/tasks/{tid}") or task
                 if cur_doc.get("full_review_passed") and len(rigor.pipeline(level)) >= 2:
                     pre_merge_name = rigor.pipeline(level)[-2].name
-                    if stage.name == "verify":
+                    if stage.name in ("acceptance", "verify"):
                         if not self._delta_touches_tier2(worktree, cur_doc.get("full_review_commit")):
                             stage_name = pre_merge_name
                             self.store.log(
                                 "task",
-                                f"{tid}: post-review delta touches no tier-2 paths; advancing from verify to merge",
+                                f"{tid}: post-review delta touches no tier-2 paths; advancing from {stage.name} to merge",
                                 task=tid,
                             )
                     elif stage.name == rigor.REVIEW_CASCADE_STAGE:
@@ -1645,7 +1647,7 @@ class Supervisor:
                         stage_name = pre_merge_name
                         self.store.log(
                             "task",
-                            f"{tid}: post-review tier-2 delta passed review-cascade; advancing to merge",
+                            f"{tid}: post-review tier-2 delta passed parallel gates; advancing to merge",
                             task=tid,
                         )
                 if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
@@ -1873,96 +1875,139 @@ class Supervisor:
             notes = self._merge_notes.pop(tid, None)
             return ok, "merged" if ok else ("\n".join(notes) if notes else "merge failed"), None
         if stage.name == rigor.REVIEW_CASCADE_STAGE:
-            return self._review_fanout(task, worktree, findings)
+            return self._parallel_gate_fanout(task, level, worktree, findings)
         return self._agent_stage(task, stage, worktree, findings)
 
-    def _review_fanout(self, task: dict, worktree: Path,
-                       findings: list[str]) -> tuple[bool, str, str | None]:
-        """FOUNDER RULE 2026-11-16: run the four reviews at the same time.
+    def _commit_exists(self, worktree: Path, sha: str | None) -> bool:
+        if not sha:
+            return False
+        try:
+            wt.git(worktree, "cat-file", "-e", f"{sha}^{{commit}}")
+            return True
+        except Exception:
+            return False
 
-        One review on the model the cascade names as active, and the named reviewers
-        of `data/models.json` beside it. The reviewers are not coordinated with each
-        other or with the first. Every review must pass; the findings of every
-        failing review are returned together, so the implementer sees all the reads
-        at once.
+    def _parallel_gate_fanout(self, task: dict, level: str, worktree: Path,
+                              findings: list[str]) -> tuple[bool, str, str | None]:
+        """FOUNDER RULE 2026-12-01: run all read-only post-acceptance gates in parallel,
+        and on retry re-run only failed gates plus a delta review.
 
-        A reviewer stage that resolved to a model an earlier reviewer already runs
-        adds no independent read: four identical reads burn four times the quota for
-        one opinion. The duplicate is skipped and its stage record says so, unless
-        `data/models.json` names a distinct model for it.
+        For `high`/`xhigh`, `review-cascade`, `security`, `test-audit`, and
+        `methodology-audit` run at the same time right after `acceptance`. Every
+        gate must pass; failing findings are returned together so `implement` fixes
+        all defect classes in one round.
+
+        On retry after a fix commit, any gate that already passed at `gate_base_commit`
+        is reused unless it failed previously (or is `security` and the fix delta
+        touched tier-2 paths). `review-cascade` runs in delta mode against
+        `gate_base_commit..HEAD` when it already passed at `gate_base_commit`.
         """
-        stages = rigor.review_stages()
+        stages = rigor.parallel_gate_stages(level)
+        if not stages:
+            stages = rigor.review_stages()
         state = self.store.snapshot()[1]
+        tid = task["id"]
         attempt = task.get("attempts", 0)
-        reviewers = models.reviewer_overrides()
-        choices: dict[str, models.Choice] = {}
-        for stage in stages:
-            choice = models.select(state, stage.role, task=task, attempts=attempt,
-                                   pool=self.provider_pool, cooldowns=self.cooldowns)
-            override = reviewers.get(stage.name)
-            if override is not None and override[0] in models.usable(state) \
-                    and not self.cooldowns.cooling(f"{override[0]}/{override[1]}") \
-                    and not self.cooldowns.cooling(override[0]):
-                choice = models.Choice(override[0], override[1], choice.tier)
-            choices[stage.name] = choice
-        lanes: dict[tuple[str, str], str] = {}
+        head_rev = wt.head(worktree, "HEAD") or task.get("commit") or ""
+
+        prev_passed: dict[str, str] = dict(task.get("passed_gates") or {})
+        prev_failed: set[str] = set(task.get("failed_gates") or ())
+        gate_base = str(task.get("gate_base_commit") or "")
+        smart_retry = bool(prev_failed) and self._commit_exists(worktree, gate_base)
+        delta_touches_tier2 = smart_retry and self._delta_touches_tier2(worktree, gate_base)
+
         run_stages: list[rigor.Stage] = []
-        duplicate_of: dict[str, str] = {}
+        delta_for: dict[str, str | None] = {}
+        reused: dict[str, str] = {}
         for stage in stages:
-            mark = (choices[stage.name].provider, choices[stage.name].model)
-            if mark in lanes:
-                duplicate_of[stage.name] = lanes[mark]
-                continue
-            lanes[mark] = stage.name
-            run_stages.append(stage)
+            if smart_retry and stage.name not in prev_failed and prev_passed.get(stage.name) == gate_base:
+                if head_rev and head_rev == gate_base:
+                    reused[stage.name] = f"reused from {gate_base[:9]} (same commit)"
+                elif stage.name == rigor.REVIEW_CASCADE_STAGE:
+                    run_stages.append(stage)
+                    delta_for[stage.name] = gate_base
+                elif stage.name == rigor.SECURITY_STAGE and delta_touches_tier2:
+                    run_stages.append(stage)
+                    delta_for[stage.name] = gate_base
+                else:
+                    reused[stage.name] = f"reused from {gate_base[:9]} (unchanged)"
+            else:
+                run_stages.append(stage)
+                delta_for[stage.name] = None
+
+        choices: dict[str, models.Choice] = {}
+        for stage in run_stages:
+            choices[stage.name] = models.select(
+                state, stage.role, task=task, attempts=attempt,
+                pool=self.provider_pool, cooldowns=self.cooldowns,
+            )
+
         results: dict[str, tuple[bool, str, str | None]] = {}
         lock = threading.Lock()
 
         def one(stage: rigor.Stage) -> None:
             try:
-                got = self._agent_stage(task, stage, worktree, findings, discard=False,
-                                        forced_choice=choices[stage.name])
-            except Exception as error:          # one review failing never hides the others
+                got = self._agent_stage(
+                    task, stage, worktree, findings, discard=False,
+                    forced_choice=choices[stage.name],
+                    delta_from=delta_for.get(stage.name),
+                )
+            except Exception as error:          # one gate failing never hides the others
                 got = (False, f"{type(error).__name__}: {error}", None)
             with lock:
                 results[stage.name] = got
 
-        threads = [threading.Thread(target=one, args=(s,), name=f"jbi-{task['id']}-{s.name}",
+        threads = [threading.Thread(target=one, args=(s,), name=f"jbi-{tid}-{s.name}",
                                     daemon=True) for s in run_stages]
         for thread in threads:
             thread.start()
         for thread in threads:
             thread.join()
         wt.discard_changes(worktree)
+
         ordered: list[tuple[bool, str, str | None]] = []
+        new_passed: dict[str, str] = {}
+        new_failed: list[str] = []
         for s in stages:
-            if s.name in duplicate_of:
-                ordered.append((True, f"skipped: the same reviewer model as {duplicate_of[s.name]} "
-                                      "(name a distinct model in data/models.json)", None))
+            if s.name in reused:
+                res = (True, reused[s.name], None)
             else:
-                ordered.append(results.get(s.name, (False, "review did not report", None)))
+                res = results.get(s.name, (False, f"{s.name} did not report", None))
+            ordered.append(res)
+            if res[0]:
+                if head_rev:
+                    new_passed[s.name] = head_rev
+            else:
+                new_failed.append(s.name)
+
         if self._stopping not in ("quit", "kill", "standdown"):
-            tid = task["id"]
             recorded = dict(self.store.read(f"/plan/tasks/{tid}/stages") or {})
             for s, (s_ok, s_detail, s_model) in zip(stages, ordered):
                 recorded[s.name] = {
                     "status": "passed" if s_ok else "failed",
                     "detail": s_detail[:2000],
                     "model": s_model,
-                    "provider": self._stage_provider(tid, s.name, task.get("attempts", 0)),
+                    "provider": self._stage_provider(tid, s.name, attempt) if s.name not in reused else "reused",
                 }
-            self.store.commit("task.stage", Changes().set("plan", "tasks", tid, "stages", recorded),
-                              {"task": tid})
+            ch = (Changes()
+                  .set("plan", "tasks", tid, "stages", recorded)
+                  .set("plan", "tasks", tid, "passed_gates", new_passed)
+                  .set("plan", "tasks", tid, "failed_gates", new_failed))
+            if head_rev:
+                ch.set("plan", "tasks", tid, "gate_base_commit", head_rev)
+            self.store.commit("task.stage", ch, {"task": tid})
+
         passed = all(ok for ok, _detail, _model in ordered)
         detail = "\n".join(
             "%s: %s" % (s.name, d) for s, (ok, d, _m) in zip(stages, ordered) if not ok
-        ) or "all four reviews passed"
-        reviewer_models = ",".join(sorted({m for _ok, _d, m in ordered if m}))
-        return passed, detail, reviewer_models or None
+        ) or "all parallel gates passed"
+        gate_models = ",".join(sorted({m for _ok, _d, m in ordered if m}))
+        return passed, detail, gate_models or None
 
     def _agent_stage(self, task: dict, stage: rigor.Stage, worktree: Path,
                      findings: list[str], *, discard: bool = True,
-                     forced_choice: models.Choice | None = None) -> tuple[bool, str, str | None]:
+                     forced_choice: models.Choice | None = None,
+                     delta_from: str | None = None) -> tuple[bool, str, str | None]:
         tid, attempt = task["id"], task.get("attempts", 0)
         state = self.store.snapshot()[1]
         choice = forced_choice or models.select(state, stage.role, task=task, attempts=attempt,
@@ -1982,7 +2027,7 @@ class Supervisor:
         brief, receipt = briefs.write(self.run_dir, task=task, role=stage.role, stage=stage.name,
                                       attempt=attempt, findings=findings if stage.role == "implement" else None,
                                       shared_helpers=shared, checkpoint_note=ckpt_note,
-                                      base_branch=base_branch)
+                                      base_branch=base_branch, delta_from=delta_from)
         job = agents.AgentJob(choice.provider, choice.model, tid, stage.role, worktree, brief, receipt,
                               attempt, tuple(task.get("owns") or ()))
         if choice.provider != "simulator":

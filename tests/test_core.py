@@ -299,18 +299,15 @@ class DagLoaderTest(unittest.TestCase):
 class RigorTest(unittest.TestCase):
     def test_vibe_has_no_checks_and_xhigh_has_four_reviews(self):
         self.assertEqual([s.role for s in rigor.pipeline("vibe")], ["implement", "merge"])
-        # FOUNDER RULE 2026-11-16: every review step runs four reviews, one on the
-        # cascade-active model and three independent DeepSeek agents, plus pre-merge
-        # test-audit, methodology-audit, and dry-run stages on high and xhigh.
+        # FOUNDER RULE 2026-12-01: drop redundant verify and DeepSeek passes; run
+        # review-cascade, security, test-audit, and methodology-audit in one parallel
+        # barrier before dry-run and merge on high and xhigh.
         self.assertEqual([s.name for s in rigor.pipeline("medium") if s.role == "review"],
-                         ["review-cascade", "review-ds-1", "review-ds-2", "review-ds-3"])
+                         ["review-cascade"])
         for level in ("high", "xhigh"):
             self.assertEqual(
                 [s.name for s in rigor.pipeline(level) if s.role == "review"],
-                [
-                    "review-cascade", "review-ds-1", "review-ds-2", "review-ds-3",
-                    "test-audit", "methodology-audit", "dry-run",
-                ],
+                ["review-cascade", "test-audit", "methodology-audit", "dry-run"],
             )
             self.assertEqual([s.name for s in rigor.pipeline(level)[-4:]],
                              ["test-audit", "methodology-audit", "dry-run", "merge"])

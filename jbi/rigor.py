@@ -24,32 +24,47 @@ def _stages(*spec: tuple[str, str, str]) -> tuple[Stage, ...]:
     return tuple(Stage(*s) for s in spec)
 
 
-# FOUNDER RULE 2026-11-16: every review step runs FOUR reviews in parallel.
-# One on the model the account preference names first, and three independent
-# DeepSeek agents. The three are not coordinated with each other or with the
-# first. DeepSeek credits are near-unlimited, so the extra reads cost nothing
-# that matters. This is not a per-task choice and not a rigor-level option.
-REVIEW_FANOUT = 4
-REVIEW_DEEPSEEK_COUNT = 3
+# FOUNDER RULE 2026-12-01: replace the slow serial verify + 3x DeepSeek + serial
+# audit chain with one parallel post-acceptance gate barrier. Review, security,
+# test-audit, and methodology-audit run at the same time right after acceptance so
+# wall time drops from ~43m to ~8m and the implementer sees every defect class in
+# one round. On retry, only failed gates plus a delta review re-run.
+REVIEW_FANOUT = 1
+REVIEW_DEEPSEEK_COUNT = 0
 REVIEW_CASCADE_STAGE = "review-cascade"
-REVIEW_DEEPSEEK_STAGES = ("review-ds-1", "review-ds-2", "review-ds-3")
-
-
-def review_stages() -> tuple[Stage, ...]:
-    """The four review stages every review step runs, in parallel."""
-    return (Stage(REVIEW_CASCADE_STAGE, "review", "Review (cascade model)"),
-            *(Stage(name, "review", f"Review (DeepSeek {i})")
-              for i, name in enumerate(REVIEW_DEEPSEEK_STAGES, start=1)))
-
+SECURITY_STAGE = "security"
+REVIEW_DEEPSEEK_STAGES: tuple[str, ...] = ()
 
 TEST_AUDIT_STAGE = "test-audit"
 METHODOLOGY_AUDIT_STAGE = "methodology-audit"
 DRY_RUN_STAGE = "dry-run"
+
+PARALLEL_GATE_STAGES: tuple[Stage, ...] = (
+    Stage(REVIEW_CASCADE_STAGE, "review", "Review (cascade model)"),
+    Stage(SECURITY_STAGE, "security", "Security scan"),
+    Stage(TEST_AUDIT_STAGE, "review", "Test audit"),
+    Stage(METHODOLOGY_AUDIT_STAGE, "review", "Methodology audit"),
+)
+
 PRE_MERGE_AUDIT_STAGES: tuple[Stage, ...] = (
     Stage(TEST_AUDIT_STAGE, "review", "Test audit"),
     Stage(METHODOLOGY_AUDIT_STAGE, "review", "Methodology audit"),
     Stage(DRY_RUN_STAGE, "review", "Dry run"),
 )
+
+
+def review_stages() -> tuple[Stage, ...]:
+    """The review stage(s) for medium rigor (cascade model only; DeepSeek passes retired)."""
+    return (Stage(REVIEW_CASCADE_STAGE, "review", "Review (cascade model)"),)
+
+
+def parallel_gate_stages(level: str) -> tuple[Stage, ...]:
+    """Post-acceptance read-only gates that run concurrently in one barrier."""
+    if level in ("high", "xhigh"):
+        return PARALLEL_GATE_STAGES
+    if level == "medium":
+        return review_stages()
+    return ()
 
 
 PIPELINES: dict[str, tuple[Stage, ...]] = {
@@ -62,16 +77,12 @@ PIPELINES: dict[str, tuple[Stage, ...]] = {
                       *((s.name, s.role, s.label) for s in review_stages()),
                       ("merge", "merge", "Train merge")),
     "high": _stages(("implement", "implement", "Implement"), ("acceptance", "acceptance", "Acceptance"),
-                    ("verify", "verify", "Verify"),
-                    *((s.name, s.role, s.label) for s in review_stages()),
-                    ("security", "security", "Security scan"),
-                    *((s.name, s.role, s.label) for s in PRE_MERGE_AUDIT_STAGES),
+                    *((s.name, s.role, s.label) for s in PARALLEL_GATE_STAGES),
+                    (DRY_RUN_STAGE, "review", "Dry run"),
                     ("merge", "merge", "Train merge")),
     "xhigh": _stages(("implement", "implement", "Implement"), ("acceptance", "acceptance", "Acceptance"),
-                     ("verify", "verify", "Verify"),
-                     *((s.name, s.role, s.label) for s in review_stages()),
-                     ("security", "security", "Security audit"),
-                     *((s.name, s.role, s.label) for s in PRE_MERGE_AUDIT_STAGES),
+                     *((s.name, s.role, s.label) for s in PARALLEL_GATE_STAGES),
+                     (DRY_RUN_STAGE, "review", "Dry run"),
                      ("merge", "merge", "Train merge")),
 }
 
@@ -139,11 +150,21 @@ def stage_index(level: str, name: str) -> int:
     return -1
 
 
+_LEGACY_STAGE_ALIASES: dict[str, str] = {
+    "verify": "acceptance",
+    "review-ds-1": REVIEW_CASCADE_STAGE,
+    "review-ds-2": REVIEW_CASCADE_STAGE,
+    "review-ds-3": REVIEW_CASCADE_STAGE,
+}
+
+
 def next_stage(level: str, current: str | None) -> Stage | None:
     stages = PIPELINES[level]
     if current is None:
         return stages[0]
     names = [s.name for s in stages]
+    if current not in names and current in _LEGACY_STAGE_ALIASES:
+        current = _LEGACY_STAGE_ALIASES[current]
     if current not in names:
         return stages[0]
     index = names.index(current) + 1

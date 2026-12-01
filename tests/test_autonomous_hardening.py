@@ -87,9 +87,10 @@ class StageStallCounterTests(unittest.TestCase):
     def test_constants_and_stage_index(self) -> None:
         self.assertEqual(rigor.DECISION_AFTER, 5)
         self.assertEqual(rigor.MAX_CUMULATIVE_ATTEMPTS, 25)
-        self.assertLess(rigor.stage_index("high", "implement"), rigor.stage_index("high", "verify"))
-        self.assertLess(rigor.stage_index("high", "verify"), rigor.stage_index("high", "review-cascade"))
-        self.assertLess(rigor.stage_index("high", "review-cascade"), rigor.stage_index("high", "merge"))
+        self.assertLess(rigor.stage_index("high", "implement"), rigor.stage_index("high", "acceptance"))
+        self.assertLess(rigor.stage_index("high", "acceptance"), rigor.stage_index("high", "review-cascade"))
+        self.assertLess(rigor.stage_index("high", "review-cascade"), rigor.stage_index("high", "dry-run"))
+        self.assertLess(rigor.stage_index("high", "dry-run"), rigor.stage_index("high", "merge"))
         self.assertEqual(rigor.stage_index("high", "nonexistent"), -1)
 
     def test_forward_progress_across_stages_resets_stall_and_completes_past_5_attempts(self) -> None:
@@ -107,8 +108,8 @@ class StageStallCounterTests(unittest.TestCase):
         fail_plan = [
             "implement", "implement",
             "acceptance", "acceptance",
-            "verify", "verify",
             "review-cascade", "review-cascade",
+            "dry-run", "dry-run",
             "merge", "merge",
         ]
         attempt_idx = {"n": 0}
@@ -145,8 +146,8 @@ class StageStallCounterTests(unittest.TestCase):
         self.addCleanup(store.close)
         self.addCleanup(sup.tracking.close)
 
-        # Fail at verify, then regress to acceptance, then implement x3 => 5 non-advancing failures.
-        fail_stages = ["verify", "acceptance", "implement", "implement", "implement"]
+        # Fail at review-cascade, then regress to acceptance, then implement x3 => 5 non-advancing failures.
+        fail_stages = ["review-cascade", "acceptance", "implement", "implement", "implement"]
         idx = {"n": 0}
 
         def fake_run_stage(task, stage, level, worktree, findings):
@@ -177,12 +178,12 @@ class StageStallCounterTests(unittest.TestCase):
         self.addCleanup(store.close)
         self.addCleanup(sup.tracking.close)
 
-        # Oscillate implement (0) -> verify (2) so stall count keeps resetting to 1 or 2 (< 5),
+        # Oscillate implement (0) -> review-cascade (2) so stall count keeps resetting to 1 or 2 (< 5),
         # proving the 25-attempt cumulative circuit breaker still halts runaway tasks.
         count = {"n": 0}
 
         def fake_run_stage(task, stage, level, worktree, findings):
-            want = "implement" if (count["n"] % 2 == 0) else "verify"
+            want = "implement" if (count["n"] % 2 == 0) else "review-cascade"
             if stage.name == want:
                 count["n"] += 1
                 return False, f"oscillating failure {count['n']}", "sim-s"
@@ -970,13 +971,12 @@ class SimulatorDefaultDisabledAndAgyBootRetryTests(unittest.TestCase):
         self.assertEqual(
             seen_stages,
             [
-                # Pass 1: full 8 stages + merge (fails)
-                "implement", "acceptance", "verify", "review-cascade", "security",
-                "test-audit", "methodology-audit", "dry-run", "merge",
-                # Pass 2: non-tier-2 delta -> implement, acceptance, verify, merge (fails)
-                "implement", "acceptance", "verify", "merge",
-                # Pass 3: tier-2 delta -> implement, acceptance, verify, review-cascade, merge (passes)
-                "implement", "acceptance", "verify", "review-cascade", "merge",
+                # Pass 1: implement, acceptance, parallel barrier (review-cascade), dry-run, merge (fails)
+                "implement", "acceptance", "review-cascade", "dry-run", "merge",
+                # Pass 2: non-tier-2 delta -> implement, acceptance, merge (fails)
+                "implement", "acceptance", "merge",
+                # Pass 3: tier-2 delta -> implement, acceptance, review-cascade, merge (passes)
+                "implement", "acceptance", "review-cascade", "merge",
             ],
         )
 

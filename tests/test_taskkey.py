@@ -156,8 +156,7 @@ class Keys(unittest.TestCase):
         repo = Repo(self)
         base = repo.commit({"data/x.txt": "x\n"})
         cache = taskkey.WorkCache(repo.run_dir(), "run-1")
-        gates = [ACCEPTANCE, MERGE, rigor.stage("high", "verify"),
-                 rigor.stage("high", "security"), *rigor.review_stages()]
+        gates = [ACCEPTANCE, MERGE, *rigor.parallel_gate_stages("high")]
         for stage in gates:
             self.assertFalse(taskkey.cacheable(stage), f"{stage.name} must always run")
             key = taskkey.task_key(repo.path, task("a", owns=["data/x.txt"]), base, choice(),
@@ -199,9 +198,7 @@ class Keys(unittest.TestCase):
     def test_only_work_is_cacheable(self):
         """4.1, 4.2, 5.1 and 6.5: a hit may skip the work and no check."""
         self.assertTrue(taskkey.cacheable(IMPLEMENT))
-        for stage in (ACCEPTANCE, MERGE,
-                      rigor.stage("high", "verify"), rigor.stage("high", "security"),
-                      *rigor.review_stages()):
+        for stage in (ACCEPTANCE, MERGE, *rigor.parallel_gate_stages("high")):
             self.assertFalse(taskkey.cacheable(stage), f"{stage.name} must always run")
 
 
@@ -570,10 +567,10 @@ class EvictOnGateFailure(Run):
         self.assertEqual(int(store.read("/plan/tasks/a/attempts") or 0), 0)
 
     def test_t5_a_verify_failure_evicts(self):
-        """R1: a failed verify stage evicts the commit it judged."""
+        """R1: a failed review-cascade gate evicts the commit it judged."""
         sup, store, hooks = self.supervisor([task("a")], rigor_name="high")
-        calls = self._fail_once(sup, "verify", "verify: the change misses the goal")
-        self.assertTrue(self._until_logged(sup, hooks, store, "evicted: verify failed on"),
+        calls = self._fail_once(sup, rigor.REVIEW_CASCADE_STAGE, "review-cascade: the change misses the goal")
+        self.assertTrue(self._until_logged(sup, hooks, store, "evicted: review-cascade failed on"),
                         store.read("/timeline"))
         self.assertEqual(calls["n"], 1)
 
