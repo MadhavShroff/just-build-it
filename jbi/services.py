@@ -969,10 +969,11 @@ class ServiceManager:
         lines.append('wait "$jbi_child"')
         script = work / "run.sh"
         script.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        node_heap_mb = 6144 if spec.memory_gb >= 8 else 4096
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(sandbox._home()),
                "USER": os.environ.get("USER", "jbi"), "LANG": os.environ.get("LANG", "C.UTF-8"),
                "TMPDIR": "/tmp", "JBI_SERVICE": spec.name, "JBI_SERVICE_DATA": str(data),
-               "PORT": str(spec.port), "NODE_OPTIONS": "--max-old-space-size=4096"}
+               "PORT": str(spec.port), "NODE_OPTIONS": f"--max-old-space-size={node_heap_mb}"}
         for key, value in spec.env:
             env[key] = substitute(value, deps, own)
         argv = [shutil.which("bwrap") or "bwrap", "--unshare-all", "--die-with-parent", "--new-session",
