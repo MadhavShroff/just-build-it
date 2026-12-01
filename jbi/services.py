@@ -230,9 +230,6 @@ def _spec(name: str, raw: Any) -> ServiceSpec:
     if kind == "container" and (memory < 1 or memory != int(memory)):
         raise ServicesConfigError(f"{where}.memory_gb must be a whole number of 1 or more for a container")
     health = _health(raw.get("health"), f"{where}.health", kind)
-    if kind == "container" and raw.get("depends_on"):
-        raise ServicesConfigError(f"{where}.depends_on: a container service has no network, so it "
-                                  "cannot depend on another service")
     if kind == "process" and health.kind == "cmd":
         raise ServicesConfigError(f"{where}.health: a cmd health check runs only inside a container; "
                                   "use tcp or http for a process service")
@@ -269,6 +266,20 @@ def parse_config(doc: Any) -> ServicesConfig:
         for dep in spec.depends_on:
             if dep not in specs:
                 raise ServicesConfigError(f"services.{spec.name}.depends_on names unknown service {dep!r}")
+        if spec.kind == "container" and spec.depends_on:
+            if len(spec.depends_on) > 1:
+                raise ServicesConfigError(
+                    f"services.{spec.name}.depends_on: a container service can share a network with at most one container dependency"
+                )
+            dep_spec = specs[spec.depends_on[0]]
+            if dep_spec.kind != "container":
+                raise ServicesConfigError(
+                    f"services.{spec.name}.depends_on: a container service cannot depend on process service {dep_spec.name!r}"
+                )
+            if dep_spec.port == spec.port:
+                raise ServicesConfigError(
+                    f"services.{spec.name}.port collides with shared-network dependency {dep_spec.name!r} on port {spec.port}"
+                )
         text = " ".join([*(v for _, v in spec.env), spec.start, *spec.build, *spec.args, spec.uri])
         for ref, _attr in REF_RE.findall(text):
             if ref not in spec.depends_on:
@@ -1019,13 +1030,18 @@ class ServiceManager:
 
     def _start_container(self, lease: Lease, spec: ServiceSpec, deps, own, log: Path, public: Path,
                          uri: str, job: str, beat) -> Running:
+        net_arg = "none"
         if spec.depends_on:
-            raise ServiceError(f"{spec.name}: a container service has no network, so it cannot "
-                               "depend on another service")
+            if len(spec.depends_on) != 1:
+                raise ServiceError(f"{spec.name}: a container service can share a network with at most one container dependency")
+            dep_running = lease.running.get(spec.depends_on[0])
+            if dep_running is None or not dep_running.container:
+                raise ServiceError(f"{spec.name}: container dependency {spec.depends_on[0]!r} has no running container")
+            net_arg = f"container:{dep_running.container}"
         container = f"jbi-svc-{os.urandom(5).hex()}"
         mem, cpus = int(spec.memory_gb), spec.cpus
         cores = max(1, int(-(-cpus // 1)))
-        argv = [self.docker, "run", "--rm", "--init", "--name", container, "--network", "none",
+        argv = [self.docker, "run", "--rm", "--init", "--name", container, "--network", net_arg,
                 "--memory", f"{mem}g", "--memory-swap", f"{mem}g", "--cpus", f"{cpus:g}",
                 "--cpuset-cpus", f"0-{cores - 1}" if cores > 1 else "0", "--pids-limit", "512",
                 "--cap-drop", "ALL", *[x for cap in CONTAINER_CAPS for x in ("--cap-add", cap)],
