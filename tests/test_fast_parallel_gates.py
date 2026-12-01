@@ -84,6 +84,14 @@ class FastPipelineLayoutTests(unittest.TestCase):
                 },
             })
 
+    def test_unix_dialer_rejects_overlong_af_unix_socket_path(self) -> None:
+        long_path = Path("/home/user/" + "a" * 100 + "/ui-standalone.sock")
+        with self.assertRaises(ValueError):
+            services_mod.unix_dialer(long_path)
+        short_path = Path("/tmp/jbilis-1234/ui.sock")
+        dial = services_mod.unix_dialer(short_path)
+        self.assertTrue(callable(dial))
+
 
 class ParallelGateExecutionTests(RunFixture):
     def test_all_four_post_acceptance_gates_run_in_parallel(self) -> None:

@@ -448,10 +448,14 @@ class Bridge:
 
 
 def unix_dialer(path: Path) -> Callable[[], socket.socket]:
+    raw = str(path)
+    if len(raw.encode("utf-8")) >= 108:
+        raise ValueError(f"AF_UNIX socket path exceeds 107 bytes ({len(raw.encode('utf-8'))}): {raw}")
+
     def dial() -> socket.socket:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(10)
-        s.connect(str(path))
+        s.connect(raw)
         s.settimeout(None)
         return s
     return dial
@@ -626,6 +630,7 @@ class Running:
     uri: str
     container: str | None = None
     bridges: list[Bridge] = field(default_factory=list)
+    listen_dir: Path | None = None
 
 
 @dataclass
@@ -940,9 +945,13 @@ class ServiceManager:
     def _start_process(self, lease: Lease, spec: ServiceSpec, deps, own, snapshot: Path, work: Path,
                        log: Path, public: Path, uri: str, job: str, beat) -> Running:
         from claude_mux_lite import sandbox
-        data, listen = work / "data", work / "listen"
+        data = work / "data"
         data.mkdir()
-        listen.mkdir()
+        # Keep the host-side listen directory under socket_root (/tmp) so
+        # Linux AF_UNIX sun_path (108-byte limit) never overflows on deep run_dir paths.
+        self.socket_root.mkdir(parents=True, exist_ok=True)
+        listen = Path(tempfile.mkdtemp(prefix="jbilis-", dir=str(self.socket_root)))
+        os.chmod(listen, 0o700)
         exit_file = f"{LISTEN_MOUNT}/{spec.name}.exit"
         lines = ["set -e", f'trap \'jbi_rc=$?; printf "%s\\n" "$jbi_rc" > {shlex.quote(exit_file)}\' EXIT',
                  f"cd {shlex.quote(str(snapshot))}"]
@@ -985,7 +994,7 @@ class ServiceManager:
         beat(f"admit {spec.name}")
         gid = self.gate.run(job, command, spec.memory_gb, spec.cpus)
         self._register(gid, lease, spec, None)
-        running = Running(spec, gid, log, public, uri)
+        running = Running(spec, gid, log, public, uri, listen_dir=listen)
         inner = listen / f"{spec.name}.sock"
         exited = listen / f"{spec.name}.exit"
         try:
@@ -1091,6 +1100,8 @@ class ServiceManager:
         gone, _text = self.gate.stop(running.gate_id)
         if running.container:
             subprocess.run([self.docker, "rm", "-f", running.container], capture_output=True, timeout=60)
+        if running.listen_dir is not None:
+            shutil.rmtree(running.listen_dir, ignore_errors=True)
         if gone:
             self._unregister(running.gate_id)
 
