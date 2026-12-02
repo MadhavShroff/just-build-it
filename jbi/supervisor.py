@@ -1993,17 +1993,30 @@ class Supervisor:
             if names:
                 if self.services_config is None:
                     return False, "exit 1\nthe task lists services but .jbi/services.json is absent"
-                try:
-                    # Acceptance tests the committed head, never the agent's live files: any
-                    # service that the agent left running stops first, then all start fresh.
-                    self.services.end_task(tid)
-                    head = wt.head(worktree, "HEAD")
-                    if not head:
-                        return False, "exit 1\nacceptance needs a committed head to build services from"
-                    lease = self.services.up(tid, names, f"commit:{head}",
-                                             config=self.services_config, worktree=worktree)
-                except (services_mod.ServiceError, services_mod.ServicesConfigError) as error:
-                    return False, f"exit 1\nservices did not start: {error}"
+                head = wt.head(worktree, "HEAD")
+                if not head:
+                    return False, "exit 1\nacceptance needs a committed head to build services from"
+                lease = None
+                while True:
+                    try:
+                        # Acceptance tests the committed head, never the agent's live files: any
+                        # service that the agent left running stops first, then all start fresh.
+                        self.services.end_task(tid)
+                        lease = self.services.up(tid, names, f"commit:{head}",
+                                                 config=self.services_config, worktree=worktree)
+                        break
+                    except (services_mod.ServiceError, services_mod.ServicesConfigError) as error:
+                        msg = str(error)
+                        if not self._is_transient_gate_refusal(msg) or self._stopping:
+                            return False, f"exit 1\nservices did not start: {msg}"
+                        self.store.log("services", f"{tid}: acceptance waiting for GATE capacity ({msg[:160]})", task=tid)
+                        waited = 0.0
+                        while waited < self._gate_retry_interval and not self._stopping:
+                            step = min(0.25, self._gate_retry_interval - waited)
+                            time.sleep(step)
+                            waited += step
+                        if self._stopping or self.store.read(f"/plan/tasks/{tid}/status") == "paused":
+                            return False, f"exit 1\nservices did not start: {msg}"
                 services_dir, extra = lease.sock_dir, lease.env()
             acc_argv = acceptance_argv(task["acceptance"], worktree, services_dir=services_dir,
                                        home_allow=(self.services_config.home_allow
