@@ -3093,7 +3093,13 @@ class Supervisor:
         elif action == "resume":
             # Continue from the stage after the last completed one, with the same attempts.
             # A released lease is taken again the normal way when the scheduler admits the task.
-            self._task_update(task, status="ready", paused_by=None, paused_from=None, hold=None)
+            # A task whose in-run dependencies are not yet merged returns to "blocked", never "ready",
+            # so summary views stay truthful while ready_tasks waits for its deps.
+            tasks = (self.store.read("/plan/tasks") or {})
+            deps = (tasks.get(task) or {}).get("deps") or []
+            deps_met = all((tasks.get(d) or {}).get("status") == waves.DONE for d in deps)
+            next_status = "ready" if deps_met else "blocked"
+            self._task_update(task, status=next_status, paused_by=None, paused_from=None, hold=None)
         else:
             # Retry: back to implement. Attempts and attempt_history stay for escalation;
             # consecutive stage_stall_count and retry_attempts_anchor reset so a user retry gets a fresh window.

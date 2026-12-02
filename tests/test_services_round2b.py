@@ -168,6 +168,27 @@ class HoldSurvivesRestart(unittest.TestCase):
         cli.prepare_resume(store, offline=True)
         self.assertEqual(store.read("/plan/tasks/A/status"), "ready")
 
+    def test_resuming_a_held_task_with_unmet_deps_sets_blocked_not_ready(self):
+        tmp = Path(tempfile.mkdtemp(prefix="jbi-r2b-hold-deps-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        _origin, repo, _base = _make_repo_with_origin(tmp)
+        sup, store = _make_supervisor(tmp, repo, [
+            {"id": "A", "title": "A", "goal": "G", "deps": [], "owns": ["src/a.ts"], "acceptance": "true"},
+            {"id": "B", "title": "B", "goal": "G", "deps": ["A"], "owns": ["src/b.ts"], "acceptance": "true"},
+        ], rigor_level="vibe", name="hold-deps")
+        self.addCleanup(store.close)
+        self.addCleanup(sup.tracking.close)
+        sup._task_update("A", status="paused", hold="waits for OUT-1")
+        sup._task_update("B", status="paused", hold="waits for OUT-1")
+        sup.control("A", "resume")
+        sup.control("B", "resume")
+        self.assertEqual(store.read("/plan/tasks/A/status"), "ready")
+        self.assertEqual(store.read("/plan/tasks/B/status"), "blocked")
+        # Reconciling a previously mislabeled ready task on restart also restores blocked.
+        sup._task_update("B", status="ready")
+        cli.prepare_resume(store, offline=True)
+        self.assertEqual(store.read("/plan/tasks/B/status"), "blocked")
+
 
 class OldPauseCarry(unittest.TestCase):
     """2026-11-30: a run paused before F3 carries no paused_by. The operator lists those

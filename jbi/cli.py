@@ -406,9 +406,16 @@ def prepare_resume(store: Store, *, offline: bool = False) -> list[str]:
                     else:
                         break
                 resume_after = last_passed
-            changes.set("plan", "tasks", tid, "status", "ready")
+            deps = task.get("deps") or []
+            deps_met = all((tasks.get(d) or {}).get("status") == "merged" for d in deps)
+            changes.set("plan", "tasks", tid, "status", "ready" if deps_met else "blocked")
             changes.set("plan", "tasks", tid, "resume_after", resume_after)
-            resumed_tasks.append(tid)
+            if deps_met:
+                resumed_tasks.append(tid)
+        elif status == "ready":
+            deps = task.get("deps") or []
+            if deps and not all((tasks.get(d) or {}).get("status") == "merged" for d in deps):
+                changes.set("plan", "tasks", tid, "status", "blocked")
         elif status == "blocked":
             deps = task.get("deps") or []
             if deps and all((tasks.get(d) or {}).get("status") == "merged" for d in deps):
