@@ -244,13 +244,17 @@ function fly(ids, instant, ms = 1100) {
   // Zoom out a little on long moves, so the eye keeps the context (a "flight" between two places).
   const far = Math.hypot((target.x + target.w / 2) - (from.x + from.w / 2), (target.y + target.h / 2) - (from.y + from.h / 2)) > Math.max(from.w, target.w) * 0.6;
   return new Promise(res => {
+    let finished = false;
+    const finish = () => { if (finished) return; finished = true; cancelAnimationFrame(camRaf); cam = target; setVB(cam); res(); };
+    setTimeout(finish, ms + 250);                  // a throttled or paused frame clock never blocks the scene
     const step = now => {
+      if (finished) return;
       const k = Math.min(1, (now - t0) / ms), e = k < 0.5 ? 16 * k ** 5 : 1 - Math.pow(-2 * k + 2, 5) / 2;
       const lift = far ? Math.sin(Math.PI * k) * 0.35 : 0;
       const v = {}; for (const q of ["x", "y", "w", "h"]) v[q] = from[q] + (target[q] - from[q]) * e;
       const cx = v.x + v.w / 2, cy = v.y + v.h / 2; v.w *= 1 + lift; v.h *= 1 + lift; v.x = cx - v.w / 2; v.y = cy - v.h / 2;
       cam = v; setVB(cam);
-      if (k < 1) camRaf = requestAnimationFrame(step); else { cam = target; setVB(cam); res(); }
+      if (k < 1) camRaf = requestAnimationFrame(step); else finish();
     };
     camRaf = requestAnimationFrame(step);
   });
