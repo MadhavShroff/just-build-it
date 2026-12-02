@@ -555,12 +555,13 @@ def _extract_ownership_gap_findings(detail: str, current_owns: Iterable[str]) ->
             continue
         named_paths: list[str] = []
         if m_oos and m_oos.group(1):
-            bracket_raw = m_oos.group(1).strip().strip("`\"'")
-            if "/" in bracket_raw:
-                try:
-                    named_paths.append(tracking_mod.normalize_path(bracket_raw))
-                except Exception:
-                    pass
+            for part in m_oos.group(1).split(","):
+                bracket_raw = re.sub(r":\d+(?:-\d+)?$", "", part.strip().strip("`\"'"))
+                if "/" in bracket_raw:
+                    try:
+                        named_paths.append(tracking_mod.normalize_path(bracket_raw))
+                    except Exception:
+                        pass
         if not named_paths:
             for tok in _PATH_TOKEN_RE.findall(body):
                 cleaned = tok.strip("`\"'.,;:()[]")

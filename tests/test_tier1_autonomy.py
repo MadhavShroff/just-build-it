@@ -68,6 +68,16 @@ class Tier1AutonomyTests(unittest.TestCase):
         }]
         self.assertEqual([f for f in dag_lint.lint_tasks(tasks_clean, tree) if f.code == "L018"], [])
 
+    def test_extract_ownership_gap_strips_line_range_suffixes(self) -> None:
+        detail = (
+            "OUT_OF_SCOPE [src/a.ts:98]: owned after auto-widen\n"
+            "OUT_OF_SCOPE [src/b.ts:417-433, src/c.ts:12]: both owned\n"
+            "OUT_OF_SCOPE [src/unowned.ts:55]: still unowned\n"
+        )
+        gaps = sup_mod._extract_ownership_gap_findings(detail, ["src/a.ts", "src/b.ts", "src/c.ts"])
+        self.assertEqual(len(gaps), 1)
+        self.assertIn("src/unowned.ts:55", gaps[0])
+
 
 if __name__ == "__main__":
     unittest.main()
