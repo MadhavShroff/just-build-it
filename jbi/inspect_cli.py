@@ -296,7 +296,7 @@ def build_blockers(envelope: dict, fleet: dict | None = None) -> dict:
                 "last_finding": last_finding,
             })
 
-    repo = run.get("repo") or info.get("repo")
+    repo = run.get("target") or run.get("repo") or info.get("repo")
     additive = tracking_mod.load_additive_paths(repo)
     leases = _lease_conflicts(tasks, fleet, additive=additive)
     qp = cas.get("quota_pause")
