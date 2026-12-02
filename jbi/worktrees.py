@@ -295,6 +295,42 @@ def create_worktree(repo: Path, task: str, base: str, root: Path) -> Path:
     return path
 
 
+def _clean_untracked_test_outputs(path: Path) -> list[str]:
+    """Remove untracked `.out/` test-artifact files/dirs before branch/parked checkout.
+
+    Never touches tracked files or non-`.out` untracked files.
+    """
+    cleaned: list[str] = []
+    if not (path / ".git").exists():
+        return cleaned
+    status = git(path, "status", "--porcelain", "--untracked-files=all", check=False)
+    roots_to_remove: set[Path] = set()
+    for line in status.splitlines():
+        if not line.startswith("?? "):
+            continue
+        rel = line[3:].strip().strip('"')
+        parts = Path(rel).parts
+        if ".out" not in parts:
+            continue
+        idx = parts.index(".out")
+        out_dir = (path / Path(*parts[: idx + 1])).resolve()
+        try:
+            out_dir.relative_to(path.resolve())
+        except ValueError:
+            continue
+        roots_to_remove.add(out_dir)
+    for target in sorted(roots_to_remove):
+        try:
+            if target.is_symlink() or target.is_file():
+                target.unlink()
+            elif target.is_dir():
+                shutil.rmtree(target)
+            cleaned.append(str(target.relative_to(path.resolve())))
+        except OSError:
+            continue
+    return cleaned
+
+
 def restore_worktree(repo: Path, task: str, base: str, root: Path, expected_head: str | None = None) -> Path:
     """Attach a released task to its exact parked branch. Never overwrite existing work."""
     path = root / task
@@ -311,6 +347,8 @@ def restore_worktree(repo: Path, task: str, base: str, root: Path, expected_head
     if current_branch_or_none(path) == branch:
         return path
     if expected_head is not None and head(repo, branch) == expected_head:
+        if (path / ".git").exists() and dirty_paths(path):
+            _clean_untracked_test_outputs(path)
         if (path / ".git").exists() and dirty_paths(path):
             raise GitError(f"task {task} has dirty or untracked work; branch-checkout refused")
         if not (path / ".git").exists():
@@ -330,6 +368,8 @@ def restore_worktree(repo: Path, task: str, base: str, root: Path, expected_head
     matches = [ref for ref in refs if expected_head is None or head(repo, ref) == expected_head]
     if len(matches) != 1:
         raise GitError(f"task {task} has {len(matches)} parked refs matching its recorded head")
+    if (path / ".git").exists() and dirty_paths(path):
+        _clean_untracked_test_outputs(path)
     if (path / ".git").exists() and dirty_paths(path):
         raise GitError(f"task {task} has dirty or untracked work; parked-checkout refused")
     if not (path / ".git").exists():

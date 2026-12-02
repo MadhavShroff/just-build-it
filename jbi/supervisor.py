@@ -291,6 +291,17 @@ _LINE_LEASE_GAP_RE = re.compile(
     r"(?:\[BLOCKED\]\[(?:LEASE|HIGH)\]|OUT_OF_SCOPE\b|LEASE GAP:|MISSING_LEASE:|blocked on unleased|refused the write|does not own|lease excludes|outside (?:the |this |[A-Za-z0-9._-]+\s+)?(?:current )?(?:owned\s+paths?\b|owns\b|write[- ]lease\b|lease\b)|unleased\b|Read-only file system|EROFS)",
     re.I,
 )
+_NON_CODE_CHURN_RE = re.compile(
+    r"(?:merge-conflict|conflicts\s+with\s+develop|CI\s+merge-blocked|with\s+conflict\s+markers\s+in\s+owned\s+files)",
+    re.IGNORECASE,
+)
+
+
+def _is_non_code_merge_churn(detail: str) -> bool:
+    """True when a failure is purely a develop-moved merge conflict rather than a code defect."""
+    return bool(_NON_CODE_CHURN_RE.search(str(detail or "")))
+
+
 _OUT_OF_SCOPE_HEAD_RE = re.compile(r"^OUT_OF_SCOPE(?:\s*\[([^\]]+)\])?\s*:\s*(.+)$")
 _BLOCKED_OWNERSHIP_HEAD_RE = re.compile(r"^BLOCKED(?:\s*\[[^\]]+\])?\s*:\s*(.+)$")
 _OWNERSHIP_PHRASE_RE = re.compile(
@@ -2086,18 +2097,29 @@ class Supervisor:
                 stage_name = None
                 continue
             latest_task = self.store.read(f"/plan/tasks/{tid}") or task
-            attempts = int(latest_task.get("attempts", 0) or 0) + 1
+            prev_attempts = int(latest_task.get("attempts", 0) or 0)
+            prev_history = list(latest_task.get("attempt_history") or [])
+            non_code_churn = _is_non_code_merge_churn(detail) and not ownership_gaps
+            recent_churn = sum(1 for h in prev_history[-3:] if (h or {}).get("non_code_churn"))
+            preserve_budget = non_code_churn and recent_churn < 3
+            attempts = prev_attempts if preserve_budget else prev_attempts + 1
             anchor = int(latest_task.get("retry_attempts_anchor", 0) or 0)
             findings = _summarize_findings(detail)
-            prev_history = list(latest_task.get("attempt_history") or [])
-            stage_stall_count = _compute_stage_stall(
-                level, prev_history, latest_task.get("stage_stall_count"), stage.name
+            stage_stall_count = (
+                int(latest_task.get("stage_stall_count", 0) or 0)
+                if preserve_budget
+                else _compute_stage_stall(
+                    level, prev_history, latest_task.get("stage_stall_count"), stage.name
+                )
             )
             # Variable forms are read only from the acceptance command's own output; an agent stage's
             # text is free prose and gives only JBI's own phrases and a refused local connection (F1).
             env_reason = services_mod.environment_reason(detail, services_mod.env_names(self.services_config),
                                                          acceptance_output=stage.role == "acceptance")
             entry = {"stage": stage.name, "findings": findings}
+            if preserve_budget:
+                entry["non_code_churn"] = True
+                self.store.log("git", f"{tid}: mechanical merge-conflict retry (attempt budget preserved)", task=tid)
             if env_reason:
                 entry["env_reason"] = env_reason
             if ownership_gaps:
@@ -2787,6 +2809,39 @@ class Supervisor:
             self.store.wait(self.store.seq, self.sibling_lease_poll_interval)
         return False
 
+    def _maybe_refresh_derived_pins(self, tid: str, worktree: Path, pinned: tuple | None) -> None:
+        """Run the repo's deterministic pin-refresh hook (if present) after syncing origin/develop."""
+        hook = worktree / "scripts" / "lib" / "ops" / "refresh-a02-rc-pin.mjs"
+        if not hook.is_file():
+            return
+        try:
+            proc = subprocess.run(
+                ["node", str(hook)],
+                cwd=str(worktree), capture_output=True, text=True,
+                stdin=subprocess.DEVNULL, timeout=30, env=wt._host_env(),
+            )
+            if proc.returncode != 0:
+                return
+            changed = wt.git(worktree, "status", "--porcelain", "--", "tangram-backend/nest-backend/docs/runbooks/a02-auth-deployment.rc.json", check=False).strip()
+            if not changed:
+                return
+            pin_rel = "tangram-backend/nest-backend/docs/runbooks/a02-auth-deployment.rc.json"
+            if pinned is not None:
+                wt.trusted_git(*pinned, Path(worktree).resolve(), "add", pin_rel, check=False)
+                wt.trusted_git(*pinned, Path(worktree).resolve(), "commit", "-m", "chore(jbi): refresh a02-auth-deployment.rc.json storeRegistryHash after develop sync", check=False)
+            else:
+                subprocess.run(
+                    ["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-c", "commit.gpgSign=false", "-C", str(worktree), "add", pin_rel],
+                    capture_output=True, text=True, stdin=subprocess.DEVNULL, env=wt._host_env(),
+                )
+                subprocess.run(
+                    ["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-c", "commit.gpgSign=false", "-C", str(worktree), "commit", "-m", "chore(jbi): refresh a02-auth-deployment.rc.json storeRegistryHash after develop sync"],
+                    capture_output=True, text=True, stdin=subprocess.DEVNULL, env=wt._host_env(),
+                )
+            self.store.log("git", f"{tid}: deterministically refreshed a02-auth-deployment.rc.json pin after develop sync", task=tid)
+        except Exception:
+            pass
+
     def _sync_with_origin_base(self, tid: str, worktree: Path, base_branch: str) -> tuple[bool, list[str]]:
         """Fetch `origin <base_branch>` and merge into `worktree` when `origin/<base_branch>` advanced."""
         if bool(self.store.read("/config/dry_run")) or not (worktree / ".git").exists():
@@ -2820,6 +2875,7 @@ class Supervisor:
                 capture_output=True, text=True, stdin=subprocess.DEVNULL, env=wt._host_env(),
             )
         if merge_proc.returncode == 0:
+            self._maybe_refresh_derived_pins(tid, worktree, pinned)
             wt.refresh_linked_workspace_dists(worktree, source_root=wt.deps_source_root(self.repo))
             wt.purge_tsbuildinfo(worktree)
             new_head = wt.head(worktree, "HEAD")

@@ -79,8 +79,11 @@ class Finding:
 
 
 ERROR, WARNING = "error", "warning"
-_V2_ERRORS = {"L001", "L003", "L004", "L005", "L006", "L016", "L017"}
-_V1_ERRORS = {"L005", "L016"}
+_V2_ERRORS = {"L001", "L003", "L004", "L005", "L006", "L016", "L017", "L018"}
+_V1_ERRORS = {"L005", "L016", "L018"}
+_FORBIDDEN_ACCEPTANCE_ENV_RE = re.compile(
+    r"(?:^|[\s;&|(])(NODE_OPTIONS|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_INSERT_LIBRARIES)\s*=",
+)
 SERVICES_FILE = ".jbi/services.json"
 
 _TEST_DIR_SEGMENTS = frozenset({"test", "tests", "__tests__", "e2e", "__mocks__", "fixtures"})
@@ -424,6 +427,13 @@ def lint_tasks(tasks_list: list[dict[str, Any]], tree: Tree) -> list[Finding]:
                                     "owns it and the task does not list it in 'creates'", own))
 
         acc = str(task.get("acceptance") or "")
+        for m_env in _FORBIDDEN_ACCEPTANCE_ENV_RE.finditer(acc):
+            var_name = m_env.group(1)
+            findings.append(Finding(
+                "L018", tid,
+                f"acceptance command sets {var_name}=, which the bash fence refuses; remove it",
+                var_name,
+            ))
         prefixes = [""] + [p.rstrip("/") + "/" for p in _cwd_prefixes(acc)]
         for path in acceptance_paths(acc):
             candidates = [pre + path for pre in prefixes]
