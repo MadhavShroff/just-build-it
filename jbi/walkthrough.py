@@ -631,13 +631,24 @@ def build(out_dir: Path, dag_text: str, node_id: str, script: dict) -> Path:
 
 
 def build_wave(out_dir: Path, dag_text: str, scripts: dict[str, dict] | None = None,
-               *, title: str | None = None) -> Path:
-    """Build verified animated walkthroughs for every node in a DAG plus a multi-node hub page."""
+               *, title: str | None = None, repo: Path | str | None = None,
+               ref: str = "origin/develop") -> Path:
+    """Build the system atlas (when the repository is known) and the per-node walk-throughs, plus a hub.
+
+    The atlas is the primary view: one stable map of the whole application with this DAG's changes on
+    top (jbi/atlas.py). The per-node flow players stay as detail tabs."""
+    from . import atlas as atlas_mod
     doc = json.loads(dag_text)
     nodes = extract_nodes(doc)
     if not nodes:
         raise ValueError("DAG contains no nodes or tasks")
     out_dir.mkdir(parents=True, exist_ok=True)
+    doc_repo = str(doc.get("repo") or "")
+    repo_path = Path(repo) if repo else (Path(doc_repo) if doc_repo.startswith("/") else None)
+    has_atlas = bool(repo_path and (repo_path / ".git").exists())
+    if has_atlas:
+        atlas_mod.write_atlas(out_dir / "atlas", repo_path, dag_text,
+                              title=title or str(doc.get("project") or "This DAG"), ref=ref)
     built_meta: list[dict[str, Any]] = []
     for node in nodes:
         nid = str(node["id"])
@@ -659,63 +670,102 @@ def build_wave(out_dir: Path, dag_text: str, scripts: dict[str, dict] | None = N
     for m in built_meta:
         nid_e = html.escape(m["id"])
         cards.append(
-            f'<a class="card" href="{nid_e}/index.html">'
+            f'<button class="card" data-id="{nid_e}">'
             f'<div class="cid">{nid_e}</div>'
             f'<div class="ctitle">{html.escape(m["title"])}</div>'
             f'<div class="cmeta">{m["tasks"]} tasks &middot; {m["scenes"]} scenes &middot; '
             f'{m["resources"]} resources &middot; {m["requests"]} flows</div>'
-            f'<div class="cta">Watch animated walkthrough &rarr;</div>'
-            f'</a>'
+            f'</button>'
         )
-    first_id = html.escape(built_meta[0]["id"])
+    first_id = "atlas" if has_atlas else html.escape(built_meta[0]["id"])
+    total_tasks = sum(m["tasks"] for m in built_meta)
+    atlas_tab = ('<button class="tab on" role="tab" aria-selected="true" data-id="atlas">System atlas</button>'
+                 if has_atlas else "")
+    if has_atlas:
+        cards.insert(0, '<button class="card" data-id="atlas"><div class="cid">ATLAS</div>'
+                        '<div class="ctitle">The whole application, with this DAG on top</div>'
+                        '<div class="cmeta">system → components → code → interfaces, data, security · voice-over</div></button>')
+    tabs = atlas_tab + "".join(
+        f'<button class="tab{" on" if (i == 0 and not has_atlas) else ""}" role="tab" aria-selected="{"true" if (i == 0 and not has_atlas) else "false"}" '
+        f'data-id="{html.escape(m["id"])}">{html.escape(m["id"])}<span class="n">{m["tasks"]}</span></button>'
+        for i, m in enumerate(built_meta)
+    )
+    # The hub is one viewport tall (iPad 13" order, 2026-12-02): a single compact bar holds the title, the
+    # node tabs and the overview toggle; the player iframe takes every remaining pixel. The overview cards
+    # sit in a drawer, closed by default. Focus in the player hides this bar too (postMessage).
     hub_html = f"""<!doctype html>
 <html lang="en">
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
 <title>{html.escape(wave_title)} — Animated Walkthrough</title>
 <style>
 :root{{--bg:#0e1014;--panel:#161a21;--line:#2a313c;--text:#e8ebf0;--mute:#9aa3b2;--accent:#7aa2ff;
-  -webkit-font-smoothing:antialiased;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}}
+  -webkit-font-smoothing:antialiased;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-text-size-adjust:100%}}
 *{{box-sizing:border-box}}
-body{{margin:0;background:var(--bg);color:var(--text);min-height:100dvh;display:flex;flex-direction:column}}
-header{{padding:20px 28px;border-bottom:1px solid var(--line);display:flex;gap:16px;align-items:baseline;flex-wrap:wrap}}
-header h1{{margin:0;font-size:20px}}
-header .digest{{color:var(--mute);font-size:12px;font-family:ui-monospace,Menlo,monospace}}
-.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;padding:20px 28px}}
-.card{{display:flex;flex-direction:column;gap:6px;padding:16px 18px;border-radius:14px;background:var(--panel);
-  text-decoration:none;color:var(--text);box-shadow:inset 0 0 0 1px var(--line);transition:box-shadow .2s,transform .15s}}
-.card:hover{{box-shadow:inset 0 0 0 1.5px var(--accent);transform:translateY(-1px)}}
-.cid{{font-size:13px;font-weight:700;color:var(--accent);letter-spacing:.04em}}
-.ctitle{{font-size:16px;font-weight:600}}
-.cmeta{{font-size:12px;color:var(--mute);font-variant-numeric:tabular-nums}}
-.cta{{margin-top:6px;font-size:13px;color:var(--accent);font-weight:600}}
-.tabs{{display:flex;gap:8px;padding:0 28px 12px;flex-wrap:wrap}}
-.tab{{padding:8px 14px;border-radius:10px;background:var(--panel);color:var(--mute);border:1px solid var(--line);cursor:pointer;font:inherit;font-size:13px;font-weight:600}}
+html,body{{height:100%;margin:0;overflow:hidden;overscroll-behavior:none}}
+body{{background:var(--bg);color:var(--text);height:100dvh;display:grid;grid-template-rows:auto auto minmax(0,1fr);
+  padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}}
+.bar{{display:flex;align-items:center;gap:6px 12px;padding:8px 12px;border-bottom:1px solid var(--line);flex-wrap:wrap;min-width:0}}
+.bar h1{{margin:0;font-size:15px;font-weight:650;flex:0 1 auto;min-width:0;text-wrap:balance}}
+.meta{{color:var(--mute);font-size:12px;font-variant-numeric:tabular-nums;word-break:break-all}}
+.ovmeta{{grid-column:1/-1}}
+.tabs{{display:flex;gap:6px;flex:1 1 auto;justify-content:flex-end;flex-wrap:wrap}}
+button{{font:inherit;touch-action:manipulation;cursor:pointer}}
+.tab{{min-height:40px;padding:0 14px;border-radius:10px;background:var(--panel);color:var(--mute);border:1px solid var(--line);
+  font-size:14px;font-weight:650;display:inline-flex;align-items:center;gap:8px;transition:background-color .2s,color .2s}}
+.tab .n{{font-size:11px;font-weight:600;padding:2px 6px;border-radius:999px;background:#232a36;color:var(--mute);font-variant-numeric:tabular-nums}}
 .tab.on{{background:var(--accent);color:#0b0d12;border-color:var(--accent)}}
-iframe{{flex:1;min-height:760px;width:100%;border:0;border-top:1px solid var(--line);background:var(--bg)}}
+.tab.on .n{{background:rgba(11,13,18,.18);color:#0b0d12}}
+#ovbtn{{min-height:40px;padding:0 12px;border-radius:10px;background:transparent;color:var(--mute);border:1px solid var(--line);font-size:13px}}
+#ovbtn[aria-expanded="true"]{{color:var(--text);border-color:var(--accent)}}
+.overview{{display:none;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;padding:10px 12px;border-bottom:1px solid var(--line)}}
+body.ov .overview{{display:grid}}
+.card{{display:flex;flex-direction:column;gap:4px;padding:12px 14px;border-radius:12px;background:var(--panel);text-align:left;
+  color:var(--text);border:0;box-shadow:inset 0 0 0 1px var(--line)}}
+.card.on{{box-shadow:inset 0 0 0 1.5px var(--accent)}}
+.cid{{font-size:12px;font-weight:700;color:var(--accent);letter-spacing:.04em}}
+.ctitle{{font-size:15px;font-weight:600}}
+.cmeta{{font-size:12px;color:var(--mute);font-variant-numeric:tabular-nums}}
+.bar{{grid-row:1}} .overview{{grid-row:2}}
+iframe{{grid-row:3;display:block;width:100%;height:100%;min-height:0;border:0;background:var(--bg)}}
+body.focus .bar,body.focus .overview{{display:none}}
 </style>
-<header>
-  <h1>{html.escape(wave_title)} — Animated Walkthrough</h1>
-  <span class="digest">{html.escape(dd[:28])} &middot; {sum(m["tasks"] for m in built_meta)} tasks across {len(built_meta)} nodes</span>
-</header>
-<section class="grid">{''.join(cards)}</section>
-<div class="tabs" id="tabs">
-  {''.join(f'<button class="tab{" on" if i == 0 else ""}" data-src="{html.escape(m["id"])}/index.html">{html.escape(m["id"])} ({m["tasks"]} tasks)</button>' for i, m in enumerate(built_meta))}
+<div class="bar">
+  <h1>{html.escape(wave_title)}</h1>
+  <div class="tabs" id="tabs" role="tablist">{tabs}</div>
+  <button id="ovbtn" aria-expanded="false" aria-controls="overview">Overview</button>
 </div>
-<iframe id="player" src="{first_id}/index.html" title="Animated walkthrough player"></iframe>
+<section class="overview" id="overview"><div class="meta ovmeta">{total_tasks} tasks · {len(built_meta)} nodes · DAG {html.escape(dd)}</div>{''.join(cards)}</section>
+<iframe id="player" src="{first_id}/index.html?embed=1" title="Animated walkthrough player" allow="fullscreen"></iframe>
 <script>
-document.getElementById("tabs").addEventListener("click", e => {{
-  const b = e.target.closest("button[data-src]");
-  if (!b) return;
-  document.querySelectorAll(".tab").forEach(x => x.classList.toggle("on", x === b));
-  document.getElementById("player").src = b.dataset.src;
+const player = document.getElementById("player");
+function pick(id) {{
+  document.querySelectorAll(".tab").forEach(x => {{ const on = x.dataset.id === id; x.classList.toggle("on", on); x.setAttribute("aria-selected", String(on)); }});
+  document.querySelectorAll(".card").forEach(x => x.classList.toggle("on", x.dataset.id === id));
+  const src = id + "/index.html?embed=1";
+  if (!player.src.endsWith(src)) player.src = src;
+  history.replaceState(null, "", "#" + id);
+}}
+document.getElementById("tabs").addEventListener("click", e => {{ const b = e.target.closest("[data-id]"); if (b) pick(b.dataset.id); }});
+document.getElementById("overview").addEventListener("click", e => {{
+  const b = e.target.closest("[data-id]"); if (!b) return;
+  pick(b.dataset.id); document.body.classList.remove("ov"); document.getElementById("ovbtn").setAttribute("aria-expanded", "false");
 }});
+document.getElementById("ovbtn").addEventListener("click", e => {{
+  const on = !document.body.classList.contains("ov"); document.body.classList.toggle("ov", on); e.currentTarget.setAttribute("aria-expanded", String(on));
+}});
+window.addEventListener("message", e => {{ if (e.data && e.data.jbi === "focus") document.body.classList.toggle("focus", !!e.data.on); }});
+document.addEventListener("keydown", e => {{ if (e.key === "Escape" && document.body.classList.contains("focus")) player.contentWindow.postMessage({{jbi: "focus", on: false}}, "*"); }});
+try {{ if (localStorage.getItem("jbi-wt-focus") === "1") document.body.classList.add("focus"); }} catch (_) {{}}
+const start = decodeURIComponent(location.hash.slice(1));
+if (start && document.querySelector(`.tab[data-id="${{CSS.escape(start)}}"]`)) pick(start);
 </script>
 </html>
 """
     (out_dir / "index.html").write_text(hub_html, encoding="utf-8")
     (out_dir / "manifest.json").write_text(
-        json.dumps({"title": wave_title, "dag_digest": dd, "nodes": built_meta}, indent=2) + "\n",
+        json.dumps({"title": wave_title, "dag_digest": dd, "atlas": has_atlas, "nodes": built_meta}, indent=2) + "\n",
         encoding="utf-8",
     )
     return out_dir
@@ -812,6 +862,8 @@ def add_parser(subparsers: Any) -> Any:
     b.add_argument("dag"); b.add_argument("node"); b.add_argument("out"); b.add_argument("--script")
     bw = sub.add_parser("build-wave", help="compile and build verified walkthroughs for every node in a DAG")
     bw.add_argument("dag"); bw.add_argument("out"); bw.add_argument("--title")
+    bw.add_argument("--repo", default=None, help="repository for the system atlas (default: the DAG's repo)")
+    bw.add_argument("--ref", default="origin/develop", help="git ref the atlas map is drawn from")
     s = sub.add_parser("serve", help="serve a player or wave hub directory and save founder notes")
     s.add_argument("out"); s.add_argument("--bind", default="127.0.0.1"); s.add_argument("--port", type=int, default=8936)
     r = sub.add_parser("revision", help="print all saved notes as one revision request")
@@ -840,7 +892,8 @@ def run_cli(args: Any) -> int:
         return 0
     if cmd == "build-wave":
         text = Path(args.dag).read_text(encoding="utf-8")
-        print("wrote", build_wave(Path(args.out), text, title=getattr(args, "title", None)))
+        print("wrote", build_wave(Path(args.out), text, title=getattr(args, "title", None),
+                                  repo=getattr(args, "repo", None), ref=getattr(args, "ref", "origin/develop")))
         return 0
     if cmd == "serve":
         serve(Path(args.out), args.bind, args.port)
@@ -858,6 +911,8 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("dag"); b.add_argument("node"); b.add_argument("script"); b.add_argument("out")
     bw = sub.add_parser("build-wave", help="compile and build verified walkthroughs for every node in a DAG")
     bw.add_argument("dag"); bw.add_argument("out"); bw.add_argument("--title")
+    bw.add_argument("--repo", default=None, help="repository for the system atlas (default: the DAG's repo)")
+    bw.add_argument("--ref", default="origin/develop", help="git ref the atlas map is drawn from")
     s = sub.add_parser("serve", help="serve a player directory and save notes")
     s.add_argument("out"); s.add_argument("--bind", default="127.0.0.1"); s.add_argument("--port", type=int, default=8936)
     r = sub.add_parser("revision", help="print all notes as one revision request")

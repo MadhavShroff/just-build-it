@@ -1,31 +1,48 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
 <title>DAG walk-through</title>
 <!-- The JBI walk-through player (docs/DAG-WRITER-REQUIREMENTS.md R9-R11, R14). It draws dag.json and
      script.json; it computes no new fact. Motion: one owner (the `run` registry), enters ease out
-     (outQuint, 400 ms), 40 ms stagger, transform/opacity plus the stroke draw of a request line. -->
+     (outQuint, 400 ms), 40 ms stagger, transform/opacity plus the stroke draw of a request line.
+     Layout (2026-12-02, iPad 13" order): the page is exactly one viewport tall and never scrolls. The
+     diagram fits its panel (Fit) or shows at natural size with pan (Zoom). Portrait stacks the diagram
+     above the scene panel; landscape puts the panel at the side. Focus hides the header and the task
+     timeline (button, F key; Esc leaves) and tells a parent hub page to hide its own top bar. -->
 <style>
 :root{--bg:#0e1014;--panel:#161a21;--line:#2a313c;--text:#e8ebf0;--mute:#9aa3b2;--accent:#7aa2ff;
   --added:#3ecf8e;--changed:#f5b544;--removed:#f0626b;--existing:#6b7484;
-  -webkit-font-smoothing:antialiased;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+  -webkit-font-smoothing:antialiased;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  -webkit-text-size-adjust:100%}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);min-height:100dvh;display:grid;
-  grid-template-rows:auto auto 1fr auto}
-header{padding:16px 24px 8px;display:flex;gap:16px;align-items:baseline;flex-wrap:wrap}
-header h1{font-size:18px;margin:0;text-wrap:balance}
-header .digest{color:var(--mute);font-size:12px;font-variant-numeric:tabular-nums;word-break:break-all}
-#timeline{display:flex;gap:8px;padding:8px 24px;flex-wrap:wrap;align-items:center}
-.step{font-size:12px;padding:6px 10px;border-radius:999px;background:var(--panel);color:var(--mute);
-  box-shadow:inset 0 0 0 1px var(--line);transition:background-color .3s,color .3s,box-shadow .3s}
+html,body{height:100%;margin:0;overflow:hidden;overscroll-behavior:none}
+body{background:var(--bg);color:var(--text);height:100dvh;display:grid;
+  grid-template-rows:auto auto minmax(0,1fr) auto;
+  padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+button,textarea{touch-action:manipulation}
+header{grid-row:1} #timeline{grid-row:2} main{grid-row:3} footer{grid-row:4}   /* fixed rows: hiding a bar never shifts the rest */
+header{padding:10px 16px 4px;display:flex;gap:4px 14px;align-items:baseline;flex-wrap:wrap;min-width:0}
+header h1{font-size:17px;margin:0;text-wrap:balance}
+header .digest{color:var(--mute);font-size:11px;font-variant-numeric:tabular-nums;word-break:break-all}
+#timeline{display:flex;gap:6px;padding:6px 16px 8px;flex-wrap:nowrap;align-items:center;overflow-x:auto;
+  scrollbar-width:none;-webkit-overflow-scrolling:touch;mask-image:linear-gradient(90deg,#000 92%,transparent)}
+#timeline::-webkit-scrollbar{display:none}
+.step{flex:0 0 auto;font-size:12px;padding:6px 10px;border-radius:999px;background:var(--panel);color:var(--mute);
+  box-shadow:inset 0 0 0 1px var(--line);transition:background-color .3s,color .3s,box-shadow .3s;white-space:nowrap}
 .step.on{background:var(--accent);color:#0b0d12;box-shadow:none}
 .step.done{color:var(--text)}
-main{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:16px;padding:8px 24px;min-height:0}
-@media (max-width:980px){main{grid-template-columns:1fr}}
-#stagewrap{background:var(--panel);border-radius:16px;box-shadow:inset 0 0 0 1px var(--line);overflow:auto;
-  min-height:420px;position:relative}
-svg{display:block;height:auto}
+body.focus header,body.focus #timeline,body.embed header{display:none}
+body.embed #timeline{padding-top:8px}
+main{display:grid;grid-template-columns:minmax(0,1fr) clamp(300px,27vw,380px);grid-template-rows:minmax(0,1fr);
+  gap:10px;padding:4px 12px 0;min-height:0}
+body.focus main{padding-top:10px}
+#stagewrap{background:var(--panel);border-radius:14px;box-shadow:inset 0 0 0 1px var(--line);overflow:hidden;
+  min-height:0;min-width:0;position:relative;touch-action:pan-y pinch-zoom}
+#stagewrap.zoom{overflow:auto;-webkit-overflow-scrolling:touch;touch-action:auto}
+svg{display:block}
+#stagewrap:not(.zoom) svg{width:100%;height:100%}
 .box rect{stroke-width:1.5}
 .box .t1{font-size:14px;font-weight:600;fill:var(--text)}
 .box .t2{font-size:11px;fill:var(--mute);font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
@@ -35,43 +52,63 @@ svg{display:block;height:auto}
 .req text{font-size:11px;fill:var(--text);font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 .req .lbl{font-family:inherit;font-weight:600;font-size:12px}
 .tree{stroke:var(--line);stroke-width:1.5;fill:none}
-aside{background:var(--panel);border-radius:16px;box-shadow:inset 0 0 0 1px var(--line);padding:20px;
-  display:flex;flex-direction:column;gap:12px;min-width:0}
+aside{background:var(--panel);border-radius:14px;box-shadow:inset 0 0 0 1px var(--line);padding:14px 16px;
+  display:flex;flex-direction:column;gap:8px;min-width:0;min-height:0;overflow:auto;overscroll-behavior:contain}
+aside .text{display:flex;flex-direction:column;gap:8px;min-width:0}
+aside .notes{display:flex;flex-direction:column;gap:6px;min-width:0;flex:1 1 auto;min-height:0}
 aside .when{font-size:12px;color:var(--mute)}
-aside h2{margin:0;font-size:20px;text-wrap:balance}
-aside p{margin:0;line-height:1.55;text-wrap:pretty;color:#d4d9e2}
-#chips{display:flex;flex-wrap:wrap;gap:6px}
+aside h2{margin:0;font-size:18px;line-height:1.25;text-wrap:balance}
+aside p{margin:0;line-height:1.5;text-wrap:pretty;color:#d4d9e2;font-size:15px}
+details.items{font-size:12px;color:var(--mute)}
+details.items summary{cursor:pointer;padding:4px 0;list-style-position:inside}
+#chips{display:flex;flex-wrap:wrap;gap:6px;padding-top:6px}
 .chip{font-size:11px;padding:4px 8px;border-radius:8px;background:#1f2530;color:var(--mute)}
 .chip b{color:var(--text);font-weight:600}
 .chip.focus{box-shadow:inset 0 0 0 1px var(--accent);color:var(--text)}
 label{font-size:12px;color:var(--mute)}
-textarea{width:100%;min-height:120px;resize:vertical;background:#0f1218;color:var(--text);border:0;
-  border-radius:10px;box-shadow:inset 0 0 0 1px var(--line);padding:10px;font:inherit;font-size:14px}
+textarea{width:100%;flex:1 1 auto;min-height:76px;resize:none;background:#0f1218;color:var(--text);border:0;
+  border-radius:10px;box-shadow:inset 0 0 0 1px var(--line);padding:10px;font:inherit;font-size:16px}
 textarea:focus{outline:none;box-shadow:inset 0 0 0 1.5px var(--accent)}
 #saved{font-size:12px;color:var(--mute);min-height:1em;font-variant-numeric:tabular-nums}
-footer{display:flex;gap:12px;align-items:center;padding:12px 24px 20px;flex-wrap:wrap}
-button{font:inherit;font-size:14px;min-height:40px;min-width:40px;padding:0 16px;border:0;border-radius:10px;
-  background:#232a36;color:var(--text);cursor:pointer;transition:transform .15s,background-color .2s}
+footer{display:flex;gap:8px;align-items:center;padding:8px 12px 10px;flex-wrap:nowrap;min-width:0}
+button{font:inherit;font-size:14px;min-height:44px;min-width:44px;padding:0 14px;border:0;border-radius:10px;
+  background:#232a36;color:var(--text);cursor:pointer;transition:transform .15s,background-color .2s;white-space:nowrap}
 button:active{transform:scale(.96)}
 button.primary{background:var(--accent);color:#0b0d12;font-weight:600}
-#count{color:var(--mute);font-variant-numeric:tabular-nums;font-size:13px}
-#bar{flex:1;min-width:120px;height:4px;background:var(--line);border-radius:2px;overflow:hidden}
+button[aria-pressed="true"]{box-shadow:inset 0 0 0 1.5px var(--accent);color:#fff}
+#count{color:var(--mute);font-variant-numeric:tabular-nums;font-size:13px;white-space:nowrap}
+#bar{flex:1;min-width:40px;height:4px;background:var(--line);border-radius:2px;overflow:hidden}
 #bar i{display:block;height:100%;width:100%;background:var(--accent);transform-origin:left;transform:scaleX(0)}
-#submit{margin-left:auto}
 #err{padding:24px;color:var(--removed)}
+/* Portrait (iPad 13" upright, 1032 x 1376): the diagram takes the full width on top; the scene panel
+   below splits into the scene text and the note side by side, so no column of the screen is empty. */
+@media (orientation:portrait),(max-width:900px){
+  main{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}
+  aside{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:8px 16px;max-height:min(40dvh,460px)}
+  aside .text{overflow:auto;min-height:0}
+  textarea{min-height:110px}
+}
+@media (max-width:640px){
+  aside{grid-template-columns:minmax(0,1fr)}
+  #submit .long{display:none}
+}
 </style>
 <header><h1 id="title">Loading the walk-through</h1><span class="digest" id="digest"></span></header>
 <nav id="timeline" aria-label="When each part is built"></nav>
 <main>
-  <div id="stagewrap"><svg id="stage" xmlns="http://www.w3.org/2000/svg"></svg></div>
+  <div id="stagewrap"><svg id="stage" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid meet"></svg></div>
   <aside>
-    <div class="when" id="when"></div>
-    <h2 id="stitle"></h2>
-    <p id="narration"></p>
-    <div id="chips"></div>
-    <label for="note">Your note on this scene (goes back to the DAG writer)</label>
-    <textarea id="note" placeholder="Write a change you want, or leave this empty"></textarea>
-    <div id="saved"></div>
+    <div class="text">
+      <div class="when" id="when"></div>
+      <h2 id="stitle"></h2>
+      <p id="narration"></p>
+      <details class="items" id="items"><summary id="itemsum">Items on screen</summary><div id="chips"></div></details>
+    </div>
+    <div class="notes">
+      <label for="note">Your note on this scene (goes back to the DAG writer)</label>
+      <textarea id="note" placeholder="Write a change you want, or leave this empty"></textarea>
+      <div id="saved"></div>
+    </div>
   </aside>
 </main>
 <footer>
@@ -80,7 +117,9 @@ button.primary{background:var(--accent);color:#0b0d12;font-weight:600}
   <button id="next" aria-label="Next scene">&rarr;</button>
   <span id="count"></span>
   <div id="bar"><i id="fill"></i></div>
-  <button id="submit">Send all notes to the DAG writer</button>
+  <button id="fit" aria-pressed="false" title="Fit the diagram to the panel, or show it at full size (Z)">Zoom</button>
+  <button id="focusbtn" aria-pressed="false" title="Hide the header and timeline (F)">Focus</button>
+  <button id="submit">Send<span class="long"> notes to DAG writer</span></button>
 </footer>
 <script src="anime.umd.min.js"></script>
 <script>
@@ -93,6 +132,7 @@ const KIND_ORDER = ["page", "endpoint", "service", "pod", "queue", "cache", "sto
 const ROW = {page: 0, endpoint: 1, service: 2, pod: 2, queue: 3, cache: 3, store: 3, external: 3};
 const ENTER = {duration: 400, ease: "outQuint"};
 let dag, script, notes, idx = 0, playing = false, timer = null, running = [];
+let W = 0, H = 0, zoomMode = false, cam = null, layoutShape = "";
 const el = {}, seen = new Set();
 
 const listed = v => Array.isArray(v) ? v.filter(x => x && !("none" in x)) : [];
@@ -152,15 +192,24 @@ function layout() {
   mk("text", {x: 32, y: 32, class: "band"}, stage).textContent = "Deployed resources, in request order";
   const rows = [[], [], [], []];
   for (const r of listed(delta.resources)) rows[ROW[r.kind] ?? 3].push(r);
+  // The stage shape decides the diagram shape: a tall panel stacks the hierarchy under the resources and
+  // wraps rows narrow; a wide panel keeps the hierarchy at the side. Fit mode then fills the panel.
+  const wrapEl = document.getElementById("stagewrap");
+  const tall = wrapEl.clientHeight > wrapEl.clientWidth * 1.05;
+  layoutShape = tall ? "tall" : "wide";
+  const maxRowW = tall ? 760 : 1180;
   let y = 56, leftW = 0;
   for (const row of rows) {
     if (!row.length) continue;
     let x = 32, h = 0;
     for (const r of row) {
-      const b = boxNode(stage, r.id, x, y, [r.label, r.kind + (r.contract ? "  ·  " + r.contract : "")], r.change);
+      const lines = [r.label, r.kind + (r.contract ? "  ·  " + r.contract : "")];
+      const estW = Math.max(140, textW(lines[0], 14, 600) + 60, textW(lines[1], 11, 400, true)) + 28;
+      if (x > 32 && x + estW > maxRowW) { y += h + 92; x = 32; h = 0; }   // wrap inside one kind row
+      const b = boxNode(stage, r.id, x, y, lines, r.change);
       x += b.w + 40; h = Math.max(h, b.h);
+      leftW = Math.max(leftW, x - 40);
     }
-    leftW = Math.max(leftW, x - 40);
     y += h + 92;                                 // room for a request label (3 lines) between two rows
   }
   const leftBottom = y - 92;
@@ -205,19 +254,29 @@ function layout() {
   }
   // the abstraction hierarchy, to the right of the widest resource row or request label
   const abs = listed(delta.abstractions), absIds = new Set(abs.map(a => a.id));
-  const hx = Math.max(leftW, ...taken.map(b => b.x + b.w)) + 72;
-  mk("text", {x: hx, y: 32, class: "band"}, stage).textContent = "Code abstractions in the existing hierarchy";
+  const leftEdge = Math.max(leftW, ...taken.map(b => b.x + b.w));
+  const leftLow = Math.max(leftBottom, ...taken.map(b => b.y + b.h));
+  let hx = tall ? 32 : leftEdge + 72;
+  const bandY = tall ? leftLow + 56 : 32;
+  mk("text", {x: hx, y: bandY, class: "band"}, stage).textContent = "Code abstractions in the existing hierarchy";
+  const colLimit = tall ? bandY + 24 + Math.max(360, leftLow * 0.5) : Math.max(leftLow, 480);
+  let colStart = hx, colW = 0;
   const groups = {};
   for (const a of abs) if (!absIds.has(a.parent)) (groups[a.parent || "(top level)"] = groups[a.parent || "(top level)"] || []).push(a);
-  let cy = 56;
+  let cy = bandY + 24;
   for (const parent of Object.keys(groups)) {
+    if (cy > colLimit && cy > bandY + 24) {        // start a new column at a group boundary
+      hx = colStart + colW + 56; colStart = hx; colW = 0; cy = bandY + 24;
+    }
     const pb = boxNode(stage, "parent:" + parent, hx, cy, [parent, "existing parent"], "existing", true);
+    colW = Math.max(colW, pb.w);
     cy += pb.h + 16;
     const place = (list, depth) => {
       for (const a of list) {
         const bx = hx + 28 + depth * 28;
         const b = boxNode(stage, a.id, bx, cy, [a.name, a.kind + (a.file ? "  ·  " + a.file : "")].concat(a.shape ? [a.shape] : []), a.change);
         el[a.id].insertBefore(mk("path", {class: "tree", d: `M${bx - 14} ${cy - 16} V${cy + b.h / 2} H${bx}`}), el[a.id].firstChild);
+        colW = Math.max(colW, bx - colStart + b.w);
         cy += b.h + 16;
         place(abs.filter(c => c.parent === a.id), depth + 1);
       }
@@ -226,10 +285,78 @@ function layout() {
     cy += 24;
   }
   const bb = stage.getBBox();
-  const W = Math.ceil(bb.x + bb.width + 32), H = Math.ceil(Math.max(leftBottom, cy, bb.y + bb.height) + 24);
-  stage.setAttribute("viewBox", `0 0 ${W} ${H}`);
-  stage.style.width = "100%"; stage.style.minWidth = Math.round(W * 0.8) + "px";   // fit the panel; never below 80 % text size
+  W = Math.ceil(bb.x + bb.width + 32); H = Math.ceil(Math.max(leftBottom, cy, bb.y + bb.height) + 24);
+  cam = {x: 0, y: 0, w: W, h: H};
+  applyMode();
   for (const id in el) el[id].style.opacity = 0;
+}
+
+// ---- camera: in Fit mode the viewBox frames the items on screen, so no part of the panel is empty -----
+const MAX_SCALE = 2.2;                           // never magnify text past 2.2x; a lone box stays readable
+function setViewBox(v) { document.getElementById("stage").setAttribute("viewBox", `${v.x} ${v.y} ${v.w} ${v.h}`); }
+function frameFor(ids) {
+  const wrapEl = document.getElementById("stagewrap");
+  const pw = Math.max(1, wrapEl.clientWidth), ph = Math.max(1, wrapEl.clientHeight);
+  const boxes = ids.map(id => {
+    const g = el[id]; if (!g) return null;
+    if (g._box) return g._box;
+    const r = g.getBBox();                         // a request line: SVGRect uses width/height
+    return r && r.width + r.height > 0 ? {x: r.x, y: r.y, w: r.width, h: r.height} : null;
+  }).filter(b => b && [b.x, b.y, b.w, b.h].every(Number.isFinite));
+  let x0 = 0, y0 = 0, x1 = W, y1 = H;
+  if (boxes.length) {
+    x0 = Math.min(...boxes.map(b => b.x)) - 28; y0 = Math.min(...boxes.map(b => b.y)) - 28;
+    x1 = Math.max(...boxes.map(b => b.x + b.w)) + 28; y1 = Math.max(...boxes.map(b => b.y + b.h)) + 28;
+  }
+  let w = x1 - x0, h = y1 - y0;
+  w = Math.max(w, pw / MAX_SCALE); h = Math.max(h, ph / MAX_SCALE);
+  if (w / h < pw / ph) w = h * pw / ph; else h = w * ph / pw;   // match the panel aspect: no letterbox
+  const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+  return {x: cx - w / 2, y: cy - h / 2, w, h};
+}
+let camRaf = 0;
+function moveCamera(ids, instant) {
+  if (zoomMode || !cam) return;
+  const wrapEl = document.getElementById("stagewrap");
+  if (wrapEl.clientWidth < 10 || wrapEl.clientHeight < 10) return;     // not laid out yet
+  const target = frameFor(ids);
+  cancelAnimationFrame(camRaf);
+  if (instant || matchMedia("(prefers-reduced-motion: reduce)").matches) { Object.assign(cam, target); setViewBox(cam); return; }
+  // One rAF tween owns the viewBox (inOutQuint, 700 ms); a new scene cancels the old tween.
+  const from = {...cam}, t0 = performance.now(), ms = 700;
+  const step = now => {
+    const k = Math.min(1, (now - t0) / ms), e = k < 0.5 ? 16 * k ** 5 : 1 - Math.pow(-2 * k + 2, 5) / 2;
+    for (const key of ["x", "y", "w", "h"]) cam[key] = from[key] + (target[key] - from[key]) * e;
+    setViewBox(cam);
+    if (k < 1) camRaf = requestAnimationFrame(step);
+  };
+  camRaf = requestAnimationFrame(step);
+}
+function applyMode() {
+  const stage = document.getElementById("stage"), wrapEl = document.getElementById("stagewrap");
+  wrapEl.classList.toggle("zoom", zoomMode);
+  const b = document.getElementById("fit");
+  b.setAttribute("aria-pressed", String(zoomMode));
+  b.textContent = zoomMode ? "Fit" : "1:1";
+  b.title = zoomMode ? "Fit the diagram to the panel (Z)" : "Show the whole diagram at full size and pan (Z)";
+  if (zoomMode) { stage.setAttribute("viewBox", `0 0 ${W} ${H}`); stage.style.width = W + "px"; stage.style.height = H + "px"; }
+  else { stage.style.width = ""; stage.style.height = ""; if (cam) setViewBox(cam); }
+}
+function onScreen() {
+  if (!script) return [];
+  const ids = new Set(); script.scenes.slice(0, idx + 1).forEach(x => x.shows.forEach(id => ids.add(id)));
+  for (const a of listed((dag.architecture_delta || {}).abstractions))   // keep each shown item's parent in frame
+    if (ids.has(a.id) && a.parent && el["parent:" + a.parent]) ids.add("parent:" + a.parent);
+  return [...ids];
+}
+// ---- focus: hide the header and the task timeline; a parent hub hides its own top bar too ---------
+function setFocus(on, fromParent) {
+  document.body.classList.toggle("focus", on);
+  const b = document.getElementById("focusbtn");
+  b.setAttribute("aria-pressed", String(on)); b.textContent = on ? "Exit focus" : "Focus";
+  try { localStorage.setItem("jbi-wt-focus", on ? "1" : "0"); } catch (_) {}
+  if (!fromParent && window.parent !== window) window.parent.postMessage({jbi: "focus", on}, "*");
+  requestAnimationFrame(() => moveCamera(onScreen(), true));
 }
 
 // ---- one scene: the single motion owner is `running` -----------------------------------------------
@@ -270,6 +397,7 @@ function show(i, fromUser) {
     if (el[id]._path) el[id]._path.setAttribute("stroke-width", focus.has(id) ? 3.5 : 2);
   }
   renderPanel(s, focus);
+  moveCamera(onScreen(), fromUser === "relayout");
   if (playing && fromUser !== "keep") schedule();
 }
 function renderPanel(s, focus) {
@@ -290,7 +418,10 @@ function renderPanel(s, focus) {
     n.classList.toggle("on", n.dataset.when === s.when);
     n.classList.toggle("done", order.indexOf(n.dataset.when) < order.indexOf(s.when));
   });
-  document.getElementById("count").textContent = `Scene ${idx + 1} of ${script.scenes.length}`;
+  const on = document.querySelector(".step.on");
+  if (on) on.scrollIntoView({block: "nearest", inline: "center", behavior: "smooth"});
+  document.getElementById("itemsum").textContent = `Items on screen (${s.shows.length})`;
+  document.getElementById("count").textContent = `${idx + 1} / ${script.scenes.length}`;
   document.getElementById("note").value = (notes.notes[s.id] || {}).text || "";
   document.getElementById("saved").textContent = notes.notes[s.id] ? "Saved " + notes.notes[s.id].time : "";
 }
@@ -324,6 +455,7 @@ async function saveNote() {
 
 async function main() {
   const get = p => fetch(p, {cache: "no-store"}).then(r => { if (!r.ok) throw new Error(p + ": " + r.status); return r.json(); });
+  if (new URLSearchParams(location.search).has("embed")) document.body.classList.add("embed");
   [dag, script, notes] = await Promise.all([get("dag.json"), get("script.json"), get("notes.json")]);
   document.title = `${dag.id} walk-through`;
   document.getElementById("title").textContent = `${dag.id}: ${dag.title}`;
@@ -340,6 +472,31 @@ async function main() {
   document.getElementById("prev").onclick = () => show(idx - 1);
   document.getElementById("next").onclick = () => show(idx + 1);
   document.getElementById("play").onclick = () => setPlaying(!playing);
+  document.getElementById("fit").onclick = () => { zoomMode = !zoomMode; applyMode(); if (!zoomMode) moveCamera(onScreen(), true); };
+  document.getElementById("focusbtn").onclick = () => setFocus(!document.body.classList.contains("focus"));
+  window.addEventListener("message", e => { if (e.data && e.data.jbi === "focus") setFocus(!!e.data.on, true); });
+  let initialFocus = false; try { initialFocus = localStorage.getItem("jbi-wt-focus") === "1"; } catch (_) {}
+  if (initialFocus) setFocus(true);
+  document.getElementById("items").open = matchMedia("(orientation: landscape) and (min-width: 901px)").matches;
+  // Swipe left or right on the diagram to step scenes (Fit mode; Actual size keeps the pan).
+  let sx = null, sy = null;
+  const sw = document.getElementById("stagewrap");
+  sw.addEventListener("touchstart", e => { if (e.touches.length === 1) { sx = e.touches[0].clientX; sy = e.touches[0].clientY; } }, {passive: true});
+  sw.addEventListener("touchend", e => {
+    if (sx === null || zoomMode) { sx = null; return; }
+    const t = e.changedTouches[0], dx = t.clientX - sx, dy = t.clientY - sy; sx = null;
+    if (Math.abs(dx) > 60 && Math.abs(dy) < 50) show(idx + (dx < 0 ? 1 : -1));
+  }, {passive: true});
+  // A rotation or a panel resize: re-lay the diagram when its shape class changes, else re-frame.
+  let rT = null;
+  new ResizeObserver(() => {
+    clearTimeout(rT);
+    rT = setTimeout(() => {
+      const w = sw.clientHeight > sw.clientWidth * 1.05 ? "tall" : "wide";
+      if (w !== layoutShape) { stopAll(); layout(); show(idx, "relayout"); }
+      else moveCamera(onScreen(), true);
+    }, 120);
+  }).observe(sw);
   document.getElementById("note").addEventListener("input", () => {
     if (playing) setPlaying(false);              // writing a note pauses the sequence
     clearTimeout(saveT); saveT = setTimeout(saveNote, 600);
@@ -352,7 +509,10 @@ async function main() {
   };
   document.addEventListener("keydown", e => {
     if (e.target.tagName === "TEXTAREA") return;
-    if (e.key === "ArrowRight") show(idx + 1);
+    if (e.key === "f" || e.key === "F") setFocus(!document.body.classList.contains("focus"));
+    else if (e.key === "Escape" && document.body.classList.contains("focus")) setFocus(false);
+    else if (e.key === "z" || e.key === "Z") document.getElementById("fit").click();
+    else if (e.key === "ArrowRight") show(idx + 1);
     else if (e.key === "ArrowLeft") show(idx - 1);
     else if (e.key === " ") { e.preventDefault(); setPlaying(!playing); }
   });
