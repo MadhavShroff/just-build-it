@@ -35,6 +35,7 @@ from . import (
     guards,
     metrics as metrics_mod,
     models,
+    peer_coordination,
     providers,
     rigor,
     services as services_mod,
@@ -716,6 +717,8 @@ class Supervisor:
             for item in raw_pool if isinstance(item, dict) and item.get("provider")
         ) if raw_pool else None
         self._task_cache = taskkey.WorkCache(self.run_dir, str(run_id or "run"))
+        self._peer_monitor = peer_coordination.PeerFleetMonitor(self.run_dir.parent, self.run_dir, self.repo)
+        self._peer_lease_logged: set[tuple[str, str, str]] = set()
         self._gate_retry_interval: float = 20.0
         self._wake = threading.Event()
         self._stopping: str | None = None
@@ -1604,12 +1607,43 @@ class Supervisor:
         nxt = rigor.next_stage(level, task.get("resume_after"))
         return nxt is None or nxt.role == "merge"
 
+    def _reconcile_peer_holds(self, plan: dict) -> peer_coordination.PeerSnapshot:
+        """Auto-release paused `hold` tasks once every upstream task has merged in a peer run."""
+        monitor = getattr(self, "_peer_monitor", None)
+        if monitor is None:
+            return peer_coordination.PeerSnapshot()
+        snap = monitor.snapshot()
+        if not snap.merged_ids:
+            return snap
+        released: list[tuple[str, list[str]]] = []
+        changes = Changes()
+        for tid, task_doc in (plan.get("tasks") or {}).items():
+            if not isinstance(task_doc, dict) or task_doc.get("status") != "paused":
+                continue
+            hold = task_doc.get("hold")
+            if not hold:
+                continue
+            waits = peer_coordination.parse_hold_deps(hold)
+            if waits and all(w in snap.merged_ids for w in waits):
+                changes.set("plan", "tasks", tid, "status", "ready")
+                changes.set("plan", "tasks", tid, "hold", None)
+                if task_doc.get("paused_by") is not None:
+                    changes.set("plan", "tasks", tid, "paused_by", None)
+                released.append((tid, waits))
+        if released:
+            self.store.commit("task.status", changes, {"peer_unhold": [tid for tid, _ in released]})
+            for tid, waits in released:
+                self.store.log("peer", f"{tid}: released cross-run hold (merged upstream: {', '.join(waits)})", task=tid)
+        return snap
+
     def _admit(self) -> None:
         if self._stopping:
             return
         with self._lock:
             quota_paused = self._reconcile_quota_pause()
             plan, config = self.store.read("/plan"), self.store.read("/config")
+            peer_snap = self._reconcile_peer_holds(plan)
+            plan = self.store.read("/plan")
             state = self.store.snapshot()[1]
             admit_err = wt.host_admission_check(
                 max_load_per_cpu=float(config.get("max_load_per_cpu") or 0.0),
@@ -1640,6 +1674,21 @@ class Supervisor:
                     or self._initial_lease_conflicts(tid, task_doc.get("owns") or [])
                 ):
                     continue
+                if not merge_only and peer_snap.active_leases:
+                    peer_hit = peer_coordination.find_peer_lease_conflict(
+                        task_doc.get("owns") or [], peer_snap.active_leases, additive=additive,
+                    )
+                    if peer_hit is not None:
+                        lease, want, held = peer_hit
+                        sig = (tid, lease.run_name, lease.task_id)
+                        if sig not in self._peer_lease_logged:
+                            self._peer_lease_logged.add(sig)
+                            self.store.log(
+                                "peer",
+                                f"{tid}: deferred — peer {lease.run_name}:{lease.task_id} holds {held!r} (overlaps {want!r})",
+                                task=tid,
+                            )
+                        continue
                 # A task that waits for a pinned model or an exhausted cascade is offered
                 # again on every pump. Skip it here while still blocked, so a wait costs no
                 # thread and no write. The moment the provider/limit refreshes the task is

@@ -1,0 +1,161 @@
+"""Unit tests for JBI native cross-run peer coordination (jbi/peer_coordination.py)."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from jbi import peer_coordination as pc
+from jbi import supervisor as sup_mod
+from jbi import tracking
+from jbi.store import Changes, Store
+
+
+def _init_git_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    for args in (
+        ["init", "-q", "-b", "develop"],
+        ["config", "user.email", "t@t"],
+        ["config", "user.name", "t"],
+    ):
+        subprocess.run(["git", "-C", str(path), *args], check=True)
+    (path / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(path), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(path), "commit", "-qm", "init"], check=True)
+    return path
+
+
+def _make_peer_run(
+    runs_root: Path,
+    name: str,
+    repo: Path,
+    tasks: dict[str, dict],
+    *,
+    live_pid: int | None = None,
+    leases: list[tuple[str, list[str]]] | None = None,
+) -> Path:
+    run_dir = runs_root / name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    Store(run_dir / "run.db", initial={"run": {"id": name, "target": str(repo)}, "plan": {"tasks": tasks}, "timeline": []})
+    if live_pid is not None:
+        (run_dir / "control.json").write_text(json.dumps({"pid": live_pid}), encoding="utf-8")
+    if leases:
+        tr = tracking.Tracking(run_dir / "fleet.db")
+        for tid, owns in leases:
+            wt = run_dir / "wt" / tid
+            wt.mkdir(parents=True, exist_ok=True)
+            tr.create_task(
+                task_id=tid, title=tid, owns=owns,
+                branch=f"jbi/{tid}", worktree=wt, base_commit="0" * 40, node=name,
+            )
+            tr.dispatch(tid, session_id=f"s-{tid}", owns=owns, branch=f"jbi/{tid}", worktree=wt)
+    return run_dir
+
+
+class PeerCoordinationTests(unittest.TestCase):
+    def test_parse_hold_deps_string_and_list(self) -> None:
+        self.assertEqual(pc.parse_hold_deps("waits for A03-B6, W02-B5 to merge"), ["A03-B6", "W02-B5"])
+        self.assertEqual(pc.parse_hold_deps(["D06-B1a", "L02-B1"]), ["D06-B1a", "L02-B1"])
+        self.assertEqual(pc.parse_hold_deps(None), [])
+
+    def test_repo_identity_unifies_worktrees(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = _init_git_repo(root / "main-repo")
+            wt = root / "wt-work13"
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "w13", str(wt)], check=True)
+            self.assertEqual(pc.repo_identity(repo), pc.repo_identity(wt))
+
+    def test_monitor_reads_merged_ids_and_live_leases_across_worktrees(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = _init_git_repo(root / "repo")
+            wt = root / "wt13"
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "w13", str(wt)], check=True)
+            other_repo = _init_git_repo(root / "other-repo")
+            runs = root / "runs"
+
+            # Peer 1 (same repo via worktree, LIVE): W02-B5 merged, R01-B7 active lease
+            _make_peer_run(
+                runs, "r-wave5", wt,
+                {"W02-B5": {"status": "merged"}, "R01-B7": {"status": "running"}},
+                live_pid=os.getpid(),
+                leases=[("R01-B7", ["src/shared/exclusive.ts", "src/config/features.ts"])],
+            )
+            # Peer 2 (same repo, DEAD pid): A03-B6 merged, stale lease must NOT block
+            _make_peer_run(
+                runs, "r-wave4", repo,
+                {"A03-B6": {"status": "merged"}},
+                live_pid=999999999,
+                leases=[("OLD-1", ["src/dead.ts"])],
+            )
+            # Peer 3 (DIFFERENT repo): must be completely ignored
+            _make_peer_run(
+                runs, "r-other", other_repo,
+                {"OTHER-1": {"status": "merged"}},
+                live_pid=os.getpid(),
+                leases=[("OTHER-2", ["src/shared/exclusive.ts"])],
+            )
+
+            self_run = _make_peer_run(runs, "r-wave6", repo, {"W03-B1b": {"status": "paused", "hold": "waits for W02-B5 to merge"}})
+            mon = pc.PeerFleetMonitor(runs, self_run, repo, ttl_s=0.0)
+            snap = mon.snapshot(force=True)
+
+            self.assertIn("W02-B5", snap.merged_ids)
+            self.assertIn("A03-B6", snap.merged_ids)
+            self.assertNotIn("OTHER-1", snap.merged_ids)
+            self.assertEqual(len(snap.active_leases), 1)
+            self.assertEqual(snap.active_leases[0].task_id, "R01-B7")
+
+            # Non-additive conflict blocks; additive-only overlap does NOT block.
+            additive = {"src/config/features.ts"}
+            hit = pc.find_peer_lease_conflict(["src/shared/exclusive.ts"], snap.active_leases, additive=additive)
+            self.assertIsNotNone(hit)
+            self.assertEqual(hit[0].task_id, "R01-B7")
+            self.assertIsNone(pc.find_peer_lease_conflict(["src/config/features.ts"], snap.active_leases, additive=additive))
+
+    def test_supervisor_reconcile_peer_holds_releases_only_satisfied_tasks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = _init_git_repo(root / "repo")
+            runs = root / "runs"
+
+            # Peer Wave 5 has merged W02-B5, but A03-B6 is still running.
+            _make_peer_run(
+                runs, "r-wave5", repo,
+                {"W02-B5": {"status": "merged"}, "A03-B6": {"status": "running"}},
+                live_pid=os.getpid(),
+            )
+            self_dir = _make_peer_run(
+                runs, "r-wave6", repo,
+                {
+                    "W03-B1b": {"status": "paused", "paused_by": "user", "hold": "waits for W02-B5 to merge"},
+                    "W03-B5c": {"status": "paused", "paused_by": "hold", "hold": "waits for A03-B6, W02-B5 to merge"},
+                    "MANUAL-1": {"status": "paused", "paused_by": "user"},
+                },
+            )
+            store = Store(self_dir / "run.db")
+            sup = object.__new__(sup_mod.Supervisor)
+            sup.store = store
+            sup._peer_monitor = pc.PeerFleetMonitor(runs, self_dir, repo, ttl_s=0.0)
+
+            sup._reconcile_peer_holds(store.read("/plan"))
+            tasks = store.read("/plan")["tasks"]
+
+            # Satisfied cross-run hold is released to ready, hold and paused_by cleared.
+            self.assertEqual(tasks["W03-B1b"]["status"], "ready")
+            self.assertIsNone(tasks["W03-B1b"]["hold"])
+            self.assertIsNone(tasks["W03-B1b"]["paused_by"])
+            # Partially satisfied hold stays paused.
+            self.assertEqual(tasks["W03-B5c"]["status"], "paused")
+            self.assertEqual(tasks["W03-B5c"]["hold"], "waits for A03-B6, W02-B5 to merge")
+            # Manual pause without hold is untouched.
+            self.assertEqual(tasks["MANUAL-1"]["status"], "paused")
+            self.assertEqual(tasks["MANUAL-1"]["paused_by"], "user")
+
+
+if __name__ == "__main__":
+    unittest.main()

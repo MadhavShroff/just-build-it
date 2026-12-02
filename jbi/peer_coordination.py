@@ -1,0 +1,271 @@
+"""Cross-run peer coordination for concurrent JBI daemons sharing one repository.
+
+When multiple JBI runs execute concurrently against the same Git repository
+(for example Wave 5, Wave 6, and Wave 7), each daemon keeps its own `run.db`
+and `fleet.db`. This module lets a daemon observe sibling runs read-only:
+
+1. Automatic cross-run hold release: tasks paused with `hold` (from
+   `pending_deps`, e.g. `"waits for A03-B6, W02-B5 to merge"`) automatically
+   transition to `ready` as soon as every named upstream task reaches `merged`
+   in any sibling run for the same repository.
+2. Cross-run exclusive-file lease guard: before admitting a task, the scheduler
+   checks active unreleased leases in live sibling runs and defers admission if
+   any non-additive owned path conflicts (paths in `.jbi/additive-paths.json`
+   remain concurrently admissible).
+
+All peer reads are strictly read-only (`?mode=ro`), bounded by a short timeout,
+and cached by `(run_db_mtime, fleet_db_mtime)` + TTL so a busy or corrupted
+peer never blocks the scheduler.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterable
+
+from . import jsonpatch as jp
+from . import tracking
+
+_HOLD_RE = re.compile(r"^\s*waits\s+for\s+(.+?)\s+to\s+merge\s*$", re.IGNORECASE)
+_TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+
+def parse_hold_deps(hold: object) -> list[str]:
+    """Extract upstream task IDs from a task's `hold` field (string or list)."""
+    if not hold:
+        return []
+    if isinstance(hold, (list, tuple, set)):
+        return [str(x).strip() for x in hold if str(x).strip()]
+    text = str(hold).strip()
+    m = _HOLD_RE.match(text)
+    body = m.group(1) if m else text
+    return [tok.strip() for tok in body.split(",") if tok.strip() and _TASK_ID_RE.fullmatch(tok.strip())]
+
+
+def repo_identity(repo_path: Path | str) -> str:
+    """Canonical identity for a Git repo, unifying worktrees via git-common-dir."""
+    p = Path(repo_path)
+    try:
+        resolved = p.resolve()
+    except OSError:
+        resolved = p
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(resolved), "rev-parse", "--git-common-dir"],
+            capture_output=True, text=True, timeout=2.0, check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            common = Path(proc.stdout.strip())
+            if not common.is_absolute():
+                common = resolved / common
+            return os.path.realpath(common)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return os.path.realpath(resolved)
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _run_is_live(run_dir: Path) -> bool:
+    ctrl = run_dir / "control.json"
+    if not ctrl.is_file():
+        return False
+    try:
+        doc = json.loads(ctrl.read_text(encoding="utf-8"))
+        pid = int(doc.get("pid") or 0)
+    except (OSError, ValueError, TypeError):
+        return False
+    return _pid_alive(pid)
+
+
+def _read_run_state_ro(db_path: Path) -> dict | None:
+    """Load the latest state dict from a peer `run.db` strictly read-only."""
+    if not db_path.is_file():
+        return None
+    uri = f"file:{db_path}?mode=ro"
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=1.0)
+        try:
+            row = con.execute("SELECT seq, state FROM snapshots ORDER BY seq DESC LIMIT 1").fetchone()
+            if row is not None:
+                seq = int(row[0])
+                state = json.loads(row[1])
+            else:
+                seq = 0
+                state = {}
+            for ev_seq, ops_raw in con.execute(
+                "SELECT seq, ops FROM events WHERE seq > ? ORDER BY seq ASC", (seq,)
+            ):
+                try:
+                    state = jp.apply(state, json.loads(ops_raw))
+                except Exception:
+                    continue
+            return state if isinstance(state, dict) else None
+        finally:
+            con.close()
+    except (sqlite3.Error, OSError, ValueError):
+        return None
+
+
+def _read_active_leases_ro(fleet_db: Path) -> list[tuple[str, list[str]]]:
+    """Read `(task_id, owns)` for all unreleased leases from a peer `fleet.db`."""
+    if not fleet_db.is_file():
+        return []
+    uri = f"file:{fleet_db}?mode=ro"
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=1.0)
+        try:
+            rows = con.execute(
+                "SELECT task_id, owns FROM leases WHERE released_at IS NULL"
+            ).fetchall()
+            out: list[tuple[str, list[str]]] = []
+            for tid, raw_owns in rows:
+                try:
+                    owns = json.loads(raw_owns) if isinstance(raw_owns, str) else []
+                except ValueError:
+                    owns = []
+                if tid and isinstance(owns, list):
+                    out.append((str(tid), [str(x) for x in owns if x]))
+            return out
+        finally:
+            con.close()
+    except (sqlite3.Error, OSError, ValueError):
+        return []
+
+
+@dataclass(frozen=True)
+class PeerLease:
+    run_name: str
+    task_id: str
+    owns: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PeerSnapshot:
+    merged_ids: frozenset[str] = field(default_factory=frozenset)
+    active_leases: tuple[PeerLease, ...] = field(default_factory=tuple)
+
+
+class PeerFleetMonitor:
+    """TTL-cached read-only observer of sibling JBI runs sharing the same Git repo."""
+
+    def __init__(
+        self,
+        runs_root: Path,
+        self_run_dir: Path,
+        repo_root: Path | str,
+        *,
+        ttl_s: float = 15.0,
+    ) -> None:
+        self.runs_root = Path(runs_root)
+        self.self_run_dir = Path(self_run_dir).resolve()
+        self.repo_id = repo_identity(repo_root)
+        self.ttl_s = max(0.0, float(ttl_s))
+        self._last_scan = 0.0
+        self._cached = PeerSnapshot()
+        self._repo_cache: dict[str, str] = {}
+        self._run_cache: dict[Path, tuple[int, int, str, frozenset[str]]] = {}
+
+    def _same_repo(self, raw_repo: str) -> bool:
+        if not raw_repo:
+            return False
+        if raw_repo not in self._repo_cache:
+            self._repo_cache[raw_repo] = repo_identity(raw_repo)
+        return self._repo_cache[raw_repo] == self.repo_id
+
+    def snapshot(self, *, force: bool = False) -> PeerSnapshot:
+        now = time.monotonic()
+        if not force and self._last_scan and (now - self._last_scan) < self.ttl_s:
+            return self._cached
+        self._last_scan = now
+        if not self.runs_root.is_dir():
+            self._cached = PeerSnapshot()
+            return self._cached
+
+        merged: set[str] = set()
+        leases: list[PeerLease] = []
+        try:
+            entries = sorted(self.runs_root.iterdir())
+        except OSError:
+            return self._cached
+
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            try:
+                resolved = entry.resolve()
+            except OSError:
+                continue
+            if resolved == self.self_run_dir:
+                continue
+            run_db = resolved / "run.db"
+            if not run_db.is_file():
+                continue
+            try:
+                st = run_db.stat()
+                sig = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                continue
+
+            cached_entry = self._run_cache.get(resolved)
+            if cached_entry and cached_entry[0] == sig[0] and cached_entry[1] == sig[1]:
+                peer_repo, peer_merged = cached_entry[2], cached_entry[3]
+            else:
+                state = _read_run_state_ro(run_db)
+                if not state:
+                    continue
+                run_meta = state.get("run") or {}
+                peer_repo = str(run_meta.get("target") or run_meta.get("repo") or "").strip()
+                tasks = (state.get("plan") or {}).get("tasks") or {}
+                peer_merged = frozenset(
+                    str(tid) for tid, td in tasks.items()
+                    if isinstance(td, dict) and td.get("status") == "merged"
+                )
+                self._run_cache[resolved] = (sig[0], sig[1], peer_repo, peer_merged)
+
+            if not self._same_repo(peer_repo):
+                continue
+
+            merged.update(peer_merged)
+
+            if _run_is_live(resolved):
+                for tid, owns in _read_active_leases_ro(resolved / "fleet.db"):
+                    if owns:
+                        leases.append(PeerLease(run_name=resolved.name, task_id=tid, owns=tuple(owns)))
+
+        self._cached = PeerSnapshot(merged_ids=frozenset(merged), active_leases=tuple(leases))
+        return self._cached
+
+
+def find_peer_lease_conflict(
+    owns: Iterable[str],
+    peer_leases: Iterable[PeerLease],
+    additive: Iterable[str] | None = None,
+) -> tuple[PeerLease, str, str] | None:
+    """Return `(peer_lease, wanted_path, held_path)` on the first non-additive conflict, else None."""
+    wanted = [str(p).strip() for p in owns if str(p).strip()]
+    if not wanted:
+        return None
+    for lease in peer_leases:
+        for w in wanted:
+            for h in lease.owns:
+                if tracking.paths_conflict(w, h, additive=additive):
+                    return lease, w, h
+    return None
