@@ -835,8 +835,13 @@ class Supervisor:
         while rid in requests:
             n += 1
             rid = f"r-{tid}-env-{attempts}-{n}"
+        if len(body) > 4000:
+            head = (body.splitlines() or [body])[:1][0][:400]
+            clipped = f"{head}\n... (middle truncated) ...\n{body[-3500:]}"
+        else:
+            clipped = body
         self.store.commit("request.opened", Changes().set("requests", rid, {
-            "title": title[:300], "body": body[:4000], "options": ["retry", "skip", "pause"],
+            "title": title[:300], "body": clipped, "options": ["retry", "skip", "pause"],
             "status": "open", "owner": "runtime", "task": tid}), {"request": rid, "task": tid})
         self._task_update(tid, status="request", resume_after=None)
         self.store.log("task", f"{tid} paused: {title[:300]}", task=tid)
