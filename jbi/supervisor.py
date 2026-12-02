@@ -9,6 +9,7 @@ A refusal preserves the lease and uncommitted work.
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import hashlib
 import json
@@ -560,7 +561,10 @@ def _extract_ownership_gap_findings(detail: str, current_owns: Iterable[str]) ->
                     named_paths.append(tracking_mod.normalize_path(cleaned))
                 except Exception:
                     continue
-        if named_paths and all(_path_or_dir_owned(p, owns_list) for p in named_paths):
+        if named_paths and all(
+            _path_or_dir_owned(p, owns_list) or p.startswith(".github/workflows-parked/")
+            for p in named_paths
+        ):
             continue
         if body not in seen:
             seen.add(body)
@@ -762,6 +766,7 @@ class Supervisor:
         self._task_cache = taskkey.WorkCache(self.run_dir, str(run_id or "run"))
         self._peer_monitor = peer_coordination.PeerFleetMonitor(self.run_dir.parent, self.run_dir, self.repo)
         self._peer_lease_logged: set[tuple[str, str, str]] = set()
+        self._service_up_lock = threading.Lock()
         self._gate_retry_interval: float = 20.0
         self._wake = threading.Event()
         self._stopping: str | None = None
@@ -919,15 +924,24 @@ class Supervisor:
         head = wt.head(worktree, "HEAD")
         before = set(self.services.running().get(tid) or ())
         failed: str | None = None
-        for name in self.services_config.order(names):
-            try:
-                if not head:
-                    raise services_mod.ServiceError("the task worktree has no commit to build services from")
-                self.services.up(tid, [name], f"commit:{head}", config=self.services_config, worktree=worktree)
-            except (services_mod.ServiceError, services_mod.ServicesConfigError) as error:
-                full = str(error).strip() or type(error).__name__
-                failed = f"{name}: {full}"
-                break
+        lock = getattr(self, "_service_up_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            for name in self.services_config.order(names):
+                try:
+                    if not head:
+                        raise services_mod.ServiceError("the task worktree has no commit to build services from")
+                    self.services.up(tid, [name], f"commit:{head}", config=self.services_config, worktree=worktree)
+                except (services_mod.ServiceError, services_mod.ServicesConfigError) as error:
+                    full = str(error).strip() or type(error).__name__
+                    failed = f"{name}: {full}"
+                    break
+            if failed is not None and self._is_transient_gate_refusal(failed):
+                # Roll back partially-started containers before sleeping so waiting tasks
+                # never deadlock GATE CPUs or starve higher-priority CI trains.
+                try:
+                    self.services.end_task(tid)
+                except Exception:
+                    pass
         started = [n for n in self.services.running().get(tid) or () if n not in before]
         if started:
             self.store.log("services", f"{tid}: services up: {', '.join(started)}", task=tid)
@@ -1660,7 +1674,8 @@ class Supervisor:
             return snap
         released: list[tuple[str, list[str]]] = []
         changes = Changes()
-        for tid, task_doc in (plan.get("tasks") or {}).items():
+        tasks = plan.get("tasks") or {}
+        for tid, task_doc in tasks.items():
             if not isinstance(task_doc, dict) or task_doc.get("status") != "paused":
                 continue
             hold = task_doc.get("hold")
@@ -1668,7 +1683,9 @@ class Supervisor:
                 continue
             waits = peer_coordination.parse_hold_deps(hold)
             if waits and all(w in snap.merged_ids for w in waits):
-                changes.set("plan", "tasks", tid, "status", "ready")
+                in_run_deps = task_doc.get("deps") or []
+                deps_ready = all((tasks.get(d) or {}).get("status") == "merged" for d in in_run_deps)
+                changes.set("plan", "tasks", tid, "status", "ready" if deps_ready else "blocked")
                 changes.set("plan", "tasks", tid, "hold", None)
                 if task_doc.get("paused_by") is not None:
                     changes.set("plan", "tasks", tid, "paused_by", None)
@@ -2186,15 +2203,23 @@ class Supervisor:
                 if not head:
                     return False, "exit 1\nacceptance needs a committed head to build services from"
                 lease = None
+                lock = getattr(self, "_service_up_lock", None)
                 while True:
                     try:
                         # Acceptance tests the committed head, never the agent's live files: any
                         # service that the agent left running stops first, then all start fresh.
-                        self.services.end_task(tid)
-                        lease = self.services.up(tid, names, f"commit:{head}",
-                                                 config=self.services_config, worktree=worktree)
+                        with lock if lock is not None else contextlib.nullcontext():
+                            self.services.end_task(tid)
+                            lease = self.services.up(tid, names, f"commit:{head}",
+                                                     config=self.services_config, worktree=worktree)
                         break
                     except (services_mod.ServiceError, services_mod.ServicesConfigError) as error:
+                        # Release any partial containers immediately before sleeping so waiting
+                        # tasks never hold half a stack in GATE and livelock sibling tasks or CI.
+                        try:
+                            self.services.end_task(tid)
+                        except Exception:
+                            pass
                         msg = str(error)
                         if not self._is_transient_gate_refusal(msg) or self._stopping:
                             return False, f"exit 1\nservices did not start: {msg}"
@@ -2229,7 +2254,7 @@ class Supervisor:
                    findings: list[str]) -> tuple[bool, str, str | None]:
         tid = task["id"]
         if self.store.read(f"/plan/tasks/{tid}/status") != "paused":
-            self._task_update(tid, "task.stage", stage=stage.name,
+            self._task_update(tid, "task.stage", stage=stage.name, error=None,
                               status=STAGE_STATUS.get(stage.role, "verifying"))
         else:
             self._task_update(tid, "task.stage", stage=stage.name)

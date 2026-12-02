@@ -98,6 +98,58 @@ class GeneralSelfHealTests(unittest.TestCase):
             self.assertNotIn("app/node_modules", marker_dirs)
             self.assertTrue((real_nm / "real-file.txt").is_file())
 
+    def test_start_task_services_rolls_back_on_gate_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp) / "repo")
+            store = Store(
+                Path(tmp) / "run.db",
+                initial={
+                    "run": {"id": "r-test"},
+                    "plan": {"tasks": {"W02-B5": {"status": "running", "services": ["mongo", "redis"]}}},
+                    "timeline": [],
+                },
+            )
+            running: dict[str, set[str]] = {}
+            ended: list[str] = []
+
+            class FakeServices:
+                def running(self) -> dict[str, set[str]]:
+                    return {k: set(v) for k, v in running.items()}
+
+                def up(self, tid: str, names: list[str], *_args, **_kw) -> None:
+                    for n in names:
+                        if n == "redis":
+                            raise sup_mod.services_mod.ServiceError(
+                                "GATE refused jbi-svc-W02-B5-redis: rejected: cpus 1.0 exceeds free CPU budget 0"
+                            )
+                        running.setdefault(tid, set()).add(n)
+
+                def end_task(self, tid: str) -> None:
+                    ended.append(tid)
+                    running.pop(tid, None)
+
+            sup = object.__new__(sup_mod.Supervisor)
+            sup.store = store
+            sup.services = FakeServices()
+            sup.services_config = SimpleNamespace(order=lambda names: list(names))
+            sup._service_up_lock = sup_mod.threading.Lock()
+
+            failed = sup._start_task_services("W02-B5", repo)
+            self.assertIsNotNone(failed)
+            self.assertIn("GATE refused", failed or "")
+            # Partial `mongo` container MUST be rolled back immediately.
+            self.assertEqual(ended, ["W02-B5"])
+            self.assertEqual(running.get("W02-B5", set()), set())
+
+    def test_extract_ownership_gap_ignores_parked_workflows(self) -> None:
+        detail = (
+            "OUT_OF_SCOPE [.github/workflows-parked/tests.yml]: legacy parked workflow\n"
+            "OUT_OF_SCOPE [tangram-backend/src/real.ts]: real unowned file\n"
+        )
+        gaps = sup_mod._extract_ownership_gap_findings(detail, ["tangram-typst/src/lib.rs"])
+        self.assertEqual(len(gaps), 1)
+        self.assertIn("tangram-backend/src/real.ts", gaps[0])
+
 
 if __name__ == "__main__":
     unittest.main()

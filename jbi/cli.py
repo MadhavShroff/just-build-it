@@ -627,7 +627,7 @@ class Run:
         self.app = App(self.store, self.engine, self.auth,
                        extra_info=self._extra_info,
                        link_bases=lambda: [{"label": l.label, "url": l.url} for l in self.links if l.verified],
-                       fleet_reader=lambda: metrics.read_tracking(self.dir),
+                       fleet_reader=lambda: self.runtime.tracking.fleet() if hasattr(self.runtime, "tracking") else {},
                        session_reconciler=getattr(self.runtime, "reconcile_sessions", None),
                        base_path=getattr(args, "base_path", "") or "",
                        public_paths=public_paths)
