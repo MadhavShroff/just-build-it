@@ -3214,7 +3214,8 @@ class Supervisor:
                 wt.commit_all(worktree, f"{tid}: work in progress (stand down)")
             except wt.GitError as error:
                 self.store.log("task", f"{tid}: uncommitted work preserved: {error}", task=tid)
-        if self.store.read(f"/plan/tasks/{tid}/status") == "merged":
+        cur_status = self.store.read(f"/plan/tasks/{tid}/status")
+        if cur_status == "merged":
             return
         self.tracking.mark_task_state(tid, "paused")
         try:
@@ -3224,7 +3225,8 @@ class Supervisor:
             self.tracking.release(tid, reason="abandon", abandon=True, repository=self.repo)
         except Exception as error:
             self.store.log("lease", f"{tid}: uncommitted work and lease preserved: {error}", task=tid)
-        self._task_update(tid, status="paused")
+        if cur_status != "request":
+            self._task_update(tid, status="paused")
 
     def _stop(self, mode: str) -> None:
         if mode == "finish":

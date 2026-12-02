@@ -189,6 +189,27 @@ class HoldSurvivesRestart(unittest.TestCase):
         cli.prepare_resume(store, offline=True)
         self.assertEqual(store.read("/plan/tasks/B/status"), "blocked")
 
+    def test_open_request_survives_standdown_and_resume_without_relaunching(self):
+        tmp = Path(tempfile.mkdtemp(prefix="jbi-r2b-open-req-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        _origin, repo, _base = _make_repo_with_origin(tmp)
+        sup, store = _make_supervisor(tmp, repo, [
+            {"id": "A", "title": "A", "goal": "G", "deps": [], "owns": ["src/a.ts"], "acceptance": "true"},
+        ], rigor_level="vibe", name="open-req-restart")
+        self.addCleanup(store.close)
+        self.addCleanup(sup.tracking.close)
+        tree = wt.restore_worktree(repo, "A", _base, sup.run_dir / "worktrees")
+        wt.pin_git_metadata(tree, repo)
+        sup._task_lease("A", tree)
+        sup._open_request("A", 1, ["details"])
+        self.assertEqual(store.read("/plan/tasks/A/status"), "request")
+        sup._stand_down_task("A")
+        self.assertEqual(store.read("/plan/tasks/A/status"), "request")
+        # Even if an older daemon wrote status=paused during stand-down, prepare_resume restores request.
+        sup._task_update("A", status="paused")
+        cli.prepare_resume(store, offline=True)
+        self.assertEqual(store.read("/plan/tasks/A/status"), "request")
+
 
 class OldPauseCarry(unittest.TestCase):
     """2026-11-30: a run paused before F3 carries no paused_by. The operator lists those

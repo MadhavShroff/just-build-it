@@ -380,11 +380,20 @@ def prepare_resume(store: Store, *, offline: bool = False) -> list[str]:
             keep = {str(t) for t in json.loads(keep_file.read_text(encoding="utf-8"))}
         except (OSError, ValueError, TypeError) as error:
             raise SystemExit(f"jbi: {keep_file} is unreadable: {error}") from error
+    open_request_tasks = {
+        str(req.get("task"))
+        for req in (store.read("/requests") or {}).values()
+        if isinstance(req, dict) and req.get("status") == "open" and req.get("task")
+    }
     for tid in plan.get("order") or list(tasks):
         task = tasks.get(tid)
         if not isinstance(task, dict):
             continue
         status = task.get("status")
+        if tid in open_request_tasks and status != "merged":
+            if status != "request":
+                changes.set("plan", "tasks", tid, "status", "request")
+            continue                          # an open operator request survives stand-down and restart
         if status == "paused" and tid in keep and task.get("paused_by") != "user":
             changes.set("plan", "tasks", tid, "paused_by", "user")
             continue
