@@ -21,7 +21,8 @@ from typing import Iterable
 # JBI_SANDBOX_HOME_ALLOW variable (colon list) or `sandbox.home_allow` in .jbi/services.json.
 # A path that does not exist is skipped. A masked path never comes back.
 DEFAULT_HOME_ALLOW: tuple[str, ...] = (
-    ".nvm", ".cargo/bin", ".rustup", ".local/bin", ".local/lib", ".local/share/uv",
+    ".nvm", ".cargo/bin", ".cargo/registry", ".cargo/git", ".rustup",
+    ".local/bin", ".local/lib", ".local/share/uv",
     ".local/share/pnpm", ".local/go", ".yarn", ".npm", ".bun", "sdk", "go",
     ".cache/ms-playwright", ".cache/node-gyp", ".cache/pip",
     # corepack keeps the pinned yarn and pnpm releases here. Without it `corepack yarn`
