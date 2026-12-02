@@ -100,19 +100,19 @@ SUBSCRIPTION_EXHAUSTION_RE = re.compile(
 )
 
 # Model-scoped limits cool only `provider/model` so another model on the same provider
-# in the cascade (for example, Opus -> Sonnet) can still run.
+# in the cascade (for example, Opus -> Sonnet or agy neon -> agy carbon) can still run.
 MODEL_SCOPED_LIMIT_RE = re.compile(
     r"\b(?:opus|sonnet|haiku|fable)\s+limit\b"
     r"|\bseven_day_(?:opus|sonnet)\b"
     r"|\bmodel\s+quota\b"
-    r"|\bquota\s+for\s+model\b",
+    r"|\bquota\s+for\s+model\b"
+    r"|individual\s+quota\s+reached",
     re.IGNORECASE,
 )
 
 ACCOUNT_WIDE_LIMIT_RE = re.compile(
     r"\b(?:weekly|monthly|daily|5-hour|session|usage)\s+limit\b"
     r"|usage[ _]limit[ _]reached"
-    r"|individual\s+quota\s+reached"
     r"|\[1308\]|\[1310\]"
     r"|credit\s+balance\s+is\s+too\s+low"
     r"|spending\s+limit\s+reached",

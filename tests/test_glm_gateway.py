@@ -200,12 +200,13 @@ class QuotaResetTests(unittest.TestCase):
                                             session, detail)
         return fake.cooldowns
 
-    def test_a_quota_failure_cools_the_lane_and_the_provider_until_the_reset(self) -> None:
+    def test_a_quota_failure_cools_the_agy_model_lane_without_blocking_sibling_models(self) -> None:
         cooldowns = self._cool(AGY_QUOTA)
-        self.assertTrue(cooldowns.cooling("agy"))
+        self.assertFalse(cooldowns.cooling("agy"))
         self.assertTrue(cooldowns.cooling("agy/gemini-4-neon-medium"))
-        self.assertGreater(cooldowns.remaining("agy"), 113 * 3600)
-        self.assertFalse(math.isinf(cooldowns.remaining("agy")))
+        self.assertGreater(cooldowns.remaining("agy/gemini-4-neon-medium"), 113 * 3600)
+        self.assertFalse(math.isinf(cooldowns.remaining("agy/gemini-4-neon-medium")))
+        self.assertFalse(cooldowns.cooling("agy/gemini-4-carbon-high"))
 
     def test_a_plain_429_still_cools_only_the_lane_for_two_minutes(self) -> None:
         cooldowns = self._cool('ERROR: HTTP 429: {"type":"rate_limit_error"}')
