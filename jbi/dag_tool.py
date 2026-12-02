@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import dag_loader, dag_query, dag_template, waves
+from . import dag_loader, dag_query, dag_template, walkthrough, waves
 
 
 def _split_csv(values: list[str] | None) -> list[str]:
@@ -558,7 +558,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_show.add_argument("--json", action="store_true")
     p_show.set_defaults(func=cmd_show)
 
+    p_fin = sub.add_parser("finalize", help="Validate a DAG and emit its verified animated walkthrough")
+    p_fin.add_argument("file")
+    p_fin.add_argument("--walkthrough-out", default=None, help="Output directory for the walkthrough player hub")
+    p_fin.add_argument("--title", default=None, help="Display title for the walkthrough hub")
+    p_fin.add_argument("--json", action="store_true")
+    p_fin.set_defaults(func=cmd_finalize)
+
     return parser
+
+
+def cmd_finalize(args: argparse.Namespace) -> int:
+    path = Path(args.file)
+    plan = dag_loader.load(path)
+    out_dir = Path(args.walkthrough_out) if args.walkthrough_out else (path.parent / "walkthrough" / path.stem)
+    dag_text = path.read_text(encoding="utf-8")
+    built = walkthrough.build_wave(out_dir, dag_text, title=args.title)
+    manifest = json.loads((built / "manifest.json").read_text(encoding="utf-8"))
+    if args.json:
+        print(json.dumps({
+            "dag": str(path),
+            "tasks": len(plan.get("tasks") or {}),
+            "waves": len(plan.get("waves") or ()),
+            "walkthrough_dir": str(built),
+            "manifest": manifest,
+        }, indent=2))
+    else:
+        print(f"finalized {path}: {len(plan.get('tasks') or {})} task(s), "
+              f"{len(manifest.get('nodes') or ())} walkthrough node(s) -> {built}")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -174,8 +174,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     resume.add_argument("--open", action="store_true", help="open the dashboard in the default browser")
     resume.add_argument("--no-menu", action="store_true", help="do not show the interactive control menu")
     resume.add_argument("--if-exists", action="store_true", help="exit 0 cleanly when no stored run exists")
-    from . import spec_cli
+    from . import spec_cli, walkthrough
     spec_cli.add_parser(sub)
+    walkthrough.add_parser(sub)
+    metrics_cmd = sub.add_parser("metrics", help="show lifecycle timings, iterations, and issue counts for a run")
+    metrics_cmd.add_argument("run_dir", nargs="?", type=Path)
+    metrics_cmd.add_argument("--task", default=None, help="inspect one task id")
+    metrics_cmd.add_argument("--json", action="store_true")
+    metrics_cmd.add_argument("--write", action="store_true", help="persist summary to <run_dir>/metrics/summary.json")
     budget = sub.add_parser("budget", help="set or show one CPU and memory budget for a whole process tree")
     budget_sub = budget.add_subparsers(dest="budget_command")
     budget_set = budget_sub.add_parser("set", help="set the budget on a process and its whole tree")
@@ -1209,6 +1215,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "spec":
         from . import spec_cli
         return spec_cli.run(args)
+    if args.command == "walkthrough":
+        from . import walkthrough
+        return walkthrough.run_cli(args)
+    if args.command == "metrics":
+        from . import metrics as metrics_mod
+        rdir = args.run_dir or latest_run_dir()
+        if rdir is None or not (Path(rdir) / "run.db").is_file():
+            sys.stderr.write("jbi metrics: no stored run found\n")
+            return 1
+        report = metrics_mod.summarize_run(rdir, task_filter=args.task, write_summary=bool(args.write))
+        if args.json:
+            print(json.dumps(report["tasks"][args.task] if (args.task and args.task in report["tasks"]) else report, indent=2))
+        else:
+            print(metrics_mod.format_metrics(report, task_filter=args.task))
+        return 0
     if args.command == "budget":
         from . import budget
         return budget.main(args)

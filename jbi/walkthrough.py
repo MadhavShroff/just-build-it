@@ -18,9 +18,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import html
 import json
+import re
 import shutil
 import sys
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -237,6 +240,379 @@ def write(completer: Completer, node: dict, dag_text: str) -> dict:
 
 # ---- the player and the notes ------------------------------------------------------------------------
 
+def _slug_id(raw: str, prefix: str = "r") -> str:
+    clean = re.sub(r"[^a-zA-Z0-9]+", "-", raw).strip("-").lower()
+    return f"{prefix}-{clean[:40]}" if clean else prefix
+
+
+def _topo_tasks(tasks: list[dict]) -> list[dict]:
+    """Return tasks in deterministic topological order respecting in-node deps."""
+    by_id = {str(t["id"]): t for t in tasks}
+    order_idx = {str(t["id"]): i for i, t in enumerate(tasks)}
+    indeg: dict[str, int] = {tid: 0 for tid in by_id}
+    children: dict[str, list[str]] = defaultdict(list)
+    for tid, t in by_id.items():
+        for dep in t.get("deps") or ():
+            if dep in by_id and dep != tid:
+                indeg[tid] += 1
+                children[dep].append(tid)
+    ready = sorted([tid for tid, d in indeg.items() if d == 0], key=lambda x: order_idx[x])
+    q = deque(ready)
+    out: list[dict] = []
+    seen: set[str] = set()
+    while q:
+        tid = q.popleft()
+        if tid in seen:
+            continue
+        seen.add(tid)
+        out.append(by_id[tid])
+        newly = []
+        for ch in children[tid]:
+            indeg[ch] -= 1
+            if indeg[ch] == 0:
+                newly.append(ch)
+        for ch in sorted(newly, key=lambda x: order_idx[x]):
+            q.append(ch)
+    for t in tasks:
+        if str(t["id"]) not in seen:
+            out.append(t)
+    return out
+
+
+def _v1_node_from_tasks(node_id: str, node_tasks: list[dict], doc: dict) -> dict:
+    """Deterministically compile a v1 flat task group into a walkthrough node view."""
+    ordered = _topo_tasks(node_tasks)
+    res_map: dict[str, dict] = {}
+    abs_map: dict[str, dict] = {}
+    contracts: list[dict] = []
+    seen_contracts: set[str] = set()
+    task_resources: dict[str, list[str]] = defaultdict(list)
+    task_abstractions: dict[str, list[str]] = defaultdict(list)
+    task_contracts: dict[str, list[str]] = defaultdict(list)
+
+    def add_res(rid: str, label: str, kind: str, change: str, tid: str, contract: str = "") -> None:
+        if rid not in res_map:
+            entry = {"id": rid, "label": label, "kind": kind, "change": change}
+            if contract:
+                entry["contract"] = contract
+            res_map[rid] = entry
+        if rid not in task_resources[tid]:
+            task_resources[tid].append(rid)
+
+    def add_abs(aid: str, name: str, kind: str, parent: str, file_path: str, change: str, tid: str) -> None:
+        if aid not in abs_map:
+            abs_map[aid] = {
+                "id": aid, "name": name, "kind": kind, "parent": parent,
+                "file": file_path, "change": change,
+            }
+        if aid not in task_abstractions[tid]:
+            task_abstractions[tid].append(aid)
+
+    for t in ordered:
+        tid = str(t["id"])
+        svcs = [str(s).lower() for s in (t.get("services") or ())]
+        owns = [str(p) for p in (t.get("owns") or ()) if isinstance(p, str)]
+        for s in svcs:
+            if s in ("mongo", "mongodb"):
+                add_res("res-mongo", "MongoDB Store", "store", "changed", tid, "P02 + expected indexes")
+            elif s == "redis":
+                add_res("res-redis", "Redis Cache / Leases", "cache", "existing", tid)
+            elif s == "minio":
+                add_res("res-minio", "MinIO Object Store", "store", "changed", tid, "P02 storage")
+            elif s == "typst":
+                add_res("res-typst-pod", "Typst Rust Worker", "pod", "changed", tid, "gRPC / HTTP render")
+            elif s in ("ui", "ui-standalone"):
+                add_res("res-ui-app", "Next.js Web Surface", "page", "changed", tid, "tangram-ui")
+
+        for path in owns:
+            low = path.lower()
+            base = Path(path).name
+            stem = Path(path).stem
+            if "__tests__" in path or ".spec." in low or ".test." in low or path.startswith("tangram-ui/e2e/"):
+                continue
+            if path.startswith("tangram-ui/app/") or path.startswith("tangram-ui/components/"):
+                add_res("res-ui-app", "Next.js Web Surface", "page", "changed", tid, "tangram-ui")
+                if len(abs_map) < 14 and (base.endswith(".tsx") or base.endswith(".ts")):
+                    parts = path.split("/")
+                    parent = "/".join(parts[:3])
+                    add_abs(_slug_id(f"ui-{stem}", "abs"), stem, "component", parent, path, "added", tid)
+            elif base.endswith(".controller.ts") or base.endswith(".gateway.ts"):
+                rid = _slug_id(f"ep-{stem}", "ep")
+                if len([r for r in res_map.values() if r["kind"] == "endpoint"]) < 3 or rid in res_map:
+                    add_res(rid, stem.replace(".", " ").title(), "endpoint", "added", tid, base)
+                if len(abs_map) < 14:
+                    parent = "/".join(path.split("/")[2:5])
+                    add_abs(_slug_id(stem, "abs"), stem, "controller", parent, path, "added", tid)
+            elif base.endswith(".service.ts") or base.endswith(".adapter.ts") or base.endswith(".policy.ts"):
+                rid = _slug_id(f"svc-{stem}", "svc")
+                if len([r for r in res_map.values() if r["kind"] == "service"]) < 3 or rid in res_map:
+                    add_res(rid, stem.replace(".", " ").title(), "service", "added", tid, base)
+                if len(abs_map) < 14:
+                    parent = "/".join(path.split("/")[2:5])
+                    add_abs(_slug_id(stem, "abs"), stem, "service", parent, path, "added", tid)
+            elif path.startswith("tangram-typst/src/") and base.endswith(".rs"):
+                add_res("res-typst-pod", "Typst Rust Worker", "pod", "changed", tid, "tangram-typst")
+                if len(abs_map) < 14:
+                    add_abs(_slug_id(f"rs-{stem}", "abs"), f"{stem}.rs", "rust-module", "tangram-typst/src", path, "changed", tid)
+            elif base.endswith(".queue.ts") or "processor" in low:
+                add_res("res-queue", "Async Job Queue", "queue", "added", tid, base)
+            elif base.endswith(".entity.ts") or base.endswith(".entities.ts") or base.endswith(".expected-indexes.ts"):
+                add_res("res-mongo", "MongoDB Store", "store", "changed", tid, "entities + indexes")
+                if len(abs_map) < 14:
+                    parent = "/".join(path.split("/")[2:5])
+                    add_abs(_slug_id(stem, "abs"), stem, "entity", parent, path, "added", tid)
+            elif path.startswith("tg-contracts/src/") or path.startswith("tg-module-spec/src/") or ".contract." in low:
+                cid = f"{node_id}-C{len(contracts) + 1:02d}"
+                if path not in seen_contracts and len(contracts) < 6:
+                    seen_contracts.add(path)
+                    contracts.append({"id": cid, "signature": f"{stem} ({path})", "file": path})
+                    task_contracts[tid].append(cid)
+
+    if not res_map:
+        add_res(f"svc-{node_id.lower()}", f"{node_id} Core Service", "service", "added", str(ordered[0]["id"]))
+    if not abs_map:
+        first_own = next((str(p) for t in ordered for p in (t.get("owns") or ()) if isinstance(p, str)), node_id)
+        add_abs(f"abs-{node_id.lower()}", f"{node_id} Module", "module", str(doc.get("project") or "workspace"),
+                first_own, "added", str(ordered[0]["id"]))
+
+    # Synthesize clean request arrows in layered order: page -> endpoint -> service -> pod/queue/cache/store
+    by_kind: dict[str, list[str]] = defaultdict(list)
+    for rid, r in res_map.items():
+        by_kind[r["kind"]].append(rid)
+
+    requests: list[dict] = []
+    seen_edges: set[tuple[str, str]] = set()
+
+    def link(src: str, dst: str, label: str, inp: str, outp: str, change: str = "added") -> None:
+        if src == dst or (src, dst) in seen_edges:
+            return
+        seen_edges.add((src, dst))
+        requests.append({
+            "from": src, "to": dst, "label": label,
+            "input_shape": inp, "output_shape": outp, "change": change,
+        })
+
+    pages = by_kind["page"]
+    endpoints = by_kind["endpoint"]
+    services = by_kind["service"]
+    pods = by_kind["pod"]
+    queues = by_kind["queue"]
+    caches = by_kind["cache"]
+    stores = by_kind["store"]
+
+    for pg in pages[:1]:
+        for ep in (endpoints[:2] or services[:1]):
+            link(pg, ep, "HTTP / WS API", "{ tenantId, payload }", "{ status, data }")
+    for ep in endpoints[:2]:
+        for svc in services[:2]:
+            link(ep, svc, "Dispatch & guard", "{ actor, command }", "{ result, receipt }")
+    for svc in services[:2]:
+        for pod in pods[:1]:
+            link(svc, pod, "Worker RPC", "{ source, limits }", "{ pages, anchors }")
+        for q in queues[:1]:
+            link(svc, q, "Enqueue job", "{ jobId, cursor }", "{ queued }")
+        for c in caches[:1]:
+            link(svc, c, "Lease / cache", "{ key, ttl }", "{ hit | lock }", change="existing")
+        for st in stores[:2]:
+            link(svc, st, "Durable write / query", "{ tenantId, record }", "{ version, sha }")
+    if not requests and len(res_map) >= 2:
+        rkeys = list(res_map.keys())
+        link(rkeys[0], rkeys[1], "Internal call", "{ request }", "{ response }")
+
+    tasks_out = []
+    for t in ordered:
+        tid = str(t["id"])
+        tasks_out.append({
+            "id": tid,
+            "title": str(t.get("title") or tid),
+            "goal": str(t.get("goal") or t.get("title") or tid),
+            "deps": [d for d in (t.get("deps") or ()) if any(x["id"] == d for x in ordered)],
+            "external_deps": [d for d in (t.get("deps") or ()) if not any(x["id"] == d for x in ordered)],
+            "owns": list(t.get("owns") or ()),
+            "services": list(t.get("services") or ()),
+            "_resources": task_resources.get(tid, []),
+            "_abstractions": task_abstractions.get(tid, []),
+            "_contracts": task_contracts.get(tid, []),
+        })
+
+    return {
+        "id": node_id,
+        "title": f"{node_id} ({len(ordered)} tasks)",
+        "architecture_delta": {
+            "resources": list(res_map.values()),
+            "requests": requests,
+            "abstractions": list(abs_map.values()),
+        },
+        "contracts": contracts,
+        "screens": [],
+        "behaviours": [],
+        "architecture": {CHOICE + "s": []},
+        "tasks": tasks_out,
+    }
+
+
+def extract_nodes(doc: dict) -> list[dict]:
+    """Return all walkthrough nodes for either a schema v2 DAG or a schema v1 flat DAG."""
+    if isinstance(doc.get("nodes"), list) and doc["nodes"]:
+        return list(doc["nodes"])
+    tasks = doc.get("tasks") or []
+    if not isinstance(tasks, list) or not tasks:
+        return []
+    grouped: dict[str, list[dict]] = {}
+    for t in tasks:
+        if not isinstance(t, dict) or not t.get("id"):
+            continue
+        tid = str(t["id"])
+        prefix = tid.split("-", 1)[0] if "-" in tid else str(doc.get("project") or "main")
+        grouped.setdefault(prefix, []).append(t)
+    return [_v1_node_from_tasks(nid, ntasks, doc) for nid, ntasks in grouped.items()]
+
+
+def _node(doc: dict, node_id: str) -> dict:
+    for n in extract_nodes(doc):
+        if n.get("id") == node_id:
+            return n
+    raise KeyError(f"the DAG has no node '{node_id}'")
+
+
+def compile_script(node: dict, dag_text: str) -> dict:
+    """Deterministically compile a W000-W009-clean walkthrough script from `node`."""
+    dd = digest(dag_text)
+    known = items(node)
+    delta = node.get("architecture_delta") or {}
+    resources = _listed(delta.get("resources"))
+    reqs = _listed(delta.get("requests"))
+    rids = request_ids(reqs)
+    abstractions = _listed(delta.get("abstractions"))
+    contracts = _listed(node.get("contracts"))
+    screens = _listed(node.get("screens"))
+    choices = _listed((node.get("architecture") or {}).get(CHOICE + "s"))
+    behaviours = _listed(node.get("behaviours"))
+    ordered_tasks = _topo_tasks(_listed(node.get("tasks")))
+
+    existing_ids = [
+        r["id"] for r in resources if r.get("change") == "existing"
+    ] + [
+        a["id"] for a in abstractions if a.get("change") == "existing"
+    ] + [c["id"] for c in choices]
+    if not existing_ids:
+        existing_ids = [resources[0]["id"]] if resources else ([ordered_tasks[0]["id"]] if ordered_tasks else list(known)[:1])
+
+    scenes: list[dict] = []
+    # Scene 1: before
+    res_names = ", ".join(r["label"] for r in resources[:4]) or node["id"]
+    scenes.append({
+        "id": "S01",
+        "title": f"{node['id']} baseline and target scope",
+        "when": "before",
+        "narration": (
+            f"Node {node['id']} coordinates {len(ordered_tasks)} dependency-ordered tasks across {res_names}. "
+            f"Watch each milestone layer add contracts, services, stores, and endpoints in exact execution order."
+        )[:700],
+        "shows": list(dict.fromkeys(existing_ids)),
+        "focus": list(dict.fromkeys(existing_ids[:4])),
+    })
+
+    # Partition ordered_tasks into at most 10 milestone groups so total scenes stay in [4..12].
+    max_mid = 10
+    n_tasks = len(ordered_tasks)
+    if n_tasks <= max_mid:
+        groups = [[t] for t in ordered_tasks]
+    else:
+        chunk = (n_tasks + max_mid - 1) // max_mid
+        groups = [ordered_tasks[i:i + chunk] for i in range(0, n_tasks, chunk)]
+
+    shown_so_far: set[str] = set(scenes[0]["shows"])
+    req_by_node: dict[str, list[str]] = defaultdict(list)
+    for rid, r in zip(rids, reqs):
+        req_by_node[r["from"]].append(rid)
+        req_by_node[r["to"]].append(rid)
+
+    for idx_g, grp in enumerate(groups):
+        lead = grp[0]
+        g_tids = [t["id"] for t in grp]
+        g_items: list[str] = list(g_tids)
+        for t in grp:
+            for key in ("_resources", "_abstractions", "_contracts"):
+                for ref in t.get(key) or ():
+                    if ref in known and ref not in g_items:
+                        g_items.append(ref)
+        # Attach requests whose endpoints are now visible.
+        visible_now = shown_so_far | set(g_items)
+        for rid, r in zip(rids, reqs):
+            if r["from"] in visible_now and r["to"] in visible_now and rid not in shown_so_far:
+                if rid not in g_items:
+                    g_items.append(rid)
+        if idx_g == 0:
+            for c in contracts:
+                if c["id"] not in g_items:
+                    g_items.append(c["id"])
+        if idx_g == len(groups) - 1:
+            for s in screens:
+                if s["id"] not in g_items:
+                    g_items.append(s["id"])
+            for b in behaviours:
+                if b["id"] not in g_items:
+                    g_items.append(b["id"])
+
+        focus_ids = [x for x in g_items if x not in shown_so_far][:6] or g_items[:4]
+        shown_so_far.update(g_items)
+        nid_pat = re.compile(rf"^{re.escape(str(node['id']))}\s+")
+        lead_title = re.sub(rf"^{re.escape(str(node['id']))}\s+B\w+:\s*", "", str(lead.get("title") or lead["id"]))
+        if len(grp) == 1:
+            title = f"{lead['id']}: {lead_title}"[:90]
+            narration = f"{lead['id']} builds: {lead.get('goal') or lead_title}"
+        else:
+            title = f"{grp[0]['id']}..{grp[-1]['id']}: {lead_title}"[:90]
+            bullets = "; ".join(f"{t['id']} ({nid_pat.sub('', str(t.get('title') or t['id']))[:70]})" for t in grp[:3])
+            extra = f" (+{len(grp) - 3} more)" if len(grp) > 3 else ""
+            narration = f"Milestone stage executes {len(grp)} tasks in dependency order: {bullets}{extra}."
+        if len(narration) < 24:
+            narration = f"{narration} Connects into {node['id']} architecture."
+        scenes.append({
+            "id": f"S{len(scenes) + 1:02d}",
+            "title": title,
+            "when": lead["id"],
+            "narration": narration[:700],
+            "shows": list(dict.fromkeys(g_items)),
+            "focus": list(dict.fromkeys(focus_ids)),
+        })
+
+    # Final scene: after (ensure EVERY known item is shown so W008 always passes!)
+    all_ids = list(known.keys())
+    missing = [ref for ref in all_ids if ref not in shown_so_far]
+    after_focus = (missing[:6] or [r["id"] for r in resources[:4]] or all_ids[:4])
+    scenes.append({
+        "id": f"S{len(scenes) + 1:02d}",
+        "title": f"{node['id']} integrated end-to-end",
+        "when": "after",
+        "narration": (
+            f"All {len(ordered_tasks)} tasks of {node['id']} are connected across "
+            f"{len(resources)} deployed resource(s), {len(reqs)} request flow(s), and "
+            f"{len(abstractions)} code abstraction(s). Use the note box to send changes back to the DAG writer."
+        )[:700],
+        "shows": all_ids,
+        "focus": list(dict.fromkeys(after_focus)),
+    })
+
+    return {
+        "schemaVersion": 1,
+        "node": node["id"],
+        "dag_digest": dd,
+        "scenes": scenes,
+    }
+
+
+def _strip_internal_fields(node: dict) -> dict:
+    clean = dict(node)
+    if isinstance(clean.get("tasks"), list):
+        clean["tasks"] = [
+            {k: v for k, v in t.items() if not str(k).startswith("_")}
+            for t in clean["tasks"]
+        ]
+    return clean
+
+
 def build(out_dir: Path, dag_text: str, node_id: str, script: dict) -> Path:
     """Write a self-contained player directory: index.html, anime.js, dag.json, script.json, notes.json."""
     node = _node(json.loads(dag_text), node_id)
@@ -246,7 +622,7 @@ def build(out_dir: Path, dag_text: str, node_id: str, script: dict) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(PLAYER, out_dir / "index.html")
     shutil.copyfile(ANIME, out_dir / "anime.umd.min.js")
-    (out_dir / "dag.json").write_text(json.dumps(node, indent=1) + "\n", encoding="utf-8")
+    (out_dir / "dag.json").write_text(json.dumps(_strip_internal_fields(node), indent=1) + "\n", encoding="utf-8")
     (out_dir / "script.json").write_text(json.dumps(script, indent=1) + "\n", encoding="utf-8")
     if not (out_dir / "notes.json").exists():
         (out_dir / "notes.json").write_text(json.dumps({"dag_digest": script["dag_digest"], "notes": {}}) + "\n",
@@ -254,11 +630,95 @@ def build(out_dir: Path, dag_text: str, node_id: str, script: dict) -> Path:
     return out_dir
 
 
-def _node(doc: dict, node_id: str) -> dict:
-    for n in doc.get("nodes") or ():
-        if n.get("id") == node_id:
-            return n
-    raise KeyError(f"the DAG has no node '{node_id}'")
+def build_wave(out_dir: Path, dag_text: str, scripts: dict[str, dict] | None = None,
+               *, title: str | None = None) -> Path:
+    """Build verified animated walkthroughs for every node in a DAG plus a multi-node hub page."""
+    doc = json.loads(dag_text)
+    nodes = extract_nodes(doc)
+    if not nodes:
+        raise ValueError("DAG contains no nodes or tasks")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    built_meta: list[dict[str, Any]] = []
+    for node in nodes:
+        nid = str(node["id"])
+        script = (scripts or {}).get(nid) or compile_script(node, dag_text)
+        build(out_dir / nid, dag_text, nid, script)
+        delta = node.get("architecture_delta") or {}
+        built_meta.append({
+            "id": nid,
+            "title": str(node.get("title") or nid),
+            "tasks": len(_listed(node.get("tasks"))),
+            "scenes": len(script.get("scenes") or ()),
+            "resources": len(_listed(delta.get("resources"))),
+            "requests": len(_listed(delta.get("requests"))),
+            "abstractions": len(_listed(delta.get("abstractions"))),
+        })
+    wave_title = title or str(doc.get("project") or "DAG Wave Walkthrough")
+    dd = digest(dag_text)
+    cards = []
+    for m in built_meta:
+        nid_e = html.escape(m["id"])
+        cards.append(
+            f'<a class="card" href="{nid_e}/index.html">'
+            f'<div class="cid">{nid_e}</div>'
+            f'<div class="ctitle">{html.escape(m["title"])}</div>'
+            f'<div class="cmeta">{m["tasks"]} tasks &middot; {m["scenes"]} scenes &middot; '
+            f'{m["resources"]} resources &middot; {m["requests"]} flows</div>'
+            f'<div class="cta">Watch animated walkthrough &rarr;</div>'
+            f'</a>'
+        )
+    first_id = html.escape(built_meta[0]["id"])
+    hub_html = f"""<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{html.escape(wave_title)} — Animated Walkthrough</title>
+<style>
+:root{{--bg:#0e1014;--panel:#161a21;--line:#2a313c;--text:#e8ebf0;--mute:#9aa3b2;--accent:#7aa2ff;
+  -webkit-font-smoothing:antialiased;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}}
+*{{box-sizing:border-box}}
+body{{margin:0;background:var(--bg);color:var(--text);min-height:100dvh;display:flex;flex-direction:column}}
+header{{padding:20px 28px;border-bottom:1px solid var(--line);display:flex;gap:16px;align-items:baseline;flex-wrap:wrap}}
+header h1{{margin:0;font-size:20px}}
+header .digest{{color:var(--mute);font-size:12px;font-family:ui-monospace,Menlo,monospace}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;padding:20px 28px}}
+.card{{display:flex;flex-direction:column;gap:6px;padding:16px 18px;border-radius:14px;background:var(--panel);
+  text-decoration:none;color:var(--text);box-shadow:inset 0 0 0 1px var(--line);transition:box-shadow .2s,transform .15s}}
+.card:hover{{box-shadow:inset 0 0 0 1.5px var(--accent);transform:translateY(-1px)}}
+.cid{{font-size:13px;font-weight:700;color:var(--accent);letter-spacing:.04em}}
+.ctitle{{font-size:16px;font-weight:600}}
+.cmeta{{font-size:12px;color:var(--mute);font-variant-numeric:tabular-nums}}
+.cta{{margin-top:6px;font-size:13px;color:var(--accent);font-weight:600}}
+.tabs{{display:flex;gap:8px;padding:0 28px 12px;flex-wrap:wrap}}
+.tab{{padding:8px 14px;border-radius:10px;background:var(--panel);color:var(--mute);border:1px solid var(--line);cursor:pointer;font:inherit;font-size:13px;font-weight:600}}
+.tab.on{{background:var(--accent);color:#0b0d12;border-color:var(--accent)}}
+iframe{{flex:1;min-height:760px;width:100%;border:0;border-top:1px solid var(--line);background:var(--bg)}}
+</style>
+<header>
+  <h1>{html.escape(wave_title)} — Animated Walkthrough</h1>
+  <span class="digest">{html.escape(dd[:28])} &middot; {sum(m["tasks"] for m in built_meta)} tasks across {len(built_meta)} nodes</span>
+</header>
+<section class="grid">{''.join(cards)}</section>
+<div class="tabs" id="tabs">
+  {''.join(f'<button class="tab{" on" if i == 0 else ""}" data-src="{html.escape(m["id"])}/index.html">{html.escape(m["id"])} ({m["tasks"]} tasks)</button>' for i, m in enumerate(built_meta))}
+</div>
+<iframe id="player" src="{first_id}/index.html" title="Animated walkthrough player"></iframe>
+<script>
+document.getElementById("tabs").addEventListener("click", e => {{
+  const b = e.target.closest("button[data-src]");
+  if (!b) return;
+  document.querySelectorAll(".tab").forEach(x => x.classList.toggle("on", x === b));
+  document.getElementById("player").src = b.dataset.src;
+}});
+</script>
+</html>
+"""
+    (out_dir / "index.html").write_text(hub_html, encoding="utf-8")
+    (out_dir / "manifest.json").write_text(
+        json.dumps({"title": wave_title, "dag_digest": dd, "nodes": built_meta}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return out_dir
 
 
 def save_note(out_dir: Path, scene: str, text: str, dag_digest: str) -> dict:
@@ -309,12 +769,17 @@ class _Handler(SimpleHTTPRequestHandler):
             return
         try:
             body = json.loads(self.rfile.read(size) or b"{}")
-            if self.path == "/notes":
-                result = save_note(self.out_dir, str(body.get("scene")), str(body.get("text") or ""),
+            parts = [p for p in self.path.split("/") if p]
+            target_dir = self.out_dir
+            action = parts[-1] if parts else ""
+            if len(parts) == 2 and (self.out_dir / parts[0]).is_dir():
+                target_dir = self.out_dir / parts[0]
+            if action == "notes":
+                result = save_note(target_dir, str(body.get("scene")), str(body.get("text") or ""),
                                    str(body.get("dag_digest")))
-            elif self.path == "/submit":
-                text = revision(self.out_dir)
-                (self.out_dir / "revision.md").write_text(text + "\n", encoding="utf-8")
+            elif action == "submit":
+                text = revision(target_dir)
+                (target_dir / "revision.md").write_text(text + "\n", encoding="utf-8")
                 result = {"written": "revision.md", "notes": text.count("\n## ")}
             else:
                 self.send_error(404)
@@ -337,19 +802,26 @@ def serve(out_dir: Path, bind: str, port: int) -> None:
     server.serve_forever()
 
 
-def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="python3 -m jbi.walkthrough", description=__doc__.split("\n")[0])
-    sub = p.add_subparsers(dest="cmd", required=True)
-    c = sub.add_parser("check", help="check a script against a DAG node")
+def add_parser(subparsers: Any) -> Any:
+    """Register `jbi walkthrough` subcommands on the main CLI."""
+    wt = subparsers.add_parser("walkthrough", help="compile, verify, build, and serve animated DAG walkthroughs")
+    sub = wt.add_subparsers(dest="walkthrough_cmd", required=True)
+    c = sub.add_parser("check", help="check a walkthrough script against a DAG node")
     c.add_argument("dag"); c.add_argument("node"); c.add_argument("script")
-    b = sub.add_parser("build", help="check, then write the player directory")
-    b.add_argument("dag"); b.add_argument("node"); b.add_argument("script"); b.add_argument("out")
-    s = sub.add_parser("serve", help="serve a player directory and save notes")
+    b = sub.add_parser("build", help="check, then write one node's player directory")
+    b.add_argument("dag"); b.add_argument("node"); b.add_argument("out"); b.add_argument("--script")
+    bw = sub.add_parser("build-wave", help="compile and build verified walkthroughs for every node in a DAG")
+    bw.add_argument("dag"); bw.add_argument("out"); bw.add_argument("--title")
+    s = sub.add_parser("serve", help="serve a player or wave hub directory and save founder notes")
     s.add_argument("out"); s.add_argument("--bind", default="127.0.0.1"); s.add_argument("--port", type=int, default=8936)
-    r = sub.add_parser("revision", help="print all notes as one revision request")
+    r = sub.add_parser("revision", help="print all saved notes as one revision request")
     r.add_argument("out")
-    args = p.parse_args(argv)
-    if args.cmd == "check":
+    return wt
+
+
+def run_cli(args: Any) -> int:
+    cmd = getattr(args, "walkthrough_cmd", None) or getattr(args, "cmd", None)
+    if cmd == "check":
         text = Path(args.dag).read_text(encoding="utf-8")
         found = check(json.loads(Path(args.script).read_text(encoding="utf-8")),
                       _node(json.loads(text), args.node), digest(text))
@@ -357,15 +829,41 @@ def main(argv: list[str] | None = None) -> int:
             print(f)
         print("walk-through check: " + ("pass" if not found else f"{len(found)} finding(s)"))
         return 1 if found else 0
-    if args.cmd == "build":
+    if cmd == "build":
         text = Path(args.dag).read_text(encoding="utf-8")
-        print("wrote", build(Path(args.out), text, args.node, json.loads(Path(args.script).read_text(encoding="utf-8"))))
+        script_path = getattr(args, "script", None)
+        if script_path:
+            script = json.loads(Path(script_path).read_text(encoding="utf-8"))
+        else:
+            script = compile_script(_node(json.loads(text), args.node), text)
+        print("wrote", build(Path(args.out), text, args.node, script))
         return 0
-    if args.cmd == "serve":
+    if cmd == "build-wave":
+        text = Path(args.dag).read_text(encoding="utf-8")
+        print("wrote", build_wave(Path(args.out), text, title=getattr(args, "title", None)))
+        return 0
+    if cmd == "serve":
         serve(Path(args.out), args.bind, args.port)
         return 0
     print(revision(Path(args.out)))
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="python3 -m jbi.walkthrough", description=__doc__.split("\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("check", help="check a script against a DAG node")
+    c.add_argument("dag"); c.add_argument("node"); c.add_argument("script")
+    b = sub.add_parser("build", help="check, then write the player directory")
+    b.add_argument("dag"); b.add_argument("node"); b.add_argument("script"); b.add_argument("out")
+    bw = sub.add_parser("build-wave", help="compile and build verified walkthroughs for every node in a DAG")
+    bw.add_argument("dag"); bw.add_argument("out"); bw.add_argument("--title")
+    s = sub.add_parser("serve", help="serve a player directory and save notes")
+    s.add_argument("out"); s.add_argument("--bind", default="127.0.0.1"); s.add_argument("--port", type=int, default=8936)
+    r = sub.add_parser("revision", help="print all notes as one revision request")
+    r.add_argument("out")
+    args = p.parse_args(argv)
+    return run_cli(args)
 
 
 if __name__ == "__main__":

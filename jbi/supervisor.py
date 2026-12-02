@@ -33,6 +33,7 @@ from . import (
     ci_adapter as ci_mod,
     exhaustion as exhaustion_mod,
     guards,
+    metrics as metrics_mod,
     models,
     providers,
     rigor,
@@ -741,6 +742,8 @@ class Supervisor:
                                                     record=self._record_gate_jobs)
         self._service_channels: dict[str, services_mod.ControlServer] = {}
         self._additive_cache: tuple[float | None, tuple[str, ...]] = (None, ())
+        self.metrics = metrics_mod.RunMetrics(self.run_dir)
+        self._last_gate_results: dict[str, dict[str, tuple[bool, str]]] = {}
 
     _summarize_findings = staticmethod(_summarize_findings)
 
@@ -1781,6 +1784,7 @@ class Supervisor:
                 task = self.store.read(f"/plan/tasks/{tid}") or task
             key = self._taskkey(tid, stage, base, findings)
             hit = taskkey.consult(self._task_cache, key, stage, repo=self.repo, worktree=worktree)
+            stage_t0 = time.monotonic()
             if hit is not None:
                 ok, detail, model = True, hit.detail, hit.model
                 if stage.name == "implement":
@@ -1818,8 +1822,19 @@ class Supervisor:
                                                     f"A service of the task did not start: {failed}")
                         return
                 ok, detail, model = self._run_stage(task, stage, level, worktree, findings)
+            stage_dt = time.monotonic() - stage_t0
             if self._stopping in ("quit", "kill", "standdown"):
                 return
+            try:
+                gate_res = self._last_gate_results.pop(tid, None) if stage.name == rigor.REVIEW_CASCADE_STAGE else None
+                self.metrics.record_stage(
+                    tid, stage.name, role=stage.role, attempt=int(task.get("attempts", 0) or 0),
+                    ok=ok, duration_s=stage_dt, detail=detail, model=model,
+                    provider="cache" if hit is not None else self._stage_provider(tid, stage.name, task.get("attempts", 0)),
+                    cache_hit=hit is not None, gate_results=gate_res,
+                )
+            except Exception:
+                pass
             if stage.name != rigor.REVIEW_CASCADE_STAGE:
                 self.store.commit("task.stage", Changes()
                                   .set("plan", "tasks", tid, "stages", {**(task.get("stages") or {}),
@@ -1971,15 +1986,18 @@ class Supervisor:
                 # Unresolvable out-of-scope ownership gap (cannot be safely auto-widened):
                 # pause immediately with a targeted request instead of burning retries.
                 self._open_ownership_gap_request(tid, stage.name, attempts, ownership_gaps, findings)
+                self._emit_task_terminal_metrics(tid, "request")
                 return
             if env_reason and prev_history and (prev_history[-1] or {}).get("env_reason") == env_reason:
                 # Two failed attempts in a row with the same environment reason: a third
                 # attempt meets the same environment, so ask instead of retrying (row H).
                 self._pause_for_environment(tid, f"environment failure repeated: {env_reason}",
                                             "\n".join(findings[:10]))
+                self._emit_task_terminal_metrics(tid, "request")
                 return
             if stage_stall_count >= rigor.DECISION_AFTER or (attempts - anchor) >= rigor.MAX_CUMULATIVE_ATTEMPTS:
                 self._open_request(tid, attempts, findings)
+                self._emit_task_terminal_metrics(tid, "request")
                 return
             if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
                 self._task_update(tid, resume_after=None)
@@ -2245,6 +2263,9 @@ class Supervisor:
             else:
                 new_failed.append(s.name)
 
+        self._last_gate_results[tid] = {
+            s.name: (ok, d) for s, (ok, d, _m) in zip(stages, ordered)
+        }
         review_rounds = int(task.get("review_rounds", 0) or 0) + 1
         passed = all(ok for ok, _detail, _model in ordered)
         advisory_capped = False
@@ -2505,18 +2526,28 @@ class Supervisor:
     def _acquire_task_lease_or_wait(self, tid: str, worktree: Path) -> bool:
         """Acquire `tid`'s initial task lease, waiting cleanly if a sibling lease overlaps."""
         logged: set[tuple[str, str]] = set()
+        wait_t0: float | None = None
+        last_conflict: tuple[str, str] | None = None
         try:
             while not self._stopping:
                 if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
                     return False
                 try:
                     self._task_lease(tid, worktree)
+                    if wait_t0 is not None and last_conflict is not None:
+                        try:
+                            self.metrics.record_lease_wait(tid, last_conflict[1], last_conflict[0], time.monotonic() - wait_t0)
+                        except Exception:
+                            pass
                     return True
                 except tracking_mod.LeaseError:
                     owns = list(self.store.read(f"/plan/tasks/{tid}/owns") or [])
                     conflicts = self._initial_lease_conflicts(tid, owns)
                     if not conflicts:
                         raise
+                    if wait_t0 is None:
+                        wait_t0 = time.monotonic()
+                    last_conflict = conflicts[0]
                     with self._lock:
                         self._waiting_for_lease.add(tid)
                     for item in conflicts:
@@ -3050,8 +3081,24 @@ class Supervisor:
         self._merge_ok[job.task] = True
         if job.task in self._merge_done:
             self._merge_done[job.task].set()
+        self._emit_task_terminal_metrics(job.task, "merged")
         self._progress()
         self.wake()
+
+    def _emit_task_terminal_metrics(self, tid: str, outcome: str) -> None:
+        """Fire deterministic (+ optional post-completion LLM) metrics dossier trigger for `tid`."""
+        try:
+            task_doc = self.store.read(f"/plan/tasks/{tid}") or {"id": tid, "status": outcome}
+            fleet = self.tracking.fleet()
+            dispatches = [d for d in (fleet.get("dispatches") or ()) if d.get("task_id") == tid]
+            leases = [l for l in (fleet.get("leases") or ()) if l.get("task_id") == tid]
+            ci_rows = [c for c in (fleet.get("ci_submissions") or ()) if c.get("task_id") == tid]
+            self.metrics.on_task_terminal(
+                tid, outcome, task_doc,
+                fleet_dispatches=dispatches, fleet_leases=leases, fleet_ci=ci_rows,
+            )
+        except Exception:
+            pass
 
     def _merge_failed(self, job: MergeJob, notes: list[str]) -> None:
         self._merge_ok[job.task] = False
