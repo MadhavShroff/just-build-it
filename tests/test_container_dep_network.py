@@ -135,6 +135,63 @@ class TestContainerDepNetwork(unittest.TestCase):
             self.assertEqual(len(gate.commands), 1)
             self.assertIn("--network container:jbi-svc-minio12345", gate.commands[0][1])
 
+    def test_container_build_context_builds_task_scoped_image_from_snapshot(self) -> None:
+        cfg = svc.parse_config({
+            "version": 1,
+            "services": {
+                "typst": {
+                    "kind": "container",
+                    "image": "tangram-typst-compiler:sparky",
+                    "build_context": "tangram-typst",
+                    "port": 51053,
+                    "health": {"kind": "tcp"},
+                },
+            },
+        })
+        self.assertEqual(cfg.services["typst"].build_context, "tangram-typst")
+        with self.assertRaises(svc.ServicesConfigError):
+            svc.parse_config({
+                "version": 1,
+                "services": {
+                    "bad": {"kind": "container", "build_context": "../escape", "port": 51053, "health": {"kind": "tcp"}},
+                },
+            })
+        gate = _FakeGate()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            snap = root / "snap"
+            (snap / "tangram-typst").mkdir(parents=True)
+            (snap / "tangram-typst" / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            mgr = svc.ServiceManager(root / "run", run_id="r-test", gate=gate, socket_root=root / "sock")
+            lease = mgr._new_lease("D07-B6")
+            built_cmds: list[list[str]] = []
+
+            def fake_run(cmd, **_kw):
+                built_cmds.append(list(cmd))
+                return mock.MagicMock(returncode=0, stdout="ok", stderr="")
+
+            with mock.patch("jbi.services.subprocess.run", side_effect=fake_run), \
+                 mock.patch.object(mgr, "_alive", return_value=True), \
+                 mock.patch.object(mgr, "_wait_health", return_value=None), \
+                 mock.patch("jbi.services.Bridge", return_value=mock.MagicMock()):
+                mgr._start_container(
+                    lease,
+                    cfg.services["typst"],
+                    {},
+                    {"host": "127.0.0.1", "port": "51053", "name": "typst", "data": ""},
+                    root / "typst.log",
+                    root / "typst.sock",
+                    "127.0.0.1:51053",
+                    "jbi-svc-typst",
+                    lambda _m: None,
+                    snapshot=snap,
+                    source_version="2afccac8f",
+                )
+            self.assertEqual(len(built_cmds), 1)
+            self.assertIn("VERSION=2afccac8f", built_cmds[0])
+            self.assertIn("jbi-svc-build-d07-b6-typst:latest", built_cmds[0])
+            self.assertIn("jbi-svc-build-d07-b6-typst:latest", gate.commands[0][1])
+
 
 if __name__ == "__main__":
     unittest.main()

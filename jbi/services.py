@@ -51,7 +51,7 @@ OWN_RE = re.compile(r"\{\{\s*(host|port|name|data)\s*\}\}")
 IMAGE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]{0,199}\Z")
 KINDS = ("process", "container")
 HEALTH_KINDS = ("tcp", "http", "cmd")
-SERVICE_KEYS = {"kind", "build", "start", "image", "args", "env", "port", "health", "ready_timeout_s",
+SERVICE_KEYS = {"kind", "build", "build_context", "start", "image", "args", "env", "port", "health", "ready_timeout_s",
                 "memory_gb", "cpus", "depends_on", "uri", "data_dir", "export"}
 ROOT_KEYS = {"version", "services", "sandbox", "idle_ttl_s"}
 DEFAULT_IDLE_TTL = 1800.0
@@ -96,6 +96,7 @@ class ServiceSpec:
     port: int
     start: str = ""
     build: tuple[str, ...] = ()
+    build_context: str = ""
     image: str = ""
     args: tuple[str, ...] = ()
     env: tuple[tuple[str, str], ...] = ()
@@ -203,13 +204,23 @@ def _spec(name: str, raw: Any) -> ServiceSpec:
     if kind not in KINDS:
         raise ServicesConfigError(f"{where}.kind must be one of {', '.join(KINDS)}")
     start, image = raw.get("start", ""), raw.get("image", "")
+    build_context = raw.get("build_context", "")
+    if not isinstance(build_context, str):
+        raise ServicesConfigError(f"{where}.build_context must be a relative path string")
+    build_context = build_context.strip()
+    if build_context:
+        bc_path = Path(build_context)
+        if bc_path.is_absolute() or ".." in bc_path.parts:
+            raise ServicesConfigError(f"{where}.build_context must be a relative path inside the repository")
     if kind == "process":
         if not isinstance(start, str) or not start.strip():
             raise ServicesConfigError(f"{where}.start is required for a process service")
-        if image or raw.get("args") or raw.get("data_dir"):
-            raise ServicesConfigError(f"{where}: image, args and data_dir are for container services")
+        if image or build_context or raw.get("args") or raw.get("data_dir"):
+            raise ServicesConfigError(f"{where}: image, build_context, args and data_dir are for container services")
     else:
-        if not isinstance(image, str) or not IMAGE_RE.match(image):
+        if not build_context and (not isinstance(image, str) or not IMAGE_RE.match(image)):
+            raise ServicesConfigError(f"{where}.image must be a plain image reference")
+        if image and (not isinstance(image, str) or not IMAGE_RE.match(image)):
             raise ServicesConfigError(f"{where}.image must be a plain image reference")
         if start or raw.get("build"):
             raise ServicesConfigError(f"{where}: start and build are for process services")
@@ -236,6 +247,7 @@ def _spec(name: str, raw: Any) -> ServiceSpec:
     return ServiceSpec(
         name=name, kind=kind, port=port, start=str(start or ""),
         build=_strings(raw["build"], f"{where}.build") if "build" in raw else (),
+        build_context=build_context,
         image=str(image or ""), args=_strings(raw["args"], f"{where}.args") if "args" in raw else (),
         env=tuple(sorted(env.items())), health=health,
         ready_timeout_s=_number(raw.get("ready_timeout_s", 120), f"{where}.ready_timeout_s",
@@ -791,11 +803,12 @@ class ServiceManager:
                     if name in lease.running:
                         continue
                     spec = config.services[name]
-                    if spec.kind == "process" and snapshot is None:
+                    if (spec.kind == "process" or spec.build_context) and snapshot is None:
                         snapshot = lease.root / f"src-{os.urandom(3).hex()}"
                         beat(f"snapshot {task} from {text}")
                         snapshot_tree(worktree, snapshot, commit=commit)
-                    lease.running[name] = self._start(lease, spec, snapshot, beat)
+                    source_version = commit[:9] if commit else "worktree"
+                    lease.running[name] = self._start(lease, spec, snapshot, beat, source_version=source_version)
                     self._write_manifest(lease)
             finally:
                 self._write_manifest(lease)
@@ -936,7 +949,7 @@ class ServiceManager:
                     "name": d} for d in spec.depends_on}
 
     def _start(self, lease: Lease, spec: ServiceSpec, snapshot: Path | None,
-               beat: Callable[[str], None]) -> Running:
+               beat: Callable[[str], None], *, source_version: str = "worktree") -> Running:
         work = lease.root / spec.name
         if work.exists():
             shutil.rmtree(work, ignore_errors=True)
@@ -951,7 +964,8 @@ class ServiceManager:
         if spec.kind == "process":
             assert snapshot is not None
             return self._start_process(lease, spec, deps, own, snapshot, work, log, public, uri, job, beat)
-        return self._start_container(lease, spec, deps, own, log, public, uri, job, beat)
+        return self._start_container(lease, spec, deps, own, log, public, uri, job, beat,
+                                     snapshot=snapshot, source_version=source_version)
 
     def _start_process(self, lease: Lease, spec: ServiceSpec, deps, own, snapshot: Path, work: Path,
                        log: Path, public: Path, uri: str, job: str, beat) -> Running:
@@ -1029,7 +1043,8 @@ class ServiceManager:
         return running
 
     def _start_container(self, lease: Lease, spec: ServiceSpec, deps, own, log: Path, public: Path,
-                         uri: str, job: str, beat) -> Running:
+                         uri: str, job: str, beat, *, snapshot: Path | None = None,
+                         source_version: str = "worktree") -> Running:
         net_arg = "none"
         if spec.depends_on:
             if len(spec.depends_on) != 1:
@@ -1038,6 +1053,33 @@ class ServiceManager:
             if dep_running is None or not dep_running.container:
                 raise ServiceError(f"{spec.name}: container dependency {spec.depends_on[0]!r} has no running container")
             net_arg = f"container:{dep_running.container}"
+        image = spec.image
+        if spec.build_context:
+            if snapshot is None:
+                raise ServiceError(f"{spec.name}: build_context requires a task snapshot")
+            snap_root = snapshot.resolve()
+            ctx = (snap_root / spec.build_context).resolve()
+            if ctx != snap_root and snap_root not in ctx.parents:
+                raise ServiceError(f"{spec.name}: build_context escapes snapshot")
+            if not (ctx / "Dockerfile").is_file():
+                raise ServiceError(f"{spec.name}: Dockerfile absent in build_context {spec.build_context!r}")
+            safe_task = re.sub(r"[^a-z0-9_.-]", "-", lease.task.lower())[:24].strip("-.") or "task"
+            safe_name = re.sub(r"[^a-z0-9_.-]", "-", spec.name.lower())[:24].strip("-.") or "svc"
+            image = f"jbi-svc-build-{safe_task}-{safe_name}:latest"
+            beat(f"build {spec.name}")
+            try:
+                proc = subprocess.run(
+                    [self.docker, "build", "--build-arg", f"VERSION={source_version}", "-t", image, str(ctx)],
+                    capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                    timeout=max(300.0, spec.ready_timeout_s),
+                )
+            except subprocess.TimeoutExpired as error:
+                raise ServiceError(f"{spec.name}: docker build timed out after {error.timeout:g}s") from None
+            if proc.returncode != 0:
+                combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+                log.write_text(combined + "\n", encoding="utf-8")
+                tail = "\n".join(combined.splitlines()[-30:])
+                raise ServiceError(f"{spec.name}: docker build failed (rc={proc.returncode})\n{tail}")
         container = f"jbi-svc-{os.urandom(5).hex()}"
         mem, cpus = int(spec.memory_gb), spec.cpus
         cores = max(1, int(-(-cpus // 1)))
@@ -1053,7 +1095,7 @@ class ServiceManager:
             argv.append(f"--tmpfs={spec.data_dir}:rw,size={mem}g")
         for key, value in spec.env:
             argv += ["-e", f"{key}={substitute(value, deps, own)}"]
-        argv += ["--", spec.image, *[substitute(a, deps, own) for a in spec.args]]
+        argv += ["--", image, *[substitute(a, deps, own) for a in spec.args]]
         command = " ".join(shlex.quote(a) for a in argv) + f" > {shlex.quote(str(log))} 2>&1"
         beat(f"admit {spec.name}")
         gid = self.gate.run(job, command, float(mem), cpus)
