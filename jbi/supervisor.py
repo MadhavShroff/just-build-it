@@ -3059,7 +3059,11 @@ class Supervisor:
     def answer(self, request_id: str, answer: str) -> None:
         tid = self.store.read(f"/requests/{request_id}/task")
         if tid:
-            self.control(tid, {"skip": "skip", "pause": "pause", "resume": "resume"}.get(answer, "retry"))
+            action = {"skip": "skip", "pause": "pause", "resume": "resume", "retry": "retry"}.get(answer)
+            if action is None and answer.strip():
+                existing = list((self.store.read(f"/plan/tasks/{tid}") or {}).get("findings") or [])
+                self._task_update(tid, findings=[f"Operator guidance: {answer.strip()}", *existing][:25])
+            self.control(tid, action or "retry")
 
     def update_task_owns(self, task_id: str, owns: list[str]) -> list[str]:
         from . import tracking as tracking_mod
