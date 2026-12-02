@@ -180,7 +180,10 @@ class CIAdapter:
             raise CIAdapterError(f"ci {verb} returned a reply without a known type")
         kind = reply["type"]
         if kind in REFUSING_TYPES:
-            reason = reply.get("reason") or reply.get("error") or reply.get("missing") or reply.get("text") or kind
+            reason = reply.get("reason") or reply.get("error") or reply.get("missing") or kind
+            text = str(reply.get("text") or "").strip()
+            if text and text != str(reason):
+                raise CIAdapterError(f"ci {verb} {kind}: {reason}\n{text}")
             raise CIAdapterError(f"ci {verb} {kind}: {reason}")
         if res.returncode != 0:
             raise CIAdapterError(f"ci {verb} exited {res.returncode} with a {kind} reply")
