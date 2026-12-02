@@ -1162,6 +1162,12 @@ class BashGuard:
                     # Exact acceptance command running an unowned repo-tracked shell test
                     # script: allow without choking on heredocs inside the script file.
                     return None
+                # Also allow an owned acceptance script if it is tracked and completely
+                # unmodified in the working tree and against HEAD (e.g. auto-widened test script).
+                st_rc, st_out = self._git("status", "--porcelain", "--", rel_script)
+                tr_rc, tr_out = self._git("ls-files", "--", rel_script)
+                if st_rc == 0 and not st_out.strip() and tr_rc == 0 and tr_out.strip():
+                    return None
             return self.check(script.read_text(encoding="utf-8", errors="replace"),
                               _script_ok=script_ok, _env_hostile=env_hostile,
                               _path_hostile=path_hostile)
