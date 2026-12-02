@@ -76,6 +76,7 @@ body.focus main{padding-top:10px}
 #card li.added{box-shadow:inset 3px 0 0 var(--added)}
 #card li .nm{font-size:13px;font-weight:600;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all}
 #card li .pth{font-size:11px;color:var(--mute);word-break:break-all}
+#card li .purp{font-size:12px;line-height:1.35;color:#cfd6e3;margin-top:2px}
 #card li .tags{display:flex;gap:4px;flex-wrap:wrap;margin-top:2px}
 #card li .tag{font-size:10px;font-weight:800;letter-spacing:.05em;padding:1px 6px;border-radius:5px;background:#262d39;color:var(--mute)}
 #card li .tag.add{color:var(--added)} #card li .tag.chg{color:var(--changed)} #card li .tag.sec{color:var(--sec)}
@@ -83,15 +84,34 @@ body.focus main{padding-top:10px}
 #card.open~#legend{display:none}
 #legend{position:absolute;left:10px;bottom:10px;display:flex;gap:10px;flex-wrap:wrap;font-size:11px;color:var(--mute);background:rgba(13,15,19,.78);padding:6px 10px;border-radius:9px;pointer-events:none}
 #legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:4px;vertical-align:-1px}
-aside{background:var(--panel);border-radius:14px;box-shadow:inset 0 0 0 1px var(--line);padding:14px 16px;display:flex;flex-direction:column;gap:8px;min-width:0;min-height:0;overflow:auto;overscroll-behavior:contain}
-aside .text{display:flex;flex-direction:column;gap:8px;min-width:0}
-aside .notes{display:flex;flex-direction:column;gap:6px;min-width:0;flex:1 1 auto;min-height:0}
-.lvlpill{align-self:flex-start;font-size:11px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;padding:3px 8px;border-radius:6px;background:#232a36;color:var(--accent)}
-aside h2{margin:0;font-size:18px;line-height:1.25;text-wrap:balance}
-aside p{margin:0;line-height:1.5;text-wrap:pretty;color:#d4d9e2;font-size:15px}
+aside{background:var(--panel);border-radius:14px;box-shadow:inset 0 0 0 1px var(--line);padding:12px 14px;display:flex;flex-direction:column;gap:8px;min-width:0;min-height:0;overflow:hidden}
+aside .text{display:flex;flex-direction:column;gap:6px;min-width:0;flex:0 1 auto;max-height:42%;overflow:auto;overscroll-behavior:contain;padding-right:2px}
+aside .explainer{display:grid;grid-template-columns:1fr;gap:5px;margin-top:2px}
+aside .ex-row{background:#10141b;border-radius:8px;padding:6px 8px;box-shadow:inset 2px 0 0 var(--accent);font-size:12px;line-height:1.38;color:#d6dce6}
+aside .ex-row.data{box-shadow:inset 2px 0 0 var(--data)}
+aside .ex-row.why{box-shadow:inset 2px 0 0 var(--api)}
+aside .ex-row.impact{box-shadow:inset 2px 0 0 var(--added)}
+aside .ex-row b{display:block;font-size:10px;letter-spacing:.07em;text-transform:uppercase;color:var(--mute);margin-bottom:2px}
+#tickerwrap{display:flex;flex-direction:column;gap:4px;min-height:0;flex:1 1 0;overflow:hidden;border-top:1px solid var(--line);padding-top:6px}
+#tickerhead{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--mute)}
+#tickerhead button{font:inherit;font-size:10px;text-transform:uppercase;letter-spacing:.05em;padding:2px 7px;border-radius:6px;border:0;background:#232a36;color:var(--text);cursor:pointer}
+#ticker{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;display:flex;flex-direction:column;gap:5px;padding-right:2px;scrollbar-width:thin}
+.tk-item{padding:6px 8px;border-radius:8px;background:#11151d;box-shadow:inset 2px 0 0 var(--changed);display:flex;flex-direction:column;gap:2px}
+.tk-item.added{box-shadow:inset 2px 0 0 var(--added)}
+.tk-item.rule{box-shadow:inset 2px 0 0 var(--api)}
+.tk-top{display:flex;align-items:center;gap:6px;min-width:0}
+.tk-badge{flex:0 0 auto;font-size:9px;font-weight:800;letter-spacing:.06em;padding:1px 5px;border-radius:4px;background:#232a36;color:var(--accent)}
+.tk-item.added .tk-badge{color:var(--added)}
+.tk-item.rule .tk-badge{color:var(--api)}
+.tk-title{font-size:12px;font-weight:650;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tk-detail{font-size:11.5px;line-height:1.35;color:#bfc7d6}
+aside .notes{display:flex;flex-direction:column;gap:4px;min-width:0;flex:0 0 auto;border-top:1px solid var(--line);padding-top:6px}
+.lvlpill{align-self:flex-start;font-size:10px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;padding:2px 7px;border-radius:6px;background:#232a36;color:var(--accent)}
+aside h2{margin:0;font-size:16px;line-height:1.22;text-wrap:balance}
+aside p{margin:0;line-height:1.42;text-wrap:pretty;color:#d4d9e2;font-size:13.5px}
 aside p .spoken{color:#fff;background:rgba(122,162,255,.18);border-radius:3px}
-label{font-size:12px;color:var(--mute)}
-textarea{width:100%;flex:1 1 auto;min-height:76px;resize:none;background:#0f1218;color:var(--text);border:0;border-radius:10px;box-shadow:inset 0 0 0 1px var(--line);padding:10px;font:inherit;font-size:16px}
+label{font-size:11px;color:var(--mute)}
+textarea{width:100%;height:56px;min-height:52px;resize:none;background:#0f1218;color:var(--text);border:0;border-radius:9px;box-shadow:inset 0 0 0 1px var(--line);padding:7px 9px;font:inherit;font-size:14px}
 textarea:focus{outline:none;box-shadow:inset 0 0 0 1.5px var(--accent)}
 #saved{font-size:12px;color:var(--mute);min-height:1em;font-variant-numeric:tabular-nums}
 footer{display:flex;gap:8px;align-items:center;padding:8px 12px 10px;min-width:0}
@@ -105,9 +125,11 @@ footer button[aria-pressed="true"]{box-shadow:inset 0 0 0 1.5px var(--accent);co
 #err{padding:24px;color:var(--sec)}
 @media (orientation:portrait),(max-width:900px){
   main{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}
-  aside{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:8px 16px;max-height:min(36dvh,420px)}
-  aside .text{overflow:auto;min-height:0}
-  textarea{min-height:100px}
+  aside{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto;gap:6px 12px;height:min(38dvh,430px);max-height:min(38dvh,430px)}
+  aside .text{max-height:none;grid-column:1;grid-row:1 / span 2;overflow:auto;min-height:0}
+  #tickerwrap{grid-column:2;grid-row:1;border-top:0;padding-top:0}
+  aside .notes{grid-column:2;grid-row:2}
+  textarea{height:48px;min-height:44px}
 }
 @media (max-width:640px){aside{grid-template-columns:minmax(0,1fr)} #submit .long{display:none}}
 @media (prefers-reduced-motion:reduce){#card{transition:none}}
@@ -128,6 +150,11 @@ footer button[aria-pressed="true"]{box-shadow:inset 0 0 0 1.5px var(--accent);co
       <span class="lvlpill" id="lvl"></span>
       <h2 id="stitle"></h2>
       <p id="narration"></p>
+      <div class="explainer" id="explainer"></div>
+    </div>
+    <div id="tickerwrap">
+      <div id="tickerhead"><span id="tickerlabel">Building blocks</span><button id="scrollbtn" aria-pressed="true" title="Toggle auto-scroll">Auto-scroll on</button></div>
+      <div id="ticker" aria-label="Building blocks and design rules"></div>
     </div>
     <div class="notes">
       <label for="note">Your note on this scene (goes back to the DAG writer)</label>
@@ -142,6 +169,7 @@ footer button[aria-pressed="true"]{box-shadow:inset 0 0 0 1.5px var(--accent);co
   <button id="next" aria-label="Next scene">&rarr;</button>
   <span id="count"></span>
   <div id="bar"><i id="fill"></i></div>
+  <button id="speedbtn" title="Voice playback speed">1×</button>
   <button id="voice" aria-pressed="true" title="Read each scene aloud (V)">Voice on</button>
   <button id="focusbtn" aria-pressed="false" title="Hide the header and chapters (F)">Focus</button>
   <button id="submit">Send<span class="long"> notes to DAG writer</span></button>
@@ -158,6 +186,8 @@ const KIND_TITLE = {entity: "Entities", indexes: "Index sets", controller: "Cont
   contract: "Contracts", guard: "Guards and policies", rust: "Rust modules", ui: "UI views", config: "Config", script: "Scripts", code: "Other code", test: "Tests"};
 const KIND_ORDER = ["contract", "entity", "indexes", "module", "controller", "service", "guard", "rust", "ui", "code", "config", "script", "test"];
 let M, OV, script, notes, idx = 0, playing = false, timer = null, voiceOn = true, cardHidden = false;
+let autoScroll = true, scrollPausedUntil = 0, scrollRaf = 0, lastScrollTs = 0, playbackRate = 1.0;
+const SPEEDS = [1.0, 1.15, 1.3];
 const node = {}, box = {};          // id -> svg <g>, id -> {x,y,w,h}
 let cam = null, camRaf = 0, fill = null;
 
@@ -315,9 +345,10 @@ async function show(i, opts = {}) {
 function chip(f) {
   const li = document.createElement("li"); li.className = f.status;
   const parts = f.path.split("/"), nm = parts.pop();
-  li.innerHTML = `<span class="nm"></span><span class="pth"></span><span class="tags"></span>`;
+  li.innerHTML = `<span class="nm"></span><span class="pth"></span><span class="purp"></span><span class="tags"></span>`;
   li.children[0].textContent = nm; li.children[1].textContent = parts.join("/") + "/";
-  const tags = li.children[2], tag = (t, c) => { const s = document.createElement("span"); s.className = "tag " + c; s.textContent = t; tags.appendChild(s); };
+  if (f.purpose) li.children[2].textContent = f.purpose; else li.children[2].remove();
+  const tags = li.lastElementChild, tag = (t, c) => { const s = document.createElement("span"); s.className = "tag " + c; s.textContent = t; tags.appendChild(s); };
   tag(f.status === "added" ? "NEW" : "CHANGED", f.status === "added" ? "add" : "chg");
   if (f.security) tag("SECURITY", "sec"); if (f.data) tag("DATA", "dat"); if (f.contract) tag("INTERFACE", "api");
   tag(f.tasks.slice(0, 3).join(" "), "");
@@ -391,7 +422,7 @@ function speak(s) {
   if (!voiceOn) return;
   speakStop(); speakingScene = idx; const i = idx;
   if (s.audio && s.audio.src) {
-    audioEl.src = s.audio.src; audioEl.currentTime = 0;
+    audioEl.src = s.audio.src; audioEl.currentTime = 0; audioEl.playbackRate = playbackRate;
     audioEl.ontimeupdate = () => { if (speakingScene === i && audioEl.duration) markSpoken(s, audioEl.currentTime / audioEl.duration); };
     audioEl.onended = () => sceneDone(i);
     const p = audioEl.play(); if (p && p.catch) p.catch(() => { speakingScene = -1; });   // Safari: before the first tap
@@ -399,7 +430,7 @@ function speak(s) {
   }
   if (!window.speechSynthesis) return;
   const u = new SpeechSynthesisUtterance(s.narration);
-  if (voice) u.voice = voice; u.lang = (voice && voice.lang) || "en-US";
+  if (voice) u.voice = voice; u.lang = (voice && voice.lang) || "en-US"; u.rate = Math.min(2, 1.2 * playbackRate);
   u.onboundary = e => { if (speakingScene === i) markSpoken(s, e.charIndex / s.narration.length); };
   u.onend = () => sceneDone(i);
   utter = u; speechSynthesis.speak(u);
@@ -411,11 +442,74 @@ function setVoice(on) {
   if (playing) schedule(script.scenes[idx]);
 }
 
-// ---- panel, play, notes, focus ------------------------------------------------------------------------
+// ---- panel, explainer, dynamic scrolling lists, play, notes, focus ------------------------------------
+function renderExplainer(s) {
+  const boxEl = document.getElementById("explainer"); boxEl.innerHTML = "";
+  const ex = s.explainer || {};
+  const rows = [
+    ["what", "What this step accomplishes", ""],
+    ["data_model", "Global data model fit", "data"],
+    ["why", "Why this abstraction", "why"],
+    ["impact", "Impact on the app", "impact"],
+  ];
+  for (const [key, label, cls] of rows) {
+    if (!ex[key]) continue;
+    const d = document.createElement("div"); d.className = "ex-row" + (cls ? " " + cls : "");
+    d.innerHTML = `<b></b><span></span>`;
+    d.children[0].textContent = label; d.children[1].textContent = ex[key];
+    boxEl.appendChild(d);
+  }
+}
+function renderTicker(s) {
+  const tk = document.getElementById("ticker"); tk.innerHTML = ""; tk.scrollTop = 0;
+  const items = s.ticker || [];
+  document.getElementById("tickerlabel").textContent = `Building blocks (${items.length})`;
+  for (const it of items) {
+    const d = document.createElement("div"); d.className = "tk-item " + (it.status || "");
+    d.innerHTML = `<div class="tk-top"><span class="tk-badge"></span><span class="tk-title"></span></div><div class="tk-detail"></div>`;
+    d.querySelector(".tk-badge").textContent = it.badge || "ITEM";
+    d.querySelector(".tk-title").textContent = it.title || "";
+    d.querySelector(".tk-detail").textContent = it.detail || "";
+    tk.appendChild(d);
+  }
+  const cols = document.getElementById("cardcols"); if (cols) cols.scrollTop = 0;
+}
+function stepAutoScroll(now) {
+  scrollRaf = requestAnimationFrame(stepAutoScroll);
+  if (!autoScroll || matchMedia("(prefers-reduced-motion: reduce)").matches) { lastScrollTs = now; return; }
+  const dt = lastScrollTs ? Math.min(0.1, (now - lastScrollTs) / 1000) : 0;
+  lastScrollTs = now;
+  if (now < scrollPausedUntil) return;
+  const tk = document.getElementById("ticker");
+  if (tk && tk.scrollHeight > tk.clientHeight + 8) {
+    const max = tk.scrollHeight - tk.clientHeight;
+    if (tk.scrollTop >= max - 1) tk.scrollTop = 0;
+    else tk.scrollTop += 20 * dt;
+  }
+  const card = document.getElementById("card"), cols = document.getElementById("cardcols");
+  if (playing && card && card.classList.contains("open") && cols && cols.scrollHeight > cols.clientHeight + 8) {
+    const max = cols.scrollHeight - cols.clientHeight;
+    if (cols.scrollTop < max - 1) cols.scrollTop += 16 * dt;
+  }
+}
+function pauseAutoScroll(ms = 4000) { scrollPausedUntil = performance.now() + ms; }
+function setAutoScroll(on) {
+  autoScroll = on; const b = document.getElementById("scrollbtn");
+  b.setAttribute("aria-pressed", String(on)); b.textContent = on ? "Auto-scroll on" : "Auto-scroll off";
+  try { localStorage.setItem("jbi-atlas-autoscroll", on ? "1" : "0"); } catch (_) {}
+}
+function setSpeed(r) {
+  playbackRate = r; audioEl.playbackRate = r;
+  document.getElementById("speedbtn").textContent = (r === 1 ? "1" : String(r)) + "×";
+  try { localStorage.setItem("jbi-atlas-speed", String(r)); } catch (_) {}
+  if (playing) schedule(script.scenes[idx]);
+}
 function renderPanel(s) {
   document.getElementById("lvl").textContent = LEVELS[s.level] || "";
   document.getElementById("stitle").textContent = `${s.id}  ${s.title}`;
   document.getElementById("narration").textContent = s.narration;
+  renderExplainer(s);
+  renderTicker(s);
   document.getElementById("count").textContent = `${idx + 1} / ${script.scenes.length}`;
   const order = [...new Set(script.scenes.map(x => x.chapter))];
   document.querySelectorAll(".chap").forEach(c => { c.classList.toggle("on", c.dataset.ch === s.chapter); c.classList.toggle("done", order.indexOf(c.dataset.ch) < order.indexOf(s.chapter)); });
@@ -423,12 +517,12 @@ function renderPanel(s) {
   document.getElementById("note").value = (notes.notes[s.id] || {}).text || "";
   document.getElementById("saved").textContent = notes.notes[s.id] ? "Saved " + notes.notes[s.id].time : "";
 }
-function dwell(s) { return 5000 + s.narration.length * 55; }
+function dwell(s) { return Math.round((4500 + s.narration.length * 46) / playbackRate); }
 function schedule(s) {
   clearTimeout(timer); if (fill) fill.cancel();
   if (!playing) return;
   const voiced = voiceOn && (s.audio || window.speechSynthesis);
-  const ms = s.audio ? Math.round(s.audio.duration_s * 1000) + 900 : dwell(s);
+  const ms = s.audio ? Math.round((s.audio.duration_s * 1000) / playbackRate) + 700 : dwell(s);
   fill = animate("#fill", {scaleX: [0, 1], duration: ms, ease: "linear"});
   timer = setTimeout(() => { if (!voiced || speakingScene !== idx) next(); else timer = setTimeout(() => next(), 12000); }, ms + (voiced ? 1500 : 0));
 }
@@ -477,6 +571,14 @@ async function main() {
   document.getElementById("next").onclick = () => show(idx + 1);
   document.getElementById("play").onclick = () => setPlaying(!playing);
   document.getElementById("voice").onclick = () => setVoice(!voiceOn);
+  document.getElementById("scrollbtn").onclick = () => setAutoScroll(!autoScroll);
+  document.getElementById("speedbtn").onclick = () => { const k = (SPEEDS.indexOf(playbackRate) + 1) % SPEEDS.length; setSpeed(SPEEDS[k]); };
+  try { const savedS = parseFloat(localStorage.getItem("jbi-atlas-speed") || "1"); if (SPEEDS.includes(savedS)) setSpeed(savedS); } catch (_) {}
+  try { if (localStorage.getItem("jbi-atlas-autoscroll") === "0") setAutoScroll(false); } catch (_) {}
+  for (const el of [document.getElementById("ticker"), document.getElementById("cardcols")]) {
+    for (const ev of ["mouseenter", "touchstart", "pointerdown", "wheel"]) el.addEventListener(ev, () => pauseAutoScroll(4500), {passive: true});
+  }
+  scrollRaf = requestAnimationFrame(stepAutoScroll);
   document.getElementById("focusbtn").onclick = () => setFocus(!document.body.classList.contains("focus"));
   document.getElementById("cardmap").onclick = () => { const c = document.getElementById("card"); cardHidden = !cardHidden; c.classList.toggle("open", !cardHidden); };
   window.addEventListener("message", e => { if (e.data && e.data.jbi === "focus") setFocus(!!e.data.on, true); });

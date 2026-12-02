@@ -23,7 +23,7 @@ def main() -> int:
     req = json.load(sys.stdin)
     out = Path(req["out"])
     out.mkdir(parents=True, exist_ok=True)
-    voice, speed = req.get("voice", "am_michael"), float(req.get("speed", 1.12))
+    voice, speed = req.get("voice", "am_michael"), float(req.get("speed", 1.34))
     todo = [it for it in req["items"] if not (out / f"{it['key']}.mp3").exists()
             or (out / f"{it['key']}.mp3").stat().st_size < 1000]
     if todo:
@@ -36,7 +36,7 @@ def main() -> int:
         if dev == "cuda" and not torch.cuda.is_available():
             dev = "cpu"
         pipe = KPipeline(lang_code="a", repo_id="hexgrad/Kokoro-82M", device=dev)
-        pause = np.zeros(int(24000 * 0.14), dtype=np.float32)
+        pause = np.zeros(int(24000 * 0.10), dtype=np.float32)
         for it in todo:
             chunks = []
             for _gs, _ps, audio in pipe(it["text"], voice=voice, speed=speed, split_pattern=r"(?<=[.!?])\s+"):

@@ -89,6 +89,46 @@ class Atlas(unittest.TestCase):
         sc = json.loads((out / "script.json").read_text())
         self.assertIsNone(sc["voice"]["voice"])
 
+    def test_high_level_explainer_ticker_and_voice_speed(self) -> None:
+        self.assertAlmostEqual(atlas.TTS_SPEED, 1.34, places=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _repo(Path(tmp))
+            dag = json.dumps({
+                "schemaVersion": 2, "project": "demo", "nodes": [{
+                    "id": "N01",
+                    "tasks": [{
+                        "id": "N01-B1",
+                        "title": "N01 B1: Add revision records and mutation controller",
+                        "goal": "Persist versioned library heads and expose revision-checked metadata updates.",
+                        "invariants": ["Never mutate native source fields through the generic metadata patch."],
+                        "owns": [
+                            "tangram-backend/nest-backend/src/modules/library/library-version.entity.ts",
+                            "tangram-backend/nest-backend/src/modules/library/library.controller.ts",
+                            "tangram-backend/nest-backend/src/modules/library/library-version.service.ts",
+                        ],
+                    }],
+                }],
+            })
+            base = atlas.build_atlas(repo, "HEAD")
+            files, _ = atlas.tree_files(repo, "HEAD")
+            ov = atlas.overlay(base, json.loads(dag), set(files))
+            sc = atlas.compile_script(base, ov, dag, "Demo Wave")
+            self.assertEqual(atlas.check_script(sc, base, ov), [])
+            for scene in sc["scenes"]:
+                self.assertIn("explainer", scene)
+                self.assertTrue(scene["explainer"].get("what"))
+                self.assertTrue(scene["explainer"].get("data_model"))
+                self.assertTrue(scene["explainer"].get("why"))
+                self.assertTrue(scene["explainer"].get("impact"))
+                self.assertIn("ticker", scene)
+                self.assertGreater(len(scene["ticker"]), 0)
+                # Spoken narration must explain high-level effect of work, never recite raw .ts/.rs filenames.
+                self.assertNotRegex(scene["narration"], r"\b[\w-]+\.(?:ts|tsx|rs|py|json)\b")
+            # Optional narratives override replaces narration cleanly.
+            sc2 = atlas.compile_script(base, ov, dag, "Demo Wave",
+                                       narratives={"S01": {"narration": "Custom architectural overview for the whole platform."}})
+            self.assertEqual(sc2["scenes"][0]["narration"], "Custom architectural overview for the whole platform.")
+
 
 if __name__ == "__main__":
     unittest.main()

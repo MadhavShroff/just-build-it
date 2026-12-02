@@ -338,6 +338,7 @@ def overlay(atlas: dict, doc: dict, files_at_ref: set[str]) -> dict[str, Any]:
     tier2 = atlas.get("tier2") or []
     nodes: list[str] = []
     titles: dict[str, list[str]] = defaultdict(list)
+    node_meta: dict[str, dict[str, Any]] = {}
     per_file: dict[str, dict] = {}
     patterns: dict[str, list[str]] = defaultdict(list)
     new_comp: dict[str, dict] = {}
@@ -346,7 +347,20 @@ def overlay(atlas: dict, doc: dict, files_at_ref: set[str]) -> dict[str, Any]:
         node = str(t["_node"])
         if node not in nodes:
             nodes.append(node)
-        titles[node].append(str(t.get("title") or t.get("id")))
+        nm = node_meta.setdefault(node, {"goals": [], "contracts": [], "invariants": [], "spec_details": [], "tasks": {}})
+        title_str = str(t.get("title") or t.get("id"))
+        titles[node].append(title_str)
+        goal_str = str(t.get("goal") or "").strip()
+        if goal_str and goal_str not in nm["goals"]:
+            nm["goals"].append(goal_str)
+        for field in ("contracts", "invariants", "spec_details"):
+            for item in (t.get(field) or ()):
+                s_item = str(item).strip()
+                if s_item and s_item not in nm[field]:
+                    nm[field].append(s_item)
+        tid = str(t.get("id") or "")
+        if tid:
+            nm["tasks"][tid] = {"title": title_str, "goal": goal_str}
         for raw in t.get("owns") or ():
             path = str(raw).strip()
             if not path:
@@ -379,11 +393,13 @@ def overlay(atlas: dict, doc: dict, files_at_ref: set[str]) -> dict[str, Any]:
             entry = per_file.setdefault(path, {
                 "path": path, "component": comp["id"], "system": comp["system"],
                 "status": "changed" if path in files_at_ref else "added", "kind": file_kind(path),
-                "nodes": [], "tasks": []})
+                "nodes": [], "tasks": [], "purpose": ""})
             if node not in entry["nodes"]:
                 entry["nodes"].append(node)
-            if t.get("id") and t["id"] not in entry["tasks"]:
-                entry["tasks"].append(str(t["id"]))
+            if tid and tid not in entry["tasks"]:
+                entry["tasks"].append(tid)
+            if not entry["purpose"]:
+                entry["purpose"] = _file_purpose(path, entry["kind"], entry["status"], title_str, goal_str)
     files = sorted(per_file.values(), key=lambda f: (f["component"], f["kind"] == "test", f["kind"], f["path"]))
     for f in files:
         f["security"] = _is_security(f["path"], tier2) and f["kind"] != "test"
@@ -446,19 +462,88 @@ def overlay(atlas: dict, doc: dict, files_at_ref: set[str]) -> dict[str, Any]:
                 store_nodes[h].append(node)
     for sid, ns in store_nodes.items():
         sys_stat.setdefault(sid, {"components": 0, "added": 0, "changed": 0, "nodes": []})["nodes"] = ns
-    return {"nodes": nodes, "titles": dict(titles), "files": files, "components": comp_stat,
+    return {"nodes": nodes, "titles": dict(titles), "node_meta": node_meta, "files": files, "components": comp_stat,
             "systems": sys_stat, "new_components": list(new_comp.values()),
             "patterns": {k: v for k, v in patterns.items()}, "unmapped": sorted(set(unmapped))}
 
 
 # ---- the scene script ---------------------------------------------------------------------------------
 
+_FILE_TOKEN_RX = re.compile(
+    r"`?[\w./-]+\.(?:ts|tsx|js|jsx|mjs|cjs|rs|py|sh|json|typ|proto|sql|md)`?",
+    re.I,
+)
+_CODE_FENCE_RX = re.compile(r"`([^`]+)`")
+_WS_RX = re.compile(r"\s+")
+
+_KIND_BADGE = {
+    "entity": "ENTITY", "indexes": "INDEX", "controller": "CONTROLLER", "service": "SERVICE",
+    "module": "MODULE", "contract": "CONTRACT", "guard": "GUARD", "rust": "WORKER",
+    "ui": "UI", "config": "CONFIG", "script": "SCRIPT", "code": "CODE", "test": "TEST",
+}
+
+
+def _human_name(path: str) -> str:
+    """Turn a file path into a clean architectural title without extensions."""
+    base = path.rsplit("/", 1)[-1]
+    base = re.sub(
+        r"\.(?:e2e-spec|spec|test|entities|entity|expected-indexes|controller|gateway|service|"
+        r"processor|adapter|listener|registry|module|contract|policy|guard|interceptor)\.[a-z]+$",
+        "",
+        base,
+        flags=re.I,
+    )
+    base = re.sub(r"\.[a-z0-9]+$", "", base, flags=re.I)
+    base = re.sub(r"[-_]+", " ", base).strip()
+    return base[:1].upper() + base[1:] if base else path
+
+
+def _clean_prose(text: str, *, max_chars: int = 260) -> str:
+    """Strip code punctuation and raw file paths so text reads cleanly when spoken."""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    # Replace raw file names with clean conceptual phrases before stripping backticks.
+    s = _FILE_TOKEN_RX.sub(lambda m: _human_name(m.group(0).strip("`")), s)
+    s = _CODE_FENCE_RX.sub(lambda m: m.group(1).replace("_", " "), s)
+    # Remove TypeScript interface braces or verbose code snippets from spoken prose.
+    s = re.sub(r"\{[^}]{24,}\}", "typed contract", s)
+    s = _WS_RX.sub(" ", s).strip()
+    if len(s) > max_chars:
+        cut = s[:max_chars]
+        end = max(cut.rfind(". "), cut.rfind("; "))
+        s = (cut[:end + 1] if end > max_chars // 2 else cut.rsplit(" ", 1)[0].rstrip(",;:") + ".")
+    return s
+
+
+def _first_sentence(text: str, *, max_chars: int = 190) -> str:
+    clean = _clean_prose(text, max_chars=max_chars * 2)
+    if not clean:
+        return ""
+    m = re.search(r"^(.+?[.!?])(?:\s|$)", clean)
+    sent = m.group(1) if m else clean
+    if len(sent) > max_chars:
+        sent = sent[:max_chars].rsplit(" ", 1)[0].rstrip(",;:") + "."
+    return sent
+
+
+def _file_purpose(path: str, kind: str, status: str, task_title: str, task_goal: str) -> str:
+    """Concise 1-line explanation of what a file/entity/service does and why it exists."""
+    verb = "Adds" if status == "added" else "Updates"
+    role = KIND_ONE.get(kind, "code")
+    clean_title = re.sub(r"^[A-Z]\d+\s+B\w+:\s*", "", str(task_title or "")).strip()
+    summary = _first_sentence(task_goal, max_chars=135) or _first_sentence(clean_title, max_chars=135)
+    if summary:
+        return f"{verb} {role}: {summary}"
+    return f"{verb} {role} for {_human_name(path)}."
+
+
 def _plural(n: int, word: str) -> str:
     return f"{n} {word}" if n == 1 else f"{n} {word}s"
 
 
 def _short_names(paths: list[str]) -> list[str]:
-    """File names for narration; a repeated name gets its parent folder so each name is distinct."""
+    """File names for compact display; a repeated name gets its parent folder so each name is distinct."""
     base = Counter(p.rsplit("/", 1)[-1] for p in paths)
     out = []
     for p in paths:
@@ -477,114 +562,344 @@ def _join(items: list[str], limit: int = 5) -> str:
     return text + (f", plus {more} more" if more > 0 else "")
 
 
-def compile_script(atlas: dict, ov: dict, dag_text: str, title: str) -> dict:
-    """The deterministic scene script: overview -> each DAG node by zoom level -> the result."""
-    import hashlib
+def _role_impact_phrase(files: list[dict]) -> str:
+    """Explain what the controllers, entities, services, contracts and UI views accomplish together."""
+    kinds = Counter(f["kind"] for f in files if f["kind"] != "test")
+    bits: list[str] = []
+    if kinds["entity"] or kinds["indexes"]:
+        bits.append("durable data entities and explicit index contracts")
+    if kinds["service"]:
+        bits.append("domain orchestration services")
+    if kinds["controller"]:
+        bits.append("API endpoints and real-time gateways")
+    if kinds["contract"]:
+        bits.append("strict shared type contracts")
+    if kinds["guard"]:
+        bits.append("security and policy guards")
+    if kinds["rust"]:
+        bits.append("sandboxed native worker execution")
+    if kinds["ui"]:
+        bits.append("interactive user-facing screens")
+    if not bits:
+        return "supporting configuration and verification"
+    return _join(bits, 4)
+
+
+def _global_data_model_fit(files: list[dict], stores: list[str], sys_by_id: dict[str, dict],
+                           nm: dict[str, Any]) -> str:
+    """Explain how the added or updated entities fit into the global Tangram data model."""
+    paths = " ".join(f["path"] for f in files)
+    anchors: list[str] = []
+    if "mikro-orm.config" in paths or any(f["kind"] == "entity" for f in files):
+        anchors.append("registers new MikroORM entities inside the shared tenant-scoped MongoDB schema")
+    if "boot-collections" in paths or "boot-index-roster" in paths or any(f["kind"] == "indexes" for f in files):
+        anchors.append("pins startup collection and index assertions so production boots fail closed if an index is missing")
+    if "project-store-census" in paths or "project-snapshot-policy" in paths or "p02" in paths:
+        anchors.append("wires every store into the P02 project store census for consistent snapshots and erasure")
+    if "pii-collections" in paths or "privacy" in paths:
+        anchors.append("declares privacy and erasure boundaries in the global PII inventory")
+    if stores:
+        store_names = _join([sys_by_id[s]["label"] for s in stores], 4)
+        anchors.append(f"persists and coordinates state across {store_names}")
+    if not anchors:
+        return "Integrates with existing application state through typed domain ports without introducing unmanaged storage."
+    lead = anchors[0][:1].upper() + anchors[0][1:]
+    if len(anchors) == 1:
+        return lead + "."
+    return lead + ", and " + "; ".join(anchors[1:]) + "."
+
+
+def _abstraction_rationale(nm: dict[str, Any], files: list[dict]) -> str:
+    """Explain why the chosen abstractions are right by surfacing key invariants and guardrails."""
+    invs = [_first_sentence(x, max_chars=155) for x in (nm.get("invariants") or ()) if x]
+    invs = [x for x in invs if len(x) > 18]
+    if len(invs) >= 2:
+        return f"This abstraction enforces clear safety boundaries: {invs[0]} {invs[1]}"
+    if len(invs) == 1:
+        return f"This abstraction is chosen so the system enforces a hard invariant: {invs[0]}"
+    if any(f["security"] for f in files):
+        return "Isolating policy checks behind explicit guards and typed contracts keeps tenant boundaries enforceable across every caller."
+    if any(f["contract"] for f in files):
+        return "Freezing shared wire contracts prevents drift between the frontend, backend, and background workers."
+    return "Separating persistence, domain orchestration, and transport keeps each layer independently testable and safe to evolve."
+
+
+def _node_mission(node: str, ov: dict) -> str:
+    """High-level summary of what a DAG node accomplishes across its tasks."""
+    nm = (ov.get("node_meta") or {}).get(node) or {}
+    goals = [_first_sentence(g, max_chars=155) for g in (nm.get("goals") or ()) if g]
+    if len(goals) >= 2:
+        return f"{goals[0]} {goals[1]}"
+    if goals:
+        return goals[0]
+    first = (ov["titles"].get(node) or [node])[0]
+    clean = re.sub(r"^[A-Z]\d+\s+B\w+:\s*", "", first).strip()
+    return _clean_prose(clean, max_chars=180)
+
+
+def _build_ticker(files: list[dict], nm: dict[str, Any], stores: list[str], sys_by_id: dict[str, dict],
+                  *, include_invariants: bool = True, limit: int = 28) -> list[dict[str, str]]:
+    """Build the slowly scrolling dynamic list of concrete building blocks and design rules."""
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+    # 1. Data stores first if present.
+    for sid in stores:
+        s = sys_by_id.get(sid)
+        if not s:
+            continue
+        key = f"store:{sid}"
+        if key not in seen:
+            seen.add(key)
+            items.append({
+                "badge": "STORE", "title": s["label"],
+                "detail": s.get("sub") or "Global backing store updated by this step.",
+                "status": "changed",
+            })
+    # 2. Architectural code files (non-test first, prioritized by architectural impact).
+    priority = {"entity": 0, "indexes": 1, "contract": 2, "controller": 3, "service": 4,
+                "guard": 5, "rust": 6, "ui": 7, "module": 8, "config": 9, "code": 10, "script": 11, "test": 12}
+    ordered = sorted(files, key=lambda f: (priority.get(f["kind"], 10), f["status"] != "added", f["path"]))
+    for f in ordered:
+        if f["kind"] == "test" and len(items) >= 12:
+            continue
+        title = _human_name(f["path"])
+        key = f"{f['kind']}:{title.lower()}"
+        if key in seen:
+            continue
+        seen.add(key)
+        badge = "SECURITY" if f.get("security") else _KIND_BADGE.get(f["kind"], "CODE")
+        items.append({
+            "badge": badge, "title": title,
+            "detail": f.get("purpose") or f"{'Adds' if f['status'] == 'added' else 'Updates'} {KIND_ONE.get(f['kind'], 'module')}.",
+            "status": f["status"],
+        })
+        if len(items) >= limit - 4:
+            break
+    # 3. Key invariants / design rationale rules so the scrolling stream carries the 'why'.
+    if include_invariants:
+        for inv in (nm.get("invariants") or ())[:4]:
+            clean = _first_sentence(inv, max_chars=155)
+            if clean and clean not in seen:
+                seen.add(clean)
+                items.append({"badge": "INVARIANT", "title": "Design guardrail", "detail": clean, "status": "rule"})
+    return items[:limit]
+
+
+def compile_script(atlas: dict, ov: dict, dag_text: str, title: str,
+                   *, narratives: dict[str, Any] | None = None) -> dict:
+    """The deterministic scene script: high-level architectural explainer + zoom levels + scrolling blocks."""
     digest = "sha256:" + hashlib.sha256(dag_text.encode("utf-8")).hexdigest()
     sys_by_id = {s["id"]: s for s in atlas["systems"]}
     comps = {c["id"]: c for c in atlas["components"]} | {c["id"]: c for c in ov["new_components"]}
+    node_meta = ov.get("node_meta") or {}
     lane_label = dict(LANES)
+    overrides = narratives or {}
     scenes: list[dict] = []
 
     def add(chapter: str, title_: str, narration: str, camera: list[str], *, level: int, lit: Any,
+            explainer: dict[str, str], ticker: list[dict[str, str]],
             reveal: list[str] | None = None, edges: list[str] | None = None, focus: list[str] | None = None):
-        scenes.append({"id": f"S{len(scenes) + 1:02d}", "chapter": chapter, "when": chapter, "title": title_[:110],
-                       "narration": narration.strip(), "camera": camera, "shows": camera, "level": level,
-                       "lit": lit, "reveal": reveal or [], "edges": edges or [], "focus": focus or []})
+        sid = f"S{len(scenes) + 1:02d}"
+        ov_scene = overrides.get(sid) if isinstance(overrides.get(sid), dict) else None
+        final_narr = str(ov_scene["narration"]).strip() if ov_scene and ov_scene.get("narration") else narration.strip()
+        final_exp = dict(explainer)
+        if ov_scene and isinstance(ov_scene.get("explainer"), dict):
+            final_exp.update({k: str(v) for k, v in ov_scene["explainer"].items() if v})
+        scenes.append({
+            "id": sid, "chapter": chapter, "when": chapter, "title": title_[:110],
+            "narration": final_narr, "explainer": final_exp, "ticker": ticker,
+            "camera": camera, "shows": camera, "level": level,
+            "lit": lit, "reveal": reveal or [], "edges": edges or [], "focus": focus or [],
+        })
 
     real = [s for s in atlas["systems"] if not s["store"]]
     lanes_present = [ln["id"] for ln in atlas["lanes"]]
     add("Today", "The whole application today",
-        f"This is the whole application at {atlas['ref']}, commit {atlas['commit'][:9]}. It has "
-        f"{_plural(len(real), 'system')} and {_plural(len(atlas['components']), 'component')} built from "
-        f"{atlas['files']:,} tracked files, plus {_plural(sum(1 for s in atlas['systems'] if s['store']), 'data store')}. "
-        f"Read it top to bottom: {_join([lane_label[x].lower() for x in lanes_present], 6)}. "
-        f"Every DAG walk-through uses this same map, so you watch one system grow.",
-        ["all"], level=0, lit=[])
-    add("Today", "How a request travels through the system",
-        "A person works in the web app, which talks to the API over HTTPS and the /tp WebSocket. The API "
-        "orchestrates everything: it calls the Typst render worker, the worker pods, the memory engine and the "
-        "voice pipeline, and it keeps state in MongoDB, Redis and MinIO. Shared contracts and the module spec "
-        "keep the clients and the API on the same types.",
-        ["all"], level=0, lit=[], edges=[e["id"] for e in atlas["edges"]])
+        f"Here is the full Tangram application baseline before this wave lands. "
+        f"It spans {_plural(len(real), 'system')} arranged from user clients at the top down through application "
+        f"services, specialized workers, shared contracts, and core data stores. "
+        f"Every DAG walkthrough reuses this exact layout, so you can track how each new capability reshapes the same living architecture.",
+        ["all"], level=0, lit=[],
+        explainer={
+            "what": f"Baseline map at {atlas['ref']} ({atlas['commit'][:9]}) with {_plural(len(real), 'system')} and {_plural(len(atlas['components']), 'component')}.",
+            "data_model": "MongoDB holds tenant-scoped domain documents, Redis coordinates queues and leases, MinIO stores immutable blobs, and ClamAV scans uploads.",
+            "why": "Keeping one stable coordinate system across every DAG lets you spot architectural growth and surface area immediately.",
+            "impact": "Establishes the before-state against which every new entity, service, and controller is compared.",
+        },
+        ticker=[{"badge": s["kind"].upper(), "title": s["label"].split(" · ")[0],
+                 "detail": s.get("sub") or f"{s['files']} tracked files across {len(s.get('components') or ())} components.",
+                 "status": "rule"} for s in atlas["systems"]])
+
+    add("Today", "How requests and data flow end to end",
+        "Every user action starts in the web app or admin console and flows into the NestJS API over HTTPS or the real-time WebSocket. "
+        "The API owns authorization, tenant isolation, and orchestration, delegating heavy rendering and background work to the Typst worker, pods, memory engine, and voice pipeline while committing durable state to MongoDB, Redis, and MinIO.",
+        ["all"], level=0, lit=[], edges=[e["id"] for e in atlas["edges"]],
+        explainer={
+            "what": "Traces the live request, orchestration, and persistence backbone across all five architectural bands.",
+            "data_model": "Shared contracts and the module spec DSL bind the frontend, API, and workers to one strict type system.",
+            "why": "Centralizing auth and persistence in the API lets specialized workers stay stateless, sandboxed, and easy to bound.",
+            "impact": "Every new wave capability plugs cleanly into these existing seams instead of inventing parallel stacks.",
+        },
+        ticker=[{"badge": e["kind"].upper(), "title": f"{sys_by_id[e['from']]['label'].split(' · ')[0]} -> {sys_by_id[e['to']]['label'].split(' · ')[0]}",
+                 "detail": e["label"], "status": "rule"} for e in atlas["edges"]])
+
     total_added = sum(1 for f in ov["files"] if f["status"] == "added")
     total_changed = len(ov["files"]) - total_added
     touched = [sid for sid in ov["systems"] if not sys_by_id[sid]["store"]]
-    add("Wave", f"What {title} changes",
-        f"{title} has {_plural(len(ov['nodes']), 'part')}: {_join(ov['nodes'], 8)}. Together they add "
-        f"{_plural(total_added, 'file')} and change {_plural(total_changed, 'existing file')} in "
-        f"{_plural(len(ov['components']), 'component')} across {_plural(len(touched), 'system')}: "
-        f"{_join([sys_by_id[s]['label'].split(' · ')[0] for s in touched], 6)}. Green is new, amber is changed.",
-        ["all"], level=0, lit="all")
+    wave_missions = [_first_sentence(_node_mission(n, ov), max_chars=110) for n in ov["nodes"][:4]]
+    add("Wave", f"What {title} changes across the app",
+        f"{title} delivers {_plural(len(ov['nodes']), 'major capability stream')} across {_join([sys_by_id[s]['label'].split(' · ')[0] for s in touched], 5)}. "
+        f"Taken together, these changes introduce {_role_impact_phrase(ov['files'])}, expanding the application without disrupting unrelated subsystems. "
+        f"Green marks brand-new capabilities and amber marks extensions to existing modules.",
+        ["all"], level=0, lit="all",
+        explainer={
+            "what": f"Coordinates {len(ov['nodes'])} streams ({', '.join(ov['nodes'])}) adding {total_added} new modules and updating {total_changed} existing ones.",
+            "data_model": _global_data_model_fit(ov["files"], [s for s in ov["systems"] if sys_by_id[s]["store"]], sys_by_id, {}),
+            "why": "Splitting work into explicit capability streams lets each domain evolve behind frozen contracts and P02 store registration.",
+            "impact": " ".join(wave_missions[:2]) or f"Advances the platform across {len(touched)} active systems.",
+        },
+        ticker=[{"badge": n, "title": f"Stream {n} ({len(ov['titles'].get(n, []))} tasks)",
+                 "detail": _node_mission(n, ov), "status": "added"} for n in ov["nodes"]])
 
     lit_so_far: list[str] = []
     for node in ov["nodes"]:
         nfiles = [f for f in ov["files"] if node in f["nodes"]]
         ncomps = [cid for cid, st in ov["components"].items() if node in st["nodes"]]
         nsys = [sid for sid, st in ov["systems"].items() if node in st["nodes"]]
+        nstores = [s for s in nsys if sys_by_id[s]["store"]]
+        nreal_sys = [s for s in nsys if not sys_by_id[s]["store"]]
+        nm = node_meta.get(node) or {}
         lit_now = lit_so_far + [node]
-        first = (ov["titles"].get(node) or [node])[0]
-        goal = re.sub(r"^\S+\s+\S+:\s*", "", first)
-        added = sum(1 for f in nfiles if f["status"] == "added")
-        add(node, f"{node}: where this part lands",
-            f"Part {node} has {_plural(len(ov['titles'].get(node, [])), 'task')}. It starts with: {goal}. "
-            f"It adds {_plural(added, 'file')} and changes {_plural(len(nfiles) - added, 'file')} in "
-            f"{_plural(len(ncomps), 'component')}, and it touches "
-            f"{_join([sys_by_id[s]['label'].split(' · ')[0] for s in nsys], 6)}.",
-            nsys or ["all"], level=0, lit=lit_now, focus=nsys)
-        sys_rank = sorted([s for s in nsys if not sys_by_id[s]["store"]],
+        mission = _node_mission(node, ov)
+        role_phrase = _role_impact_phrase(nfiles)
+        data_fit = _global_data_model_fit(nfiles, nstores, sys_by_id, nm)
+        rationale = _abstraction_rationale(nm, nfiles)
+        sys_names = _join([sys_by_id[s]["label"].split(" · ")[0] for s in nreal_sys], 5)
+
+        add(node, f"{node}: architectural mission and app impact",
+            f"Stream {node} upgrades {sys_names or 'the platform'} by introducing {role_phrase}. "
+            f"{mission} "
+            f"{data_fit} "
+            f"{rationale}",
+            nsys or ["all"], level=0, lit=lit_now, focus=nsys,
+            explainer={
+                "what": mission,
+                "data_model": data_fit,
+                "why": rationale,
+                "impact": f"Extends {sys_names or 'core services'} across {_plural(len(ncomps), 'component')} while keeping untouched systems isolated.",
+            },
+            ticker=_build_ticker(nfiles, nm, nstores, sys_by_id))
+
+        sys_rank = sorted(nreal_sys,
                           key=lambda s: (-sum(1 for f in nfiles if f["system"] == s and f["kind"] != "test"), s))
         for sid in sys_rank[:2]:
             sc = [c for c in ncomps if comps[c]["system"] == sid]
+            sfiles = [f for f in nfiles if f["system"] == sid]
             new_names = [comps[c]["label"] for c in sc if ov["components"][c]["status"] == "added"]
-            code_n = lambda c: sum(1 for f in nfiles if f["component"] == c and f["kind"] != "test")
-            sc_sorted = sorted(sc, key=lambda c: (-code_n(c), comps[c]["label"]))
-            add(node, f"{node}: inside {sys_by_id[sid]['label'].split(' · ')[0]}",
-                f"Inside {sys_by_id[sid]['label']}, part {node} works in {_plural(len(sc), 'component')}: "
-                f"{_join([comps[c]['label'] for c in sc_sorted], 6)}."
-                + (f" New components: {_join(new_names, 4)}." if new_names else "")
-                + " The rest of the system stays as it is, shown in grey.",
-                [sid], level=1, lit=lit_now, focus=sc)
+            sys_short = sys_by_id[sid]["label"].split(" · ")[0]
+            s_role = _role_impact_phrase(sfiles)
+            s_goals = []
+            for f in sfiles:
+                for tid in f.get("tasks") or ():
+                    g = ((nm.get("tasks") or {}).get(tid) or {}).get("goal") or ""
+                    fs = _first_sentence(g, max_chars=150)
+                    if fs and fs not in s_goals:
+                        s_goals.append(fs)
+                    if len(s_goals) >= 2:
+                        break
+                if len(s_goals) >= 2:
+                    break
+            goal_line = s_goals[0] if s_goals else mission
+            new_line = f" It creates dedicated new modules for {_join(new_names, 3)} so new domain logic stays cleanly separated." if new_names else " It plugs directly into existing modules so callers keep one unified surface."
+            add(node, f"{node}: what changes inside {sys_short}",
+                f"Inside {sys_short}, stream {node} adds {s_role}. "
+                f"{goal_line}{new_line} "
+                f"Every grey module in this subsystem remains untouched, keeping blast radius narrow.",
+                [sid], level=1, lit=lit_now, focus=sc,
+                explainer={
+                    "what": goal_line,
+                    "data_model": _global_data_model_fit(sfiles, nstores if sid == "api" else [], sys_by_id, nm),
+                    "why": rationale,
+                    "impact": f"Focuses {sys_short} changes into {_plural(len(sc), 'component')}; all sibling modules stay untouched.",
+                },
+                ticker=_build_ticker(sfiles, nm, nstores if sid == "api" else [], sys_by_id))
+
         comp_rank = sorted([c for c in ncomps if any(f["component"] == c and f["kind"] != "test" for f in nfiles)],
                            key=lambda c: (-sum(1 for f in nfiles if f["component"] == c and f["kind"] != "test"),
                                           comps[c]["label"]))
         for cid in comp_rank[:2]:
             cf = [f for f in nfiles if f["component"] == cid]
-            kinds = Counter(f["kind"] for f in cf)
-            parts = [f"1 {KIND_ONE.get(k, k)}" if n == 1 else f"{n} {KIND_LABEL.get(k, k)}"
-                     for k, n in kinds.most_common()]
-            names = _short_names([f["path"] for f in cf if f["kind"] != "test"])
-            add(node, f"{node}: the code in {comps[cid]['label']}",
-                f"Zoom into {comps[cid]['label']}. Part {node} touches {_plural(len(cf), 'file')} here: "
-                f"{_join(parts, 5)}. Key files: {_join(names, 5)}.",
-                [cid], level=2, lit=lit_now, reveal=[f["id"] for f in cf], focus=[f["id"] for f in cf])
+            c_role = _role_impact_phrase(cf)
+            c_label = comps[cid]["label"]
+            c_goals = []
+            for f in cf:
+                for tid in f.get("tasks") or ():
+                    g = ((nm.get("tasks") or {}).get(tid) or {}).get("goal") or ""
+                    fs = _first_sentence(g, max_chars=155)
+                    if fs and fs not in c_goals:
+                        c_goals.append(fs)
+                    if len(c_goals) >= 2:
+                        break
+                if len(c_goals) >= 2:
+                    break
+            c_what = " ".join(c_goals[:2]) if c_goals else mission
+            c_data = _global_data_model_fit(cf, nstores if any(f["data"] for f in cf) else [], sys_by_id, nm)
+            add(node, f"{node}: design of {c_label}",
+                f"Zooming into {c_label}, this step builds {c_role}. "
+                f"{c_what} "
+                f"{rationale} "
+                f"Scan the scrolling list for every entity, service, and guardrail wired here.",
+                [cid], level=2, lit=lit_now, reveal=[f["id"] for f in cf], focus=[f["id"] for f in cf],
+                explainer={
+                    "what": c_what,
+                    "data_model": c_data,
+                    "why": rationale,
+                    "impact": f"Delivers {c_role} inside {c_label} with explicit verification.",
+                },
+                ticker=_build_ticker(cf, nm, nstores if any(f["data"] for f in cf) else [], sys_by_id))
+
         con = [f for f in nfiles if f["contract"]]
         dat = [f for f in nfiles if f["data"]]
         sec = [f for f in nfiles if f["security"]]
         if con or dat or sec:
             cam = list(dict.fromkeys([f["component"] for f in con + dat + sec]))
-            stores = [s for s in nsys if sys_by_id[s]["store"]]
             bits = []
             if con:
-                bits.append(f"{_plural(len(con), 'interface or contract file')} ({_join(_short_names([f['path'] for f in con]), 3)})")
+                bits.append("freezes shared wire and domain contracts so clients and services never drift")
             if dat:
-                bits.append(f"{_plural(len(dat), 'data file')} for entities, indexes and stores"
-                            + (f", which reach {_join([sys_by_id[s]['label'] for s in stores], 4)}" if stores else ""))
+                bits.append("integrates its new entities, indexes, and stores into the global MongoDB and P02 data model")
             if sec:
-                bits.append(f"{_plural(len(sec), 'security-sensitive file')} on tier-2 surfaces such as auth, tenancy, "
-                            "privacy and guards; these run the full suite with negative controls in CI")
-            add(node, f"{node}: interfaces, data and security",
-                f"Now the cross-cutting view of part {node}: {'; '.join(bits)}.",
-                cam + stores, level=3, lit=lit_now, reveal=[f["id"] for f in con + dat + sec],
-                focus=[f["id"] for f in con + dat + sec] + stores,
-                edges=[e["id"] for e in atlas["edges"] if e["to"] in stores or (con and e["kind"] == "contract")])
+                bits.append("enforces auth, tenancy, and privacy invariants on tier-2 security surfaces verified with negative controls")
+            add(node, f"{node}: global data model, contracts and security",
+                f"At the cross-cutting layer, stream {node} {_join(bits, 3)}. "
+                f"{data_fit} "
+                f"{rationale}",
+                cam + nstores, level=3, lit=lit_now, reveal=[f["id"] for f in con + dat + sec],
+                focus=[f["id"] for f in con + dat + sec] + nstores,
+                edges=[e["id"] for e in atlas["edges"] if e["to"] in nstores or (con and e["kind"] == "contract")],
+                explainer={
+                    "what": f"Cross-cutting contract, persistence, and security boundaries for stream {node}.",
+                    "data_model": data_fit,
+                    "why": rationale,
+                    "impact": f"Touches {len(con)} contract, {len(dat)} data-model, and {len(sec)} tier-2 security surfaces.",
+                },
+                ticker=_build_ticker(con + dat + sec, nm, nstores, sys_by_id))
         lit_so_far.append(node)
-    add("After", f"The application after {title}",
-        f"This is the same map after every part of {title} is merged: {_plural(total_added, 'new file')} and "
-        f"{_plural(total_changed, 'changed file')}, with the new components in each system's room to grow. "
-        "Add a note on any scene to send a change back to the DAG writer.",
-        ["all"], level=0, lit="all", reveal=[f["id"] for f in ov["files"]])
-    return {"schemaVersion": 1, "kind": "atlas", "dag_digest": digest, "title": title, "scenes": scenes}
+
+    add("After", f"Overall application state after {title}",
+        f"Once every stream of {title} merges, the application gains cohesive new capabilities across {_join([sys_by_id[s]['label'].split(' · ')[0] for s in touched], 5)}, "
+        f"with all new entities registered in the global data model and protected by explicit index and security assertions. "
+        f"Leave a note on any scene if you want the DAG writer to revise an abstraction or scope boundary.",
+        ["all"], level=0, lit="all", reveal=[f["id"] for f in ov["files"]],
+        explainer={
+            "what": f"Complete post-wave state: {total_added} new modules and {total_changed} updated modules across {len(ov['nodes'])} streams.",
+            "data_model": _global_data_model_fit(ov["files"], [s for s in ov["systems"] if sys_by_id[s]["store"]], sys_by_id, {}),
+            "why": "Every new component lands inside its system's reserved room to grow with explicit contracts and fail-closed checks.",
+            "impact": f"Upgrades the platform with {_role_impact_phrase(ov['files'])} while preserving existing architecture.",
+        },
+        ticker=_build_ticker(ov["files"], {}, [s for s in ov["systems"] if sys_by_id[s]["store"]], sys_by_id, include_invariants=False))
+
+    return {"schemaVersion": 2, "kind": "atlas", "dag_digest": digest, "title": title, "scenes": scenes}
 
 
 def check_script(script: dict, atlas: dict, ov: dict) -> list[str]:
@@ -613,12 +928,11 @@ def check_script(script: dict, atlas: dict, ov: dict) -> list[str]:
     return found
 
 
-# The local voice (founder 2026-12-02: "use the local voice rendering that the dvb work was doing"):
-# Kokoro-82M, voice am_michael at speed 1.12, -16 LUFS, the DVB video studio settings. It renders on the
-# CPU so it needs no GPU admission. JBI_TTS_PYTHON names the interpreter that has kokoro and torch.
+# The local voice (founder 2026-12-02: "use the local voice rendering that the dvb work was doing",
+# sped up by 20% from 1.12 -> 1.34 per founder 2026-12-02): Kokoro-82M, voice am_michael, -16 LUFS.
 TTS_PYTHON_DEFAULT = "/tmp/dvb-demo-runner/tts-venv/bin/python"
 TTS_SCRIPT = DATA / "tts_kokoro.py"
-TTS_VOICE, TTS_SPEED = "am_michael", 1.12
+TTS_VOICE, TTS_SPEED = "am_michael", 1.34
 TTS_CACHE = Path(os.environ.get("JBI_TTS_CACHE", str(Path.home() / ".cache" / "jbi" / "tts")))
 
 
@@ -710,13 +1024,13 @@ def _narrate_via_gate(py: str, items: list[dict], *, cap_gb: float = 6.0, cpus: 
 
 
 def write_atlas(out_dir: Path, repo: Path | str, dag_text: str, *, title: str, ref: str = "origin/develop",
-                voice: bool = True) -> Path:
+                voice: bool = True, narratives: dict[str, Any] | None = None) -> Path:
     """Build the base map, the overlay and the script, check them, and write a self-contained player."""
     doc = json.loads(dag_text)
     base = build_atlas(repo, ref)
     files, _sha = tree_files(Path(repo), ref)
     ov = overlay(base, doc, set(files))
-    script = compile_script(base, ov, dag_text, title)
+    script = compile_script(base, ov, dag_text, title, narratives=narratives)
     problems = check_script(script, base, ov)
     if problems:
         raise ValueError("atlas script fails the check:\n" + "\n".join(problems))
