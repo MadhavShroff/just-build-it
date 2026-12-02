@@ -153,7 +153,9 @@ class ParallelGateExecutionTests(RunFixture):
         self.assertEqual(stages["methodology-audit"]["provider"], "reused")
 
     def test_diff_only_stages_do_not_start_services_and_transient_gate_refusal_retries(self) -> None:
-        sup = self.make([task("a")], rigor="high")
+        t = task("a")
+        t["dry_run_required"] = True
+        sup = self.make([t], rigor="high")
         sup._gate_retry_interval = 0.02
         events: list[tuple[str, str]] = []
         refusal_once = {"n": 1}

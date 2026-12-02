@@ -201,37 +201,68 @@ def _summarize_findings(detail: str, max_lines: int = 100) -> list[str]:
 
 
 def _consecutive_stage_stalls(level: str, history: list[dict]) -> int:
-    """Derive consecutive non-advancing failure count from `attempt_history`."""
+    """Derive consecutive non-advancing failure count from `attempt_history`.
+
+    Resets to 1 only when a failure reaches a strictly new high-water stage
+    index never seen earlier in `history`, so oscillating between stages
+    (for example `security -> dry-run -> security`) never resets the stall cap.
+    """
     if not history:
         return 0
     stall = 0
-    prev_idx: int | None = None
+    max_idx: int = -1
     for entry in history:
         sname = str((entry or {}).get("stage") or "")
         idx = rigor.stage_index(level, sname)
-        if prev_idx is not None and idx >= 0 and prev_idx >= 0 and idx > prev_idx:
+        if max_idx >= 0 and idx > max_idx:
             stall = 1
         else:
             stall += 1
-        prev_idx = idx
+        if idx > max_idx:
+            max_idx = idx
     return stall
 
 
 def _compute_stage_stall(level: str, prev_history: list[dict], prev_stall: object,
                          current_stage: str) -> int:
-    """Compute updated consecutive stall count, resetting to 1 when reaching a strictly later stage."""
+    """Compute updated consecutive stall count, resetting to 1 only on a strictly new high-water stage."""
     if isinstance(prev_stall, int) and not isinstance(prev_stall, bool) and prev_stall >= 0:
         base_stall = prev_stall
     else:
         base_stall = _consecutive_stage_stalls(level, prev_history)
     if base_stall == 0 or not prev_history:
         return 1
-    prev_stage = str((prev_history[-1] or {}).get("stage") or "")
-    prev_idx = rigor.stage_index(level, prev_stage)
+    max_prev_idx = max(
+        (rigor.stage_index(level, str((entry or {}).get("stage") or "")) for entry in prev_history),
+        default=-1,
+    )
     cur_idx = rigor.stage_index(level, current_stage)
-    if prev_idx >= 0 and cur_idx > prev_idx:
+    if max_prev_idx >= 0 and cur_idx > max_prev_idx:
         return 1
     return base_stall + 1
+
+
+_BLOCKING_SEVERITY_RE = re.compile(
+    r"(?:\[\s*(?:CRITICAL|HIGH|BLOCKER|P0|P1)\s*\]"
+    r"|\b(?:CRITICAL|HIGH|BLOCKER)\s*:"
+    r"|\bseverity\s*[:=]\s*(?:critical|high|blocker)\b"
+    r"|did not report|timed out|timeout|exception|traceback|guard refused)",
+    re.IGNORECASE,
+)
+
+
+def _has_blocking_severity(detail: str) -> bool:
+    """True when gate failure text reports CRITICAL/HIGH/BLOCKER findings or an execution error."""
+    text = str(detail or "").strip()
+    if not text:
+        return True
+    if _BLOCKING_SEVERITY_RE.search(text):
+        return True
+    # Only downgrade to advisory when the gate explicitly tagged MEDIUM/LOW/NIT/INFO
+    # findings without any CRITICAL/HIGH/BLOCKER marker.
+    if re.search(r"\b(?:MEDIUM|LOW|NIT|MINOR|INFO|ADVISORY)\b", text, re.IGNORECASE):
+        return False
+    return True
 
 
 PROTECTED_INFRA_EXACT = frozenset({
@@ -709,8 +740,35 @@ class Supervisor:
         self.services = services_mod.ServiceManager(self.run_dir, run_id=str(run_id or "run"),
                                                     record=self._record_gate_jobs)
         self._service_channels: dict[str, services_mod.ControlServer] = {}
+        self._additive_cache: tuple[float | None, tuple[str, ...]] = (None, ())
 
     _summarize_findings = staticmethod(_summarize_findings)
+
+    def _additive_paths(self) -> tuple[str, ...]:
+        """Return mtime-cached additive shared-hub paths from `<repo>/.jbi/additive-paths.json`."""
+        cfg = self.repo / ".jbi" / "additive-paths.json"
+        try:
+            mtime = cfg.stat().st_mtime
+        except OSError:
+            if self._additive_cache[0] is not None:
+                self._additive_cache = (None, ())
+            return ()
+        cached_mtime, cached_paths = self._additive_cache
+        if cached_mtime == mtime:
+            return cached_paths
+        loaded = tracking_mod.load_additive_paths(self.repo)
+        self._additive_cache = (mtime, loaded)
+        return loaded
+
+    def _needs_llm_dry_run(self, task: dict) -> bool:
+        """True when a task requires an LLM dry-run stage (UI/browser service or explicit opt-in)."""
+        if bool(task.get("dry_run_required")):
+            return True
+        config = self.store.read("/config") or {}
+        if bool(config.get("always_llm_dry_run")):
+            return True
+        ui_services = {"ui", "ui-standalone", "browser", "storybook"}
+        return any(str(name).strip().lower() in ui_services for name in self._task_services(task))
 
     @property
     def repo(self) -> Path:
@@ -946,7 +1004,8 @@ class Supervisor:
                 self.tracking.mark_task_state(task_id, "abandoned")
             session_id = _bounded_id("s", self.dag_name(), task_id)
             grant = self.tracking.dispatch(task_id, session_id=session_id, owns=owns,
-                                           branch=branch, worktree=worktree)
+                                           branch=branch, worktree=worktree,
+                                           additive=self._additive_paths())
             return grant["lease"]
 
     def _stage_dispatch(self, sid: str, task_id: str, cwd: Path, model: str,
@@ -1563,6 +1622,7 @@ class Supervisor:
                 if row.get("released_at") is None and str(row.get("task_id") or "") in plan["tasks"]
             ]
             active_holders = list(dict.fromkeys([*active_running, *live_lease_tasks]))
+            additive = self._additive_paths()
             for tid in waves.prioritize_ready(plan, config=config):
                 if len(active_running) >= config["max_sessions"]:
                     break
@@ -1573,7 +1633,7 @@ class Supervisor:
                 others = [h for h in active_holders if h != tid]
                 if (
                     tid in running
-                    or waves.owns_conflict(plan, tid, others)
+                    or waves.owns_conflict(plan, tid, others, additive=additive)
                     or self._initial_lease_conflicts(tid, task_doc.get("owns") or [])
                 ):
                     continue
@@ -1731,7 +1791,10 @@ class Supervisor:
                         implement_commits.add(str(hit.commit))
                 self.store.log("task", f"{tid}: {detail}", task=tid)
             else:
-                diff_only_stage = stage.role in ("review", "security") and stage.name != rigor.DRY_RUN_STAGE
+                diff_only_stage = (
+                    stage.role in ("review", "security")
+                    and (stage.name != rigor.DRY_RUN_STAGE or not self._needs_llm_dry_run(task))
+                )
                 if stage.role == "merge" or diff_only_stage:
                     self._end_task_services(tid)        # diff-only reviews and merge hold no service
                 elif stage.role != "acceptance":
@@ -2053,6 +2116,13 @@ class Supervisor:
             return ok, "merged" if ok else ("\n".join(notes) if notes else "merge failed"), None
         if stage.name == rigor.REVIEW_CASCADE_STAGE:
             return self._parallel_gate_fanout(task, level, worktree, findings)
+        if stage.name == rigor.DRY_RUN_STAGE and not self._needs_llm_dry_run(task):
+            self.store.log(
+                "task",
+                f"{tid}: skipping LLM dry-run on non-UI task (deterministic host pre-flight runs before merge)",
+                task=tid,
+            )
+            return True, "dry-run skipped: deterministic host pre-flight covers non-UI task", None
         return self._agent_stage(task, stage, worktree, findings)
 
     @staticmethod
@@ -2175,27 +2245,45 @@ class Supervisor:
             else:
                 new_failed.append(s.name)
 
+        review_rounds = int(task.get("review_rounds", 0) or 0) + 1
+        passed = all(ok for ok, _detail, _model in ordered)
+        advisory_capped = False
+        if not passed and review_rounds >= 2:
+            failing_details = [d for ok, d, _m in ordered if not ok]
+            if failing_details and not any(_has_blocking_severity(d) for d in failing_details):
+                passed = True
+                advisory_capped = True
+                self.store.log(
+                    "task",
+                    f"{tid}: review cap reached (round {review_rounds}) with no CRITICAL/HIGH findings; passing with advisory notes",
+                    task=tid,
+                )
+
         if self._stopping not in ("quit", "kill", "standdown"):
             recorded = dict(self.store.read(f"/plan/tasks/{tid}/stages") or {})
             for s, (s_ok, s_detail, s_model) in zip(stages, ordered):
+                effective_ok = s_ok or advisory_capped
                 recorded[s.name] = {
-                    "status": "passed" if s_ok else "failed",
-                    "detail": s_detail[:2000],
+                    "status": "passed" if effective_ok else "failed",
+                    "detail": (f"[advisory-capped round {review_rounds}] {s_detail}" if (advisory_capped and not s_ok) else s_detail)[:2000],
                     "model": s_model,
                     "provider": self._stage_provider(tid, s.name, attempt) if s.name not in reused else "reused",
                 }
             ch = (Changes()
                   .set("plan", "tasks", tid, "stages", recorded)
-                  .set("plan", "tasks", tid, "passed_gates", new_passed)
-                  .set("plan", "tasks", tid, "failed_gates", new_failed))
+                  .set("plan", "tasks", tid, "passed_gates", new_passed if not advisory_capped else {s.name: head_rev for s in stages if head_rev})
+                  .set("plan", "tasks", tid, "failed_gates", [] if advisory_capped else new_failed)
+                  .set("plan", "tasks", tid, "review_rounds", review_rounds))
             if head_rev:
                 ch.set("plan", "tasks", tid, "gate_base_commit", head_rev)
             self.store.commit("task.stage", ch, {"task": tid})
 
-        passed = all(ok for ok, _detail, _model in ordered)
-        detail = "\n".join(
-            "%s: %s" % (s.name, d) for s, (ok, d, _m) in zip(stages, ordered) if not ok
-        ) or "all parallel gates passed"
+        if advisory_capped:
+            detail = f"review cap reached (round {review_rounds}): passed with non-blocking advisory notes"
+        else:
+            detail = "\n".join(
+                "%s: %s" % (s.name, d) for s, (ok, d, _m) in zip(stages, ordered) if not ok
+            ) or "all parallel gates passed"
         gate_models = ",".join(sorted({m for _ok, _d, m in ordered if m}))
         return passed, detail, gate_models or None
 
@@ -2401,6 +2489,7 @@ class Supervisor:
             row for row in self.tracking.fleet()["leases"]
             if row.get("released_at") is None and row.get("task_id") != tid
         ]
+        additive = self._additive_paths()
         conflicts: list[tuple[str, str]] = []
         for raw in owns:
             try:
@@ -2408,7 +2497,7 @@ class Supervisor:
             except Exception:
                 continue
             for lease in live_leases:
-                if any(tracking_mod.paths_overlap(norm, held) for held in (lease.get("owns") or [])):
+                if any(tracking_mod.paths_conflict(norm, held, additive) for held in (lease.get("owns") or [])):
                     conflicts.append((norm, str(lease["task_id"])))
                     break
         return conflicts
@@ -2459,6 +2548,7 @@ class Supervisor:
                     needed.append(norm)
             if not needed:
                 return [], []
+            additive = self._additive_paths()
             live_leases = [
                 row for row in self.tracking.fleet()["leases"]
                 if row.get("released_at") is None and row.get("task_id") != tid
@@ -2468,7 +2558,7 @@ class Supervisor:
             for path in needed:
                 holder: str | None = None
                 for lease in live_leases:
-                    if any(tracking_mod.paths_overlap(path, held) for held in (lease.get("owns") or [])):
+                    if any(tracking_mod.paths_conflict(path, held, additive) for held in (lease.get("owns") or [])):
                         holder = str(lease["task_id"])
                         break
                 if holder is not None:
@@ -2480,7 +2570,7 @@ class Supervisor:
                 combined = tracking_mod.normalize_owns([*current_owns, *free_paths])
                 try:
                     if self.tracking.get_task(tid) is not None:
-                        combined = self.tracking.widen_lease(tid, combined)["owns"]
+                        combined = self.tracking.widen_lease(tid, combined, additive=additive)["owns"]
                 except tracking_mod.LeaseError:
                     refreshed = [
                         row for row in self.tracking.fleet()["leases"]
@@ -2488,7 +2578,7 @@ class Supervisor:
                     ]
                     for path in free_paths:
                         for lease in refreshed:
-                            if any(tracking_mod.paths_overlap(path, held) for held in (lease.get("owns") or [])):
+                            if any(tracking_mod.paths_conflict(path, held, additive) for held in (lease.get("owns") or [])):
                                 conflicts.append((path, str(lease["task_id"])))
                                 break
                 else:
@@ -2514,10 +2604,11 @@ class Supervisor:
                 row for row in self.tracking.fleet()["leases"]
                 if row.get("released_at") is None and row.get("task_id") != tid
             ]
+            additive = self._additive_paths()
             still_held = [
                 path for path in wanted_paths
                 if any(
-                    tracking_mod.paths_overlap(path, held)
+                    tracking_mod.paths_conflict(path, held, additive)
                     for lease in live_leases
                     for held in (lease.get("owns") or [])
                 )
@@ -2681,87 +2772,108 @@ class Supervisor:
         return False
 
     def _run_host_pre_merge_checks(self, tid: str, worktree: Path, merge_base: str) -> tuple[bool, list[str]]:
-        """Run fast deterministic host census checks and pin updates before CI handover."""
+        """Run fast deterministic host census checks, pin updates, and guard preflight before CI handover."""
         if bool(self.store.read("/config/dry_run")) or not (worktree / ".git").exists():
-            return True, []
-        backend_dir = worktree / "tangram-backend" / "nest-backend"
-        if not backend_dir.is_dir():
             return True, []
         origin_ref = f"origin/{merge_base}"
         base_ref = origin_ref if wt.head(worktree, origin_ref) else merge_base
         changed_raw = wt.git(worktree, "diff", "--name-only", f"{base_ref}...HEAD", check=False)
         changed = [p.strip() for p in changed_raw.splitlines() if p.strip()]
-        if not any(p.startswith("tangram-backend/nest-backend/src/") for p in changed):
+        if not changed:
             return True, []
+        backend_dir = worktree / "tangram-backend" / "nest-backend"
         node_bin = shutil.which("node")
-        if not node_bin:
-            return True, []
-        e01_script = backend_dir / "scripts" / "e01-census.mjs"
-        if e01_script.is_file():
-            try:
-                proc = subprocess.run(
-                    [node_bin, str(e01_script)],
-                    cwd=str(backend_dir), capture_output=True, text=True,
-                    stdin=subprocess.DEVNULL, timeout=90,
-                )
-            except subprocess.TimeoutExpired:
-                self.store.log("ci", f"{tid}: pre-merge e01-census timed out after 90s; continuing", task=tid)
-                proc = None
-            if proc is not None and proc.returncode != 0:
-                out = (proc.stdout + "\n" + proc.stderr).strip()
-                self.store.log("ci", f"{tid}: pre-merge e01-census failed (rc={proc.returncode})", task=tid)
-                return False, [f"pre-merge e01-census.mjs failed (rc={proc.returncode})", *_summarize_findings(out, max_lines=60)]
-        repin_script = backend_dir / "scripts" / "census-repin" / "census-repin.cjs"
-        if repin_script.is_file() and any(
-            p.startswith("tangram-backend/nest-backend/src/platform-direct/native/") for p in changed
+        if backend_dir.is_dir() and node_bin and any(
+            p.startswith("tangram-backend/nest-backend/src/") for p in changed
         ):
-            try:
-                subprocess.run(
-                    [node_bin, str(repin_script), "header", "--base", base_ref, "--write"],
-                    cwd=str(backend_dir), capture_output=True, text=True,
-                    stdin=subprocess.DEVNULL, timeout=120,
+            e01_script = backend_dir / "scripts" / "e01-census.mjs"
+            if e01_script.is_file():
+                try:
+                    proc = subprocess.run(
+                        [node_bin, str(e01_script)],
+                        cwd=str(backend_dir), capture_output=True, text=True,
+                        stdin=subprocess.DEVNULL, timeout=90,
+                    )
+                except subprocess.TimeoutExpired:
+                    self.store.log("ci", f"{tid}: pre-merge e01-census timed out after 90s; continuing", task=tid)
+                    proc = None
+                if proc is not None and proc.returncode != 0:
+                    out = (proc.stdout + "\n" + proc.stderr).strip()
+                    self.store.log("ci", f"{tid}: pre-merge e01-census failed (rc={proc.returncode})", task=tid)
+                    return False, [f"pre-merge e01-census.mjs failed (rc={proc.returncode})", *_summarize_findings(out, max_lines=60)]
+            repin_script = backend_dir / "scripts" / "census-repin" / "census-repin.cjs"
+            if repin_script.is_file() and any(
+                p.startswith("tangram-backend/nest-backend/src/platform-direct/native/") for p in changed
+            ):
+                try:
+                    subprocess.run(
+                        [node_bin, str(repin_script), "header", "--base", base_ref, "--write"],
+                        cwd=str(backend_dir), capture_output=True, text=True,
+                        stdin=subprocess.DEVNULL, timeout=120,
+                    )
+                except subprocess.TimeoutExpired:
+                    self.store.log("ci", f"{tid}: pre-merge census-repin timed out after 120s; continuing", task=tid)
+            p02_spec = backend_dir / "src" / "projects" / "storage" / "__tests__" / "p02-source-census.spec.ts"
+            jest_bin = backend_dir / "node_modules" / ".bin" / "jest"
+            if p02_spec.is_file() and jest_bin.is_file():
+                env = {**os.environ, "P02_WRITE_PATH_SNAPSHOT": "1"}
+                try:
+                    subprocess.run(
+                        [str(jest_bin), "src/projects/storage/__tests__/p02-source-census.spec.ts", "--runInBand"],
+                        cwd=str(backend_dir), capture_output=True, text=True,
+                        stdin=subprocess.DEVNULL, env=env, timeout=240,
+                    )
+                except subprocess.TimeoutExpired:
+                    self.store.log("ci", f"{tid}: pre-merge p02-source-census timed out after 240s; continuing", task=tid)
+            dirty_pins = [
+                p for p in wt.dirty_paths(worktree)
+                if p in (
+                    "tangram-backend/nest-backend/src/projects/storage/project-store-paths.ts",
+                    "tangram-backend/nest-backend/src/platform-direct/native/__tests__/header-census.ts",
+                    "tangram-backend/nest-backend/src/platform-direct/native/__tests__/header-census-registration.body.ts",
+                    "tangram-backend/nest-backend/src/platform-direct/native/__tests__/header-census.spec.ts",
                 )
-            except subprocess.TimeoutExpired:
-                self.store.log("ci", f"{tid}: pre-merge census-repin timed out after 120s; continuing", task=tid)
-        p02_spec = backend_dir / "src" / "projects" / "storage" / "__tests__" / "p02-source-census.spec.ts"
-        jest_bin = backend_dir / "node_modules" / ".bin" / "jest"
-        if p02_spec.is_file() and jest_bin.is_file():
-            env = {**os.environ, "P02_WRITE_PATH_SNAPSHOT": "1"}
-            try:
-                subprocess.run(
-                    [str(jest_bin), "src/projects/storage/__tests__/p02-source-census.spec.ts", "--runInBand"],
-                    cwd=str(backend_dir), capture_output=True, text=True,
-                    stdin=subprocess.DEVNULL, env=env, timeout=240,
-                )
-            except subprocess.TimeoutExpired:
-                self.store.log("ci", f"{tid}: pre-merge p02-source-census timed out after 240s; continuing", task=tid)
-        dirty_pins = [
-            p for p in wt.dirty_paths(worktree)
-            if p in (
-                "tangram-backend/nest-backend/src/projects/storage/project-store-paths.ts",
-                "tangram-backend/nest-backend/src/platform-direct/native/__tests__/header-census.ts",
-                "tangram-backend/nest-backend/src/platform-direct/native/__tests__/header-census-registration.body.ts",
-                "tangram-backend/nest-backend/src/platform-direct/native/__tests__/header-census.spec.ts",
-            )
-        ]
-        if dirty_pins:
-            pinned = wt._RUNTIME_GIT.get(Path(worktree).resolve())
-            commit_msg = f"chore(jbi): refresh deterministic census pins for {tid}"
-            if pinned is not None:
-                wt.trusted_git(*pinned, Path(worktree).resolve(), "add", "--", *dirty_pins, check=False)
-                wt.trusted_git(*pinned, Path(worktree).resolve(), "commit", "--no-verify", "-m", commit_msg, check=False)
-            else:
-                subprocess.run(["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-C", str(worktree), "add", "--", *dirty_pins],
-                               capture_output=True, stdin=subprocess.DEVNULL, env=wt._host_env())
-                subprocess.run(["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-c", "commit.gpgSign=false", "-C", str(worktree),
-                                "commit", "--no-verify", "-m", commit_msg],
-                               capture_output=True, stdin=subprocess.DEVNULL, env=wt._host_env())
-            new_head = wt.head(worktree, "HEAD")
-            if new_head:
-                self._task_update(tid, commit=new_head)
-                if self.tracking.get_task(tid) is not None:
-                    self.tracking.record_commit(tid, new_head)
-            self.store.log("ci", f"{tid}: refreshed deterministic census pins on host ({', '.join(dirty_pins)})", task=tid)
+            ]
+            if dirty_pins:
+                pinned = wt._RUNTIME_GIT.get(Path(worktree).resolve())
+                commit_msg = f"chore(jbi): refresh deterministic census pins for {tid}"
+                if pinned is not None:
+                    wt.trusted_git(*pinned, Path(worktree).resolve(), "add", "--", *dirty_pins, check=False)
+                    wt.trusted_git(*pinned, Path(worktree).resolve(), "commit", "--no-verify", "-m", commit_msg, check=False)
+                else:
+                    subprocess.run(["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-C", str(worktree), "add", "--", *dirty_pins],
+                                   capture_output=True, stdin=subprocess.DEVNULL, env=wt._host_env())
+                    subprocess.run(["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-c", "commit.gpgSign=false", "-C", str(worktree),
+                                    "commit", "--no-verify", "-m", commit_msg],
+                                   capture_output=True, stdin=subprocess.DEVNULL, env=wt._host_env())
+                new_head = wt.head(worktree, "HEAD")
+                if new_head:
+                    self._task_update(tid, commit=new_head)
+                    if self.tracking.get_task(tid) is not None:
+                        self.tracking.record_commit(tid, new_head)
+                self.store.log("ci", f"{tid}: refreshed deterministic census pins on host ({', '.join(dirty_pins)})", task=tid)
+        preflight = worktree / "scripts" / "lib" / "ci-guard-preflight.sh"
+        bash_bin = shutil.which("bash")
+        if preflight.is_file() and bash_bin:
+            base_sha = wt.head(worktree, base_ref)
+            head_sha = wt.head(worktree, "HEAD")
+            if base_sha and head_sha and base_sha != head_sha:
+                env = {**os.environ, "CI_PREFLIGHT_DEPS": f"{worktree} {self.repo}"}
+                try:
+                    proc = subprocess.run(
+                        [bash_bin, str(preflight), str(worktree), base_sha, head_sha],
+                        cwd=str(worktree), capture_output=True, text=True,
+                        stdin=subprocess.DEVNULL, env=env, timeout=120,
+                    )
+                except subprocess.TimeoutExpired:
+                    self.store.log("ci", f"{tid}: pre-merge guard-preflight timed out after 120s; continuing", task=tid)
+                    proc = None
+                if proc is not None and proc.returncode == 1:
+                    out = (proc.stdout + "\n" + proc.stderr).strip()
+                    self.store.log("ci", f"{tid}: pre-merge guard-preflight failed (rc=1)", task=tid)
+                    return False, ["pre-merge guard-preflight failed (rc=1)", *_summarize_findings(out, max_lines=60)]
+                if proc is not None and proc.returncode not in (0, 1):
+                    self.store.log("ci", f"{tid}: pre-merge guard-preflight returned rc={proc.returncode}; continuing", task=tid)
         return True, []
 
     # ---- merging ---------------------------------------------------------------------
@@ -3119,6 +3231,7 @@ class Supervisor:
             cur_attempts = int((self.store.read(f"/plan/tasks/{task}") or {}).get("attempts", 0) or 0)
             self._task_update(task, status="ready", stage=None, resume_after=None,
                               stage_stall_count=0, retry_attempts_anchor=cur_attempts,
+                              review_rounds=0,
                               paused_by=None, paused_from=None, hold=None)
         self.wake()
 

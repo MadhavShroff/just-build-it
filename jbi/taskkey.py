@@ -212,9 +212,16 @@ class WorkCache:
         level, _profile = rigor.effective(task, state.get("config") or {})
         choice = models.select(state, stage.role, task=task, attempts=task.get("attempts", 0),
                                pool=pool, cooldowns=cooldowns)
-        dep_keys = {dep: self.key_for(repo, tasks, dep, stage, base=base, state=state,
-                                      pool=pool, cooldowns=cooldowns, _memo=memo)
-                    for dep in (task.get("deps") or ())}
+        dep_keys: dict[str, str | None] = {}
+        for dep in (task.get("deps") or ()):
+            if dep in tasks:
+                dep_keys[dep] = self.key_for(repo, tasks, dep, stage, base=base, state=state,
+                                             pool=pool, cooldowns=cooldowns, _memo=memo)
+            else:
+                # External dependency (for example a prior-wave task in completed_deps)
+                # is already materialized into `base`; hash its stable external identity
+                # instead of returning None and disabling the entire cache.
+                dep_keys[dep] = f"external:{dep}"
         memo[tid] = task_key(repo, task, base, choice, level=level, stage=stage,
                              dep_keys=dep_keys, findings=findings)
         return memo[tid]

@@ -39,7 +39,7 @@ OPTIONAL_TASK_META = (
     "node", "batch", "owner", "path", "spec", "deliverable",
     "effort", "eta_s", "estimated_seconds", "consumers", "prTag", "prTitle", "number",
     "upstream_deps", "spec_details", "contracts", "invariants", "test_cases", "done_criteria",
-    "complexity", "services",
+    "complexity", "services", "dry_run_required",
     # Schema v2 (docs/DAG-WRITER-REQUIREMENTS.md): the owned-path kinds, the files a task
     # creates, the behaviours with their test descriptors, the test files the implementer may
     # not edit, and the just-in-time steps file. The brief and the verifier read them.
@@ -295,21 +295,46 @@ def _paths_overlap(raw_a: str, raw_b: str) -> bool:
     return match(0, 0)
 
 
-def _owns_overlap(mine_raw: Iterable[str], theirs_raw: Iterable[str]) -> bool:
+def _is_additive_own(path: str, additive: Iterable[str] | None) -> bool:
+    if not additive:
+        return False
+    norm = _norm_own(path)
+    if not norm or _is_universal_own(norm):
+        return False
+    if _has_glob(norm):
+        return norm in set(additive)
+    for pattern in additive:
+        if norm == pattern:
+            return True
+        if _has_glob(pattern) and fnmatch.fnmatchcase(norm, pattern):
+            return True
+    return False
+
+
+def _owns_overlap(mine_raw: Iterable[str], theirs_raw: Iterable[str],
+                  additive: Iterable[str] | None = None) -> bool:
     mine = [p for p in mine_raw if isinstance(p, str) and p.strip()]
     theirs = [p for p in theirs_raw if isinstance(p, str) and p.strip()]
     if any(_is_universal_own(p) for p in mine) or any(_is_universal_own(p) for p in theirs):
         return True
     if not mine or not theirs:
         return False
-    return any(_paths_overlap(a, b) for a in mine for b in theirs)
+    add_norm = tuple(_norm_own(p) for p in additive if isinstance(p, str) and p.strip()) if additive else ()
+    for a in mine:
+        for b in theirs:
+            if _paths_overlap(a, b):
+                if add_norm and _is_additive_own(a, add_norm) and _is_additive_own(b, add_norm):
+                    continue
+                return True
+    return False
 
 
-def owns_conflict(plan: dict, tid: str, running: Iterable[str]) -> str | None:
+def owns_conflict(plan: dict, tid: str, running: Iterable[str],
+                  additive: Iterable[str] | None = None) -> str | None:
     """Return a running task that owns a path overlapping `tid`, or None."""
     mine = plan["tasks"][tid].get("owns") or []
     for other in running:
-        if other != tid and _owns_overlap(mine, plan["tasks"][other].get("owns") or []):
+        if other != tid and _owns_overlap(mine, plan["tasks"][other].get("owns") or [], additive=additive):
             return other
     return None
 

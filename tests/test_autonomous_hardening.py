@@ -178,9 +178,15 @@ class StageStallCounterTests(unittest.TestCase):
         self.addCleanup(store.close)
         self.addCleanup(sup.tracking.close)
 
-        # Oscillate implement (0) -> review-cascade (2) so stall count keeps resetting to 1 or 2 (< 5),
-        # proving the 25-attempt cumulative circuit breaker still halts runaway tasks.
+        # With high-water stall tracking, oscillating implement <-> review-cascade
+        # halts early at 6 attempts (implement=1, review-cascade=1, then 4 more
+        # non-advancing attempts -> stall=5) instead of burning 25 attempts.
+        # To exercise the 25-attempt cumulative circuit breaker independently,
+        # advance across distinct stages with DECISION_AFTER raised above 25.
         count = {"n": 0}
+        orig_decision_after = rigor.DECISION_AFTER
+        rigor.DECISION_AFTER = 100
+        self.addCleanup(setattr, rigor, "DECISION_AFTER", orig_decision_after)
 
         def fake_run_stage(task, stage, level, worktree, findings):
             want = "implement" if (count["n"] % 2 == 0) else "review-cascade"

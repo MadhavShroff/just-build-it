@@ -1156,6 +1156,12 @@ class BashGuard:
             script = self._safe(positionals[0])
             if script is None or not script.is_file():
                 return "shell script cannot be read safely"
+            if acceptance:
+                rel_script = os.path.relpath(os.path.realpath(script), self.root).replace("\\", "/")
+                if not self.owned(rel_script):
+                    # Exact acceptance command running an unowned repo-tracked shell test
+                    # script: allow without choking on heredocs inside the script file.
+                    return None
             return self.check(script.read_text(encoding="utf-8", errors="replace"),
                               _script_ok=script_ok, _env_hostile=env_hostile,
                               _path_hostile=path_hostile)

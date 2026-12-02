@@ -146,6 +146,71 @@ def paths_overlap(a: str, b: str) -> bool:
     return pa[:short] == pb[:short]
 
 
+def load_additive_paths(repo: Path | str | None) -> tuple[str, ...]:
+    """Read `.jbi/additive-paths.json` from `repo` and return normalized shared-hub paths.
+
+    Additive paths are shared append-only registries, barrels, and audit allowlists
+    where parallel tasks merge cleanly via git 3-way merge instead of serializing
+    their entire multi-hour implement/review/CI lifecycles.
+    """
+    if not repo:
+        return ()
+    cfg = Path(repo) / ".jbi" / "additive-paths.json"
+    if not cfg.is_file():
+        return ()
+    try:
+        raw = json.loads(cfg.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ()
+    items = raw.get("paths") if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        try:
+            clean = normalize_path(item.strip())
+        except InvalidInput:
+            continue
+        if clean == "*" or clean in seen:
+            continue
+        seen.add(clean)
+        out.append(clean)
+    return tuple(out)
+
+
+def is_additive_path(path: str, additive: Iterable[str] | None) -> bool:
+    """Return True when `path` explicitly names an additive shared-hub path."""
+    if not additive:
+        return False
+    raw = str(path or "").strip()
+    if not raw or raw == "*":
+        return False
+    try:
+        clean = normalize_path(raw)
+    except InvalidInput:
+        return False
+    if any(ch in clean for ch in GLOB_CHARS):
+        return clean in set(additive)
+    for pattern in additive:
+        if clean == pattern:
+            return True
+        if any(ch in pattern for ch in GLOB_CHARS) and fnmatch.fnmatchcase(clean, pattern):
+            return True
+    return False
+
+
+def paths_conflict(a: str, b: str, additive: Iterable[str] | None = None) -> bool:
+    """Return True when two owns entries conflict for exclusive leasing."""
+    if not paths_overlap(a, b):
+        return False
+    if additive and is_additive_path(a, additive) and is_additive_path(b, additive):
+        return False
+    return True
+
+
 def path_matches(path: str, owns: Iterable[str]) -> bool:
     """Return True when `path` equals an entry, sits under it, or matches its glob."""
     for pattern in owns:
@@ -306,7 +371,7 @@ class Tracking:
 
     def dispatch(self, task_id: str, *, session_id: str, owns: Iterable[str], branch: str,
                  worktree: Path, model: str | None = None, continuation: bool = False,
-                 brief_digest: str | None = None) -> dict:
+                 brief_digest: str | None = None, additive: Iterable[str] | None = None) -> dict:
         """Insert the session, the dispatch, and the lease in one transaction."""
         _check_id(task_id, "task")
         _check_id(session_id, "session")
@@ -329,7 +394,7 @@ class Tracking:
             for held in db.execute("SELECT * FROM leases WHERE released_at IS NULL").fetchall():
                 for new in owned:
                     for old in json.loads(held["owns"]):
-                        if paths_overlap(new, old):
+                        if paths_conflict(new, old, additive):
                             raise LeaseError(
                                 f"lease conflict: task {task_id} session {session_id} asks for {new!r}, "
                                 f"which overlaps {old!r} held by task {held['task_id']} "
@@ -686,7 +751,8 @@ class Tracking:
             db.execute("UPDATE leases SET owns=? WHERE task_id=? AND released_at IS NULL", (raw_owns, task_id))
             return self._task(task_id, db)
 
-    def widen_lease(self, task_id: str, new_owns: Iterable[str]) -> dict:
+    def widen_lease(self, task_id: str, new_owns: Iterable[str],
+                    additive: Iterable[str] | None = None) -> dict:
         """Widen the owned path set of `task_id` and its live lease after checking sibling leases."""
         _check_id(task_id, "task")
         added = normalize_owns(new_owns)
@@ -700,7 +766,7 @@ class Tracking:
                                    (task_id,)).fetchall():
                 for want in combined:
                     for old in json.loads(held["owns"]):
-                        if paths_overlap(want, old):
+                        if paths_conflict(want, old, additive):
                             raise LeaseError(
                                 f"lease conflict: task {task_id} asks for {want!r}, "
                                 f"which overlaps {old!r} held by task {held['task_id']}")

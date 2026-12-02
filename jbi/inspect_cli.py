@@ -211,7 +211,8 @@ def format_summary(data: dict) -> str:
     return "\n".join(lines)
 
 
-def _lease_conflicts(tasks: dict[str, dict], fleet: dict | None) -> list[dict]:
+def _lease_conflicts(tasks: dict[str, dict], fleet: dict | None,
+                     additive: tuple[str, ...] = ()) -> list[dict]:
     if not isinstance(fleet, dict):
         return []
     live_leases = [
@@ -236,7 +237,7 @@ def _lease_conflicts(tasks: dict[str, dict], fleet: dict | None) -> list[dict]:
             held_paths = lease.get("owns") or lease.get("paths") or []
             for p in owns:
                 for hp in held_paths:
-                    if tracking_mod.paths_overlap(str(p), str(hp)):
+                    if tracking_mod.paths_conflict(str(p), str(hp), additive):
                         by_holder.setdefault(holder, []).append(str(p))
                         break
         for holder, paths in sorted(by_holder.items()):
@@ -295,7 +296,9 @@ def build_blockers(envelope: dict, fleet: dict | None = None) -> dict:
                 "last_finding": last_finding,
             })
 
-    leases = _lease_conflicts(tasks, fleet)
+    repo = run.get("repo") or info.get("repo")
+    additive = tracking_mod.load_additive_paths(repo)
+    leases = _lease_conflicts(tasks, fleet, additive=additive)
     qp = cas.get("quota_pause")
     qp_active = qp if (isinstance(qp, dict) and qp.get("paused")) else None
     exhausted_lanes = cas.get("cooldowns") or {}
