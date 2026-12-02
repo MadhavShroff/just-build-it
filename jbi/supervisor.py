@@ -296,6 +296,49 @@ _OWNERSHIP_PHRASE_RE = re.compile(
     r"(?:outside\s+(?:the\s+|this\s+|[A-Za-z0-9._-]+\s+)?(?:current\s+)?(?:owned\s+paths?\b|owns\b|write[- ]lease\b|lease\b)|unowned\s+(?:path|file)s?\b|not\s+in\s+(?:the\s+)?(?:task'?s\s+)?owns\b|unleased\s+(?:path|file)s?\b)",
     re.I,
 )
+_SERVICE_GAP_RE = re.compile(
+    r"(?:this\s+task\s+has\s+no\s+services|brief\s+grants\s+none|task-brief-services|\.jbi/services\.json|brief\s+grants\s+no)",
+    re.IGNORECASE,
+)
+_SERVICE_ALIASES: dict[str, str] = {
+    "mongo": "mongo",
+    "mongod": "mongo",
+    "mongosh": "mongo",
+    "mongodb": "mongo",
+    "mongodump": "mongo",
+    "mongorestore": "mongo",
+    "redis": "redis",
+    "redis-server": "redis",
+    "minio": "minio",
+    "clamd": "clamd",
+    "clamscan": "clamd",
+    "clamav": "clamd",
+    "typst": "typst",
+}
+
+
+def _extract_missing_declared_services(
+    detail: str,
+    current_services: Iterable[str],
+    available_services: Iterable[str],
+) -> list[str]:
+    """Return declared `.jbi/services.json` service names requested by a service-gap failure."""
+    text = str(detail or "")
+    if not text or not _SERVICE_GAP_RE.search(text):
+        return []
+    available = set(available_services)
+    current = set(current_services)
+    found: list[str] = []
+    lower = text.lower()
+    for token, svc in _SERVICE_ALIASES.items():
+        if svc in available and svc not in current and svc not in found:
+            if re.search(rf"(?<![a-z0-9_-]){re.escape(token)}(?![a-z0-9_-])", lower):
+                found.append(svc)
+    for svc in sorted(available):
+        if svc not in current and svc not in found:
+            if re.search(rf"(?<![a-z0-9_-]){re.escape(svc.lower())}(?![a-z0-9_-])", lower):
+                found.append(svc)
+    return found
 _STAGE_PREFIX_RE = re.compile(r"^[a-z0-9-]+:\s+")
 _CREATABLE_SOURCE_SUFFIXES = (
     ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
@@ -2004,7 +2047,23 @@ class Supervisor:
                     widened_any = True
             current_owns_after = self.store.read(f"/plan/tasks/{tid}/owns") or []
             ownership_gaps = _extract_ownership_gap_findings(detail, current_owns_after)
-            if widened_any and not ownership_gaps:
+            granted_services: list[str] = []
+            if self.services_config is not None:
+                cur_svcs = list((self.store.read(f"/plan/tasks/{tid}") or {}).get("services") or [])
+                missing_svcs = _extract_missing_declared_services(
+                    detail, cur_svcs, self.services_config.services.keys()
+                )
+                if missing_svcs:
+                    merged_svcs = list(dict.fromkeys([*cur_svcs, *missing_svcs]))
+                    self._task_update(tid, services=merged_svcs)
+                    self.store.log(
+                        "services",
+                        f"{tid}: auto-granted declared services: {', '.join(missing_svcs)}",
+                        task=tid,
+                    )
+                    granted_services = missing_svcs
+                    ownership_gaps = [g for g in ownership_gaps if not _SERVICE_GAP_RE.search(g)]
+            if (widened_any or granted_services) and not ownership_gaps:
                 findings = _summarize_findings(detail)
                 self._task_update(tid, findings=findings, resume_after=None)
                 stage_name = None
@@ -3280,10 +3339,21 @@ class Supervisor:
     def answer(self, request_id: str, answer: str) -> None:
         tid = self.store.read(f"/requests/{request_id}/task")
         if tid:
+            raw = (answer or "").strip()
+            if raw.lower().startswith("grant-services:") and self.services_config is not None:
+                req_names = [s.strip() for s in re.split(r"[,\s]+", raw.split(":", 1)[1]) if s.strip()]
+                valid = [s for s in req_names if s in self.services_config.services]
+                if valid:
+                    cur_svcs = list((self.store.read(f"/plan/tasks/{tid}") or {}).get("services") or [])
+                    merged = list(dict.fromkeys([*cur_svcs, *valid]))
+                    self._task_update(tid, services=merged)
+                    self.store.log("services", f"{tid}: operator granted services: {', '.join(valid)}", task=tid)
+                self.control(tid, "retry")
+                return
             action = {"skip": "skip", "pause": "pause", "resume": "resume", "retry": "retry"}.get(answer)
-            if action is None and answer.strip():
+            if action is None and raw:
                 existing = list((self.store.read(f"/plan/tasks/{tid}") or {}).get("findings") or [])
-                self._task_update(tid, findings=[f"Operator guidance: {answer.strip()}", *existing][:25])
+                self._task_update(tid, findings=[f"Operator guidance: {raw}", *existing][:25])
             self.control(tid, action or "retry")
 
     def update_task_owns(self, task_id: str, owns: list[str]) -> list[str]:

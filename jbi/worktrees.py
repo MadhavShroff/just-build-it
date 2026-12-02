@@ -488,6 +488,44 @@ def _prelinked_under_root(dst: Path, repo_root: Path, wt_root: Path | None = Non
     return under_root > 0
 
 
+def _is_stale_symlink_dir(dst: Path) -> bool:
+    """True when `dst` is a symlink or a directory containing only symlinks / @scope symlink dirs.
+
+    Never returns True for a real package install containing regular files or directories,
+    so auto-repair can safely recreate broken/unmarked dependency link dirs without
+    touching real `node_modules` installs.
+    """
+    if dst.is_symlink():
+        return True
+    if not dst.is_dir():
+        return False
+    try:
+        entries = list(os.scandir(dst))
+    except OSError:
+        return False
+    saw_link = False
+    for entry in entries:
+        if entry.name == ".jbi-linked-deps":
+            continue
+        if entry.is_symlink():
+            saw_link = True
+            continue
+        if entry.name.startswith("@") and entry.is_dir(follow_symlinks=False):
+            try:
+                children = list(os.scandir(entry.path))
+            except OSError:
+                return False
+            if not children:
+                continue
+            for child in children:
+                if not child.is_symlink():
+                    return False
+                saw_link = True
+            continue
+        return False
+    return saw_link or not entries
+
+
 def _link_ignored_deps(repo_root: Path, wt_root: Path, linked: list[str], marker_dirs: list[str]) -> list[str]:
     skip_dirs = {".git", "worktrees", ".next", "dist", "build", "coverage", ".turbo", "__pycache__"}
     candidates: list[Path] = []
@@ -512,7 +550,24 @@ def _link_ignored_deps(repo_root: Path, wt_root: Path, linked: list[str], marker
             # under the deps source root. bind_target_allowed still checks each bind.
             if _prelinked_under_root(dst, repo_root, wt_root):
                 marker_dirs.append(rel.as_posix())
-            continue
+                continue
+            # Self-heal broken/unmarked symlink-only dependency directories (for example
+            # dangling links pointing to an unmounted worktree or missing `.jbi-linked-deps`)
+            # when git ignores the path, without ever touching real installed packages.
+            chk_stale = subprocess.run(
+                ["git", *HOST_CONFIG, "-C", str(wt_root), "check-ignore", "-q", rel.as_posix() + "/"],
+                capture_output=True, stdin=subprocess.DEVNULL, env=_host_env(),
+            )
+            if chk_stale.returncode == 0 and _is_stale_symlink_dir(dst):
+                try:
+                    if dst.is_symlink():
+                        dst.unlink()
+                    else:
+                        shutil.rmtree(dst)
+                except OSError:
+                    continue
+            else:
+                continue
         chk = subprocess.run(["git", *HOST_CONFIG, "-C", str(wt_root), "check-ignore", "-q", rel.as_posix() + "/"],
                              capture_output=True, stdin=subprocess.DEVNULL, env=_host_env())
         if chk.returncode != 0:
