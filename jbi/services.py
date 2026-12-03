@@ -869,6 +869,29 @@ class ServiceManager:
                 lease.pinned = True
             return lease.sock_dir
 
+    def stop_code_backed(self, task: str, *, config: ServicesConfig | None = None) -> list[str]:
+        """Stop only code-backed services (process or build_context) for `task`.
+
+        Image-only backing containers (mongo, redis, minio) stay up across implement -> acceptance
+        so acceptance avoids GATE re-admission thrash while still rebuilding code-backed services
+        fresh from `commit:<head>`.
+        """
+        stopped: list[str] = []
+        with self._task_lock(task):
+            with self._lock:
+                lease = self.leases.get(task)
+            if lease is None:
+                return stopped
+            for name in list(lease.running.keys()):
+                running = lease.running[name]
+                spec = (config.services.get(name) if config else None) or running.spec
+                if spec.kind == "process" or bool(spec.build_context):
+                    self._stop_one(lease.running.pop(name))
+                    stopped.append(name)
+            if stopped:
+                self._write_manifest(lease)
+        return stopped
+
     def end_task(self, task: str) -> list[str]:
         """Stop every service of `task` and remove its lease, pinned or not."""
         stopped = self.down(task, None)
@@ -1085,7 +1108,7 @@ class ServiceManager:
         cores = max(1, int(-(-cpus // 1)))
         argv = [self.docker, "run", "--rm", "--init", "--name", container, "--network", net_arg,
                 "--memory", f"{mem}g", "--memory-swap", f"{mem}g", "--cpus", f"{cpus:g}",
-                "--cpuset-cpus", f"0-{cores - 1}" if cores > 1 else "0", "--pids-limit", "512",
+                "--pids-limit", "512",
                 "--cap-drop", "ALL", *[x for cap in CONTAINER_CAPS for x in ("--cap-add", cap)],
                 "--security-opt", "no-new-privileges",
                 "--label", f"{LABEL_RUN}={self.run_id}", "--label", f"{LABEL_TASK}={lease.task}",

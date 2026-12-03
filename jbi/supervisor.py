@@ -2232,10 +2232,15 @@ class Supervisor:
                 lock = getattr(self, "_service_up_lock", None)
                 while True:
                     try:
-                        # Acceptance tests the committed head, never the agent's live files: any
-                        # service that the agent left running stops first, then all start fresh.
+                        # Acceptance tests the committed head, never the agent's live files: stop
+                        # code-backed services (process / build_context) so they rebuild from
+                        # commit:<head>, while reusing already-running image containers (mongo,
+                        # redis, minio) to avoid GATE re-admission thrash.
                         with lock if lock is not None else contextlib.nullcontext():
-                            self.services.end_task(tid)
+                            if hasattr(self.services, "stop_code_backed"):
+                                self.services.stop_code_backed(tid, config=self.services_config)
+                            else:
+                                self.services.end_task(tid)
                             lease = self.services.up(tid, names, f"commit:{head}",
                                                      config=self.services_config, worktree=worktree)
                         break
