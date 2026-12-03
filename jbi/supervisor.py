@@ -790,6 +790,7 @@ class Supervisor:
         # Tasks whose last stage failed on a worktree guard. A guard text holds file names that the agent
         # chose, so it is never a provider verdict (verify4-B LOW-1).
         self._guard_failed: set[str] = set()
+        self._zero_work_reroute: set[str] = set()
         self._waves_done: set[int] = set()
         self._all_merged = False
         self._scheduler: threading.Thread | None = None
@@ -2034,7 +2035,9 @@ class Supervisor:
                     if exhaustion_reroutes < max(cascade_len + 2, 6):
                         exhaustion_reroutes += 1
                         continue
-            if not guard_failed and _transient_provider_error(detail):
+            zero_work_failed = tid in self._zero_work_reroute
+            self._zero_work_reroute.discard(tid)
+            if not guard_failed and (_transient_provider_error(detail) or zero_work_failed):
                 cur_state = self.store.snapshot()[1]
                 cur_task = self.store.read(f"/plan/tasks/{tid}") or task
                 block_reason = models.blocked(
@@ -2480,7 +2483,20 @@ class Supervisor:
             try:
                 data = json.loads(ckpt_path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
-                    ckpt_note = f"Resuming after {data.get('reason', 'previous attempt')}."
+                    parts = [f"Resuming after {data.get('reason', 'previous attempt')}"]
+                    prov, mod = data.get("provider"), data.get("model")
+                    if prov and mod:
+                        parts[0] += f" on {prov}/{mod}"
+                    parts[0] += "."
+                    if data.get("commit"):
+                        parts.append(f"WIP commit {str(data['commit'])[:10]} already saved worktree edits.")
+                    files = data.get("files") or []
+                    if isinstance(files, list) and files:
+                        shown = ", ".join(str(f) for f in files[:15])
+                        extra = f" (+{len(files) - 15} more)" if len(files) > 15 else ""
+                        parts.append(f"Already modified: {shown}{extra}.")
+                    parts.append("Inspect git diff and continue from existing edits without redoing completed work.")
+                    ckpt_note = " ".join(parts)
             except (OSError, ValueError):
                 pass
         base_branch = self._sync_base_branch(state.get("config", {}).get("rigor"))
@@ -2511,14 +2527,8 @@ class Supervisor:
         if self._stopping in ("quit", "kill", "standdown"):
             return False, f"stopped by {self._stopping}", choice.model
         reason = session.status.get("reason")
-        if reason in ("timeout", "idle-timeout") and stage.role == "implement":
-            try:
-                ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-                ckpt_path.write_text(json.dumps({"task": tid, "attempt": attempt + 1, "reason": reason,
-                                                 "provider": choice.provider, "model": choice.model}), encoding="utf-8")
-            except OSError:
-                pass
         result = briefs.parse_receipt(receipt)
+        wip_sha: str | None = None
         if stage.role == "implement":
             owns = task.get("owns") or []
             check_syntax = choice.provider != "simulator" or bool(state.get("config", {}).get("enforce_syntax_guards"))
@@ -2541,10 +2551,12 @@ class Supervisor:
                 return False, "; ".join(guard_errors), choice.model
             sha = wt.commit_all(worktree, f"{tid}: implement attempt {attempt + 1}")
             sha = sha or wt.head(worktree, "HEAD")
+            wip_sha = sha
             self._task_update(tid, commit=sha, receipt=str(receipt))
             if sha:
                 self.tracking.record_commit(tid, sha)
-            ckpt_path.unlink(missing_ok=True)
+            if result is not None:
+                ckpt_path.unlink(missing_ok=True)
         elif discard:
             wt.discard_changes(worktree)        # verifiers and reviewers never edit code
         if result is None:
@@ -2557,8 +2569,43 @@ class Supervisor:
                 detail = f"no valid receipt (exit {code}, {reason})"
             else:
                 detail = f"no valid receipt (exit {code}, agent produced no stderr)"
-            self._maybe_cool_lane(tid, choice, session, detail)
-            if stage.role == "implement" and findings:
+            cooled_ev = self._maybe_cool_lane(tid, choice, session, detail)
+            zero_work = self._is_zero_work_error(choice, session, detail)
+            if zero_work:
+                self._zero_work_reroute.add(tid)
+            provider_reroutable = (
+                _permanent_model_error(detail)
+                or cooled_ev is not None
+                or _transient_provider_error(detail)
+                or zero_work
+            )
+            if stage.role == "implement":
+                ckpt_reason = (
+                    reason
+                    or ("quota-switchover" if cooled_ev is not None else None)
+                    or ("provider-switchover" if provider_reroutable else "no-receipt")
+                )
+                changed_files: list[str] = []
+                if wip_sha:
+                    try:
+                        out = wt.git(worktree, "show", "--name-only", "--pretty=format:", wip_sha, check=False)
+                        changed_files = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
+                    except Exception:
+                        changed_files = []
+                try:
+                    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+                    ckpt_path.write_text(json.dumps({
+                        "task": tid,
+                        "attempt": attempt + 1,
+                        "reason": ckpt_reason,
+                        "provider": choice.provider,
+                        "model": choice.model,
+                        "commit": wip_sha,
+                        "files": changed_files[:40],
+                    }), encoding="utf-8")
+                except OSError:
+                    pass
+            if stage.role == "implement" and findings and not provider_reroutable:
                 note = f"Prior implement attempt ended without a receipt (exit {code}{f', {reason}' if reason else ''}); continue fixing the remaining findings below:"
                 preserved = [f for f in findings if not f.startswith("Prior implement attempt ended without a receipt")]
                 detail = "\n".join([note, *preserved[:80]])
@@ -2638,13 +2685,34 @@ class Supervisor:
             "resource_exhausted", "credential broker failed",
             "retries exhausted",
         ))
-        zero_turn_error = session.status.get("turns") == 0
+        zero_turn_error = self._is_zero_work_error(choice, session, detail)
         if provider_error or zero_turn_error:
             self.cooldowns.mark(lane_key, 120.0, exhausted=False, reason="transient dispatch error", scope="lane")
             if hasattr(self, "_persist_cooldowns"):
                 self._persist_cooldowns()
             self.store.log("cascade", f"{tid}: {lane_key} cooled after dispatch error", task=tid)
         return None
+
+    @staticmethod
+    def _is_zero_work_error(choice: models.Choice, session: Session, detail: str) -> bool:
+        """True when a non-simulator provider exited non-zero before consuming any tokens/turns."""
+        if choice.provider == "simulator":
+            return False
+        code = session.status.get("exit_code")
+        if code in (None, 0):
+            return False
+        lower = detail.lower()
+        if "before_run refused" in lower or "prompt too large" in lower:
+            return False
+        if session.status.get("turns") == 0:
+            return True
+        usage = session.status.get("usage")
+        if isinstance(usage, dict):
+            in_tok = int(usage.get("input_tokens") or 0)
+            out_tok = int(usage.get("output_tokens") or 0)
+            if in_tok == 0 and out_tok == 0:
+                return True
+        return False
 
     # ---- lease widening and base sync -------------------------------------------------
 

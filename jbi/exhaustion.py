@@ -95,7 +95,10 @@ SUBSCRIPTION_EXHAUSTION_RE = re.compile(
     r"|credit\s+balance\s+is\s+too\s+low"
     r"|out\s+of\s+credits"
     r"|spending\s+limit\s+reached"
-    r"|billing\s+limit",
+    r"|billing\s+limit"
+    r"|can't\s+use\s+your\s+claude\s+subscription"
+    r"|payment\s+is\s+past\s+due"
+    r"|subscription.{0,30}past\s+due",
     re.IGNORECASE,
 )
 
@@ -115,7 +118,10 @@ ACCOUNT_WIDE_LIMIT_RE = re.compile(
     r"|usage[ _]limit[ _]reached"
     r"|\[1308\]|\[1310\]"
     r"|credit\s+balance\s+is\s+too\s+low"
-    r"|spending\s+limit\s+reached",
+    r"|spending\s+limit\s+reached"
+    r"|can't\s+use\s+your\s+claude\s+subscription"
+    r"|payment\s+is\s+past\s+due"
+    r"|subscription.{0,30}past\s+due",
     re.IGNORECASE,
 )
 
