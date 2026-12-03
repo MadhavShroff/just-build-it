@@ -440,9 +440,13 @@ def select(state: dict, role: str, *, task: dict | None = None, attempts: int = 
     if isinstance(pinned, dict) and pinned.get("provider") and pinned.get("model"):
         return _choice(str(pinned["provider"]).strip().lower(), str(pinned["model"]), tier)
 
-    # An explicit run cascade (`--cascade founder`) overrides soft task preferences
-    # baked into a DAG file. Only a hard PIN outranks the run cascade.
-    cascade = (state.get("config") or {}).get("provider_cascade")
+    # An explicit role cascade (e.g. Fable 5.2 for review/security) outranks the
+    # default run cascade, which outranks soft task preferences. Only a hard PIN
+    # outranks the run/role cascade.
+    cfg = state.get("config") or {}
+    role_cascades = cfg.get("role_cascades")
+    role_cascade = role_cascades.get(role) if isinstance(role_cascades, dict) else None
+    cascade = role_cascade if (isinstance(role_cascade, list) and role_cascade) else cfg.get("provider_cascade")
     has_cascade = isinstance(cascade, list) and bool(cascade)
     prefer = cascade if has_cascade else override.get("prefer")
     if isinstance(prefer, list) and prefer:

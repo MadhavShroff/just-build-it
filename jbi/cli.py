@@ -155,6 +155,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     model_cmd = sub.add_parser("model", help="show or switch the live model cascade without restarting the run")
     model_cmd.add_argument("cascade", nargs="?", help="'founder', JSON list, or comma-separated provider/model entries")
     model_cmd.add_argument("--show", action="store_true", help="print the current live cascade and active models")
+    model_cmd.add_argument("--role", default=None, help="comma-separated stage roles (e.g. review,security) to set a role-specific cascade")
     model_cmd.add_argument("--keep-cooldowns", action="store_true", help="keep existing provider cooldowns")
     model_cmd.add_argument("--run-dir", type=Path)
     resume = sub.add_parser("resume", help="reopen a stored run and continue from stored task states")
@@ -1163,6 +1164,7 @@ def client_command(args: argparse.Namespace) -> int:
                 cs = models_mod.cascade_status(snap, cd)
                 out = {
                     "provider_cascade": (snap.get("config") or {}).get("provider_cascade") or [],
+                    "role_cascades": (snap.get("config") or {}).get("role_cascades") or {},
                     "enabled_accounts": sorted(
                         name for name, acc in (snap.get("accounts") or {}).items()
                         if acc.get("enabled")
@@ -1178,14 +1180,18 @@ def client_command(args: argparse.Namespace) -> int:
                 }
                 print(json.dumps(out, indent=2))
             else:
-                res = client.send("model.set", {
+                req_payload: dict = {
                     "cascade": args.cascade,
                     "clear_cooldowns": not args.keep_cooldowns,
-                })
+                }
+                if getattr(args, "role", None):
+                    req_payload["roles"] = [r.strip() for r in str(args.role).split(",") if r.strip()]
+                res = client.send("model.set", req_payload)
                 snap = client.state()["state"]
                 print(json.dumps({
                     **res,
                     "provider_cascade": (snap.get("config") or {}).get("provider_cascade") or [],
+                    "role_cascades": (snap.get("config") or {}).get("role_cascades") or {},
                     "quota_pause": (snap.get("run") or {}).get("quota_pause"),
                 }, indent=2))
         else:

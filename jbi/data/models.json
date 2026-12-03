@@ -77,8 +77,8 @@
   "reviewers": {
     "_comment": "One distinct reviewer model per parallel review stage. review-cascade runs the run cascade's top rung; the three named stages below must each name a model no other reviewer runs. Remove a stage's entry and it runs the routing default, which reads as a duplicate and is skipped. 2026-11-28: the Gemini quota is spent until ~2026-12-03 and the raw-HTTP Claude lane answers 429, so the three stages read on three GLM models distinct from each other and from the review-cascade model (glm L tier, anthropic-glm-5-4).",
     "review-ds-1": {
-      "provider": "glm",
-      "model": "anthropic-glm-5-3"
+      "provider": "claude",
+      "model": "claude-fable-5-2"
     },
     "review-ds-2": {
       "provider": "glm",

@@ -287,7 +287,15 @@ class Engine:
             entries = models_mod.parse_cascade(payload["cascade"])
         except ValueError as error:
             raise ProtocolError("payload_invalid", str(error), field="cascade") from error
-        changes = Changes().set("config", "provider_cascade", entries)
+        raw_roles = payload.get("roles")
+        roles = [str(r).strip().lower() for r in raw_roles if str(r).strip()] if isinstance(raw_roles, list) else []
+        if roles:
+            existing_rc = dict(self.store.read("/config/role_cascades") or {})
+            for r in roles:
+                existing_rc[r] = entries
+            changes = Changes().set("config", "role_cascades", existing_rc)
+        else:
+            changes = Changes().set("config", "provider_cascade", entries)
         if not self.store.read("/config/dry_run"):
             for entry in entries:
                 name = str(entry["provider"]).strip().lower()
