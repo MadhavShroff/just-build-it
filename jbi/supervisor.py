@@ -574,7 +574,7 @@ def _extract_ownership_gap_findings(detail: str, current_owns: Iterable[str]) ->
                 except Exception:
                     continue
         if named_paths and all(
-            _path_or_dir_owned(p, owns_list) or p.startswith(".github/workflows-parked/")
+            _path_or_dir_owned(p, owns_list) or p.startswith((".github/workflows-parked/", ".planning/"))
             for p in named_paths
         ):
             continue
