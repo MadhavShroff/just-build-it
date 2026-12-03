@@ -1108,7 +1108,7 @@ class ServiceManager:
         cores = max(1, int(-(-cpus // 1)))
         argv = [self.docker, "run", "--rm", "--init", "--name", container, "--network", net_arg,
                 "--memory", f"{mem}g", "--memory-swap", f"{mem}g", "--cpus", f"{cpus:g}",
-                "--pids-limit", "512",
+                "--cpuset-cpus", "0-17", "--pids-limit", "512",
                 "--cap-drop", "ALL", *[x for cap in CONTAINER_CAPS for x in ("--cap-add", cap)],
                 "--security-opt", "no-new-privileges",
                 "--label", f"{LABEL_RUN}={self.run_id}", "--label", f"{LABEL_TASK}={lease.task}",

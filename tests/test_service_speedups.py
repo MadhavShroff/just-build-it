@@ -10,9 +10,10 @@ from jbi import services as services_mod
 
 
 class ServiceSpeedupTests(unittest.TestCase):
-    def test_no_cpuset_core0_pinning_in_services_module(self) -> None:
+    def test_uses_full_workload_cpuset_not_single_core0_pinning(self) -> None:
         src = Path(services_mod.__file__).read_text(encoding="utf-8")
-        self.assertNotIn("--cpuset-cpus", src)
+        self.assertIn('"--cpuset-cpus", "0-17"', src)
+        self.assertNotIn('else "0"', src)
 
     def test_stop_code_backed_keeps_image_containers_and_stops_process_and_build_context(self) -> None:
         mgr = object.__new__(services_mod.ServiceManager)
