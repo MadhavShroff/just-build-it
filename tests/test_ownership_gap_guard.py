@@ -18,6 +18,7 @@ from jbi.supervisor import (
     _gap_path_patterns,
     _resolve_gap_files,
     AUTO_GRANT_MAX_FILES,
+    _gap_names_held_service,
 )
 from tests.test_runtime import RunFixture, task as make_task
 
@@ -127,6 +128,64 @@ class GapAutoGrantTest(unittest.TestCase):
     def test_already_owned_gap_yields_no_pattern(self):
         detail = "OUT_OF_SCOPE [ui/a.tsx]: missing"
         self.assertEqual(_gap_path_patterns(detail, ["ui/**"]), [])
+
+
+class HeldServiceGapTest(unittest.TestCase):
+    SPECS = {
+        "typst": type("S", (), {"image": "tangram-typst-compiler:sparky", "build_context": "tangram-typst"})(),
+        "mongo": type("S", (), {"image": "", "build_context": ""})(),
+    }
+    D06 = ("OUT_OF_SCOPE [JBI service registry / tangram-typst worker]: pointing the test at the real "
+           "worker needs a granted service; no JBI service name covers tangram-typst (open question Q-3).")
+
+    def test_exact_d06_gap_is_a_held_service(self):
+        self.assertTrue(_gap_names_held_service(self.D06, ["mongo", "redis", "typst"], self.SPECS))
+
+    def test_image_name_alone_identifies_the_service(self):
+        gap = "OUT_OF_SCOPE [registry]: no granted service runs the tangram-typst-compiler worker"
+        self.assertTrue(_gap_names_held_service(gap, ["typst"], self.SPECS))
+
+    def test_build_context_alone_identifies_the_service(self):
+        specs = {"render": type("S", (), {"image": "", "build_context": "pdf-renderer"})()}
+        gap = "OUT_OF_SCOPE [registry]: no granted service builds the pdf-renderer worker"
+        self.assertTrue(_gap_names_held_service(gap, ["render"], specs))
+        self.assertFalse(_gap_names_held_service(gap, ["mongo"], specs))
+
+    def test_service_not_held_is_still_a_gap(self):
+        self.assertFalse(_gap_names_held_service(self.D06, ["mongo", "redis"], self.SPECS))
+
+    def test_file_gap_is_not_a_service_gap(self):
+        gap = "OUT_OF_SCOPE [src/a.ts]: missing prop"
+        self.assertFalse(_gap_names_held_service(gap, ["typst"], self.SPECS))
+
+    def test_substring_name_does_not_match(self):
+        gap = "OUT_OF_SCOPE [x]: the typstfoo service is missing"
+        self.assertFalse(_gap_names_held_service(gap, ["typst"], self.SPECS))
+
+
+class ServiceCatalogBriefTest(unittest.TestCase):
+    def test_brief_names_each_service_and_its_env(self):
+        from jbi.briefs import service_catalog_lines
+        cat = {"typst": {"image": "tangram-typst-compiler:sparky", "build_context": "tangram-typst",
+                         "env": ["D07_TYPST_GRPC_URL", "TYPST_GRPC_URL"]},
+               "mongo": {"image": "", "build_context": "", "env": []}}
+        out = "\n".join(service_catalog_lines(["mongo", "typst"], cat))
+        self.assertIn("never a missing service", out)
+        self.assertIn("typst (tangram-typst-compiler:sparky tangram-typst): address in env D07_TYPST_GRPC_URL, TYPST_GRPC_URL", out)
+        self.assertIn("mongo: address in env JBI_SVC_MONGO_URI", out)
+
+    def test_no_services_no_catalog(self):
+        from jbi.briefs import service_catalog_lines
+        self.assertEqual(service_catalog_lines([], {"typst": {}}), [])
+        self.assertEqual(service_catalog_lines(["typst"], None), [])
+
+    def test_rendered_brief_carries_the_catalog(self):
+        from jbi import briefs
+        task = {"id": "t1", "services": ["typst"], "owns": ["a/**"], "title": "t"}
+        cat = {"typst": {"image": "i", "build_context": "tangram-typst", "env": ["TYPST_GRPC_URL"]}}
+        for role in ("implement", "review"):
+            txt = briefs.render(task=task, role=role, stage="x", attempt=0, receipt=Path("/r"), service_catalog=cat)
+            self.assertIn("TYPST_GRPC_URL", txt)
 
 
 class OwnershipGapSupervisorTest(RunFixture):

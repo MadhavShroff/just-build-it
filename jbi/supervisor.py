@@ -329,6 +329,29 @@ _SERVICE_ALIASES: dict[str, str] = {
 }
 
 
+def _gap_names_held_service(gap: str, held: Iterable[str], specs: dict) -> bool:
+    """True when a gap line names a service the task already holds.
+
+    A spec can call a service by its image or build context (`tangram-typst`) while the
+    registry calls it `typst`. The service is granted and running, so the line is not a gap."""
+    low = str(gap or "").lower()
+    if not low or not any(w in low for w in ("service", "worker", "granted", "registry")):
+        return False
+    for name in held:
+        spec = specs.get(name)
+        names = {str(name).lower()}
+        if spec is not None:
+            for extra in (getattr(spec, "image", ""), getattr(spec, "build_context", "")):
+                extra = str(extra or "").lower().split(":")[0].strip()
+                if extra:
+                    names.add(extra)
+        names |= {f"tangram-{n}" for n in list(names)}
+        for n in names:
+            if n and re.search(rf"(?<![a-z0-9_-]){re.escape(n)}(?![a-z0-9_-])", low):
+                return True
+    return False
+
+
 def _extract_missing_declared_services(
     detail: str,
     current_services: Iterable[str],
@@ -981,6 +1004,15 @@ class Supervisor:
         ids = [str(job["id"]) for job in jobs]
         self.store.commit("services.gate", Changes().set("gate_jobs", ids).set("service_jobs", jobs),
                           {"gate_jobs": len(ids)})
+
+    def _service_catalog(self) -> dict[str, dict]:
+        """Per service: its image, build context and the env names that carry its address."""
+        cfg = self.services_config
+        if cfg is None:
+            return {}
+        return {name: {"image": spec.image, "build_context": spec.build_context,
+                       "env": [e for e, _t in spec.export]}
+                for name, spec in cfg.services.items()}
 
     def load_services_config(self) -> None:
         """Read and validate `.jbi/services.json` and every task's `services` list. A bad file
@@ -2213,6 +2245,14 @@ class Supervisor:
                     )
                     granted_services = missing_svcs
                     ownership_gaps = [g for g in ownership_gaps if not _SERVICE_GAP_RE.search(g)]
+                held_svcs = list((self.store.read(f"/plan/tasks/{tid}") or {}).get("services") or [])
+                held_gaps = [g for g in ownership_gaps
+                             if _gap_names_held_service(g, held_svcs, self.services_config.services)]
+                if held_gaps:
+                    ownership_gaps = [g for g in ownership_gaps if g not in held_gaps]
+                    self.store.log("services", f"{tid}: gap names a service the task already holds; "
+                                   f"retrying with the service catalog in the brief", task=tid)
+                    granted_services = granted_services or ["(held)"]
             if (widened_any or granted_services) and not ownership_gaps:
                 findings = _summarize_findings(detail)
                 self._task_update(tid, findings=findings, resume_after=None)
@@ -2626,7 +2666,8 @@ class Supervisor:
         brief, receipt = briefs.write(self.run_dir, task=task, role=stage.role, stage=stage.name,
                                       attempt=attempt, findings=findings if stage.role == "implement" else None,
                                       shared_helpers=shared, checkpoint_note=ckpt_note,
-                                      base_branch=base_branch, delta_from=delta_from)
+                                      base_branch=base_branch, delta_from=delta_from,
+                                      service_catalog=self._service_catalog())
         job = agents.AgentJob(choice.provider, choice.model, tid, stage.role, worktree, brief, receipt,
                               attempt, tuple(task.get("owns") or ()))
         if choice.provider != "simulator":

@@ -129,12 +129,31 @@ def discover_shared_helpers(repo: Path | None,
     return found
 
 
+def service_catalog_lines(services: list[str], catalog: dict[str, dict] | None) -> list[str]:
+    """One line per granted service: what it is and the env names that carry its address.
+
+    A reviewer cannot start a service, and an implementer cannot guess which variable holds an
+    address. This names both. A granted service is never a gap, whatever the task text calls it."""
+    if not services or not catalog:
+        return []
+    lines = ["", "Granted services (JBI starts them; a granted service is never a missing service):"]
+    for name in services:
+        info = catalog.get(name)
+        if not info:
+            continue
+        env = ", ".join(info.get("env") or []) or f"JBI_SVC_{name.upper().replace('-', '_')}_URI"
+        what = " ".join(x for x in (info.get("image"), info.get("build_context")) if x)
+        lines.append(f"- {name}" + (f" ({what})" if what else "") + f": address in env {env}")
+    return lines
+
+
 def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
            findings: list[str] | None = None, goal: str | None = None,
            shared_helpers: list[str] | None = None,
            checkpoint_note: str | None = None,
            base_branch: str | None = None,
-           delta_from: str | None = None) -> str:
+           delta_from: str | None = None,
+           service_catalog: dict[str, dict] | None = None) -> str:
     """The directive text for one step of one task, clipped to MAX_LINES.
 
     The common block is read once and the step block once, and the
@@ -188,9 +207,17 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
         "Bash has no network. In the same bash call, `jbi-svc-port <name>` prints the 127.0.0.1 port "
         "of a running service; `services` `status`, `logs` and `down` inspect and stop them.",
         "Acceptance starts the same services from the committed head and passes their endpoints in env.",
+        *service_catalog_lines(services, service_catalog),
         "",
     ] if services else []
     diff_only_stage = role in ("review", "security") and stage != "dry-run"
+    # A reviewer starts no service, but must know which are granted so it never reports one missing.
+    reviewer_service_blocks = [
+        "## Granted services",
+        "JBI starts these for the task; the reviewer starts none and is read-only.",
+        *service_catalog_lines(services, service_catalog)[2:],
+        "",
+    ] if services and service_catalog else []
     if diff_only_stage:
         if delta_from:
             short = delta_from[:10]
@@ -221,7 +248,7 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
                "the bash fence allows only that text."] if task.get("acceptance") else []), "",
         ]
     tail_blocks = [
-        *([] if diff_only_stage else service_blocks),
+        *(reviewer_service_blocks if diff_only_stage else service_blocks),
         *acceptance_blocks,
         "## Receipt", f"Write {receipt}.",
         f"First line: `BRIEF {task['id']} | <commit sha or uncommitted> | PASS` or `... | FAIL`.",
@@ -261,7 +288,8 @@ def write(run_dir: Path, *, task: dict, role: str, stage: str, attempt: int,
           shared_helpers: list[str] | None = None,
           checkpoint_note: str | None = None,
           base_branch: str | None = None,
-          delta_from: str | None = None) -> tuple[Path, Path]:
+          delta_from: str | None = None,
+          service_catalog: dict[str, dict] | None = None) -> tuple[Path, Path]:
     """Write the brief for one stage. Returns (brief path, receipt path)."""
     path = brief_path(run_dir, task["id"], stage, attempt)
     receipt = receipt_path(run_dir, task["id"], stage, attempt)
@@ -271,7 +299,7 @@ def write(run_dir: Path, *, task: dict, role: str, stage: str, attempt: int,
     path.write_text(render(task=task, role=role, stage=stage, attempt=attempt, receipt=receipt,
                            findings=findings, goal=goal, shared_helpers=shared_helpers,
                            checkpoint_note=checkpoint_note, base_branch=base_branch,
-                           delta_from=delta_from))
+                           delta_from=delta_from, service_catalog=service_catalog))
     return path, receipt
 
 
