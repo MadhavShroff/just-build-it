@@ -598,13 +598,59 @@ def _gap_path_patterns(detail: str, current_owns: Iterable[str], worktree: Path 
                 norm = tracking_mod.normalize_path(tok)
             except Exception:
                 continue
+            if worktree is not None:
+                norm = _anchor_gap_patterns(worktree, [norm], owns_list)[0]
             if norm not in found and not _path_or_dir_owned(norm, owns_list):
                 found.append(norm)
     return found
 
 
-def _resolve_gap_files(worktree: Path, patterns: Iterable[str]) -> tuple[list[str], list[str]]:
+def _package_roots(owns: Iterable[str]) -> list[str]:
+    """Package directories that the task's owned paths share, longest first.
+
+    A reviewer works inside a package and names a gap relative to it (`src/auth/x.spec.ts`
+    for `tangram-backend/nest-backend/src/auth/x.spec.ts`). The directory above the first
+    `src` or `test` segment of an owned path is that package root (2026-12-04: I04-B2b and
+    I04-B3c stayed blocked because the repo-root lookup missed every such path)."""
+    roots: list[str] = []
+    for own in owns:
+        parts = [p for p in str(own).split("/") if p]
+        for i, part in enumerate(parts):
+            if part in ("src", "test", "tests", "app", "lib") and i > 0:
+                root = "/".join(parts[:i])
+                if root not in roots:
+                    roots.append(root)
+                break
+    return sorted(roots, key=len, reverse=True)
+
+
+def _anchor_gap_patterns(worktree: Path, patterns: Iterable[str], owns: Iterable[str]) -> list[str]:
+    """Return each pattern anchored at the repo root.
+
+    A pattern that already matches at the root stays as it is. Otherwise the first package
+    root of the task's owned paths under which the pattern matches is prefixed to it."""
+    root = Path(worktree).resolve()
+    roots = _package_roots(owns)
+    out: list[str] = []
+    for pat in patterns:
+        def hit(candidate: str) -> bool:
+            if any(ch in candidate for ch in "*?["):
+                return any(c.is_file() for c in root.glob(candidate))
+            return (root / candidate).is_file()
+        chosen = pat
+        if not hit(pat):
+            for pkg in roots:
+                if hit(f"{pkg}/{pat}"):
+                    chosen = f"{pkg}/{pat}"
+                    break
+        out.append(chosen)
+    return out
+
+
+def _resolve_gap_files(worktree: Path, patterns: Iterable[str], owns: Iterable[str] = ()) -> tuple[list[str], list[str]]:
     """Expand gap patterns against the worktree.
+
+    `owns` lets a package-relative pattern resolve under the package of the owned paths.
 
     Returns `(files, refused)`. `files` holds repo-relative existing regular files, never a
     symlink and never a protected infrastructure path. `refused` names each pattern that
@@ -613,6 +659,7 @@ def _resolve_gap_files(worktree: Path, patterns: Iterable[str]) -> tuple[list[st
     root = Path(worktree).resolve()
     files: list[str] = []
     refused: list[str] = []
+    patterns = _anchor_gap_patterns(worktree, list(patterns), owns) if owns else list(patterns)
     for pattern in patterns:
         if _is_protected_infra_path(pattern):
             refused.append(pattern)
@@ -695,10 +742,12 @@ def _extract_ownership_gap_findings(detail: str, current_owns: Iterable[str], wo
                     named_paths.append(tracking_mod.normalize_path(cleaned))
                 except Exception:
                     continue
+        anchored = (_anchor_gap_patterns(worktree, named_paths, owns_list)
+                    if worktree is not None and named_paths else list(named_paths))
         if named_paths and all(
             _path_or_dir_owned(p, owns_list) or p.startswith((".github/workflows-parked/", ".planning/"))
             or _glob_gap_resolved(worktree, p, owns_list)
-            for p in named_paths
+            for p in anchored
         ):
             continue
         if body not in seen:
@@ -2281,7 +2330,7 @@ class Supervisor:
             current_owns_after = self.store.read(f"/plan/tasks/{tid}/owns") or []
             gap_patterns = _gap_path_patterns(detail, current_owns_after, worktree)
             if gap_patterns:
-                gap_files, gap_refused = _resolve_gap_files(worktree, gap_patterns)
+                gap_files, gap_refused = _resolve_gap_files(worktree, gap_patterns, current_owns_after)
                 if gap_files and not gap_refused:
                     _granted, gap_conflicts = self._widen_unleased_or_collect_conflicts(tid, gap_files)
                     if gap_conflicts:

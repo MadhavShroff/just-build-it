@@ -493,3 +493,47 @@ class NeedsEnvTest(RunFixture):
         os.environ.pop("JBI_TEST_SECRET_X", None)
         self.assertFalse(sup._capability_preflight("T1"))
         self.assertEqual(self.store.read("/plan/tasks/T1/paused_by"), "needs-input")
+
+
+class PackageRelativeGapTest(unittest.TestCase):
+    """A reviewer names a gap relative to its package. JBI must anchor it at the repo root."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="jbi-pkg-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        pkg = self.tmp / "tangram-backend" / "nest-backend" / "src"
+        (pkg / "auth" / "__tests__").mkdir(parents=True)
+        (pkg / "auth" / "__tests__" / "cookie.audit.spec.ts").write_text("x\n")
+        (pkg / "browser-agent").mkdir()
+        self.owns = ["tangram-backend/nest-backend/src/browser-agent/a.ts"]
+        self.detail = "OUT_OF_SCOPE [src/auth/__tests__/cookie.audit.spec.ts]: route missing"
+
+    def test_package_root_comes_from_owned_paths(self):
+        from jbi.supervisor import _package_roots
+        self.assertEqual(_package_roots(self.owns), ["tangram-backend/nest-backend"])
+
+    def test_package_relative_path_resolves_to_the_repo_path(self):
+        files, refused = _resolve_gap_files(self.tmp, ["src/auth/__tests__/cookie.audit.spec.ts"], self.owns)
+        self.assertEqual(files, ["tangram-backend/nest-backend/src/auth/__tests__/cookie.audit.spec.ts"])
+        self.assertEqual(refused, [])
+
+    def test_without_owns_the_short_path_is_refused(self):
+        files, refused = _resolve_gap_files(self.tmp, ["src/auth/__tests__/cookie.audit.spec.ts"])
+        self.assertEqual(files, [])
+        self.assertTrue(refused)
+
+    def test_gap_patterns_return_the_anchored_path(self):
+        pats = _gap_path_patterns(self.detail, self.owns, self.tmp)
+        self.assertEqual(pats, ["tangram-backend/nest-backend/src/auth/__tests__/cookie.audit.spec.ts"])
+
+    def test_gap_clears_once_the_anchored_path_is_owned(self):
+        owns = [*self.owns, "tangram-backend/nest-backend/src/auth/__tests__/cookie.audit.spec.ts"]
+        self.assertEqual(_extract_ownership_gap_findings(self.detail, owns, self.tmp), [])
+
+    def test_gap_stays_when_the_anchored_path_is_not_owned(self):
+        self.assertEqual(len(_extract_ownership_gap_findings(self.detail, self.owns, self.tmp)), 1)
+
+    def test_protected_path_is_still_refused_after_anchoring(self):
+        (self.tmp / "tangram-backend" / "nest-backend" / "package.json").write_text("{}\n")
+        files, refused = _resolve_gap_files(self.tmp, ["package.json"], self.owns)
+        self.assertEqual(files, [])
