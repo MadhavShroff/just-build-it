@@ -1743,8 +1743,8 @@ class Supervisor:
                 )
         self._restore_handovers()
         for tid, task in ((self.store.read("/plan") or {}).get("tasks") or {}).items():
-            if isinstance(task, dict) and task.get("status") == "paused":
-                self._release_paused_lease(tid)   # a restart leaves no session behind a pause
+            if isinstance(task, dict) and task.get("status") in ("paused", "request"):
+                self._release_paused_lease(tid)   # a restart leaves no session behind a pause or a request
         self._scheduler = threading.Thread(target=self._schedule, name="jbi-scheduler", daemon=True)
         self._scheduler.start()
 
@@ -3602,6 +3602,7 @@ class Supervisor:
             "options": ["retry", "skip", "pause"], "status": "open", "owner": "runtime", "task": tid}),
             {"request": rid, "task": tid})
         self._task_update(tid, status="request")
+        self._release_paused_lease(tid)
 
     def _open_ownership_gap_request(
         self, tid: str, stage_name: str, attempts: int, gap_lines: list[str], findings: list[str]
@@ -3619,6 +3620,7 @@ class Supervisor:
         self.store.log("ownership_gap", f"{tid}: {gap_lines[0][:240]}", task=tid)
         self._task_update(tid, status="request", hold="ownership_gap", findings=findings, resume_after=None)
         self._end_idle_task_services(tid)
+        self._release_paused_lease(tid)
 
     def answer(self, request_id: str, answer: str) -> None:
         tid = self.store.read(f"/requests/{request_id}/task")
@@ -3694,7 +3696,7 @@ class Supervisor:
         self._end_task_services(tid)
 
     def _release_paused_lease(self, tid: str) -> bool:
-        """Release the live lease of a paused task that has no running session.
+        """Release the live lease of a paused task, or a task that waits on a request, that has no running session.
 
         A paused lease blocks every sibling that needs one of its paths, and nothing
         resumes the paused task by itself, so the sibling waits forever (2026-11-30:
@@ -3704,7 +3706,7 @@ class Supervisor:
         is logged. Return True when a lease was released."""
         with self._lock:
             task = self.store.read(f"/plan/tasks/{tid}") or {}
-            if task.get("status") != "paused" or task.get("paused_from") == "merging":
+            if task.get("status") not in ("paused", "request") or task.get("paused_from") == "merging":
                 return False
             thread = self._running.get(tid)
             if thread is not None and thread.is_alive() and thread is not threading.current_thread():
@@ -3725,7 +3727,7 @@ class Supervisor:
             except Exception as error:
                 self.store.log("lease", f"{tid}: paused, but its lease stays: {error}", task=tid)
                 return False
-            self.store.log("lease", f"{tid}: paused with no session; lease released", task=tid)
+            self.store.log("lease", f"{tid}: {task.get('status')} with no session; lease released", task=tid)
         self.wake()
         return True
 

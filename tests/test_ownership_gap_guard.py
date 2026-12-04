@@ -180,6 +180,19 @@ class OwnershipGapSupervisorTest(RunFixture):
         owns = self.store.read("/plan/tasks/a/owns")
         self.assertIn("src/BentoHome.tsx", owns)
 
+    def test_request_state_task_holds_no_lease(self):
+        sup = self.make([make_task("a", owns=["tests/**"])], rigor="high")
+
+        def fake_agent_stage(task_, stage, worktree, findings, *, discard=True, forced_choice=None, delta_from=None):
+            return (False, "OUT_OF_SCOPE [infra/cloudflare/rule.json]: missing config", "test-model")
+
+        sup._agent_stage = fake_agent_stage
+        sup.start_execution()
+        self.assertTrue(self._wait_for(lambda: self.store.read("/plan/tasks/a/status") == "request", 30))
+        self.assertTrue(self._wait_for(
+            lambda: not any(r["task_id"] == "a" and r["released_at"] is None
+                            for r in sup.tracking.fleet()["leases"]), 30))
+
     def test_peer_held_path_waits_instead_of_requesting(self):
         sup = self.make([make_task("a", owns=["tests/**"])], rigor="high")
         (self.repo / "src").mkdir(exist_ok=True)
