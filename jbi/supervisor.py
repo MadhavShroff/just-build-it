@@ -1774,6 +1774,7 @@ class Supervisor:
                     f"{len(reclaimed.branches_removed)} jbi/* branch(es) before dispatch",
                 )
         self._restore_handovers()
+        self._close_stale_requests(None, "start sweep: task does not wait on it")
         for tid, task in ((self.store.read("/plan") or {}).get("tasks") or {}).items():
             if isinstance(task, dict) and task.get("status") in ("paused", "request"):
                 self._release_paused_lease(tid)   # a restart leaves no session behind a pause or a request
@@ -1917,6 +1918,8 @@ class Supervisor:
             changes.set("plan", "tasks", tid, key, value)
         self.store.commit(etype, changes, {"task": tid})
         state = values.get("status")
+        if state is not None and state != "request":
+            self._close_stale_requests(tid, f"task is now {state}")
         if state not in ("skipped", "waiting-model"):
             target = {"request": "blocked", "ready": "running"}.get(state, state)
             states = {r["id"]: r for r in self.tracking.fleet()["tasks"]}
@@ -1925,6 +1928,37 @@ class Supervisor:
                     if states[tid]["state"] == "abandoned" and target == "paused":
                         return
                     self.tracking.mark_task_state(tid, target)
+
+    def _close_stale_requests(self, tid: str | None = None, reason: str = "task moved on") -> list[str]:
+        """Close every open runtime request whose task no longer waits on it.
+
+        A request is a wait state of one task. When the task leaves `request` (retried,
+        merged, skipped, paused), nothing else closes the request, so it stays open
+        and blocks wave checks and dashboards forever (2026-12-04: 9 open requests on
+        four merged Wave 5 tasks). Every status change calls this with the task id, and
+        the start sweep calls it with no id. A request in an ownership or env wait keeps
+        its task in `request`, so it is never closed here. Return the closed ids."""
+        with self._lock:
+            plan = self.store.read("/plan") or {}
+            tasks = plan.get("tasks") or {}
+            closed: list[str] = []
+            changes = Changes()
+            for rid, req in (self.store.read("/requests") or {}).items():
+                if not isinstance(req, dict) or req.get("status") != "open" or req.get("owner") != "runtime":
+                    continue
+                target = req.get("task")
+                if not target or (tid is not None and target != tid):
+                    continue
+                task = tasks.get(target)
+                if task is not None and task.get("status") == "request":
+                    continue
+                changes.replace("requests", rid, "status", "superseded")
+                changes.set("requests", rid, "closed_reason", reason)
+                closed.append(rid)
+            if closed:
+                self.store.commit("request.answered", changes, {"requests": closed})
+                self.store.log("request", f"closed {len(closed)} stale request(s): {', '.join(closed[:6])} ({reason})")
+            return closed
 
     def _run_task(self, tid: str) -> None:
         try:

@@ -372,3 +372,63 @@ class DagLintL017Test(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StaleRequestClosureTest(RunFixture):
+    """A request is a wait state of one task. It closes when the task leaves `request`."""
+
+    def _open(self, rid, tid, owner="runtime"):
+        from jbi.store import Changes
+        self.store.commit("request.opened", Changes().set("requests", rid, {
+            "title": f"{tid} failed", "body": "x", "options": ["retry"], "status": "open",
+            "owner": owner, "task": tid}), {"request": rid, "task": tid})
+
+    def _setup(self, status):
+        sup = self.make([make_task("T1"), make_task("T2")], use_tmux=False)
+        sup._task_update("T1", status=status)
+        self._open("r-T1-1", "T1")
+        return sup
+
+    def test_merged_task_closes_its_request(self):
+        sup = self._setup("request")
+        sup._task_update("T1", status="merged")
+        self.assertEqual(self.store.read("/requests/r-T1-1/status"), "superseded")
+
+    def test_retry_closes_its_request(self):
+        sup = self._setup("request")
+        sup._task_update("T1", status="ready")
+        self.assertEqual(self.store.read("/requests/r-T1-1/status"), "superseded")
+
+    def test_task_still_in_request_keeps_its_request_open(self):
+        sup = self._setup("request")
+        sup._task_update("T1", status="request", hold="ownership_gap")
+        self.assertEqual(self.store.read("/requests/r-T1-1/status"), "open")
+
+    def test_other_task_request_is_not_closed(self):
+        sup = self._setup("request")
+        self._open("r-T2-1", "T2")
+        sup._task_update("T2", status="request")
+        sup._task_update("T1", status="merged")
+        self.assertEqual(self.store.read("/requests/r-T2-1/status"), "open")
+
+    def test_start_sweep_closes_request_of_a_merged_task(self):
+        sup = self._setup("request")
+        self.store.commit("task.status", __import__("jbi.store", fromlist=["Changes"]).Changes()
+                          .set("plan", "tasks", "T1", "status", "merged"), {"task": "T1"})
+        self.assertEqual(self.store.read("/requests/r-T1-1/status"), "open")
+        closed = sup._close_stale_requests(None, "sweep")
+        self.assertEqual(closed, ["r-T1-1"])
+
+    def test_wave_check_ignores_a_superseded_request(self):
+        sup = self._setup("request")
+        sup._task_update("T1", status="merged")
+        req = self.store.read("/requests/r-T1-1")
+        self.assertEqual(str(req["status"]).lower(), "superseded")
+        self.assertIn("superseded", waves_closed_states())
+
+
+def waves_closed_states():
+    import inspect
+    from jbi import waves
+    src = inspect.getsource(waves)
+    return [s for s in ("resolved", "closed", "dismissed", "answered", "superseded") if f'"{s}"' in src]

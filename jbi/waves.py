@@ -429,7 +429,7 @@ def wave_preflight(plan: dict[str, Any], wave_number: int, *,
         if not isinstance(request, dict):
             continue
         status = str(request.get("status") or "open").lower()
-        if status in ("resolved", "closed", "dismissed", "answered"):
+        if status in ("resolved", "closed", "dismissed", "answered", "superseded"):
             continue
         target = str(request.get("task") or request.get("node") or "")
         blocking = bool(request.get("blocking")) or str(request.get("urgency") or "").lower() == "blocker"
