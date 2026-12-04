@@ -15,6 +15,9 @@ from jbi.supervisor import (
     _clean_stderr_excerpt,
     _extract_ownership_gap_findings,
     _extract_widenable_paths,
+    _gap_path_patterns,
+    _resolve_gap_files,
+    AUTO_GRANT_MAX_FILES,
 )
 from tests.test_runtime import RunFixture, task as make_task
 
@@ -74,6 +77,58 @@ class OwnershipGapExtractorTest(unittest.TestCase):
             )
 
 
+class GapAutoGrantTest(unittest.TestCase):
+    def _tree(self, tmp):
+        root = Path(tmp)
+        d = root / "ui" / "app" / "(app)" / "home"
+        d.mkdir(parents=True)
+        (d / "BentoHome.tsx").write_text("x\n")
+        (d / "BentoHomeCard.tsx").write_text("x\n")
+        (d / "Other.tsx").write_text("x\n")
+        (root / "package.json").write_text("{}\n")
+        return root
+
+    def test_glob_gap_resolves_to_existing_files_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._tree(tmp)
+            detail = "OUT_OF_SCOPE [ui/app/(app)/**/BentoHome*]: must pass socketConnected"
+            pats = _gap_path_patterns(detail, ["ui/other/**"])
+            self.assertEqual(pats, ["ui/app/(app)/**/BentoHome*"])
+            files, refused = _resolve_gap_files(root, pats)
+            self.assertEqual(sorted(files), [
+                "ui/app/(app)/home/BentoHome.tsx", "ui/app/(app)/home/BentoHomeCard.tsx"])
+            self.assertEqual(refused, [])
+
+    def test_protected_and_missing_paths_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._tree(tmp)
+            files, refused = _resolve_gap_files(root, ["package.json", "ui/nothing/*.tsx", ".github/workflows/a.yml"])
+            self.assertEqual(files, [])
+            self.assertEqual(len(refused), 3)
+
+    def test_symlink_is_never_granted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._tree(tmp)
+            (root / "ui" / "link.tsx").symlink_to(root / "ui" / "app" / "(app)" / "home" / "Other.tsx")
+            files, refused = _resolve_gap_files(root, ["ui/link.tsx"])
+            self.assertEqual(files, [])
+            self.assertEqual(refused, ["ui/link.tsx"])
+
+    def test_over_cap_grants_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "big").mkdir()
+            for i in range(AUTO_GRANT_MAX_FILES + 1):
+                (root / "big" / f"f{i}.ts").write_text("x\n")
+            files, refused = _resolve_gap_files(root, ["big/*.ts"])
+            self.assertEqual(files, [])
+            self.assertTrue(refused)
+
+    def test_already_owned_gap_yields_no_pattern(self):
+        detail = "OUT_OF_SCOPE [ui/a.tsx]: missing"
+        self.assertEqual(_gap_path_patterns(detail, ["ui/**"]), [])
+
+
 class OwnershipGapSupervisorTest(RunFixture):
     def test_ownership_gap_pauses_immediately_on_first_attempt(self):
         sup = self.make([make_task("a", owns=["tests/**"])], rigor="high")
@@ -99,6 +154,43 @@ class OwnershipGapSupervisorTest(RunFixture):
         req = next(iter(requests.values()))
         self.assertEqual(req["kind"], "ownership_gap")
         self.assertIn("all-admin/app/beta-invitations/page.tsx", req["body"])
+
+    def test_source_gap_on_existing_file_is_granted_without_a_request(self):
+        sup = self.make([make_task("a", owns=["tests/**"])], rigor="high")
+        (self.repo / "src").mkdir(exist_ok=True)
+        (self.repo / "src" / "BentoHome.tsx").write_text("x\n")
+        from jbi import worktrees as wt_mod
+        wt_mod.commit_all(self.repo, "add src")
+        calls: list[str] = []
+        original = sup._agent_stage
+        state = {"fired": False}
+
+        def fake_agent_stage(task_, stage, worktree, findings, *, discard=True, forced_choice=None, delta_from=None):
+            calls.append(stage.name)
+            if stage.name == "implement" and not state["fired"]:
+                state["fired"] = True
+                return (False, "OUT_OF_SCOPE [src/BentoHome*]: must pass the new prop", "test-model")
+            return original(task_, stage, worktree, findings, discard=discard,
+                            forced_choice=forced_choice, delta_from=delta_from)
+
+        sup._agent_stage = fake_agent_stage
+        sup.start_execution()
+        self.assertTrue(self._wait_for(lambda: calls.count("implement") >= 2, 30))
+        self.assertEqual(self.store.read("/requests") or {}, {})
+        owns = self.store.read("/plan/tasks/a/owns")
+        self.assertIn("src/BentoHome.tsx", owns)
+
+    def test_peer_held_path_waits_instead_of_requesting(self):
+        sup = self.make([make_task("a", owns=["tests/**"])], rigor="high")
+        (self.repo / "src").mkdir(exist_ok=True)
+        (self.repo / "src" / "Held.tsx").write_text("x\n")
+        from jbi import worktrees as wt_mod, peer_coordination as pc
+        wt_mod.commit_all(self.repo, "add src")
+        peer = pc.PeerLease(run_name="r-peer", task_id="P1", owns=("src/Held.tsx",))
+        sup._peer_monitor.snapshot = lambda force=False: pc.PeerSnapshot(active_leases=(peer,))
+        widened, conflicts = sup._widen_unleased_or_collect_conflicts("a", ["src/Held.tsx"])
+        self.assertEqual(widened, [])
+        self.assertEqual(conflicts, [("src/Held.tsx", "r-peer:P1")])
 
     def test_parallel_gate_out_of_scope_pauses_without_retrying_implement(self):
         sup = self.make([make_task("a", owns=["tests/**"])], rigor="high")

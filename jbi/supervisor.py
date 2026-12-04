@@ -527,7 +527,106 @@ def _extract_widenable_paths(detail: str, worktree: Path, current_owns: Iterable
     return found
 
 
-def _extract_ownership_gap_findings(detail: str, current_owns: Iterable[str]) -> list[str]:
+AUTO_GRANT_MAX_FILES = 40
+
+
+def _glob_gap_resolved(worktree: Path | None, pattern: str, owns_list: list[str]) -> bool:
+    """True when `pattern` holds glob characters and every file it matches in `worktree` is owned."""
+    if worktree is None or not any(ch in pattern for ch in "*?["):
+        return False
+    try:
+        root = Path(worktree).resolve()
+        hits = [c for c in root.glob(pattern) if c.is_file() and not c.is_symlink()]
+    except (OSError, ValueError, NotImplementedError):
+        return False
+    if not hits:
+        return False
+    for hit in hits:
+        try:
+            rel = hit.resolve().relative_to(root).as_posix()
+        except (OSError, ValueError):
+            return False
+        if not _path_or_dir_owned(rel, owns_list):
+            return False
+    return True
+
+
+def _gap_path_patterns(detail: str, current_owns: Iterable[str], worktree: Path | None = None) -> list[str]:
+    """Return the path or glob tokens that out-of-scope gap lines name and `current_owns` lacks.
+
+    Unlike `_extract_widenable_paths`, a token may hold glob characters such as
+    `tangram-ui/app/(app)/**/BentoHome*`. The file system is not read here.
+    """
+    owns_list = list(current_owns)
+    found: list[str] = []
+    for gap in _extract_ownership_gap_findings(detail, owns_list, worktree):
+        body = _STAGE_PREFIX_RE.sub("", gap, count=1).strip() if not gap.startswith(("OUT_OF_SCOPE", "BLOCKED")) else gap
+        m = _OUT_OF_SCOPE_HEAD_RE.match(body)
+        raw_tokens: list[str] = []
+        if m and m.group(1):
+            raw_tokens = [part.strip().strip("`\"'") for part in m.group(1).split(",")]
+        else:
+            raw_tokens = [t.strip("`\"'.,;:") for t in re.findall(r"[A-Za-z0-9_./@\[\]()*?-]+/[A-Za-z0-9_./@\[\]()*?-]+", body)]
+        for tok in raw_tokens:
+            tok = re.sub(r":\d+(?:-\d+)?$", "", tok)
+            if "/" not in tok or tok.startswith(("http://", "https://")):
+                continue
+            try:
+                norm = tracking_mod.normalize_path(tok)
+            except Exception:
+                continue
+            if norm not in found and not _path_or_dir_owned(norm, owns_list):
+                found.append(norm)
+    return found
+
+
+def _resolve_gap_files(worktree: Path, patterns: Iterable[str]) -> tuple[list[str], list[str]]:
+    """Expand gap patterns against the worktree.
+
+    Returns `(files, refused)`. `files` holds repo-relative existing regular files, never a
+    symlink and never a protected infrastructure path. `refused` names each pattern that
+    matched nothing safe, or that matched more than AUTO_GRANT_MAX_FILES files in total.
+    """
+    root = Path(worktree).resolve()
+    files: list[str] = []
+    refused: list[str] = []
+    for pattern in patterns:
+        if _is_protected_infra_path(pattern):
+            refused.append(pattern)
+            continue
+        matched: list[str] = []
+        try:
+            if any(ch in pattern for ch in "*?["):
+                candidates = [c for c in root.glob(pattern) if c.is_file() and not c.is_symlink()]
+            else:
+                target = root / pattern
+                candidates = [target] if target.is_file() and not target.is_symlink() else []
+                if not candidates and not target.exists() and pattern.endswith(_CREATABLE_SOURCE_SUFFIXES):
+                    parent = target.parent
+                    if parent.is_dir() and not parent.is_symlink():
+                        matched.append(pattern)
+        except (OSError, ValueError, NotImplementedError):
+            refused.append(pattern)
+            continue
+        for cand in candidates:
+            try:
+                rel = cand.resolve().relative_to(root).as_posix()
+            except (OSError, ValueError):
+                continue
+            if not _is_protected_infra_path(rel) and "node_modules" not in rel.split("/") and rel not in matched:
+                matched.append(rel)
+        if not matched:
+            refused.append(pattern)
+            continue
+        for rel in matched:
+            if rel not in files:
+                files.append(rel)
+    if len(files) > AUTO_GRANT_MAX_FILES:
+        return [], [*refused, *patterns]
+    return files, refused
+
+
+def _extract_ownership_gap_findings(detail: str, current_owns: Iterable[str], worktree: Path | None = None) -> list[str]:
     """Return receipt/finding lines declaring an unresolved out-of-scope ownership gap.
 
     Matches structured `OUT_OF_SCOPE [<path>]: <reason>` lines and explicit
@@ -575,6 +674,7 @@ def _extract_ownership_gap_findings(detail: str, current_owns: Iterable[str]) ->
                     continue
         if named_paths and all(
             _path_or_dir_owned(p, owns_list) or p.startswith((".github/workflows-parked/", ".planning/"))
+            or _glob_gap_resolved(worktree, p, owns_list)
             for p in named_paths
         ):
             continue
@@ -2078,7 +2178,25 @@ class Supervisor:
                 if _widened:
                     widened_any = True
             current_owns_after = self.store.read(f"/plan/tasks/{tid}/owns") or []
-            ownership_gaps = _extract_ownership_gap_findings(detail, current_owns_after)
+            gap_patterns = _gap_path_patterns(detail, current_owns_after, worktree)
+            if gap_patterns:
+                gap_files, gap_refused = _resolve_gap_files(worktree, gap_patterns)
+                if gap_files and not gap_refused:
+                    _granted, gap_conflicts = self._widen_unleased_or_collect_conflicts(tid, gap_files)
+                    if gap_conflicts:
+                        self.store.log(
+                            "lease",
+                            f"{tid}: ownership gap waits on {', '.join(sorted({h for _p, h in gap_conflicts}))}",
+                            task=tid,
+                        )
+                        if not self._wait_for_sibling_leases(tid, gap_conflicts):
+                            if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
+                                self._task_update(tid, resume_after=None)
+                            return
+                    self.store.log("lease", f"{tid}: auto-granted ownership gap: {', '.join(gap_files[:8])}", task=tid)
+                    widened_any = True
+                    current_owns_after = self.store.read(f"/plan/tasks/{tid}/owns") or []
+            ownership_gaps = _extract_ownership_gap_findings(detail, current_owns_after, worktree)
             granted_services: list[str] = []
             if self.services_config is not None:
                 cur_svcs = list((self.store.read(f"/plan/tasks/{tid}") or {}).get("services") or [])
@@ -2825,6 +2943,16 @@ class Supervisor:
                     conflicts.append((path, holder))
                 else:
                     free_paths.append(path)
+            peer_leases = self._peer_monitor.snapshot().active_leases
+            if peer_leases:
+                still_free: list[str] = []
+                for path in free_paths:
+                    peer_hit = peer_coordination.find_peer_lease_conflict([path], peer_leases, additive=additive)
+                    if peer_hit is not None:
+                        conflicts.append((path, f"{peer_hit[0].run_name}:{peer_hit[0].task_id}"))
+                    else:
+                        still_free.append(path)
+                free_paths = still_free
             widened: list[str] = []
             if free_paths:
                 combined = tracking_mod.normalize_owns([*current_owns, *free_paths])
@@ -2865,13 +2993,14 @@ class Supervisor:
                 if row.get("released_at") is None and row.get("task_id") != tid
             ]
             additive = self._additive_paths()
+            peer_leases = self._peer_monitor.snapshot(force=True).active_leases
             still_held = [
                 path for path in wanted_paths
                 if any(
                     tracking_mod.paths_conflict(path, held, additive)
                     for lease in live_leases
                     for held in (lease.get("owns") or [])
-                )
+                ) or peer_coordination.find_peer_lease_conflict([path], peer_leases, additive=additive) is not None
             ]
             if not still_held:
                 _widened, remaining = self._widen_unleased_or_collect_conflicts(tid, wanted_paths)
