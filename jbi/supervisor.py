@@ -1112,10 +1112,44 @@ class Supervisor:
         self._task_update(tid, status="request", resume_after=None)
         self.store.log("task", f"{tid} paused: {title[:300]}", task=tid)
 
+    @staticmethod
+    def _missing_needs_env(task: dict) -> list[str]:
+        """Names in the task's `needs_env` list that the run environment does not set."""
+        return [n for n in (str(x) for x in task.get("needs_env") or []) if not os.environ.get(n)]
+
+    def _needs_env_preflight(self, tid: str, task: dict) -> bool:
+        """True when every variable in `needs_env` is set. A task whose acceptance needs a secret
+        that only a person can supply (a Google refresh token, a consent step) lists the names.
+        Without them, no code change passes acceptance, so retries only burn attempts and model
+        spend (2026-12-04: I02-B6b failed 5 times for six absent Google variables). The task
+        parks as paused_by=needs-input with no request and no attempt counted, and
+        `_reconcile_needs_env` releases it when the variables appear."""
+        missing = self._missing_needs_env(task)
+        if not missing:
+            return True
+        self._task_update(tid, status="paused", paused_by="needs-input",
+                          hold=f"needs env: {', '.join(missing)}")
+        self.store.log("task", f"{tid} parked: needs env {', '.join(missing)}; no attempt counted", task=tid)
+        return False
+
+    def _reconcile_needs_env(self, plan: dict) -> None:
+        """Release every task parked by `_needs_env_preflight` once its variables are set."""
+        for tid, doc in (plan.get("tasks") or {}).items():
+            if not isinstance(doc, dict) or doc.get("status") != "paused" or doc.get("paused_by") != "needs-input":
+                continue
+            if self._missing_needs_env(doc):
+                continue
+            deps = doc.get("deps") or []
+            ready = all(((plan["tasks"].get(d) or {}).get("status") == "merged") for d in deps)
+            self._task_update(tid, status="ready" if ready else "blocked", paused_by=None, hold=None)
+            self.store.log("task", f"{tid}: needs-env variables are set; released", task=tid)
+
     def _capability_preflight(self, tid: str) -> bool:
         """True when every listed service has an entry in `.jbi/services.json`. Otherwise the task
         pauses with one request "capability missing: <name>" and no attempt is counted."""
         task = self.store.read(f"/plan/tasks/{tid}") or {}
+        if not self._needs_env_preflight(tid, task):
+            return False
         names = self._task_services(task)
         missing = services_mod.missing_capabilities(self.services_config, names)
         if not missing:
@@ -1849,6 +1883,7 @@ class Supervisor:
             quota_paused = self._reconcile_quota_pause()
             plan, config = self.store.read("/plan"), self.store.read("/config")
             peer_snap = self._reconcile_peer_holds(plan)
+            self._reconcile_needs_env(plan)
             plan = self.store.read("/plan")
             state = self.store.snapshot()[1]
             admit_err = wt.host_admission_check(

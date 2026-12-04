@@ -44,7 +44,7 @@ OPTIONAL_TASK_META = (
     # creates, the behaviours with their test descriptors, the test files the implementer may
     # not edit, and the just-in-time steps file. The brief and the verifier read them.
     "owns_spec", "creates", "distinct_from", "behaviours", "read_only", "steps", "tier2",
-    "hold",
+    "hold", "needs_env",
 )
 
 
