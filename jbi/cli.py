@@ -177,8 +177,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     resume.add_argument("--open", action="store_true", help="open the dashboard in the default browser")
     resume.add_argument("--no-menu", action="store_true", help="do not show the interactive control menu")
     resume.add_argument("--if-exists", action="store_true", help="exit 0 cleanly when no stored run exists")
-    from . import group as group_mod, spec_cli, walkthrough
+    from . import dag_lint, group as group_mod, spec_cli, walkthrough
     group_mod.add_parsers(sub)
+    dag_lint.add_parser(sub)
     spec_cli.add_parser(sub)
     walkthrough.add_parser(sub)
     metrics_cmd = sub.add_parser("metrics", help="show lifecycle timings, iterations, and issue counts for a run")
@@ -1227,6 +1228,9 @@ def main(argv: list[str] | None = None) -> int:
         return group_mod.group_command(args)
     if args.command == "recover":
         return recover_command(args)
+    if args.command == "dag-lint":
+        from . import dag_lint
+        return dag_lint.run(args)
     if args.command == "spec":
         from . import spec_cli
         return spec_cli.run(args)
