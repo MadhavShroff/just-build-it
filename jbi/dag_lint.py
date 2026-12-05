@@ -36,6 +36,18 @@ Checks (each finding carries its code):
                          test_cases that does not exist at the base commit and is not owned or
                          created by any ancestor dependency task.
 
+  L019 done-criteria-not-run   A case id in done_criteria/test_cases (W02-T16) that no file named or selected by
+                         the acceptance command contains, or an acceptance that runs only a typecheck.
+  L020 unavailable-reviewer    Text asks for Astra, Codex, GPT or Gemini reviews, or for the task's own review file.
+  L021 phantom-capability      Text needs a "fixture provider" or "mock server" that no task or service provides.
+  L022 open-decision           TBD, TODO, decide, either/or, ask the founder, option A/B, a question mark.
+  L023 secret-without-needs-env  Real credentials are read and the task lists no `needs_env`.
+  L024 ci-gate-edit            The task owns scripts/ci, scripts/lib/ci-*, .github/** or jest projects, with no
+                         `ci_machinery: true`.
+  L025 own-mechanism           (warning) The task builds its own lease, outbox, receipt or grant.
+  R15 (docs/DAG-WRITER-REQUIREMENTS.md): L019, L020, L022, L023, L024 are errors on v2 and warnings on v1;
+  L021 and L025 are warnings on both. `jbi dag-lint --questions` turns L020 to L023 into founder questions.
+
 Severity (`severity`): an ERROR stops a load or an edit; a WARNING is reported.
 A v1 DAG cannot declare a created file, so on v1 only L005 is an error: it matched R01-B4a and none
 of the 37 same-name hits in waves 5 to 7 (measured 2026-11-30 against origin/develop). On v2 every
@@ -72,6 +84,9 @@ class Finding:
     task: str
     message: str
     path: str = ""
+    quote: str = ""      # the text of the task that the finding is about (L020 to L023, for --questions)
+    choice: str = ""     # the choice that the founder or the writer must make
+    default: str = ""    # the recommended answer, when the rule can name one
 
     def line(self) -> str:
         where = f" [{self.path}]" if self.path else ""
@@ -79,7 +94,8 @@ class Finding:
 
 
 ERROR, WARNING = "error", "warning"
-_V2_ERRORS = {"L001", "L003", "L004", "L005", "L006", "L016", "L017", "L018"}
+_V2_ERRORS = {"L001", "L003", "L004", "L005", "L006", "L016", "L017", "L018",
+              "L019", "L020", "L022", "L023", "L024"}
 _V1_ERRORS = {"L005", "L016", "L018"}
 _FORBIDDEN_ACCEPTANCE_ENV_RE = re.compile(
     r"(?:^|[\s;&|(])(NODE_OPTIONS|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_INSERT_LIBRARIES)\s*=",
@@ -396,6 +412,346 @@ def unlisted_services(task: dict[str, Any], tree: Tree, exports: dict[str, str])
     return findings
 
 
+# ---------------------------------------------------------------------------------------------
+# R15 lock-in rules (L019 to L025). Founder order 2026-12-05: every implementation choice is locked
+# in at DAG-write time, and every question for the founder is raised at that stage, not at execution.
+# ---------------------------------------------------------------------------------------------
+_CASE_ID = re.compile(r"\b[A-Z][0-9]{2}-T[0-9]{2}\b")
+_RUNNER_WORD = re.compile(r"\b(jest|playwright|vitest|pytest|mocha|cypress|unittest)\b|--test\b|\.(spec|test)\.|"
+                          r"\.(sh|mjs|cjs|py)\b")
+_TYPECHECK_WORD = re.compile(r"\btsc\b|\btypecheck\b|\btype-check\b|\blint\b|\beslint\b|^\s*(true|echo\b.*)\s*$")
+_BROWSER_RUNNER = re.compile(r"\b(playwright|cypress|puppeteer|webdriver)\b", re.I)
+_BROWSER_DEMAND = re.compile(r"\b(playwright|chromium|webkit|viewports?|browser verification)\b", re.I)
+_CONFIG_NAME = re.compile(r"^(?:jest[^/]*\.json|playwright\.config\.[^/]+|vitest\.config\.[^/]+)$")
+_MAX_SOURCE_FILES = 600
+
+_UNUSABLE_REVIEWER = re.compile(r"\b(Astra|Codex|GPT(?:-[\w.]+)?|Gemini)\b")
+_REVIEW_WORD = re.compile(r"\b(review\w*|rounds?|audit\w*|verif\w+|second opinion|sign-?off)\b", re.I)
+_OWN_REVIEW_FILE = re.compile(r"\b(write|writes|produce|create|author|add)\b[^.;]{0,40}\breview (file|report|document)\b", re.I)
+_NEGATED = re.compile(r"\b(do not|does not|don't|never|must not|not|no|delete|remove|instead of)\b", re.I)
+
+_PHANTOM_PHRASES = ("fixture provider", "mock server", "seeded tenant", "test harness service",
+                    "fake provider", "stub server", "fixture server")
+
+_OPEN_DECISION = (
+    (re.compile(r"\bTBD\b"), "the value is marked TBD"),
+    (re.compile(r"\bTODO\b"), "the text holds a TODO"),
+    (re.compile(r"\bdecides?\s+(?:whether|which|how|what|if|between|at run|at execution)\b|\bto be decided\b|"
+                r"\bexecutor (?:decides|chooses|picks)\b", re.I), "the text leaves a decision to the executor"),
+    (re.compile(r"\beither\b[^.;]*\bor\b", re.I), "the text names two options with either/or"),
+    (re.compile(r"\bask the founder\b|\bfounder (?:to |must |should )?(?:confirm|decide|approve|answer)\b", re.I),
+     "the text waits on the founder"),
+    (re.compile(r"\bif approved\b", re.I), "the text depends on an approval"),
+    (re.compile(r"\boption\s+[AB]\b"), "the text names option A or B"),
+    (re.compile(r"\?(?=\s|$)"), "the sentence is a question"),
+)
+
+_SECRET_NAME = re.compile(r"\b[A-Z][A-Z0-9_]*(?:CLIENT_SECRET|REFRESH_TOKEN|API_KEY|SECRET_KEY|ACCESS_TOKEN)\b")
+_LIVE_CREDENTIAL_PHRASE = re.compile(
+    r"\blive (?:google|provider|oauth)\b|\brefresh tokens?\b|\bdesignated \w+ accounts?\b|_ACTUAL_PROVIDER=", re.I)
+
+_CI_PATTERNS = ("scripts/ci", "scripts/ci/**", "scripts/lib/ci-*", ".github/**")
+_JEST_PROJECTS = re.compile(r"\bjest\b[^.;]*\bprojects?\b|\bprojects?\b[^.;]*\bjest\b|selectProjects", re.I)
+_OWN_MECHANISM = re.compile(r"\bleaseUntil\b|\b(?:its|their|own|the processor's|the service's) (?:own )?(?:lease|outbox|receipt|grant)\b|"
+                            r"\bown (?:lease|outbox|receipt|grant)\b", re.I)
+
+
+def _sentences(text: str) -> list[str]:
+    return [s.strip() for s in re.split(r"(?<=[.!?;])\s+|\n", text) if s.strip()]
+
+
+def _fields(task: dict[str, Any], keys: tuple[str, ...]) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    for key in keys:
+        val = task.get(key)
+        for item in (val if isinstance(val, list) else [val]):
+            if isinstance(item, str) and item.strip():
+                out.append((key, item))
+    return out
+
+
+def _owned(task: dict[str, Any], path: str) -> bool:
+    return any(_paths_overlap(path, o) for o in task.get("owns") or () if isinstance(o, str) and o.strip())
+
+
+def _under(tree: Tree, root: str) -> list[str]:
+    root = root.rstrip("/")
+    return sorted(f for f in tree.files if f == root or f.startswith(root + "/"))
+
+
+def _glob_files(tree: Tree, pattern: str) -> list[str]:
+    import fnmatch
+    return sorted(f for f in tree.files if fnmatch.fnmatchcase(f, pattern))
+
+
+def _segment_sources(seg: str, tree: Tree, *, expand: bool = True) -> tuple[list[str], list[str]]:
+    """(files at the base commit that the command segment names, named paths that are absent)."""
+    try:
+        tokens = shlex.split(seg, posix=True)
+    except ValueError:
+        tokens = seg.split()
+    prefixes = [""] + [p.rstrip("/") + "/" for p in _cwd_prefixes(seg)]
+    found: list[str] = []
+    missing: list[str] = []
+    skip_next = False
+    for tok in tokens:
+        if skip_next:                                  # the value of --cwd or --prefix is a directory, not a source
+            skip_next = False
+            continue
+        if tok in ("--cwd", "--prefix", "cd"):
+            skip_next = True
+            continue
+        tok = tok.split("=", 1)[1] if tok.startswith("--") and "=" in tok else tok
+        if tok.startswith(("-", "/", "http:", "https:", "$")) or "/" not in tok and not _CONFIG_NAME.match(tok):
+            continue
+        hit = False
+        for pre in prefixes:
+            cand = (pre + tok).lstrip("./")
+            if _is_glob(cand) and expand:
+                matches = _glob_files(tree, cand)
+            elif cand in tree.files:
+                matches = [cand]
+            elif cand in tree.dirs and expand:
+                matches = _under(tree, cand)
+            else:
+                matches = []
+            if matches:
+                found.extend(m for m in matches if m not in found)
+                hit = True
+                break
+        if not hit and _PATH_TOKEN.match(tok):
+            missing.extend(pre + tok for pre in prefixes)
+    return found[:_MAX_SOURCE_FILES], missing
+
+
+def _expand_config(path: str, tree: Tree) -> list[str]:
+    """The test files that a jest JSON or playwright config selects (testRegex, testDir)."""
+    if not _CONFIG_NAME.match(Path(path).name):
+        return []
+    text = tree.read(path)
+    if text is None:
+        return []
+    base = Path(path).parent
+    out: list[str] = []
+    if path.endswith(".json"):
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            return []
+        if not isinstance(doc, dict):
+            return []
+        root = "/".join(_normal((base / str(doc.get("rootDir") or ".")).parts))
+        root = "" if root == "." else root
+        regex = doc.get("testRegex")
+        regexes = regex if isinstance(regex, list) else [regex]
+        for rx in regexes:
+            if not isinstance(rx, str):
+                continue
+            try:
+                pat = re.compile(rx)
+            except re.error:
+                continue
+            for f in tree.files:
+                rel = f[len(root) + 1:] if root and f.startswith(root + "/") else (f if not root else None)
+                if rel is not None and pat.search(rel):
+                    out.append(f)
+    else:
+        for m in re.finditer(r"testDir\s*:\s*['\"]([^'\"]+)['\"]", text):
+            d = "/".join(_normal((base / m.group(1)).parts))
+            out.extend(_under(tree, d))
+    return out[:_MAX_SOURCE_FILES]
+
+
+def done_criteria_not_run(task: dict[str, Any], tree: Tree) -> list[Finding]:
+    """L019: a case id in test_cases or done_criteria that the acceptance command cannot run."""
+    tid = task["id"]
+    demand = _fields(task, ("done_criteria", "test_cases"))
+    ids = list(dict.fromkeys(i for _, text in demand for i in _CASE_ID.findall(text)))
+    acc = str(task.get("acceptance") or "")
+    segments = [s for s in re.split(r"&&|\|\||;|\|", acc) if s.strip()]
+    runs = [s for s in segments if _RUNNER_WORD.search(s) or not _TYPECHECK_WORD.search(s)]
+    findings: list[Finding] = []
+    if ids and not runs:
+        findings.append(Finding("L019", tid, "the done criteria name test case(s) " + ", ".join(ids)
+                                + ", and the acceptance command runs only a typecheck or no test at all", ",".join(ids)))
+    elif ids and getattr(tree, "commit", "") != "(memory)":
+        sources: list[str] = []
+        unverifiable = False
+        any_named = False
+        for seg in runs:
+            files, missing = _segment_sources(seg, tree)
+            any_named = any_named or bool(files or missing)
+            for m in missing:
+                unverifiable = unverifiable or _owned(task, m) or m in (task.get("read_only") or ()) \
+                    or m in (task.get("creates") or ())
+            for f in files:
+                if _owned(task, f) or f in (task.get("read_only") or ()):
+                    unverifiable = True
+                for x in [f] + _expand_config(f, tree):
+                    if x not in sources:
+                        sources.append(x)
+                    if x != f and _owned(task, x):
+                        unverifiable = True
+        sources = sources[:_MAX_SOURCE_FILES]
+        if any_named and not unverifiable:
+            blob = "\n".join(tree.read(f) or "" for f in sources)
+            uncovered = [i for i in ids if i not in blob]
+            if uncovered:
+                findings.append(Finding("L019", tid, "the done criteria name test case(s) " + ", ".join(uncovered)
+                                        + ", and no file that the acceptance command names or selects contains the id",
+                                        ",".join(uncovered)))
+    owns = [o for o in task.get("owns") or () if isinstance(o, str)]
+    browser = [t for _, t in demand + _fields(task, ("goal",)) if _BROWSER_DEMAND.search(t)]
+    if browser and not _BROWSER_RUNNER.search(acc) and any(re.search(r"e2e|playwright", o) for o in owns):
+        findings.append(Finding("L019", tid, "the done criteria demand a browser run, and the acceptance command "
+                                "runs no browser suite (playwright)", "playwright"))
+    return findings
+
+
+def unavailable_reviewer(task: dict[str, Any]) -> list[Finding]:
+    """L020: goal, done criteria or notes name a model the run cannot use, or ask the task for its own review file."""
+    findings: list[Finding] = []
+    for key, text in _fields(task, ("goal", "done_criteria", "notes")):
+        for sent in _sentences(text):
+            negated = bool(_NEGATED.search(sent))
+            names = sorted({m.group(1) for m in _UNUSABLE_REVIEWER.finditer(sent)}) if _REVIEW_WORD.search(sent) else []
+            own = _OWN_REVIEW_FILE.search(sent)
+            if (names or own) and not negated:
+                what = ", ".join(names) if names else "its own review file"
+                findings.append(Finding(
+                    "L020", task["id"], f"{key} asks for {what}; the run has no such reviewer, and a task never "
+                    "writes its own review", what, quote=sent,
+                    choice="Which reviewer does this task use?",
+                    default="Use the Opus 5.5 review stages of the runtime; the task writes no review."))
+    return findings
+
+
+def phantom_capability(task: dict[str, Any], tasks: dict[str, dict], tree: Tree) -> list[Finding]:
+    """L021: the text needs a runtime capability that no task creates and no service provides."""
+    try:
+        services = json.loads(tree.read(SERVICES_FILE) or "{}").get("services") or {}
+    except (ValueError, AttributeError):
+        services = {}
+    pool = [re.sub(r"[^a-z0-9]", "", str(n).lower()) for n in (services if isinstance(services, dict) else ())]
+    for t in tasks.values():
+        pool += [re.sub(r"[^a-z0-9]", "", p.lower()) for p in list(t.get("owns") or ()) + list(t.get("creates") or ())
+                 if isinstance(p, str)]
+    findings: list[Finding] = []
+    for key, text in _fields(task, ("goal", "notes")):
+        for sent in _sentences(text):
+            for phrase in _PHANTOM_PHRASES:
+                if phrase in sent.lower() and not any(phrase.replace(" ", "") in n for n in pool):
+                    findings.append(Finding(
+                        "L021", task["id"], f"{key} needs a '{phrase}'; no task creates one and no service in "
+                        f"{SERVICES_FILE} provides one", phrase, quote=sent,
+                        choice=f"Who builds the '{phrase}'?",
+                        default=f"Add a task that creates the '{phrase}', or add a service for it to {SERVICES_FILE}, "
+                        "or write the real stack instead."))
+    return findings
+
+
+def open_decision(task: dict[str, Any]) -> list[Finding]:
+    """L022: text that leaves a choice to the executor or the founder."""
+    findings: list[Finding] = []
+    for key, text in _fields(task, ("goal", "done_criteria", "notes")):
+        for sent in _sentences(text):
+            for pat, why in _OPEN_DECISION:
+                if pat.search(sent):
+                    findings.append(Finding("L022", task["id"], f"{key}: {why}", pat.search(sent).group(0).strip(),
+                                            quote=sent, choice="Which answer does the DAG lock in?",
+                                            default=""))
+                    break
+    return findings
+
+
+def secret_without_needs_env(task: dict[str, Any], tree: Tree, exports: dict[str, str]) -> list[Finding]:
+    """L023: the task needs a real external credential and lists no `needs_env`."""
+    listed = {str(n) for n in task.get("needs_env") or ()}
+    acc = str(task.get("acceptance") or "")
+    texts = [("the acceptance command", acc)] + [(k, t) for k, t in _fields(task, ("goal", "test_cases", "done_criteria"))]
+    files = [f for f in _test_files(task) if tree.exists(f)]
+    for seg in re.split(r"&&|\|\||;", acc):
+        found, _ = _segment_sources(seg, tree, expand=False) if getattr(tree, "commit", "") != "(memory)" else ([], [])
+        files += [f for f in found if f not in files]
+    texts += [(f, tree.read(f) or "") for f in files[:40]]
+    names: dict[str, str] = {}
+    phrase: tuple[str, str] | None = None
+    for where, text in texts:
+        for n in _SECRET_NAME.findall(text):
+            if n not in exports and not n.startswith(("TEST_", "FAKE_", "MOCK_", "DUMMY_")):
+                names.setdefault(n, where)
+        if phrase is None and where in ("the acceptance command", "goal"):
+            m = _LIVE_CREDENTIAL_PHRASE.search(text)
+            if m:
+                phrase = (m.group(0), text)
+    missing = sorted(n for n in names if n not in listed)
+    if missing:
+        return [Finding("L023", task["id"], "the task reads real credential(s) " + ", ".join(missing)
+                        + " and lists no needs_env for them", ",".join(missing), quote=names[missing[0]],
+                        choice="Does the founder supply these credentials to the run?",
+                        default="Add each name to needs_env; the run parks the task until the founder sets them.")]
+    if phrase and not listed:
+        return [Finding("L023", task["id"], f"the task needs live provider credentials ('{phrase[0]}') and lists "
+                        "no needs_env", phrase[0], quote=phrase[1],
+                        choice="Which credentials does this task need, and does the founder supply them?",
+                        default="List each credential name in needs_env; the run parks the task until they are set.")]
+    return []
+
+
+def ci_gate_edit(task: dict[str, Any]) -> list[Finding]:
+    """L024: the task owns CI gate machinery and does not declare `ci_machinery: true`."""
+    if task.get("ci_machinery") is True:
+        return []
+    findings: list[Finding] = []
+    owns = [o for o in task.get("owns") or () if isinstance(o, str) and o.strip()]
+    for own in owns:
+        if own.strip() in ("*", "**", "**/*"):
+            continue
+        for pat in _CI_PATTERNS:
+            if _paths_overlap(own, pat):
+                findings.append(Finding("L024", task["id"], "the task owns CI gate machinery and does not set "
+                                        "ci_machinery: true", own))
+                break
+    text = " ".join(t for _, t in _fields(task, ("goal", "notes")))
+    for own in owns:
+        if Path(own).name == "package.json" and _JEST_PROJECTS.search(text):
+            findings.append(Finding("L024", task["id"], "the task edits the jest projects in a package.json and "
+                                    "does not set ci_machinery: true", own))
+    return findings
+
+
+def own_mechanism(task: dict[str, Any]) -> list[Finding]:
+    """L025 (warning): the task builds its own lease, outbox, receipt or grant; E01 and D02 own those."""
+    findings: list[Finding] = []
+    for key, text in _fields(task, ("goal", "notes")):
+        for sent in _sentences(text):
+            m = _OWN_MECHANISM.search(sent)
+            if m and not _NEGATED.search(sent):
+                findings.append(Finding("L025", task["id"], f"{key} says the task adds its own '{m.group(0)}'; the plans "
+                                        "give lease, outbox, receipt and grant to E01 and D02", m.group(0)))
+    return findings
+
+
+def lock_in_findings(task: dict[str, Any], tasks: dict[str, dict], tree: Tree, exports: dict[str, str]) -> list[Finding]:
+    return (done_criteria_not_run(task, tree) + unavailable_reviewer(task) + phantom_capability(task, tasks, tree)
+            + open_decision(task) + secret_without_needs_env(task, tree, exports) + ci_gate_edit(task)
+            + own_mechanism(task))
+
+
+QUESTION_CODES = ("L020", "L021", "L022", "L023")
+
+
+def questions(findings: list[Finding]) -> list[str]:
+    """One numbered founder question for each L020 to L023 finding."""
+    out: list[str] = []
+    for f in (x for x in findings if x.code in QUESTION_CODES):
+        text = f"Q{len(out) + 1}. {f.task} ({f.code}): \"{f.quote or f.message}\"\n    Choice needed: {f.choice or f.message}"
+        if f.default:
+            text += f"\n    Recommended default: {f.default}"
+        out.append(text)
+    return out
+
+
 def lint_tasks(tasks_list: list[dict[str, Any]], tree: Tree) -> list[Finding]:
     tasks = {t["id"]: t for t in tasks_list}
     anc = _ancestors(tasks)
@@ -456,6 +812,7 @@ def lint_tasks(tasks_list: list[dict[str, Any]], tree: Tree) -> list[Finding]:
             findings.extend(unlisted_services(task, tree, exports))
 
         findings.extend(test_only_unowned_prod_refs(task, tasks, anc, tree))
+        findings.extend(lock_in_findings(task, tasks, tree, exports))
 
     for i, a in enumerate(ids):
         for b in ids[i + 1:]:
@@ -498,6 +855,16 @@ def describe(errors: list[Finding], limit: int = 12) -> str:
     return f"dag-lint: {len(errors)} error(s):\n  " + "\n  ".join(lines)
 
 
+def lint_document_findings(source: str | Path, *, repo: Path | None = None,
+                           base: str | None = None) -> tuple[int, list[Finding]]:
+    """(schema version, findings) of a DAG file. The version decides which findings are errors."""
+    from . import dag_loader
+    doc = dag_loader.load_document(source)
+    repo = Path(repo or doc.get("repo") or ".").expanduser()
+    base = base or str(doc.get("base") or "HEAD")
+    return int(doc.get("schemaVersion") or 1), lint_tasks(doc["tasks"], Tree(repo, base))
+
+
 def lint(source: str | Path, *, repo: Path | None = None, base: str | None = None) -> list[Finding]:
     from . import dag_loader                      # the loader imports this module
     doc = dag_loader.load_document(source)
@@ -506,29 +873,53 @@ def lint(source: str | Path, *, repo: Path | None = None, base: str | None = Non
     return lint_tasks(doc["tasks"], Tree(repo, base))
 
 
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="jbi dag-lint", description=__doc__.splitlines()[0])
+def add_parser(subparsers: Any) -> Any:
+    """Register `jbi dag-lint` on the main CLI."""
+    p = subparsers.add_parser("dag-lint", help="check a DAG against its base commit (rules L001 to L025)")
+    _arguments(p)
+    return p
+
+
+def _arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("dag", type=Path)
     ap.add_argument("--repo", type=Path, help="repository (default: the DAG 'repo' field)")
     ap.add_argument("--base", help="commit to check against (default: the DAG 'base' field, else HEAD)")
     ap.add_argument("--json", action="store_true")
-    args = ap.parse_args(argv)
+    ap.add_argument("--questions", action="store_true",
+                    help="print each L020 to L023 finding as a numbered founder question (R15)")
+
+
+def run(args: argparse.Namespace) -> int:
+    """Exit 0 when clean, 1 when any finding exists (an error or a warning), 2 when the DAG cannot be checked.
+    Every ERROR gives exit 1; `--questions` also gives exit 1 while a question is open."""
     from . import dag_loader                      # the loader imports this module
     try:
-        findings = lint(args.dag, repo=args.repo, base=args.base)
+        version, findings = lint_document_findings(args.dag, repo=args.repo, base=args.base)
     except dag_loader.Invalid as exc:
         print(f"dag-lint: the DAG is invalid before content checks: {exc}", file=sys.stderr)
         return 2
     except subprocess.CalledProcessError as exc:
         print(f"dag-lint: cannot read the base commit: {exc.stderr.decode().strip()}", file=sys.stderr)
         return 2
+    if args.questions:
+        qs = questions(findings)
+        print("\n".join(qs) if qs else "dag-lint: no open founder question")
+        errors = [f for f in findings if severity(f, version) == ERROR]
+        print(f"dag-lint: {len(qs)} open question(s), {len(errors)} error(s)")
+        return 1 if qs or errors else 0
     if args.json:
-        print(json.dumps([asdict(f) for f in findings], indent=1))
+        print(json.dumps([dict(asdict(f), severity=severity(f, version)) for f in findings], indent=1))
     else:
         for f in findings:
-            print(f.line())
+            print(f"{severity(f, version).upper()} {f.line()}")
         print(f"dag-lint: {len(findings)} finding(s)" if findings else "dag-lint: clean")
     return 1 if findings else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="jbi dag-lint", description=__doc__.splitlines()[0])
+    _arguments(ap)
+    return run(ap.parse_args(argv))
 
 
 if __name__ == "__main__":
