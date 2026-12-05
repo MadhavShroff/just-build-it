@@ -48,3 +48,16 @@ class TaskAmendTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TaskAmendAcceptanceTest(TaskAmendTest):
+    def test_amend_acceptance_keeps_the_old_command(self):
+        self.send({"reason": "run the live suites", "acceptance": "true && echo live"})
+        self.assertEqual(self.store.read("/plan/tasks/T1/acceptance"), "true && echo live")
+        self.assertEqual(self.store.read("/plan/tasks/T1/amendments")[0]["before"]["acceptance"], "true")
+
+    def test_amend_refuses_an_empty_acceptance(self):
+        from jbi.protocol import ProtocolError
+        with self.assertRaises(ProtocolError):
+            self.send({"reason": "r", "acceptance": "  "})
+        self.assertEqual(self.store.read("/plan/tasks/T1/acceptance"), "true")
