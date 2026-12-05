@@ -93,6 +93,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                             "~/.just-build-it/preview.json for a preview run.")
     start.add_argument("--open", action="store_true", help="open the dashboard in the default browser")
     start.add_argument("--no-menu", action="store_true", help="do not show the interactive control menu")
+    start.add_argument("--run-id", default=None,
+                       help="name the new run directory (used by `jbi execute`). Default: r-<timestamp>")
 
     status = sub.add_parser("status", help="print the state document of a running dashboard")
     status.add_argument("run_dir", nargs="?", type=Path)
@@ -175,7 +177,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     resume.add_argument("--open", action="store_true", help="open the dashboard in the default browser")
     resume.add_argument("--no-menu", action="store_true", help="do not show the interactive control menu")
     resume.add_argument("--if-exists", action="store_true", help="exit 0 cleanly when no stored run exists")
-    from . import spec_cli, walkthrough
+    from . import group as group_mod, spec_cli, walkthrough
+    group_mod.add_parsers(sub)
     spec_cli.add_parser(sub)
     walkthrough.add_parser(sub)
     metrics_cmd = sub.add_parser("metrics", help="show lifecycle timings, iterations, and issue counts for a run")
@@ -528,7 +531,7 @@ class Run:
                 install_cascade(self.store, args.cascade, offline=is_offline)
             prepare_resume(self.store, offline=is_offline)
         else:
-            self.run_id = "r-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+            self.run_id = getattr(args, "run_id", None) or "r-" + datetime.now().strftime("%Y%m%d-%H%M%S")
             self.dir = HOME / "runs" / self.run_id
             self.dir.mkdir(parents=True, exist_ok=True)
             os.chmod(self.dir, 0o700)
@@ -1216,6 +1219,12 @@ def main(argv: list[str] | None = None) -> int:
         return client_command(args)
     if args.command == "resume":
         return resume_command(args)
+    if args.command == "execute":
+        from . import group as group_mod
+        return group_mod.execute_command(args)
+    if args.command == "group":
+        from . import group as group_mod
+        return group_mod.group_command(args)
     if args.command == "recover":
         return recover_command(args)
     if args.command == "spec":
