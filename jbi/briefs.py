@@ -26,7 +26,7 @@ COMMON: tuple[tuple[int, str], ...] = (
     (1, "Work only inside the current directory, the task worktree."),
     (2, "Edit only the owned paths. Do not commit; the runtime commits for you."),
     (3, "Never write a secret, a token or a credential into any file."),
-    (4, "Write the receipt file last. Its first line decides the result."),
+    (4, "End with your receipt as your final reply; the runtime saves it. Its first line decides the result."),
 )
 
 # One directive for the step alone. A stage directive wins over the
@@ -250,7 +250,8 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
     tail_blocks = [
         *(reviewer_service_blocks if diff_only_stage else service_blocks),
         *acceptance_blocks,
-        "## Receipt", f"Write {receipt}.",
+        "## Receipt",
+        f"Your final reply is the receipt. The runtime writes it to {receipt}; do not write that file yourself.",
         f"First line: `BRIEF {task['id']} | <commit sha or uncommitted> | PASS` or `... | FAIL`.",
         "Then one finding per line.",
     ]

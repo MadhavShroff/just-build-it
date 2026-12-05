@@ -1203,7 +1203,7 @@ class DagSubtasksAndToolTest(unittest.TestCase):
         self.assertIn("## Rules (common, declared once)", rendered)
         for _num, rule_text in briefs.COMMON:
             self.assertIn(rule_text, rendered)
-        self.assertIn(f"## Receipt\nWrite {receipt_file}.", rendered)
+        self.assertIn(f"## Receipt\nYour final reply is the receipt. The runtime writes it to {receipt_file}; do not write that file yourself.", rendered)
         self.assertEqual(lines[-1], "Then one finding per line.")
 
 
