@@ -64,6 +64,29 @@ every command and event. `GET /api/v1/fleet` returns the fleet read. See [docs/P
 ./just-build-it send --agent ID --text TEXT    # message.send to one session; use --all for every session
 ```
 
+## Run several DAGs as one group
+
+```
+jbi execute dag1.json dag2.json dag3.json [--repo R] [--name GROUP]
+jbi execute "dag1.json, dag2.json, dag3.json"   # comma form works too
+jbi execute --resume GROUP                       # resume every member with `resume <run dir>`
+jbi execute --status GROUP                       # or: jbi group status GROUP
+```
+
+One supervisor starts one ordinary `jbi` run for each DAG. Each member gets its own run
+directory, a free port (from `--port`, step 2) and the base path `/jbi/GROUP/MEMBER`. The
+members share one repository, so peer coordination links them: a task that depends on a task
+of another DAG is held (`pending_deps`) until that task merges, and no two members write the
+same owned path.
+
+Before any member starts, the preflight refuses a duplicate task id, an unresolved
+dependency, a cycle across DAGs, and members that name different repos.
+
+The manifest is `~/.just-build-it/groups/GROUP/group.json`. The first SIGINT or SIGTERM
+sends SIGTERM to every child (each stands down) and waits; a second signal sends SIGKILL.
+A child that exits with an error is resumed with `resume <run dir>`, at most 3 times in
+10 minutes, then the manifest marks it `failed` and the other members keep running.
+
 ## Documents
 
 - [docs/SPEC.md](docs/SPEC.md): the product specification
