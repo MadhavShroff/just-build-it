@@ -257,7 +257,12 @@
         "complexity": {"enum": ["S", "M", "L"]},
         "effort": {"enum": ["XS", "S", "M", "L", "XL"]},
         "eta_s": {"type": "integer", "minimum": 1},
-        "tier2": {"type": "boolean"}
+        "tier2": {"type": "boolean"},
+        "notes": {"$ref": "#/$defs/text"},
+        "needs_env": {"type": "array", "items": {"$ref": "#/$defs/text"},
+                      "description": "Names of environment variables that hold real credentials. The run parks the task until each is set (L023)."},
+        "ci_machinery": {"type": "boolean",
+                         "description": "True when the task owns CI gate machinery: scripts/ci, scripts/lib/ci-*, .github/** or jest projects (L024)."}
       }
     }
   }

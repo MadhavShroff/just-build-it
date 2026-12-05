@@ -171,6 +171,9 @@ export interface Task {
   effort: "XS" | "S" | "M" | "L" | "XL";
   eta_s?: number;
   tier2?: boolean;
+  notes?: Text;
+  needs_env?: Array<Text>;
+  ci_machinery?: boolean;
 }
 
 export interface Dag {

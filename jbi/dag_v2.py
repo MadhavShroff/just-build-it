@@ -103,7 +103,7 @@ def flatten(doc: dict[str, Any]) -> list[dict[str, Any]]:
                 "complexity": task["complexity"],
                 "effort": task["effort"],
             }
-            for key in ("eta_s", "steps", "tier2"):
+            for key in ("eta_s", "steps", "tier2", "notes", "needs_env", "ci_machinery"):
                 if key in task:
                     out[key] = task[key]
             tasks.append(out)
