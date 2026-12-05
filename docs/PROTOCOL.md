@@ -139,6 +139,7 @@ POST /api/v1/commands
 | `model.set` | any | `cascade`: string, optional `clear_cooldowns`: bool |
 | `run.start` | configure, execute | — |
 | `task.override` | configure, execute | `task`: id, optional `rigor`, optional `profile`, optional `model` |
+| `task.amend` | configure, execute | `task`: id, `reason`: string, optional `goal`, optional `done_criteria` (list), optional `invariants` (list) |
 | `task.retry` | execute | `task`: id |
 | `task.pause` | execute | `task`: id |
 | `task.resume` | execute | `task`: id |
@@ -168,6 +169,7 @@ An `api_key` goes to the keychain. The server never echoes the key, never stores
 | `task.status` | A task status changed. |
 | `task.stage` | A task stage started, passed, or failed. |
 | `task.override` | A per-task override changed. |
+| `task.amend` | A task goal, done criteria or invariants changed by an owner ruling. |
 | `session.status` | An agent session started, changed, or ended. |
 | `lane.status` | A CI lane changed. |
 | `request.opened` | The run needs an answer from the user. |

@@ -9,6 +9,7 @@ and returns at once. Model calls run on a worker thread and show progress in
 from __future__ import annotations
 
 import threading
+import time
 import traceback
 from pathlib import Path
 from typing import Any, Callable
@@ -37,7 +38,7 @@ class Engine:
             "stack.back": self._stack_back, "bootstrap.retry": self._bootstrap_retry,
             "run.configure": self._run_configure,
             "model.set": self._model_set,
-            "run.start": self._run_start, "task.override": self._task_override,
+            "run.start": self._run_start, "task.override": self._task_override, "task.amend": self._task_amend,
             "task.retry": self._task_control, "task.pause": self._task_control,
             "task.resume": self._task_control, "task.skip": self._task_control, "ci.notice": self._ci_notice,
             "request.answer": self._request_answer,
@@ -343,6 +344,30 @@ class Engine:
         if task is None:
             raise ProtocolError("not_found", f"No task {tid!r} in the plan.", task=tid)
         return task
+
+    def _task_amend(self, ctype: str, payload: dict) -> None:
+        """Replace a task's goal, done criteria or invariants. Each change keeps the old value and
+        the reason in `amendments`, so the brief of the next attempt and the audit trail agree."""
+        task = self._task(payload["task"])
+        fields = [k for k in ("goal", "done_criteria", "invariants") if k in payload]
+        if not fields:
+            raise ProtocolError("payload_invalid", "task.amend needs goal, done_criteria or invariants", task=payload["task"])
+        reason = str(payload.get("reason") or "").strip()
+        if not reason:
+            raise ProtocolError("payload_invalid", "task.amend needs a reason", task=payload["task"])
+        for k in ("done_criteria", "invariants"):
+            if k in payload and not all(isinstance(x, str) and x.strip() for x in payload[k]):
+                raise ProtocolError("payload_invalid", f"{k} must be a list of non-empty strings", task=payload["task"])
+        changes = Changes()
+        record = {"at": time.time(), "reason": reason,
+                  "before": {k: task.get(k) for k in fields}, "after": {k: payload[k] for k in fields}}
+        for k in fields:
+            changes.set("plan", "tasks", payload["task"], k, payload[k])
+        changes.set("plan", "tasks", payload["task"], "amendments", [*(task.get("amendments") or []), record])
+        self.store.log("config", f"{payload['task']}: amended {', '.join(fields)}: {reason[:200]}",
+                       extra=changes, etype="task.amend", task=payload["task"])
+        if self.runtime and self.store.read("/run/phase") == "execute":
+            self.runtime.wake()
 
     def _task_override(self, ctype: str, payload: dict) -> None:
         self._task(payload["task"])
