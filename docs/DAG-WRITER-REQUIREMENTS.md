@@ -236,6 +236,36 @@ ie after it does that, not at the same time."
     existing parent. Added, changed, removed and existing parts have their own colour. Play, pause,
     arrow keys and the timeline of tasks. Writing a note pauses the sequence.
 
+## R15. Lock in every implementation choice at DAG-write time (founder, 2026-12-05)
+Founder, verbatim: "all implementation should be locked in at dag writing time and all questions for me
+should be flagged at that stage, not at the dag execution stage." Also: "There is no astra, we use opus 5.5."
+- Each of these cases was a real execution-time blocker in waves 5 to 7. Each has a dag-lint rule:
+  - L019 done-criteria-not-run: a case id in `done_criteria` or `test_cases` (W02-T16) that the acceptance
+    command cannot run. W02-B5: the acceptance ran only `tsc` (30 attempts). A03-B8: the Playwright suite
+    never ran. The check reads the files that the command names, and the files that a jest or playwright
+    config selects, at the base commit.
+  - L020 unavailable-reviewer: text asks for Astra, Codex, GPT or Gemini reviews, or asks the task for its own
+    review file. The runtime's review stages (Opus 5.5) are the reviews. A03-B8 (26 attempts).
+  - L021 phantom-capability: text needs a "fixture provider", "mock server" or similar, and no task creates
+    it and no service in `.jbi/services.json` provides it. I02-B6a. The phrase list is closed.
+  - L022 open-decision: `TBD`, `TODO`, "decide whether", either/or, "ask the founder", "if approved",
+    option A/B, or a question mark. The DAG states the choice, or the writer asks the founder first.
+  - L023 secret-without-needs-env: the task reads a real credential and lists no `needs_env`. I02-B6b.
+  - L024 ci-gate-edit: the task owns `scripts/ci`, `scripts/lib/ci-*`, `.github/**` or jest projects and does not
+    set `ci_machinery: true`. D06-B2a.
+  - L025 own-mechanism (warning): the task builds its own lease, outbox, receipt or grant. The plans give
+    these to E01 and D02. L02-B4b.
+- Severity: L019, L020, L022, L023 and L024 are ERRORS on v2 and WARNINGS on v1, so the live v1 wave files
+  still load. L021 and L025 are WARNINGS on both.
+- The writer runs `jbi dag-lint --questions`. The command prints each L020, L021, L022 and L023 finding as one
+  numbered founder question: the task id, the quoted text, the choice needed, and a recommended default when the
+  rule can name one (L020: use the Opus 5.5 review stages). The writer sends the questions to the founder.
+- The writer hands the DAG to the executor only with zero ERRORs and zero open questions.
+- Exit code of `jbi dag-lint`: 0 when clean, 1 when any finding exists, 2 when the DAG or the base cannot be read.
+  With `--questions`: 1 while a question or an ERROR is open.
+- Schema v2 task fields `notes`, `needs_env` and `ci_machinery` carry the text and the two declarations.
+- Test: tests/test_dag_lint_lockin.py (one positive and one negative arm per rule).
+
 ## Decision on the stored format (founder, 2026-11-30: "Yeah implement those recommendations")
 - The DAG stays a JSON file checked by `jbi/data/dag.schema.json`.
 - TypeScript types are generated from the schema (`jbi/data/dag.d.ts`); a test refuses a stale file.
