@@ -537,3 +537,35 @@ class PackageRelativeGapTest(unittest.TestCase):
         (self.tmp / "tangram-backend" / "nest-backend" / "package.json").write_text("{}\n")
         files, refused = _resolve_gap_files(self.tmp, ["package.json"], self.owns)
         self.assertEqual(files, [])
+
+
+class ConflictMarkerServiceHoldTest(unittest.TestCase):
+    """A host sync that commits conflict markers must not let a service build gate the resolver."""
+
+    def _repo(self, body: str) -> Path:
+        import subprocess, tempfile
+        root = Path(tempfile.mkdtemp())
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        (root / "a.ts").write_text(body)
+        subprocess.run(["git", "-C", str(root), "add", "a.ts"], check=True)
+        subprocess.run(["git", "-C", str(root), "-c", "user.email=t@t", "-c", "user.name=t",
+                        "commit", "-qm", "x"], check=True)
+        return root
+
+    def test_detects_committed_conflict_block(self):
+        from jbi.supervisor import Supervisor
+        root = self._repo("a\n<<<<<<< HEAD\nb\n=======\nc\n>>>>>>> origin/develop\n")
+        self.assertEqual(Supervisor._unresolved_conflict_files(root), ["a.ts"])
+
+    def test_ignores_resolved_tree_and_lone_marker_text(self):
+        from jbi.supervisor import Supervisor
+        self.assertEqual(Supervisor._unresolved_conflict_files(self._repo("const s = '<<<<<<< x';\n")), [])
+        self.assertEqual(Supervisor._unresolved_conflict_files(self._repo("<<<<<<< only\n")), [])
+
+    def test_implement_branch_holds_services_before_start(self):
+        import inspect
+        from jbi import supervisor
+        src = inspect.getsource(supervisor.Supervisor)
+        hold = src.index('stage.role == "implement" and self._unresolved_conflict_files(worktree)')
+        start = src.index("failed = self._start_task_services(tid, worktree)")
+        self.assertLess(hold, start)

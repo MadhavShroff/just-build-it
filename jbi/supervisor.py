@@ -1105,6 +1105,31 @@ class Supervisor:
         # The lease directory exists before the agent starts, so the path in its spec is fixed.
         return str(channel.path), str(self.services.pin(tid))
 
+    @staticmethod
+    def _unresolved_conflict_files(worktree: Path) -> list[str]:
+        """Tracked files whose committed content still holds a git conflict block.
+
+        `git grep` reads the files at HEAD and in the work tree, so the answer survives a
+        restart and needs no stored flag. A block needs all three markers at line start."""
+        if not (Path(worktree) / ".git").exists():
+            return []
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(worktree), "grep", "-l", "-I", "-E", "^<<<<<<< "],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        found = []
+        for rel in (proc.stdout or "").splitlines():
+            rel = rel.strip()
+            try:
+                text = (Path(worktree) / rel).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if re.search(r"^=======$", text, re.M) and re.search(r"^>>>>>>> ", text, re.M):
+                found.append(rel)
+        return found
+
     def _start_task_services(self, tid: str, worktree: Path) -> str | None:
         """Start every service that `tid` lists, before an agent stage runs (row I).
 
@@ -2173,6 +2198,13 @@ class Supervisor:
                 )
                 if stage.role == "merge" or diff_only_stage:
                     self._end_task_services(tid)        # diff-only reviews and merge hold no service
+                elif stage.role == "implement" and self._unresolved_conflict_files(worktree):
+                    # A host sync committed conflict markers for the agent to resolve. A service
+                    # built from that tree cannot start, so it must never gate the resolver.
+                    self._end_task_services(tid)
+                    self.store.log("services", f"{tid}: services held until the conflict markers "
+                                   f"are resolved: {', '.join(self._unresolved_conflict_files(worktree)[:5])}",
+                                   task=tid)
                 elif stage.role != "acceptance":
                     failed = self._start_task_services(tid, worktree)
                     while failed and self._is_transient_gate_refusal(failed) and not self._stopping:
