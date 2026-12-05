@@ -77,6 +77,12 @@ class Preflight(Base):
         with self.assertRaisesRegex(group.GroupError, "cycle"):
             group.preflight([a, b])
 
+    def test_a_cycle_through_undeclared_cross_member_deps_is_refused(self):
+        a = write_dag(self.tmp, "a.json", [task("A", ["B"])])      # no pending_deps: the edge comes from the group
+        b = write_dag(self.tmp, "b.json", [task("B", ["A"])])
+        with self.assertRaisesRegex(group.GroupError, "cycle"):
+            group.preflight([a, b])
+
     def test_members_that_name_different_repos_are_refused(self):
         r1, r2 = self.tmp / "r1", self.tmp / "r2"
         for r in (r1, r2):
@@ -192,7 +198,7 @@ class Signals(Base):
 
         def build(member, resume):
             return [sys.executable, str(script), str(outs[member["name"]]), "ignore"]
-        sup = make_supervisor(self.tmp, ["a", "b"], build)
+        sup = make_supervisor(self.tmp, ["a", "b"], build, kill_grace=0.3)
         result = {}
         thread = __import__("threading").Thread(
             target=lambda: result.update(rc=sup.run(resume=False, install_signals=False)))
@@ -208,9 +214,15 @@ class Signals(Base):
         for out in outs.values():
             self.assertEqual(out.read_text().split(), ["SIGTERM"])
         self.assertTrue(thread.is_alive())               # the children ignore SIGTERM: supervisor still waits
-        sup.on_signal(signal.SIGINT)                     # second: SIGKILL
-        thread.join(15)
-        self.assertFalse(thread.is_alive())
+        sup.on_signal(signal.SIGINT)                     # second: SIGTERM again, then SIGKILL of the group
+        thread.join(8)
+        if thread.is_alive():
+            for p in list(sup.procs.values()):
+                os.killpg(p.pid, signal.SIGKILL)
+            thread.join(3)
+            self.fail("the second signal did not end the children")
+        for out in outs.values():                        # the child's own handler ran a second time
+            self.assertEqual(out.read_text().split(), ["SIGTERM", "SIGTERM"])
         self.assertTrue(all(m["state"] == "stopped" for m in sup.members()))
         saved = json.loads((self.tmp / "g" / "group.json").read_text())
         self.assertEqual({m["state"] for m in saved["members"]}, {"stopped"})
@@ -234,6 +246,83 @@ class Signals(Base):
             self.assertEqual(out.read_text().split(), ["SIGTERM"])
 
 
+GROUP_KILL_CHILD = textwrap.dedent("""
+    import os, signal, subprocess, sys, time
+    out = sys.argv[1]
+    grand = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    open(out, "w").write(str(grand.pid))
+    signal.signal(signal.SIGTERM, lambda *a: None)
+    while True:
+        time.sleep(0.05)
+""")
+
+
+class SecondSignal(Base):
+    def test_the_second_signal_kills_the_whole_process_group_of_the_child(self):
+        script = self.tmp / "child.py"
+        script.write_text(GROUP_KILL_CHILD)
+        out = self.tmp / "grand.pid"
+        sup = make_supervisor(self.tmp, ["a"], lambda m, r: [sys.executable, str(script), str(out)],
+                              kill_grace=0.2)
+        thread = __import__("threading").Thread(target=lambda: sup.run(resume=False, install_signals=False))
+        thread.start()
+        deadline = time.time() + 10
+        while time.time() < deadline and not out.exists():
+            time.sleep(0.05)
+        time.sleep(0.2)
+        grand = int(out.read_text())
+        try:
+            sup.on_signal(signal.SIGINT)
+            sup.on_signal(signal.SIGINT)
+            thread.join(8)
+            self.assertFalse(thread.is_alive())
+            end = time.time() + 3
+            while time.time() < end and os.path.exists(f"/proc/{grand}") and \
+                    "Z" not in Path(f"/proc/{grand}/stat").read_text().rsplit(")", 1)[1][:3]:
+                time.sleep(0.05)
+            alive = os.path.exists(f"/proc/{grand}") and \
+                "Z" not in Path(f"/proc/{grand}/stat").read_text().rsplit(")", 1)[1][:3]
+            self.assertFalse(alive, "the grandchild of the child survived the second signal")
+        finally:
+            try:
+                os.kill(grand, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+class ExitAndSpawn(Base):
+    def test_exit_zero_is_done_only_when_every_task_merged(self):
+        ok = self.tmp / "ok.py"
+        ok.write_text("pass\n")
+        for complete, want in ((True, "done"), (False, "stopped")):
+            sup = make_supervisor(self.tmp / str(complete), ["a"], lambda m, r: [sys.executable, str(ok)],
+                                  is_complete=lambda m, c=complete: c)
+            sup.run(resume=False, install_signals=False)
+            self.assertEqual(sup.members()[0]["state"], want)
+
+    def test_member_complete_reads_the_run_state(self):
+        from jbi import peer_coordination as pc
+        for tasks, want in (({"A": {"status": "merged"}, "B": {"status": "merged"}}, True),
+                            ({"A": {"status": "merged"}, "B": {"status": "ready"}}, False), ({}, False)):
+            with mock.patch.object(pc, "_read_run_state_ro", lambda db, t=tasks: {"plan": {"tasks": t}}):
+                self.assertEqual(group.member_complete({"run_dir": "/x"}), want)
+
+    def test_a_child_spawned_while_stopping_gets_sigterm_at_once(self):
+        script = self.tmp / "child.py"
+        script.write_text(FAKE_CHILD)
+        out = self.tmp / "a.sig"
+        sup = make_supervisor(self.tmp, ["a"], lambda m, r: [sys.executable, str(script), str(out), "stand-down"])
+        sup.stopping.set()                               # the signal came before the spawn finished
+        sup._spawn(sup.members()[0], resume=False)
+        proc = sup.procs["a"]
+        try:
+            # SIGTERM can land before the child installs its handler (-15), or after (0)
+            self.assertIn(proc.wait(10), (0, -signal.SIGTERM))
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+
+
 class Restarts(Base):
     def test_a_child_that_always_fails_is_restarted_three_times_then_marked_failed(self):
         fail = self.tmp / "fail.py"
@@ -245,7 +334,8 @@ class Restarts(Base):
         def build(member, resume):
             starts.append((member["name"], resume))
             return [sys.executable, str(fail if member["name"] == "bad" else ok)]
-        sup = make_supervisor(self.tmp, ["bad", "good"], build, restart_delay=0.01)
+        sup = make_supervisor(self.tmp, ["bad", "good"], build, restart_delay=0.01,
+                              is_complete=lambda m: True)
         rc = sup.run(resume=False, install_signals=False)
         states = {m["name"]: m for m in sup.members()}
         self.assertEqual(states["bad"]["state"], "failed")
@@ -315,6 +405,174 @@ class Resume(Base):
                                 {"group": "g", "flags": [], "supervisor_pid": 0, "members": [m]})
         with self.assertRaisesRegex(group.GroupError, "no stored run"):
             group._resume(argparse.Namespace(resume="g", dry_run=False), home)
+
+
+class ResumeSafety(Base):
+    def _home(self, members, **top):
+        home = self.tmp / "home"
+        for m in members:
+            m["run_dir"] = str(home / "runs" / m["run_id"])
+            Path(m["run_dir"]).mkdir(parents=True)
+            (Path(m["run_dir"]) / "run.db").write_text("")
+        group.write_json_atomic(home / "groups" / "g" / "group.json",
+                                {"group": "g", "flags": ["--offline"], "state": "stopped",
+                                 "supervisor_pid": 0, "members": members, **top})
+        return home
+
+    def _m(self, name, port=9000, state="running"):
+        return {"name": name, "base_path": f"/jbi/g/{name}", "port": port, "run_id": f"r-{name}",
+                "effective_dag": "/x.json", "state": state, "pid": 0, "restarts": 0}
+
+    def test_a_live_member_is_adopted_and_never_spawned_or_failed(self):
+        home = self._home([self._m("a")])
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "jbi", "r-a"])
+        try:
+            Path(home / "runs" / "r-a" / "control.json").write_text(json.dumps({"pid": sleeper.pid}))
+            spawned = []
+            with mock.patch.object(group.subprocess, "Popen", lambda *a, **k: spawned.append(a) or None), \
+                    mock.patch.object(group, "port_is_free", lambda p: True):
+                sup_run = group.Supervisor.run
+
+                def run(self_sup, resume, install_signals=True):
+                    self_sup.poll_s = 0.02
+                    def end():
+                        self_sup.stopping.set()
+                        sleeper.kill()
+                    threading_timer = __import__("threading").Timer(0.5, end)
+                    threading_timer.start()
+                    return sup_run(self_sup, resume=resume, install_signals=False)
+                with mock.patch.object(group.Supervisor, "run", run):
+                    group._resume(argparse.Namespace(resume="g", dry_run=False), home)
+            self.assertEqual(spawned, [])                 # no spawn for a live member
+            saved = json.loads((home / "groups" / "g" / "group.json").read_text())
+            self.assertNotEqual(saved["members"][0]["state"], "failed")
+        finally:
+            sleeper.kill()
+            sleeper.wait()
+
+    def test_a_dead_control_pid_is_resumed(self):
+        home = self._home([self._m("a")])
+        Path(home / "runs" / "r-a" / "control.json").write_text(json.dumps({"pid": 2 ** 22 - 3}))
+        self.assertEqual(group.live_member_pid({"run_dir": str(home / "runs" / "r-a"), "run_id": "r-a"}), 0)
+
+    def test_a_done_member_is_not_resumed(self):
+        home = self._home([self._m("a", state="done"), self._m("b", 9002)])
+        launched = []
+
+        class FakeProc:
+            pid = 1
+
+            def poll(self):
+                return 0
+        with mock.patch.object(group.subprocess, "Popen", lambda argv, **kw: launched.append(argv) or FakeProc()), \
+                mock.patch.object(group, "port_is_free", lambda p: True):
+            group._resume(argparse.Namespace(resume="g", dry_run=False), home)
+        self.assertEqual(len(launched), 1)
+        self.assertEqual(launched[0][-1], str(home / "runs" / "r-b"))
+        saved = json.loads((home / "groups" / "g" / "group.json").read_text())
+        self.assertEqual(saved["members"][0]["state"], "done")
+
+    def test_a_busy_stored_port_moves_on_and_a_free_one_is_kept(self):
+        home = self._home([self._m("a", 9000), self._m("b", 9002)])
+        seen = {}
+
+        def fake(self_sup, resume, install_signals=True):
+            seen["ports"] = [m["port"] for m in self_sup.manifest["members"]]
+            return 0
+        with mock.patch.object(group, "port_is_free", lambda p: p != 9000), \
+                mock.patch.object(group.Supervisor, "run", fake):
+            group._resume(argparse.Namespace(resume="g", dry_run=False), home)
+        ports = seen["ports"]
+        self.assertEqual(ports[1], 9002)                  # a free stored port is kept
+        self.assertNotEqual(ports[0], 9000)               # the busy one moved
+        self.assertEqual(len(set(ports)), 2)
+
+
+class Flags(Base):
+    def test_resume_keeps_cascade_provider_max_sessions_and_preview_flags(self):
+        member = {"name": "a", "base_path": "/jbi/g/a", "port": 9000, "run_id": "r-a",
+                  "run_dir": "/runs/r-a", "effective_dag": "/x.json"}
+        args = cli.parse_args(["execute", "a.json", "--cascade", "glm", "--provider", "glm",
+                               "--max-sessions", "5", "--publish-preview", "--registry", "/t/p.json"])
+        shared = group._shared_flags(args)
+        argv = group.resume_command(member, shared)
+        parsed = cli.parse_args(argv[3:])
+        self.assertEqual(parsed.command, "resume")
+        self.assertEqual(parsed.cascade, "glm")
+        self.assertEqual(parsed.provider, "glm")
+        self.assertEqual(parsed.max_sessions, 5)
+        self.assertTrue(parsed.publish_preview)
+        self.assertEqual(parsed.registry, Path("/t/p-a.json"))
+        start = cli.parse_args(group.start_command(member, shared)[3:])
+        self.assertTrue(start.publish_preview)
+        self.assertEqual(start.registry, Path("/t/p-a.json"))
+
+    def test_execute_help_names_publish_preview_and_registry(self):
+        text = subprocess.run([sys.executable, "-m", "jbi", "execute", "--help"],
+                              capture_output=True, text=True).stdout
+        self.assertIn("--publish-preview", text)
+        self.assertIn("--registry", text)
+
+
+class Start(Base):
+    def _args(self, dags, **kw):
+        return argparse.Namespace(dags=[str(d) for d in dags], name="wv", port=0, repo=None, **kw)
+
+    def test_default_ports_are_deterministic(self):
+        seen = []
+        dags = [write_dag(self.tmp, f"d{i}.json", [task(f"T{i}")]) for i in (1, 2)]
+        for n in (0, 1):
+            def fake(self_sup, resume, install_signals=True):
+                seen.append([m["port"] for m in self_sup.manifest["members"]])
+                return 0
+            args = self._args(dags)
+            args.name = f"wv{n}"
+            with mock.patch.object(group, "port_is_free", lambda p: True), \
+                    mock.patch.object(group.Supervisor, "run", fake):
+                group._fresh(args, self.tmp)
+        self.assertEqual(seen[0], seen[1])
+        self.assertEqual(seen[0], [group.DEFAULT_PORT, group.DEFAULT_PORT + 2])
+
+    def test_a_group_name_clash_is_refused_by_the_directory_lock(self):
+        dags = [write_dag(self.tmp, "d1.json", [task("T1")])]
+        (self.tmp / "groups" / "wv").mkdir(parents=True)      # no group.json yet: a start in progress
+        with self.assertRaisesRegex(group.GroupError, "exists"):
+            group._fresh(self._args(dags), self.tmp)
+
+    def test_the_start_prints_the_original_dag_and_the_copy(self):
+        import contextlib, io
+        a = write_dag(self.tmp, "a.json", [task("A1")])
+        b = write_dag(self.tmp, "b.json", [task("B1", ["A1"])])
+        buf = io.StringIO()
+        with mock.patch.object(group, "port_is_free", lambda p: True), \
+                mock.patch.object(group.Supervisor, "run", lambda self, resume, install_signals=True: 0), \
+                contextlib.redirect_stdout(buf):
+            group._fresh(self._args([a, b]), self.tmp)
+        text = buf.getvalue()
+        self.assertIn(str(b.resolve()), text)
+        self.assertIn(str(self.tmp / "groups" / "wv" / "dags" / "b.json"), text)
+
+
+class DagCopy(Base):
+    def test_the_copy_loads_to_the_same_plan_as_the_original(self):
+        from jbi import dag_loader
+        t = lambda i, deps=(): task(i, deps)
+        original = self.tmp / "orig.json"
+        original.write_text(json.dumps({"project": "p", "pending_deps": ["X1"],
+                                        "nodes": {"Z": t("Z"), "A": t("A", ["Z", "Y1"]), "M": t("M", ["X1"])}}))
+        other = write_dag(self.tmp, "o.json", [t("X1"), t("Y1")])
+        members = group.preflight([original, other])
+        copy = group.effective_dag(members[0], self.tmp / "grp")
+        self.assertNotEqual(copy, original.resolve())
+        self.assertEqual(list(json.loads(copy.read_text())["nodes"]), ["Z", "A", "M"])
+        reference = self.tmp / "ref.json"          # the original with the dep declared by hand
+        doc = json.loads(original.read_text())
+        doc["pending_deps"] = ["X1", "Y1"]
+        reference.write_text(json.dumps(doc))
+        a, b = dag_loader.load(reference), dag_loader.load(copy)
+        self.assertEqual(list(a["tasks"]), list(b["tasks"]))
+        self.assertEqual(a["waves"], b["waves"])
+        self.assertEqual(b["tasks"]["A"]["hold"], "waits for Y1 to merge")
 
 
 class Status(Base):
