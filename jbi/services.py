@@ -33,6 +33,7 @@ import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -655,6 +656,50 @@ class Running:
     built_image: str | None = None
     bridges: list[Bridge] = field(default_factory=list)
     listen_dir: Path | None = None
+    snapshot: Path | None = None
+
+
+def rmtree_force(path: Path) -> None:
+    """Remove a directory tree without following symlinks, restoring write bits only on PermissionError."""
+    target = Path(path)
+    if not target.exists() and not target.is_symlink():
+        return
+    if target.is_symlink() or target.is_file():
+        try:
+            target.unlink()
+        except OSError:
+            pass
+        return
+
+    def _on_exc(func, failed_path: str, exc: BaseException) -> None:
+        if isinstance(exc, FileNotFoundError):
+            return
+        parent = os.path.dirname(failed_path)
+        if parent and not os.path.islink(parent):
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
+        chmod_ok = False
+        if not os.path.islink(failed_path):
+            try:
+                os.chmod(failed_path, 0o700)
+                chmod_ok = True
+            except OSError:
+                pass
+        try:
+            if func in (os.scandir, os.listdir):
+                if chmod_ok:
+                    rmtree_force(Path(failed_path))
+            else:
+                func(failed_path)
+        except OSError:
+            pass
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(target, onexc=_on_exc)
+    else:
+        shutil.rmtree(target, onerror=lambda f, p, ei: _on_exc(f, p, ei[1]))
 
 
 @dataclass
@@ -812,6 +857,7 @@ class ServiceManager:
                     lease.running[name] = self._start(lease, spec, snapshot, beat, source_version=source_version)
                     self._write_manifest(lease)
             finally:
+                self._prune_unused_snapshots(lease)
                 self._write_manifest(lease)
                 lease.last_used = self.clock()
             self._ensure_reaper(config.idle_ttl_s)
@@ -858,6 +904,8 @@ class ServiceManager:
             self._write_manifest(lease)
             if not lease.running and not lease.pinned:
                 self._remove(lease)
+            else:
+                self._prune_unused_snapshots(lease)
             return stopped
 
     def pin(self, task: str) -> Path:
@@ -891,16 +939,7 @@ class ServiceManager:
                     stopped.append(name)
             if stopped:
                 self._write_manifest(lease)
-                has_code_backed = any(
-                    r.spec.kind == "process" or bool(r.spec.build_context)
-                    for r in lease.running.values()
-                )
-                lease_root = getattr(lease, "root", None)
-                if not has_code_backed and isinstance(lease_root, Path) and lease_root.is_dir():
-                    for child in list(lease_root.iterdir()):
-                        if child.is_dir() and child.name.startswith("src-"):
-                            subprocess.run(["chmod", "-R", "u+w", str(child)], capture_output=True)
-                            shutil.rmtree(child, ignore_errors=True)
+                self._prune_unused_snapshots(lease)
         return stopped
 
     def end_task(self, task: str) -> list[str]:
@@ -921,13 +960,21 @@ class ServiceManager:
             except Exception:
                 pass
 
+    def _prune_unused_snapshots(self, lease: Lease) -> None:
+        lease_root = getattr(lease, "root", None)
+        if not isinstance(lease_root, Path) or not lease_root.is_dir():
+            return
+        in_use = {r.snapshot for r in lease.running.values() if r.snapshot is not None}
+        for child in list(lease_root.iterdir()):
+            if child.is_dir() and child.name.startswith("src-") and child not in in_use:
+                rmtree_force(child)
+
     def _remove(self, lease: Lease) -> None:
         with self._lock:
             if self.leases.get(lease.task) is lease:
                 self.leases.pop(lease.task)
-        subprocess.run(["chmod", "-R", "u+w", str(lease.root)], capture_output=True)
-        shutil.rmtree(lease.root, ignore_errors=True)
-        shutil.rmtree(lease.sock_dir, ignore_errors=True)
+        rmtree_force(lease.root)
+        rmtree_force(lease.sock_dir)
 
     def running(self) -> dict[str, list[str]]:
         """Each task that holds a running service, with the names that run, in start order."""
@@ -1054,7 +1101,7 @@ class ServiceManager:
         beat(f"admit {spec.name}")
         gid = self.gate.run(job, command, spec.memory_gb, spec.cpus)
         self._register(gid, lease, spec, None)
-        running = Running(spec, gid, log, public, uri, listen_dir=listen)
+        running = Running(spec, gid, log, public, uri, listen_dir=listen, snapshot=snapshot)
         inner = listen / f"{spec.name}.sock"
         exited = listen / f"{spec.name}.exit"
         try:
@@ -1139,7 +1186,12 @@ class ServiceManager:
         argv += ["--", image, *[substitute(a, deps, own) for a in spec.args]]
         command = " ".join(shlex.quote(a) for a in argv) + f" > {shlex.quote(str(log))} 2>&1"
         beat(f"admit {spec.name}")
-        gid = self.gate.run(job, command, float(mem), cpus)
+        try:
+            gid = self.gate.run(job, command, float(mem), cpus)
+        except BaseException:
+            if built_image:
+                subprocess.run([self.docker, "rmi", "-f", built_image], capture_output=True, timeout=60)
+            raise
         self._register(gid, lease, spec, container)
         running = Running(spec, gid, log, public, uri, container=container, built_image=built_image)
         try:

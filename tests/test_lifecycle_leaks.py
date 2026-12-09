@@ -1,8 +1,11 @@
 """Tests for JBI worktree, parked-ref, service snapshot, and Docker volume/image leak fixes."""
 from __future__ import annotations
 
+import json
+import os
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -147,6 +150,106 @@ exit 0
         cmds = docker_log.read_text()
         self.assertIn("rm -v -f jbi-svc-12345", cmds)
         self.assertIn("rmi -f jbi-svc-build-t1-typst:latest", cmds)
+
+    def test_rmtree_force_handles_readonly_dirs_without_following_symlinks(self):
+        ext_deps = self.tmp / "shared_deps"
+        ext_deps.mkdir()
+        ext_file = ext_deps / "immutable.js"
+        ext_file.write_text("shared\n")
+        ext_file.chmod(0o444)
+        ext_deps.chmod(0o555)
+
+        snap = self.tmp / "snap"
+        ro_dir = snap / "pkg_mod" / "v1"
+        ro_dir.mkdir(parents=True)
+        ro_file = ro_dir / "mod.go"
+        ro_file.write_text("package v1\n")
+        ro_file.chmod(0o444)
+        ro_dir.chmod(0o555)
+        (snap / "node_modules").symlink_to(ext_deps, target_is_directory=True)
+
+        try:
+            services.rmtree_force(snap)
+            self.assertFalse(snap.exists())
+            self.assertTrue(ext_file.exists(), "symlink target files must never be deleted")
+            self.assertEqual(ext_deps.stat().st_mode & 0o777, 0o555, "symlink target mode must stay untouched")
+        finally:
+            ext_deps.chmod(0o755)
+            ext_file.chmod(0o644)
+
+    def test_prune_unused_snapshots_removes_stale_src_dirs_on_pinned_lease(self):
+        gate = self.tmp / "gatectl"
+        gate.write_text("#!/bin/sh\necho '{\"message\":\"ok\"}'\nexit 0\n")
+        gate.chmod(0o755)
+        mgr = services.ServiceManager(
+            self.tmp / "run_prune",
+            run_id="r-prune",
+            gate=services.Gate(str(gate)),
+            socket_root=self.tmp / "socks_prune",
+        )
+        mgr.pin("T1")
+        lease = mgr.leases["T1"]
+        snap_active = lease.root / "src-active"
+        snap_stale = lease.root / "src-stale"
+        snap_active.mkdir(parents=True)
+        snap_stale.mkdir(parents=True)
+        (snap_active / "app.js").write_text("live")
+        (snap_stale / "app.js").write_text("old")
+
+        spec = services.parse_config({
+            "services": {
+                "api": {
+                    "kind": "process",
+                    "start": "python3 -m http.server 18080",
+                    "port": 18080,
+                    "memory_gb": 1,
+                    "cpus": 1,
+                    "health": {"kind": "tcp"},
+                }
+            }
+        }).services["api"]
+        lease.running["api"] = services.Running(
+            spec=spec,
+            gate_id="101",
+            log=lease.root / "api.log",
+            socket=lease.sock_dir / "api.sock",
+            uri="http://127.0.0.1:18080",
+            snapshot=snap_active,
+        )
+        mgr._prune_unused_snapshots(lease)
+        self.assertTrue(snap_active.exists(), "active process snapshot must stay")
+        self.assertFalse(snap_stale.exists(), "unreferenced src-* snapshot must be pruned")
+
+        mgr.down("T1", ["api"])
+        self.assertTrue(lease.root.exists(), "pinned lease root stays until end_task")
+        self.assertFalse(snap_active.exists(), "snapshot must be pruned immediately on down()")
+
+    def test_gc_reclaims_aged_abandoned_service_dirs_in_live_run_while_keeping_active_lease(self):
+        run_dir = self.runs / "r-live"
+        _wt_m, _ref_m, _wt_a, _ref_a = self._make_merged_and_abandoned_tasks(run_dir)
+        # Add an active leased task t_active
+        tr = Tracking(run_dir / "fleet.db")
+        wt_live = wt.create_worktree(self.repo, "t_active", self.base, run_dir / "worktrees")
+        tr.create_task(title="t_active", owns=["b.txt"], branch="jbi/t_active",
+                       worktree=wt_live, base_commit=self.base, task_id="t_active")
+        tr.dispatch("t_active", session_id="s-live", owns=["b.txt"], branch="jbi/t_active", worktree=wt_live)
+        tr.close()
+
+        # Mark run as live using current process PID
+        (run_dir / "control.json").write_text(json.dumps({"pid": os.getpid()}))
+
+        abandoned_svc = run_dir / "services" / "t-wip-deadbeef"
+        abandoned_svc.mkdir(parents=True)
+        old = time.time() - 120.0
+        os.utime(abandoned_svc, (old, old))
+
+        active_svc = run_dir / "services" / "t-active-cafebabe"
+        active_svc.mkdir(parents=True)
+        os.utime(active_svc, (old, old))
+
+        res = gc.run_gc(repo=self.repo, runs_dir=self.runs, dry_run=False, docker_path="")
+        self.assertFalse(abandoned_svc.exists(), res)
+        self.assertTrue(active_svc.exists(), "currently leased task service dir must stay")
 
 
 if __name__ == "__main__":

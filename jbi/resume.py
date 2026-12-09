@@ -448,6 +448,7 @@ def write_resume_record(run_dir: Path, report: OrphanReport) -> Path:
 
 def reclaim_service_dirs(run_dir: Path, report: OrphanReport) -> None:
     """Remove orphaned service snapshot directories (`run_dir/services/*`) of a dead run."""
+    from .services import rmtree_force
     svc_root = Path(run_dir) / "services"
     if not svc_root.is_dir():
         return
@@ -455,8 +456,7 @@ def reclaim_service_dirs(run_dir: Path, report: OrphanReport) -> None:
         if not child.is_dir():
             continue
         try:
-            subprocess.run(["chmod", "-R", "u+w", str(child)], capture_output=True, timeout=30)
-            shutil.rmtree(child, ignore_errors=True)
+            rmtree_force(child)
             if not child.exists():
                 report.notes.append(f"removed service dir {child.name}")
         except Exception as error:

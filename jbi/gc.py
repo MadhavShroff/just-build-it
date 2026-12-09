@@ -7,9 +7,10 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import time
 from pathlib import Path
 
-from . import resume, worktrees as wt
+from . import resume, services, worktrees as wt
 
 _ANON_VOL_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -85,6 +86,7 @@ def run_gc(
             fleet_db = run_dir / "fleet.db"
             run_merged: set[str] = set()
             run_live_leases: set[str] = set()
+            fleet_db_ok = False
 
             if fleet_db.is_file():
                 try:
@@ -98,6 +100,7 @@ def run_gc(
                     for (tid,) in con.execute("SELECT task_id FROM leases WHERE released_at IS NULL").fetchall():
                         run_live_leases.add(str(tid))
                     con.close()
+                    fleet_db_ok = True
                 except Exception as exc:
                     summary["errors"].append(f"{run_dir.name} fleet.db: {exc}")
 
@@ -125,20 +128,33 @@ def run_gc(
             # 2. Remove orphaned service snapshot directories
             svc_root = run_dir / "services"
             if svc_root.is_dir():
+                live_prefixes = tuple(
+                    f"{re.sub(r'[^A-Za-z0-9-]', '-', tid)[:20]}-"
+                    for tid in run_live_leases
+                )
+                now_ts = time.time()
                 for child in sorted(svc_root.iterdir()):
                     if not child.is_dir():
                         continue
                     if child.name in active_leases:
                         continue
-                    # Safe to remove if the run is dead OR the task prefix is already merged
-                    can_remove = not live or any(child.name.startswith(f"{tid}-") for tid in run_merged)
+                    if not live:
+                        can_remove = True
+                    elif any(child.name.startswith(f"{tid}-") for tid in run_merged):
+                        can_remove = not child.name.startswith(live_prefixes)
+                    elif fleet_db_ok and not child.name.startswith(live_prefixes):
+                        try:
+                            can_remove = (now_ts - child.stat().st_mtime) >= 60.0
+                        except OSError:
+                            can_remove = False
+                    else:
+                        can_remove = False
                     if not can_remove:
                         continue
                     if dry_run:
                         summary["service_dirs_removed"].append(str(child))
                     else:
-                        subprocess.run(["chmod", "-R", "u+w", str(child)], capture_output=True, timeout=30)
-                        shutil.rmtree(child, ignore_errors=True)
+                        services.rmtree_force(child)
                         if not child.exists():
                             summary["service_dirs_removed"].append(str(child))
 
@@ -147,7 +163,7 @@ def run_gc(
                 if dry_run:
                     summary["ephemeral_runs_removed"].append(str(run_dir))
                 else:
-                    shutil.rmtree(run_dir, ignore_errors=True)
+                    services.rmtree_force(run_dir)
                     if not run_dir.exists():
                         summary["ephemeral_runs_removed"].append(str(run_dir))
 
