@@ -181,7 +181,7 @@ class PeerFleetMonitor:
         self._last_scan = 0.0
         self._cached = PeerSnapshot()
         self._repo_cache: dict[str, str] = {}
-        self._run_cache: dict[Path, tuple[int, int, str, frozenset[str]]] = {}
+        self._run_cache: dict[Path, tuple[int, int, str, frozenset[str], frozenset[str]]] = {}
 
     def _same_repo(self, raw_repo: str) -> bool:
         if not raw_repo:
@@ -226,7 +226,7 @@ class PeerFleetMonitor:
 
             cached_entry = self._run_cache.get(resolved)
             if cached_entry and cached_entry[0] == sig[0] and cached_entry[1] == sig[1]:
-                peer_repo, peer_merged = cached_entry[2], cached_entry[3]
+                peer_repo, peer_merged, peer_idle = cached_entry[2], cached_entry[3], cached_entry[4]
             else:
                 state = _read_run_state_ro(run_db)
                 if not state:
@@ -238,7 +238,14 @@ class PeerFleetMonitor:
                     str(tid) for tid, td in tasks.items()
                     if isinstance(td, dict) and td.get("status") == "merged"
                 )
-                self._run_cache[resolved] = (sig[0], sig[1], peer_repo, peer_merged)
+                # Tasks parked in paused/waiting-model/request/ready hold no active worker
+                # session and must not cross-run deadlock active sibling waves.
+                peer_idle = frozenset(
+                    str(tid) for tid, td in tasks.items()
+                    if isinstance(td, dict)
+                    and td.get("status") in ("paused", "waiting-model", "request", "ready", "merged", "skipped")
+                )
+                self._run_cache[resolved] = (sig[0], sig[1], peer_repo, peer_merged, peer_idle)
 
             if not self._same_repo(peer_repo):
                 continue
@@ -247,7 +254,7 @@ class PeerFleetMonitor:
 
             if _run_is_live(resolved):
                 for tid, owns in _read_active_leases_ro(resolved / "fleet.db"):
-                    if owns:
+                    if owns and tid not in peer_idle:
                         leases.append(PeerLease(run_name=resolved.name, task_id=tid, owns=tuple(owns)))
 
         self._cached = PeerSnapshot(merged_ids=frozenset(merged), active_leases=tuple(leases))

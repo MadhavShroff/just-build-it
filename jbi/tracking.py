@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS dispatches (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   task_id TEXT NOT NULL REFERENCES tasks(id), session_id TEXT NOT NULL REFERENCES sessions(id),
-  attempt INTEGER NOT NULL, model TEXT, warm INTEGER NOT NULL, brief_digest TEXT,
+  attempt INTEGER NOT NULL, model TEXT, role TEXT, provider TEXT, warm INTEGER NOT NULL, brief_digest TEXT,
   started_at TEXT NOT NULL, finished_at TEXT, receipt TEXT, verdict TEXT);
 CREATE TABLE IF NOT EXISTS leases (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -253,6 +253,10 @@ class Tracking:
             if "warm" not in columns:
                 raise LeaseError("dispatches table has no mode column")
             self._db.execute("ALTER TABLE dispatches RENAME COLUMN warm TO continuation")
+        if "role" not in columns:
+            self._db.execute("ALTER TABLE dispatches ADD COLUMN role TEXT")
+        if "provider" not in columns:
+            self._db.execute("ALTER TABLE dispatches ADD COLUMN provider TEXT")
         for suffix in ("-wal", "-shm"):
             side = Path(str(self.path) + suffix)
             if side.exists():
@@ -696,8 +700,82 @@ class Tracking:
             db.execute("INSERT INTO merges (task_id,pr_number,head_sha,squash_sha,green_run,merged_at) "
                        "VALUES (?,?,?,?,?,?)", (task_id, pr_number, head_sha, squash_sha, green_run, stamp))
             db.execute("UPDATE tasks SET state='merged', updated_at=? WHERE id=?", (stamp, task_id))
-            return {"task": self._task(task_id, db),
-                    "merge": dict(db.execute("SELECT * FROM merges WHERE task_id=?", (task_id,)).fetchone())}
+            out = {"task": self._task(task_id, db),
+                   "merge": dict(db.execute("SELECT * FROM merges WHERE task_id=?", (task_id,)).fetchone())}
+        self._append_provenance_record(
+            task_id=task_id, pr_number=pr_number, head_sha=head_sha,
+            squash_sha=squash_sha, green_run=green_run, merged_at=stamp,
+            base_commit=out["task"].get("base_commit"),
+        )
+        return out
+
+    def task_model_lineage(self, task_id: str) -> list[dict]:
+        """Return ordered per-dispatch model provenance rows for `task_id`."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT d.id, d.attempt, d.role, d.provider, d.model, d.verdict, "
+                "d.started_at, d.finished_at, c.input_tokens, c.output_tokens, "
+                "c.cache_read, c.cache_write "
+                "FROM dispatches d LEFT JOIN costs c ON c.dispatch_id = d.id "
+                "WHERE d.task_id=? AND d.model IS NOT NULL AND d.model != '' "
+                "ORDER BY d.id ASC",
+                (task_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def format_model_lineage_markdown(self, task_id: str) -> str:
+        """Render a compact Markdown model-lineage table for PR bodies (zero git commit footers)."""
+        rows = self.task_model_lineage(task_id)
+        if not rows:
+            return ""
+        grouped: dict[tuple[str, str], dict] = {}
+        for r in rows:
+            role = str(r.get("role") or "stage")
+            model = str(r.get("model") or "unknown")
+            key = (role, model)
+            slot = grouped.setdefault(key, {"runs": 0, "verdict": "-", "in_tok": 0, "out_tok": 0})
+            slot["runs"] += 1
+            if r.get("verdict"):
+                slot["verdict"] = str(r["verdict"])
+            slot["in_tok"] += int(r.get("input_tokens") or 0)
+            slot["out_tok"] += int(r.get("output_tokens") or 0)
+        lines = [
+            "## Model Lineage",
+            "",
+            "| Role | Model | Runs | Last Verdict | Input Tokens | Output Tokens |",
+            "|---|---|---:|---|---:|---:|",
+        ]
+        for (role, model), info in grouped.items():
+            lines.append(
+                f"| `{role}` | `{model}` | {info['runs']} | `{info['verdict']}` | "
+                f"{info['in_tok']:,} | {info['out_tok']:,} |"
+            )
+        return "\n".join(lines)
+
+    def _append_provenance_record(self, *, task_id: str, pr_number: int, head_sha: str,
+                                  squash_sha: str, green_run: str, merged_at: str,
+                                  base_commit: str | None = None) -> None:
+        """Append one permanent JSON line per merged task to the host provenance ledger."""
+        raw_path = os.environ.get("JBI_PROVENANCE_LEDGER")
+        ledger = Path(raw_path) if raw_path else (Path.home() / ".tangram-dev" / "evidence" / "model-provenance.jsonl")
+        try:
+            dispatches = self.task_model_lineage(task_id)
+            record = {
+                "merged_at": merged_at,
+                "run_id": self.path.parent.name,
+                "task_id": task_id,
+                "pr_number": pr_number,
+                "head_sha": head_sha,
+                "squash_sha": squash_sha,
+                "base_commit": base_commit,
+                "green_run": green_run,
+                "dispatches": dispatches,
+            }
+            ledger.parent.mkdir(parents=True, exist_ok=True)
+            with open(ledger, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+        except Exception:
+            pass
 
     # ---- stage persistence --------------------------------------------------------------
 
@@ -778,11 +856,13 @@ class Tracking:
 
     def renew_dispatch(self, task_id: str, *, model: str | None = None,
                        brief_digest: str | None = None, verdict: str | None = None,
-                       receipt: str | None = None, continuation: bool = True) -> dict:
+                       receipt: str | None = None, continuation: bool = True,
+                       role: str | None = None, provider: str | None = None) -> dict:
         """Append one dispatch under the live lease. The lease, owns, and task state stay as they are."""
         _check_id(task_id, "task")
         for name, value in (("model", model), ("brief_digest", brief_digest),
-                            ("verdict", verdict), ("receipt", receipt)):
+                            ("verdict", verdict), ("receipt", receipt),
+                            ("role", role), ("provider", provider)):
             if value is not None and not isinstance(value, str):
                 raise InvalidInput(f"{name} must be text or None")
         if not isinstance(continuation, bool):
@@ -797,10 +877,11 @@ class Tracking:
                        "WHERE task_id=? AND finished_at IS NULL", (stamp, task_id))
             attempt = db.execute("SELECT COUNT(*) FROM dispatches WHERE task_id=?",
                                  (task_id,)).fetchone()[0] + 1
-            cur = db.execute("INSERT INTO dispatches (task_id,session_id,attempt,model,continuation,brief_digest,"
-                             "started_at,receipt,verdict) VALUES (?,?,?,?,?,?,?,?,?)",
-                             (task_id, lease["session_id"], attempt, model, 1 if continuation else 0,
-                              brief_digest, stamp, receipt, verdict))
+            cur = db.execute("INSERT INTO dispatches (task_id,session_id,attempt,model,role,provider,"
+                             "continuation,brief_digest,started_at,receipt,verdict) "
+                             "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                             (task_id, lease["session_id"], attempt, model, role, provider,
+                              1 if continuation else 0, brief_digest, stamp, receipt, verdict))
             return {"dispatch_id": cur.lastrowid, "task": self._task(task_id, db),
                     "dispatch": dict(db.execute("SELECT * FROM dispatches WHERE id=?",
                                                 (cur.lastrowid,)).fetchone()),

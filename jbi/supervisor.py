@@ -1342,8 +1342,11 @@ class Supervisor:
             history = self.tracking.session_history(history_key) if (attempt > 0 and is_implement) else []
             digest = hashlib.sha256(brief.read_bytes()).hexdigest() if brief else None
             continuation = bool(history)
+            role_label = stage_key.removeprefix(f"s-{task_id}-") if stage_key.startswith(f"s-{task_id}-") else stage_key
             dispatch = self.tracking.renew_dispatch(task_id, model=model, brief_digest=digest,
-                                                    continuation=continuation)
+                                                    continuation=continuation,
+                                                    role=role_label or None,
+                                                    provider=provider or None)
             self.active_dispatch[sid] = dispatch["dispatch_id"]
             return {**dispatch, "continuation": continuation,
                     "history": history, "history_session_id": history_key,

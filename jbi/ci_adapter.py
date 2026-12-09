@@ -127,7 +127,14 @@ class CIAdapter:
     def push_branch(self, repo: Path, branch: str) -> None:
         # HOST_CONFIG disables the repository's hooks (a pre-push guard would reject
         # every `jbi/<task>` branch under a tmux session), monitors, and external diff.
-        self._exec(["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-C", str(repo), "push", "-u", "origin", branch], repo)
+        # Fetch the remote branch first (best-effort if new) and push with --force-with-lease
+        # so rebased/rebuilt jbi/<task> branches never fail non-fast-forward.
+        try:
+            self.runner(["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-C", str(repo), "fetch", "-q", "origin", branch], repo)
+        except Exception:
+            pass
+        self._exec(["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-C", str(repo),
+                    "push", "--force-with-lease", "-u", "origin", branch], repo)
 
     def find_or_create_draft_pr(self, repo: Path, *, branch: str, base: str, title: str, body: str) -> int:
         listed = self._exec(["gh", "pr", "list", "--head", branch, "--state", "open",
@@ -244,8 +251,21 @@ class CIAdapter:
                 pass
         self.push_branch(repo, branch)
         title = task.get("title") or tid
+        pr_body = task.get("goal") or title
+        if tracking is not None and hasattr(tracking, "format_model_lineage_markdown"):
+            try:
+                lineage_md = tracking.format_model_lineage_markdown(tid)
+                if lineage_md:
+                    pr_body = f"{pr_body.rstrip()}\n\n{lineage_md}"
+            except Exception:
+                pass
         pr_number = self.find_or_create_draft_pr(repo, branch=branch, base=base, title=title,
-                                                 body=task.get("goal") or title)
+                                                 body=pr_body)
+        if "## Model Lineage" in pr_body:
+            try:
+                self.runner(["gh", "pr", "edit", str(pr_number), "--body", pr_body], repo)
+            except Exception:
+                pass
         reply = self._queue(repo, verb, pr_number, head_sha)
         reply = {**reply, "bound": {"task": tid, "verb": verb, "pr_number": pr_number, "head_sha": head_sha,
                                     "base": base, "base_commit": base_commit}}

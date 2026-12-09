@@ -66,6 +66,15 @@ QUOTA_RESET_CEILING_S = 8 * 86400.0
 # Fallback refresh probe delay when a clear subscription-usage exhaustion error
 # does not include a parseable reset timestamp.
 QUOTA_FALLBACK_COOLDOWN_S = 900.0
+# Billing/entitlement failures (e.g., payment past due) require operator renewal;
+# circuit-break for 24h instead of thrashing every 900s (`jbi model` clears immediately).
+BILLING_CIRCUIT_BREAK_S = 86400.0
+BILLING_ERROR_RE = re.compile(
+    r"can't\s+use\s+your\s+claude\s+subscription"
+    r"|payment\s+is\s+past\s+due"
+    r"|subscription.{0,30}past\s+due",
+    re.IGNORECASE,
+)
 
 # Transient server throttling that explicitly states it is NOT an account usage limit.
 TRANSIENT_LIMIT_RE = re.compile(
@@ -300,7 +309,12 @@ def detect_exhaustion(
         if not SUBSCRIPTION_EXHAUSTION_RE.search(body):
             continue
         reset_s = _parse_reset_body(body, now=now)
-        cooldown_s = (reset_s + QUOTA_RESET_MARGIN_S) if reset_s is not None else float(fallback_cooldown_s)
+        if reset_s is not None:
+            cooldown_s = reset_s + QUOTA_RESET_MARGIN_S
+        elif BILLING_ERROR_RE.search(body):
+            cooldown_s = BILLING_CIRCUIT_BREAK_S
+        else:
+            cooldown_s = float(fallback_cooldown_s)
         return ExhaustionEvent(
             provider=prov,
             model=mod,

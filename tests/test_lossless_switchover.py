@@ -69,6 +69,7 @@ class LosslessSwitchoverTests(unittest.TestCase):
             sup._store_lite_spec = lambda *a, **kw: None
             sup._persist_cooldowns = lambda: None
             sup._stopping = None
+            sup.services_config = None
             sup.store = SimpleNamespace(
                 snapshot=lambda: (1, {
                     "config": {
