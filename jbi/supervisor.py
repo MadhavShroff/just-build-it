@@ -1361,14 +1361,17 @@ class Supervisor:
         lease = self._task_lease(task_id, cwd)
         raw_max_turns = int(rigor.task_timeouts(task)["max_turns"])
         max_turns = raw_max_turns if role == "implement" else min(raw_max_turns, 16)
+        is_local = str(model or "").startswith("anthropic-local-")
         eff_timeout = float(timeout_sec or 1800) if role == "implement" else min(float(timeout_sec or 1080), 1080.0)
+        if is_local and role == "implement":
+            eff_timeout = max(eff_timeout, 2700.0)
         spec = {"tracking": str(self.tracking.path), "workdir": str(cwd), "model": model,
                 "task_id": task_id, "role": role, "owns": lease["owns"], "session_id": dispatch["session_id"],
                 "history_session_id": dispatch["history_session_id"],
                 "dispatch_id": dispatch["dispatch_id"], "continuation": dispatch["continuation"],
                 "receipt": str(receipt), "checkpoint": str(base / "checkpoint.json"),
                 "timeout_sec": eff_timeout, "max_turns": max_turns,
-                "effort": rigor.effort_for(role, task=task, attempts=attempt), "brief": brief.read_text(encoding="utf-8"),
+                "effort": rigor.effort_for(role, task=task, attempts=attempt, model=model), "brief": brief.read_text(encoding="utf-8"),
                 "repo_context": json.dumps(self.store.read("/plan/prd") or {}, sort_keys=True),
                 "frozen_contracts": json.dumps(task.get("contracts") or [], sort_keys=True),
                 "usage_path": str(base / "usage.json")}

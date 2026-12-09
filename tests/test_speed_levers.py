@@ -307,6 +307,10 @@ class HostGuardPreflightTests(unittest.TestCase):
 
             self.assertEqual(admitted, ["FREE"], "Disjoint ready task must admit while M1 is passively merging, and overlapping SIB must wait")
 
+    def test_local_models_receive_full_xhigh_reasoning_effort(self) -> None:
+        self.assertEqual(rigor.effort_for("implement", model="anthropic-local-inkling-2-mini"), "xhigh")
+        self.assertEqual(rigor.effort_for("implement", model="gemini-4-hydrogen-medium"), "medium")
+
 
 if __name__ == "__main__":
     unittest.main()

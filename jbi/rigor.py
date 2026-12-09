@@ -208,11 +208,13 @@ def effective(task: dict, config: dict) -> tuple[str, str]:
     return rigor_name, override.get("profile") or config["profile"]
 
 
-def effort_for(role: str, task: dict | None = None, attempts: int = 0) -> str:
-    """Return the reasoning effort for `role`, escalating `implement` after repeated failures."""
+def effort_for(role: str, task: dict | None = None, attempts: int = 0, model: str | None = None) -> str:
+    """Return the reasoning effort for `role`, using full `xhigh` reasoning on local models."""
     override = (task or {}).get("override") or {}
     if isinstance(override.get("effort"), str) and override["effort"].strip():
         return override["effort"].strip()
+    if str(model or "").startswith("anthropic-local-"):
+        return "xhigh"
     base = EFFORT_BY_ROLE.get(role, "medium")
     if role == "implement" and attempts >= ESCALATE_AFTER and base in ("low", "medium"):
         return "high"
