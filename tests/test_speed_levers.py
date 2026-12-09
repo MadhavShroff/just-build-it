@@ -311,6 +311,44 @@ class HostGuardPreflightTests(unittest.TestCase):
         self.assertEqual(rigor.effort_for("implement", model="anthropic-local-inkling-2-mini"), "xhigh")
         self.assertEqual(rigor.effort_for("implement", model="gemini-4-hydrogen-medium"), "medium")
 
+    def test_local_models_receive_32k_max_output_tokens_in_lite_spec(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, _base = _init_repo(root)
+            store = Store(
+                root / "run.db",
+                initial_state(
+                    "r-local-32k", "2026-12-09T00:00:00Z",
+                    name="test", mode="execute", target=str(repo),
+                    max_sessions=1, lanes=1, tmux="jbi-test",
+                ),
+            )
+            self.addCleanup(store.close)
+            store.commit(
+                "plan",
+                Changes()
+                .set("plan", "tasks", {"T1": {"id": "T1", "title": "t1", "status": "running", "owns": ["a.py"], "deps": []}})
+                .set("plan", "order", ["T1"])
+                .set("plan", "accepted", True),
+            )
+            sup = supervisor.Supervisor(store, repo, root / "run")
+            self.addCleanup(sup.tracking.close)
+            brief = root / "brief.md"
+            brief.write_text("implement T1", encoding="utf-8")
+            local_spec_path = sup._store_lite_spec(
+                "T1", "implement", repo, "anthropic-local-inkling-2-mini", 0,
+                brief, root / "r-implement-1.txt", root / "s1", 1800.0, provider="glm",
+            )
+            cloud_spec_path = sup._store_lite_spec(
+                "T1", "implement", repo, "gemini-4-hydrogen-medium", 0,
+                brief, root / "r-implement-2.txt", root / "s2", 1800.0, provider="agy",
+            )
+            local_spec = json.loads(local_spec_path.read_text(encoding="utf-8"))
+            cloud_spec = json.loads(cloud_spec_path.read_text(encoding="utf-8"))
+            self.assertEqual(local_spec["max_output_tokens"], 32768)
+            self.assertEqual(local_spec["effort"], "xhigh")
+            self.assertEqual(cloud_spec["max_output_tokens"], 16384)
+
 
 if __name__ == "__main__":
     unittest.main()

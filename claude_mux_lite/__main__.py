@@ -790,13 +790,16 @@ def main(arguments: list[str]) -> int:
                             {"role": "assistant", "content": [{"type": "text", "text": result.final_text}]}]
                            if result.final_text else [])
             else:
+                max_out = int(spec.get("max_output_tokens") or (
+                    32768 if str(spec.get("model") or "").startswith("anthropic-local-") else 16384
+                ))
                 harness = LiteHarness(
                     workdir=Path(spec["workdir"]), model=spec["model"], task_id=spec["task_id"],
                     tracking=tracking, owns=tuple(spec["owns"]), session=history,
                     receipt=Path(spec["receipt"]) if spec.get("receipt") else None,
                     checkpoint=Path(spec["checkpoint"]), timeout_sec=timeout_sec,
                     before_turn=inbox, on_progress=progress,
-                    max_turns=max_turns, effort=spec.get("effort", "high"),
+                    max_turns=max_turns, max_output_tokens=max_out, effort=spec.get("effort", "high"),
                     repo_context=spec.get("repo_context", ""), frozen_contracts=spec.get("frozen_contracts", ""),
                     wrap_up_final_turn=is_readonly_stage, require_receipt_line=is_jbi_stage,
                     services_channel=Path(spec["services_channel"]) if spec.get("services_channel") else None,
