@@ -1076,7 +1076,7 @@ class Sessions(Base):
 
     def test_autocompact_thresholds_and_mid_session_compaction(self):
         self.assertEqual(H.context_window_for("anthropic-local-inkling-2-mini"), 262_144)
-        self.assertEqual(H.compact_threshold_for("anthropic-local-inkling-2-mini"), 131_072)
+        self.assertEqual(H.compact_threshold_for("anthropic-local-inkling-2-mini"), 65_536)
         self.assertEqual(H.compact_threshold_for("anthropic-glm-5-turbo"), 102_400)
         self.assertEqual(H.compact_threshold_for("anthropic-glm-5-4"), 524_288)
         self.assertEqual(H.compact_threshold_for("gemini-4-neon-medium"), 500_000)
@@ -1095,7 +1095,7 @@ class Sessions(Base):
         progress_lines: list[str] = []
         h_ink = H.LiteHarness(workdir=self.repo, model="anthropic-local-inkling-2-mini", task_id="t1",
                               tracking=self.tr, owns=("src",), transport=Script())
-        self.assertEqual(h_ink.compact_threshold, 131_072)
+        self.assertEqual(h_ink.compact_threshold, 65_536)
         h_ink._finish(H.HarnessResult())
         h = self.harness(t, compact_threshold=950, on_progress=progress_lines.append)
         res = h.run("implement task t1 with full brief preserved")

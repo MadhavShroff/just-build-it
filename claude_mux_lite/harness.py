@@ -69,7 +69,10 @@ def context_window_for(model: str) -> int:
 
 
 def compact_threshold_for(model: str) -> int:
-    """Autocompact at 50 percent of the model's context window."""
+    """Autocompact at 50 percent of the context window, capped at 65,536 for local Inkling 4-slot KV headroom."""
+    m = str(model or "").strip().lower()
+    if "inkling-2-mini" in m:
+        return 65_536
     return context_window_for(model) // 2
 
 
