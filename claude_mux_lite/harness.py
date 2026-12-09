@@ -39,8 +39,104 @@ READ_MAX_LINES = 400
 READ_MAX_CHARS = 24000
 BASH_OUT_MAX = 16000
 RECEIPT_MAX = 8000
+MAX_COMPACTIONS = 6
 RETRYABLE_HTTP = frozenset({429, 500, 502, 503, 504, 529})
 RECEIPT_LINE = re.compile(r"^BRIEF\s+\S+\s*\|\s*(?:[0-9a-f]{7,64}|uncommitted)\s*\|\s*(?:PASS|FAIL)\s*$")
+COMPACT_PROMPT = (
+    "Create a factual technical checkpoint of the work completed in the turns above so execution can continue "
+    "cleanly after context compaction without re-reading unchanged files.\n"
+    "Do not call any tools in this reply. Write plain text with these five sections in order:\n"
+    "1. Progress & Current State\n"
+    "2. Technical Decisions & Invariants Verified\n"
+    "3. Files Read or Modified (exact workspace paths and current state)\n"
+    "4. Commands & Test Results (exact commands, exit codes, and remaining failures)\n"
+    "5. Concrete Next Step"
+)
+
+
+def context_window_for(model: str) -> int:
+    """Return the configured context window for `model` matching context-policy.json."""
+    m = str(model or "").strip().lower()
+    if "inkling-2-mini" in m:
+        return 262_144
+    if "glm-5-turbo" in m:
+        return 204_800
+    if m.startswith("claude-haiku-"):
+        return 200_000
+    if m.startswith(("anthropic-glm-5-", "anthropic-morph-", "anthropic-local-flash-next")):
+        return 1_048_576
+    return 1_000_000
+
+
+def compact_threshold_for(model: str) -> int:
+    """Autocompact at 50 percent of the model's context window."""
+    return context_window_for(model) // 2
+
+
+def _value_chars(obj: Any) -> int:
+    if isinstance(obj, str):
+        return len(obj)
+    if isinstance(obj, list):
+        return sum(_value_chars(x) for x in obj)
+    if isinstance(obj, dict):
+        return sum(len(str(k)) + _value_chars(v) for k, v in obj.items() if k != "cache_control")
+    return 0
+
+
+def estimate_context_tokens(system: list[dict], messages: list[dict]) -> int:
+    """Conservative UTF-8 token estimate (~4 chars/token) across system and message blocks."""
+    return (_value_chars(system) + _value_chars(messages)) // 4
+
+
+def _deterministic_checkpoint(messages: list[dict]) -> str:
+    """Loss-minimizing structural fallback summary when an LLM summary turn is unavailable."""
+    notes: list[str] = []
+    files: list[str] = []
+    cmds: list[str] = []
+    results_tail: list[str] = []
+    for msg in messages:
+        content = msg.get("content")
+        blocks = content if isinstance(content, list) else [{"type": "text", "text": str(content or "")}]
+        for b in blocks:
+            if not isinstance(b, dict):
+                continue
+            btype = b.get("type")
+            if btype == "text":
+                txt = str(b.get("text") or "").strip()
+                if txt:
+                    notes.append(txt[:400])
+            elif btype == "tool_use":
+                name = str(b.get("name") or "?")
+                inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+                if name in ("read_file", "write_file", "edit_file", "list_dir", "grep_files"):
+                    p = str(inp.get("path") or inp.get("pattern") or ".")
+                    entry = f"{name}({p})"
+                    if entry not in files:
+                        files.append(entry)
+                elif name == "bash":
+                    cmds.append(str(inp.get("command") or "")[:240])
+                else:
+                    cmds.append(f"{name}({inp.get('action', '')})")
+            elif btype == "tool_result":
+                raw = str(b.get("content") or "").strip()
+                if raw:
+                    lines = raw.splitlines()
+                    head = " | ".join(lines[:3])[:240]
+                    tail = (" ... " + " | ".join(lines[-2:])[:200]) if len(lines) > 3 else ""
+                    results_tail.append(head + tail)
+    return "\n".join([
+        "1. Progress & Current State",
+        *(f"- {n}" for n in (notes[-8:] or ["Completed earlier exploration and edits."])),
+        "2. Technical Decisions & Invariants Verified",
+        "- Preserved original brief, owned-path lease boundaries, and recent verbatim turns.",
+        "3. Files Read or Modified",
+        *(f"- {f}" for f in (files[-25:] or ["(none recorded)"])),
+        "4. Commands & Test Results",
+        *(f"- cmd: {c}" for c in cmds[-12:]),
+        *(f"- out: {r}" for r in results_tail[-10:]),
+        "5. Concrete Next Step",
+        "- Continue from the verbatim recent turns below until acceptance and receipt succeed.",
+    ])
 
 
 @dataclass(frozen=True)
@@ -1841,6 +1937,7 @@ class LiteHarness(ToolExecutor):
                  checkpoint: Path | None = None,
                  wrap_up_final_turn: bool = False,
                  require_receipt_line: bool = False,
+                 compact_threshold: int | None = None,
                  allowed_commits: bool = False, sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic,
                  services_channel: Path | None = None, services_dir: Path | None = None,
@@ -1860,6 +1957,8 @@ class LiteHarness(ToolExecutor):
         self.max_turns, self.max_output_tokens, self.effort = max_turns, max_output_tokens, effort
         self.wrap_up_final_turn = wrap_up_final_turn
         self.require_receipt_line = require_receipt_line
+        self.compact_threshold = compact_threshold_for(model) if compact_threshold is None else int(compact_threshold)
+        self.compactions = 0
         self.timeout_sec = timeout_sec
         self.system = build_system(repo_context, frozen_contracts)
         self.before_run, self.sleep = before_run, sleep
@@ -1888,11 +1987,14 @@ class LiteHarness(ToolExecutor):
         deadline = self.clock() + self.timeout_sec
         last_text = ""
         non_receipt_nudges = 0
+        tracked_prompt_tokens = 0
         try:
             for turn in range(1, self.max_turns + 1):
                 message = self.before_turn() if self.before_turn else ""
                 if message:
                     self._messages.append({"role": "user", "content": [{"type": "text", "text": message}]})
+                    if tracked_prompt_tokens:
+                        tracked_prompt_tokens += max(1, len(message) // 4)
                 if self.clock() >= deadline:
                     return self._fail(result, "timeout", last_text, timed_out=True, code=124)
                 final_wrap_up = self.wrap_up_final_turn and self.max_turns >= 4 and turn == self.max_turns
@@ -1901,6 +2003,8 @@ class LiteHarness(ToolExecutor):
                         "Final turn reached: do not call any more tools. Emit your complete "
                         "BRIEF <task> | <sha-or-uncommitted> | PASS or FAIL receipt now based on the evidence gathered."
                     )}]})
+                elif self._maybe_compact(turn, deadline, tracked_prompt_tokens, last_text):
+                    tracked_prompt_tokens = 0
                 if self.on_progress is not None:
                     self.on_progress(f"[jbi.lite] task={self.task_id} turn={turn} model={self.model} request")
                 payload = build_payload(model=self.model, max_tokens=self.max_output_tokens,
@@ -1911,10 +2015,14 @@ class LiteHarness(ToolExecutor):
                     return self._fail(result, err[1], last_text, timed_out=err[0] == "timeout",
                                       code=124 if err[0] == "timeout" else 1)
                 result.turns = turn
-                self.usage = add_usage(self.usage, parse_usage(resp.get("usage")))
+                turn_usage = parse_usage(resp.get("usage"))
+                self.usage = add_usage(self.usage, turn_usage)
                 result.usage = self.usage
+                api_in = (turn_usage.input_tokens or 0) + (turn_usage.cache_read or 0) + (turn_usage.cache_write or 0)
                 content = resp.get("content")
                 blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+                if api_in > 0:
+                    tracked_prompt_tokens = api_in + (turn_usage.output_tokens or max(1, _value_chars(blocks) // 4))
                 texts = [str(b.get("text") or "") for b in blocks if b.get("type") == "text"]
                 if any(t.strip() for t in texts):
                     last_text = "\n".join(t for t in texts if t.strip())
@@ -1934,11 +2042,14 @@ class LiteHarness(ToolExecutor):
                     if (self.require_receipt_line and turn < self.max_turns
                             and non_receipt_nudges < 2 and not RECEIPT_LINE.match(first_line)):
                         non_receipt_nudges += 1
-                        self._messages.append({"role": "user", "content": [{"type": "text", "text": (
+                        nudge = (
                             "Your reply did not start with a valid receipt header. If you intended to call a tool, "
                             "invoke the tool directly instead of printing JSON. When finished, start line 1 with: "
                             f"BRIEF {self.task_id} | <sha-or-uncommitted> | PASS or FAIL."
-                        )}]})
+                        )
+                        self._messages.append({"role": "user", "content": [{"type": "text", "text": nudge}]})
+                        if tracked_prompt_tokens:
+                            tracked_prompt_tokens += max(1, len(nudge) // 4)
                         self._save(turn, last_text)
                         continue
                     result.final_text = last_text
@@ -1953,6 +2064,8 @@ class LiteHarness(ToolExecutor):
                     self.on_progress(f"[jbi.lite] task={self.task_id} turn={turn} tools={tool_summary}")
                 results = [self._tool_result(b, deadline) for b in uses]
                 self._messages.append({"role": "user", "content": results})
+                if tracked_prompt_tokens:
+                    tracked_prompt_tokens += max(1, _value_chars(results) // 4)
                 self._save(turn, last_text)
             return self._fail(result, f"max_turns {self.max_turns} reached", last_text, code=2)
         finally:
@@ -1960,6 +2073,70 @@ class LiteHarness(ToolExecutor):
             self._finish(result)
 
     # -- internals --
+    def _select_compact_cut(self) -> int:
+        """Choose an assistant turn index >= 3 so messages[0] and recent intact pairs stay verbatim."""
+        if len(self._messages) < 5 or self._messages[0].get("role") != "user":
+            return 0
+        tail_budget = max(512, self.compact_threshold // 4)
+        tail_tokens = 0
+        chosen = 0
+        for idx in range(len(self._messages) - 1, 2, -1):
+            tail_tokens += max(1, _value_chars(self._messages[idx]) // 4)
+            if self._messages[idx].get("role") == "assistant":
+                if chosen == 0:
+                    chosen = idx
+                elif tail_tokens <= tail_budget:
+                    chosen = idx
+                else:
+                    break
+        return chosen if chosen >= 3 else 0
+
+    def _maybe_compact(self, turn: int, deadline: float, tracked_tokens: int, last_text: str) -> bool:
+        """Fold older middle turns at 50 percent of the context window while keeping TOOLS for KV cache hits."""
+        if self.compact_threshold <= 0 or self.compactions >= MAX_COMPACTIONS:
+            return False
+        est_tokens = max(estimate_context_tokens(self.system, self._messages), tracked_tokens)
+        if est_tokens < self.compact_threshold:
+            return False
+        cut_idx = self._select_compact_cut()
+        if cut_idx < 3 or self.clock() >= deadline:
+            return False
+        middle = self._messages[1:cut_idx]
+        summary_messages = [
+            *copy.deepcopy(self._messages[:cut_idx]),
+            {"role": "user", "content": [{"type": "text", "text": COMPACT_PROMPT}]},
+        ]
+        # Keep TOOLS unchanged in the payload prefix so local/cloud KV caches reuse the full prompt prefix.
+        payload = build_payload(model=self.model, max_tokens=self.max_output_tokens,
+                                effort=self.effort, system=self.system, messages=summary_messages,
+                                tools=None)
+        resp, err = self._call(payload, deadline)
+        summary_text = ""
+        if not err and isinstance(resp, dict):
+            self.usage = add_usage(self.usage, parse_usage(resp.get("usage")))
+            content = resp.get("content")
+            blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+            texts = [str(b.get("text") or "").strip() for b in blocks if b.get("type") == "text"]
+            summary_text = "\n\n".join(t for t in texts if t)
+        if not summary_text:
+            summary_text = _deterministic_checkpoint(middle)
+        checkpoint_pair = [
+            {"role": "assistant", "content": [{"type": "text", "text": (
+                f"<context_checkpoint>\n{summary_text}\n</context_checkpoint>"
+            )}]},
+            {"role": "user", "content": [{"type": "text", "text": (
+                "Context checkpoint recorded. Continue the task from the checkpoint and recent turns below."
+            )}]},
+        ]
+        self._messages = [self._messages[0], *checkpoint_pair, *self._messages[cut_idx:]]
+        self.compactions += 1
+        after_tokens = estimate_context_tokens(self.system, self._messages)
+        if self.on_progress is not None:
+            self.on_progress(f"[jbi.lite] task={self.task_id} turn={turn} autocompact#{self.compactions} "
+                             f"tokens~{est_tokens}->{after_tokens} folded_msgs={len(middle)}")
+        self._save(turn, last_text)
+        return True
+
     def _check_before_run(self) -> str | None:
         try:
             if self.before_run is not None:

@@ -1074,6 +1074,65 @@ class Sessions(Base):
         self.harness(t, receipt=rdir / "r2.txt").run("b")
         self.assertFalse((rdir / "r2.txt").exists())
 
+    def test_autocompact_thresholds_and_mid_session_compaction(self):
+        self.assertEqual(H.context_window_for("anthropic-local-inkling-2-mini"), 262_144)
+        self.assertEqual(H.compact_threshold_for("anthropic-local-inkling-2-mini"), 131_072)
+        self.assertEqual(H.compact_threshold_for("anthropic-glm-5-turbo"), 102_400)
+        self.assertEqual(H.compact_threshold_for("anthropic-glm-5-4"), 524_288)
+        self.assertEqual(H.compact_threshold_for("gemini-4-neon-medium"), 500_000)
+
+        (self.repo / "src" / "big.txt").write_text("\n".join(f"line-{i}-" + ("x" * 60) for i in range(60)))
+        t = Script(
+            reply(use("u1", "read_file", path="src/big.txt"), usage={"input_tokens": 200, "output_tokens": 40}),
+            reply(use("u2", "list_dir", path="src"), usage={"input_tokens": 900, "output_tokens": 40}),
+            # Compaction call fires before turn 3 because threshold=950 is exceeded:
+            reply(text("1. Progress\nRead big.txt and listed src.\n5. Next\nEmit receipt."),
+                  usage={"input_tokens": 1100, "output_tokens": 35}),
+            # Turn 3 runs on the compacted history:
+            reply(text("BRIEF t1 | uncommitted | PASS\nDID: compacted cleanly"),
+                  usage={"input_tokens": 350, "output_tokens": 25}),
+        )
+        progress_lines: list[str] = []
+        h_ink = H.LiteHarness(workdir=self.repo, model="anthropic-local-inkling-2-mini", task_id="t1",
+                              tracking=self.tr, owns=("src",), transport=Script())
+        self.assertEqual(h_ink.compact_threshold, 131_072)
+        h_ink._finish(H.HarnessResult())
+        h = self.harness(t, compact_threshold=950, on_progress=progress_lines.append)
+        res = h.run("implement task t1 with full brief preserved")
+        self.assertEqual(res.exit_code, 0)
+        self.assertEqual(h.compactions, 1)
+        self.assertEqual(res.turns, 3)
+        # Compaction usage is included in total usage accounting:
+        self.assertEqual(res.usage.input_tokens, 200 + 900 + 1100 + 350)
+        self.assertEqual(res.usage.output_tokens, 40 + 40 + 35 + 25)
+        # Compaction payload kept TOOLS intact for KV prefix cache reuse:
+        self.assertIn("tools", t.payloads[2])
+        self.assertTrue(len(t.payloads[2]["tools"]) >= 6)
+        # Post-compact turn 3 preserves brief at messages[0], checkpoint at messages[1..2], and recent pair at [3..4]:
+        compacted_msgs = t.payloads[3]["messages"]
+        self.assertEqual([m["role"] for m in compacted_msgs], ["user", "assistant", "user", "assistant", "user"])
+        self.assertIn("implement task t1 with full brief preserved", json.dumps(compacted_msgs[0]))
+        self.assertIn("<context_checkpoint>", json.dumps(compacted_msgs[1]))
+        self.assertIn("Read big.txt and listed src.", json.dumps(compacted_msgs[1]))
+        self.assertEqual(compacted_msgs[3]["content"][0]["id"], "u2")
+        self.assertEqual(compacted_msgs[4]["content"][0]["tool_use_id"], "u2")
+        self.assertTrue(any("autocompact#1" in line for line in progress_lines))
+
+    def test_autocompact_deterministic_fallback_when_summary_has_no_text(self):
+        (self.repo / "src" / "big2.txt").write_text("\n".join(f"row-{i}-" + ("y" * 60) for i in range(60)))
+        t = Script(
+            reply(use("u1", "read_file", path="src/big2.txt")),
+            reply(use("u2", "list_dir", path="src")),
+            # Compaction turn returns a stray tool_use with no text -> deterministic fallback kicks in:
+            reply(use("u_stray", "list_dir", path=".")),
+            reply(text("BRIEF t1 | uncommitted | PASS")),
+        )
+        h = self.harness(t, compact_threshold=900)
+        res = h.run("brief text")
+        self.assertEqual(res.exit_code, 0)
+        self.assertEqual(h.compactions, 1)
+        self.assertIn("read_file(src/big2.txt)", json.dumps(t.payloads[3]["messages"][1]))
+
 
 class Bash(Base):
     def test_fence_refuses_stash_and_escapes(self):

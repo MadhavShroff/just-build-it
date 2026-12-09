@@ -793,6 +793,7 @@ def main(arguments: list[str]) -> int:
                 max_out = int(spec.get("max_output_tokens") or (
                     32768 if str(spec.get("model") or "").startswith("anthropic-local-") else 16384
                 ))
+                compact_at = spec.get("compact_threshold")
                 harness = LiteHarness(
                     workdir=Path(spec["workdir"]), model=spec["model"], task_id=spec["task_id"],
                     tracking=tracking, owns=tuple(spec["owns"]), session=history,
@@ -802,6 +803,7 @@ def main(arguments: list[str]) -> int:
                     max_turns=max_turns, max_output_tokens=max_out, effort=spec.get("effort", "high"),
                     repo_context=spec.get("repo_context", ""), frozen_contracts=spec.get("frozen_contracts", ""),
                     wrap_up_final_turn=is_readonly_stage, require_receipt_line=is_jbi_stage,
+                    compact_threshold=int(compact_at) if compact_at is not None else None,
                     services_channel=Path(spec["services_channel"]) if spec.get("services_channel") else None,
                     services_dir=Path(spec["services_dir"]) if spec.get("services_dir") else None,
                     home_allow=tuple(str(x) for x in spec.get("home_allow") or ()),
