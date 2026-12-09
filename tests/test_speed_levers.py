@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -230,6 +231,7 @@ class HostGuardPreflightTests(unittest.TestCase):
             store.commit("init", Changes().set("config", "dry_run", False))
             sup = supervisor.Supervisor(store, repo, root / "run")
             self.addCleanup(sup.tracking.close)
+            sup._reconcile_quota_pause = lambda: False  # type: ignore[method-assign]
 
             ok, notes = sup._run_host_pre_merge_checks("T1", repo, "main")
             self.assertFalse(ok)
@@ -250,6 +252,7 @@ class HostGuardPreflightTests(unittest.TestCase):
             self.addCleanup(store.close)
             sup = supervisor.Supervisor(store, repo, root / "run")
             self.addCleanup(sup.tracking.close)
+            sup._reconcile_quota_pause = lambda: False  # type: ignore[method-assign]
             self.assertFalse(sup._needs_llm_dry_run({"id": "B1", "services": ["mongo", "redis"]}))
             self.assertTrue(sup._needs_llm_dry_run({"id": "U1", "services": ["mongo", "ui-standalone"]}))
             self.assertTrue(sup._needs_llm_dry_run({"id": "B2", "dry_run_required": True}))
@@ -259,6 +262,50 @@ class HostGuardPreflightTests(unittest.TestCase):
             self.assertTrue(ok)
             self.assertIn("dry-run skipped", detail)
             self.assertIsNone(model)
+
+    def test_merging_tasks_do_not_starve_max_sessions_but_still_hold_owns(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, _base = _init_repo(root)
+            store = Store(
+                root / "run.db",
+                initial_state(
+                    "r-merge-slots", "2026-12-09T00:00:00Z",
+                    name="test", mode="execute", target=str(repo),
+                    max_sessions=1, lanes=2, tmux="jbi-test",
+                ),
+            )
+            self.addCleanup(store.close)
+            tasks = {
+                "M1": {"id": "M1", "title": "M1", "status": "merging", "owns": ["src/a.ts"], "deps": [], "wave": 1},
+                "SIB": {"id": "SIB", "title": "SIB", "status": "ready", "owns": ["src/a.ts"], "deps": [], "wave": 1},
+                "FREE": {"id": "FREE", "title": "FREE", "status": "ready", "owns": ["src/b.ts"], "deps": [], "wave": 1},
+            }
+            store.commit(
+                "plan",
+                Changes()
+                .set("plan", "tasks", tasks)
+                .set("plan", "order", ["M1", "SIB", "FREE"])
+                .set("plan", "accepted", True),
+            )
+            sup = supervisor.Supervisor(store, repo, root / "run")
+            self.addCleanup(sup.tracking.close)
+            sup._reconcile_quota_pause = lambda: False  # type: ignore[method-assign]
+
+            gate_ev = threading.Event()
+            admitted: list[str] = []
+            sup._run_task = lambda tid: admitted.append(tid)  # type: ignore[method-assign]
+            m1_thread = threading.Thread(target=gate_ev.wait, daemon=True)
+            m1_thread.start()
+            self.addCleanup(gate_ev.set)
+            sup._running["M1"] = m1_thread
+
+            sup._admit()
+            for th in list(sup._running.values()):
+                if th is not m1_thread:
+                    th.join(timeout=2.0)
+
+            self.assertEqual(admitted, ["FREE"], "Disjoint ready task must admit while M1 is passively merging, and overlapping SIB must wait")
 
 
 if __name__ == "__main__":

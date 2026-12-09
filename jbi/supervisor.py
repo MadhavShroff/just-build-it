@@ -1970,19 +1970,23 @@ class Supervisor:
             if admit_err:
                 return
             running = [t for t, th in self._running.items() if th.is_alive()]
-            active_running = [t for t in running if t not in self._waiting_for_lease]
+            active_running = [
+                t for t in running
+                if t not in self._waiting_for_lease
+                and (plan["tasks"].get(t) or {}).get("status") not in ("merging", "queued")
+            ]
             live_lease_tasks = [
                 str(row["task_id"])
                 for row in self.tracking.fleet()["leases"]
                 if row.get("released_at") is None and str(row.get("task_id") or "") in plan["tasks"]
             ]
-            active_holders = list(dict.fromkeys([*active_running, *live_lease_tasks]))
+            active_holders = list(dict.fromkeys([*running, *live_lease_tasks]))
             additive = self._additive_paths()
             for tid in waves.prioritize_ready(plan, config=config):
-                if len(active_running) >= config["max_sessions"]:
-                    break
                 task_doc = plan["tasks"][tid]
                 merge_only = self._is_merge_only(tid, task_doc, config)
+                if not merge_only and len(active_running) >= config["max_sessions"]:
+                    continue
                 if quota_paused and not merge_only:
                     continue
                 others = [h for h in active_holders if h != tid]
@@ -2018,7 +2022,8 @@ class Supervisor:
                 thread = threading.Thread(target=self._run_task, args=(tid,), name=f"jbi-{tid}", daemon=True)
                 self._running[tid] = thread
                 running.append(tid)
-                active_running.append(tid)
+                if not merge_only:
+                    active_running.append(tid)
                 active_holders.append(tid)
                 thread.start()
 
