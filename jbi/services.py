@@ -652,6 +652,7 @@ class Running:
     socket: Path
     uri: str
     container: str | None = None
+    built_image: str | None = None
     bridges: list[Bridge] = field(default_factory=list)
     listen_dir: Path | None = None
 
@@ -890,6 +891,16 @@ class ServiceManager:
                     stopped.append(name)
             if stopped:
                 self._write_manifest(lease)
+                has_code_backed = any(
+                    r.spec.kind == "process" or bool(r.spec.build_context)
+                    for r in lease.running.values()
+                )
+                lease_root = getattr(lease, "root", None)
+                if not has_code_backed and isinstance(lease_root, Path) and lease_root.is_dir():
+                    for child in list(lease_root.iterdir()):
+                        if child.is_dir() and child.name.startswith("src-"):
+                            subprocess.run(["chmod", "-R", "u+w", str(child)], capture_output=True)
+                            shutil.rmtree(child, ignore_errors=True)
         return stopped
 
     def end_task(self, task: str) -> list[str]:
@@ -1077,6 +1088,7 @@ class ServiceManager:
                 raise ServiceError(f"{spec.name}: container dependency {spec.depends_on[0]!r} has no running container")
             net_arg = f"container:{dep_running.container}"
         image = spec.image
+        built_image: str | None = None
         if spec.build_context:
             if snapshot is None:
                 raise ServiceError(f"{spec.name}: build_context requires a task snapshot")
@@ -1089,6 +1101,7 @@ class ServiceManager:
             safe_task = re.sub(r"[^a-z0-9_.-]", "-", lease.task.lower())[:24].strip("-.") or "task"
             safe_name = re.sub(r"[^a-z0-9_.-]", "-", spec.name.lower())[:24].strip("-.") or "svc"
             image = f"jbi-svc-build-{safe_task}-{safe_name}:latest"
+            built_image = image
             beat(f"build {spec.name}")
             try:
                 proc = subprocess.run(
@@ -1116,6 +1129,11 @@ class ServiceManager:
                 "--mount", f"type=bind,src={_busybox()},dst=/jbi/busybox,readonly"]
         if spec.data_dir:
             argv.append(f"--tmpfs={spec.data_dir}:rw,size={mem}g")
+        img_lower = (image or "").lower()
+        if "mongo" in img_lower and spec.data_dir != "/data/configdb":
+            argv.append("--tmpfs=/data/configdb:rw,size=64m")
+        elif "redis" in img_lower and not spec.data_dir:
+            argv.append("--tmpfs=/data:rw,size=256m")
         for key, value in spec.env:
             argv += ["-e", f"{key}={substitute(value, deps, own)}"]
         argv += ["--", image, *[substitute(a, deps, own) for a in spec.args]]
@@ -1123,7 +1141,7 @@ class ServiceManager:
         beat(f"admit {spec.name}")
         gid = self.gate.run(job, command, float(mem), cpus)
         self._register(gid, lease, spec, container)
-        running = Running(spec, gid, log, public, uri, container=container)
+        running = Running(spec, gid, log, public, uri, container=container, built_image=built_image)
         try:
             deadline = self.clock() + spec.ready_timeout_s
             while not self._alive(running):
@@ -1181,7 +1199,9 @@ class ServiceManager:
             bridge.close()
         gone, _text = self.gate.stop(running.gate_id)
         if running.container:
-            subprocess.run([self.docker, "rm", "-f", running.container], capture_output=True, timeout=60)
+            subprocess.run([self.docker, "rm", "-v", "-f", running.container], capture_output=True, timeout=60)
+        if running.built_image:
+            subprocess.run([self.docker, "rmi", "-f", running.built_image], capture_output=True, timeout=60)
         if running.listen_dir is not None:
             shutil.rmtree(running.listen_dir, ignore_errors=True)
         if gone:

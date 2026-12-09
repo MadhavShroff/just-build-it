@@ -1,0 +1,250 @@
+"""Garbage-collect leaked JBI worktrees, merged parked refs, service snapshots, and Docker artifacts."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+from pathlib import Path
+
+from . import resume, worktrees as wt
+
+_ANON_VOL_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def add_parser(sub) -> None:
+    p = sub.add_parser(
+        "gc",
+        help="reclaim merged task worktrees, merged jbi-parked/* refs, orphaned service snapshots, and anonymous Docker leaks",
+    )
+    p.add_argument("--repo", type=Path, default=None, help="git repository to sweep (default: current directory)")
+    p.add_argument("--runs-dir", type=Path, default=None, help="JBI runs root (default: ~/.just-build-it/runs)")
+    p.add_argument("--dry-run", action="store_true", help="report what would be removed without deleting anything")
+    p.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+
+
+def _active_container_leases(docker: str | None) -> tuple[set[str], set[str]]:
+    """Return (active_lease_ids, active_images) across running containers."""
+    leases: set[str] = set()
+    images: set[str] = set()
+    if not docker:
+        return leases, images
+    try:
+        proc = subprocess.run(
+            [docker, "ps", "-a", "--format", '{{.Image}}\t{{.Label "ai.jbi.lease"}}'],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30,
+        )
+        for line in (proc.stdout or "").splitlines():
+            parts = line.split("\t")
+            if parts and parts[0].strip():
+                images.add(parts[0].strip())
+            if len(parts) > 1 and parts[1].strip():
+                leases.add(parts[1].strip())
+    except Exception:
+        pass
+    return leases, images
+
+
+def run_gc(
+    *,
+    repo: Path | None = None,
+    runs_dir: Path | None = None,
+    dry_run: bool = False,
+    docker_path: str | None = None,
+) -> dict:
+    home = Path(os.environ.get("JBI_HOME", Path.home() / ".just-build-it"))
+    runs_root = Path(runs_dir or (home / "runs"))
+    repo_path = Path(repo or Path.cwd())
+    has_repo = (repo_path / ".git").exists()
+    docker = docker_path if docker_path is not None else shutil.which("docker")
+
+    summary = {
+        "dry_run": dry_run,
+        "merged_worktrees_removed": [],
+        "parked_refs_removed": [],
+        "service_dirs_removed": [],
+        "ephemeral_runs_removed": [],
+        "jbi_build_images_removed": [],
+        "dangling_images_pruned": False,
+        "anonymous_volumes_removed": 0,
+        "errors": [],
+    }
+
+    merged_tasks: set[str] = set()
+    active_unmerged_tasks: set[str] = set()
+    active_leases, active_images = _active_container_leases(docker)
+
+    if runs_root.is_dir():
+        for run_dir in sorted(runs_root.iterdir()):
+            if not run_dir.is_dir():
+                continue
+            pid = resume.control_pid(run_dir)
+            live = resume.pid_alive(pid)
+            fleet_db = run_dir / "fleet.db"
+            run_merged: set[str] = set()
+            run_live_leases: set[str] = set()
+
+            if fleet_db.is_file():
+                try:
+                    con = sqlite3.connect(f"file:{fleet_db}?mode=ro", uri=True)
+                    for tid, state in con.execute("SELECT id, state FROM tasks").fetchall():
+                        if state == "merged":
+                            run_merged.add(str(tid))
+                            merged_tasks.add(str(tid))
+                        elif live:
+                            active_unmerged_tasks.add(str(tid))
+                    for (tid,) in con.execute("SELECT task_id FROM leases WHERE released_at IS NULL").fetchall():
+                        run_live_leases.add(str(tid))
+                    con.close()
+                except Exception as exc:
+                    summary["errors"].append(f"{run_dir.name} fleet.db: {exc}")
+
+            # 1. Remove detached worktrees of already-merged tasks (even in live runs)
+            wt_root = run_dir / "worktrees"
+            if has_repo and wt_root.is_dir():
+                for tid in sorted(run_merged):
+                    if tid in run_live_leases:
+                        continue
+                    candidate = wt_root / tid
+                    if not candidate.exists():
+                        continue
+                    if not (candidate / ".git").exists() or wt.dirty_paths(candidate):
+                        continue
+                    if dry_run:
+                        summary["merged_worktrees_removed"].append(str(candidate))
+                    else:
+                        try:
+                            wt.remove_worktree(repo_path, candidate)
+                            if not candidate.exists():
+                                summary["merged_worktrees_removed"].append(str(candidate))
+                        except Exception as exc:
+                            summary["errors"].append(f"worktree {candidate}: {exc}")
+
+            # 2. Remove orphaned service snapshot directories
+            svc_root = run_dir / "services"
+            if svc_root.is_dir():
+                for child in sorted(svc_root.iterdir()):
+                    if not child.is_dir():
+                        continue
+                    if child.name in active_leases:
+                        continue
+                    # Safe to remove if the run is dead OR the task prefix is already merged
+                    can_remove = not live or any(child.name.startswith(f"{tid}-") for tid in run_merged)
+                    if not can_remove:
+                        continue
+                    if dry_run:
+                        summary["service_dirs_removed"].append(str(child))
+                    else:
+                        subprocess.run(["chmod", "-R", "u+w", str(child)], capture_output=True, timeout=30)
+                        shutil.rmtree(child, ignore_errors=True)
+                        if not child.exists():
+                            summary["service_dirs_removed"].append(str(child))
+
+            # 3. Remove dead ephemeral preview-repo runs (never real target-repo runs)
+            if not live and (run_dir / "preview-repo").is_dir():
+                if dry_run:
+                    summary["ephemeral_runs_removed"].append(str(run_dir))
+                else:
+                    shutil.rmtree(run_dir, ignore_errors=True)
+                    if not run_dir.exists():
+                        summary["ephemeral_runs_removed"].append(str(run_dir))
+
+    # 4. Sweep refs/heads/jbi-parked/<task>-<hex> for merged tasks with no active unmerged sibling
+    if has_repo:
+        safe_merged = merged_tasks - active_unmerged_tasks
+        refs = wt.git(repo_path, "for-each-ref", "--format=%(refname:short)", "refs/heads/jbi-parked/", check=False).splitlines()
+        for ref in refs:
+            short = ref.strip()
+            if not short.startswith("jbi-parked/"):
+                continue
+            tail = short.removeprefix("jbi-parked/")
+            # Format: <task_id>-<32_hex_uuid>
+            m = re.match(r"^(.+)-[0-9a-f]{8,32}$", tail)
+            if not m:
+                continue
+            tid = m.group(1)
+            if tid not in safe_merged:
+                continue
+            if dry_run:
+                summary["parked_refs_removed"].append(short)
+            else:
+                wt.git(repo_path, "branch", "-D", short, check=False)
+                if wt.head(repo_path, f"refs/heads/{short}") is None:
+                    summary["parked_refs_removed"].append(short)
+
+    # 5. Docker cleanup: stale jbi-svc-build-* images, dangling images, and 64-hex anonymous dangling volumes
+    if docker:
+        try:
+            imgs = subprocess.run(
+                [docker, "images", "--format", "{{.Repository}}:{{.Tag}}"],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30,
+            )
+            for tag in [x.strip() for x in (imgs.stdout or "").splitlines() if x.strip()]:
+                if tag.startswith("jbi-svc-build-") and tag not in active_images:
+                    if dry_run:
+                        summary["jbi_build_images_removed"].append(tag)
+                    else:
+                        rm = subprocess.run([docker, "rmi", "-f", tag], capture_output=True, text=True, timeout=60)
+                        if rm.returncode == 0:
+                            summary["jbi_build_images_removed"].append(tag)
+        except Exception as exc:
+            summary["errors"].append(f"docker images: {exc}")
+
+        if not dry_run:
+            try:
+                subprocess.run([docker, "image", "prune", "-f"], capture_output=True, text=True, timeout=120)
+                summary["dangling_images_pruned"] = True
+            except Exception as exc:
+                summary["errors"].append(f"docker image prune: {exc}")
+
+        try:
+            vols = subprocess.run(
+                [docker, "volume", "ls", "-qf", "dangling=true"],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+            )
+            anon = [v.strip() for v in (vols.stdout or "").splitlines() if _ANON_VOL_RE.fullmatch(v.strip())]
+            if dry_run:
+                summary["anonymous_volumes_removed"] = len(anon)
+            else:
+                removed = 0
+                for i in range(0, len(anon), 200):
+                    batch = anon[i : i + 200]
+                    rm = subprocess.run([docker, "volume", "rm", *batch], capture_output=True, text=True, timeout=120)
+                    if rm.returncode == 0:
+                        removed += len([x for x in (rm.stdout or "").splitlines() if x.strip()])
+                    else:
+                        # Fallback one-by-one if one volume in the batch became busy
+                        for v in batch:
+                            r1 = subprocess.run([docker, "volume", "rm", v], capture_output=True, text=True, timeout=15)
+                            if r1.returncode == 0:
+                                removed += 1
+                summary["anonymous_volumes_removed"] = removed
+        except Exception as exc:
+            summary["errors"].append(f"docker volumes: {exc}")
+
+    return summary
+
+
+def run_cli(args) -> int:
+    res = run_gc(
+        repo=args.repo,
+        runs_dir=args.runs_dir,
+        dry_run=bool(args.dry_run),
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        mode = "DRY-RUN" if res["dry_run"] else "GC"
+        print(f"JBI {mode} Summary:")
+        print(f"  Merged worktrees removed : {len(res['merged_worktrees_removed'])}")
+        print(f"  Merged parked refs removed: {len(res['parked_refs_removed'])}")
+        print(f"  Service snapshot dirs    : {len(res['service_dirs_removed'])}")
+        print(f"  Ephemeral preview runs   : {len(res['ephemeral_runs_removed'])}")
+        print(f"  Stale JBI build images   : {len(res['jbi_build_images_removed'])}")
+        print(f"  Dangling images pruned   : {res['dangling_images_pruned']}")
+        print(f"  Anonymous volumes removed: {res['anonymous_volumes_removed']}")
+        if res["errors"]:
+            print(f"  Warnings/errors ({len(res['errors'])}): {res['errors'][:5]}")
+    return 0

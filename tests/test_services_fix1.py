@@ -463,7 +463,7 @@ class L2ResumeDocker(unittest.TestCase):
         docker.chmod(0o755)
         report = resume.OrphanReport()
         resume.reclaim_service_containers("r-run", report, docker_path=str(docker))
-        self.assertIn("rm -f c1", log.read_text())
+        self.assertIn("rm -v -f c1", log.read_text())
         self.assertIn("removed service container c1", report.notes)
         orphan = resume.orphaned("r-run", tmp, docker_path=str(docker), gatectl_path=str(docker))
         self.assertIn("removed service container c1", orphan.notes)

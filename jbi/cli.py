@@ -177,11 +177,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     resume.add_argument("--open", action="store_true", help="open the dashboard in the default browser")
     resume.add_argument("--no-menu", action="store_true", help="do not show the interactive control menu")
     resume.add_argument("--if-exists", action="store_true", help="exit 0 cleanly when no stored run exists")
-    from . import dag_lint, group as group_mod, spec_cli, walkthrough
+    from . import dag_lint, gc as gc_mod, group as group_mod, spec_cli, walkthrough
     group_mod.add_parsers(sub)
     dag_lint.add_parser(sub)
     spec_cli.add_parser(sub)
     walkthrough.add_parser(sub)
+    gc_mod.add_parser(sub)
     metrics_cmd = sub.add_parser("metrics", help="show lifecycle timings, iterations, and issue counts for a run")
     metrics_cmd.add_argument("run_dir", nargs="?", type=Path)
     metrics_cmd.add_argument("--task", default=None, help="inspect one task id")
@@ -1237,6 +1238,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "walkthrough":
         from . import walkthrough
         return walkthrough.run_cli(args)
+    if args.command == "gc":
+        from . import gc as gc_mod
+        return gc_mod.run_cli(args)
     if args.command == "metrics":
         from . import metrics as metrics_mod
         rdir = args.run_dir or latest_run_dir()

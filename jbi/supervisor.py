@@ -2484,6 +2484,12 @@ class Supervisor:
             self.store.log("lease", f"{tid}: cannot release lease: {error}", task=tid)
             self._task_update(tid, status="paused" if not merged else "merged",
                               lease_state="held", release_error=str(error))
+            return
+        if merged and self.repo is not None:
+            try:
+                wt.remove_worktree(self.repo, worktree)
+            except Exception as error:
+                self.store.log("lease", f"{tid}: merged worktree cleanup warning: {error}", task=tid)
 
     def _taskkey(self, tid: str, stage: rigor.Stage, base: str,
                  findings: list[str]) -> str | None:

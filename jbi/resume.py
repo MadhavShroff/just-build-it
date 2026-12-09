@@ -277,6 +277,11 @@ def _leased_worktrees(run_dir: Path, root: Path) -> dict[str, tuple[str, str]] |
     finally:
         tracking.close()
     leased: dict[str, tuple[str, str]] = {}
+    merged_tasks = {
+        str(t.get("id") or "")
+        for t in fleet.get("tasks", [])
+        if t.get("state") == "merged"
+    }
     for lease in fleet.get("leases", []):
         task_id = str(lease.get("task_id") or "")
         if not task_id or "/" in task_id or task_id in (".", ".."):
@@ -285,6 +290,9 @@ def _leased_worktrees(run_dir: Path, root: Path) -> dict[str, tuple[str, str]] |
         if os.path.realpath(str(lease.get("worktree") or "")) != expected:
             continue
         kind = "live" if lease.get("released_at") is None else "parked"
+        if kind == "parked" and task_id in merged_tasks:
+            leased[expected] = ("merged", task_id)
+            continue
         if kind == "parked" and leased.get(expected, ("", ""))[0] == "live":
             continue
         leased[expected] = (kind, task_id)
@@ -317,6 +325,19 @@ def reclaim_worktrees(repo: Path | None, run_dir: Path, report: OrphanReport) ->
         lease = leased.get(os.path.realpath(child))
         if lease is not None:
             kind, task_id = lease
+            if kind == "merged":
+                if not (child / ".git").exists() or wt.dirty_paths(child):
+                    report.worktrees_kept.append({"path": str(child), "reason": f"dirty merged worktree for task {task_id}"})
+                    continue
+                try:
+                    wt.remove_worktree(Path(repo), child)
+                    if child.exists():
+                        report.worktrees_kept.append({"path": str(child), "reason": "git worktree remove left files"})
+                    else:
+                        report.worktrees_removed.append(str(child))
+                except Exception as error:
+                    report.worktrees_kept.append({"path": str(child), "reason": f"{type(error).__name__}: {error}"})
+                continue
             report.worktrees_kept.append({"path": str(child), "reason": f"{kind} lease for task {task_id}"})
             continue
         if not (child / ".git").exists():
@@ -371,7 +392,7 @@ def reclaim_service_containers(run_id: str, report: OrphanReport, *, docker_path
         return
     for cid in [line.strip() for line in (listed.stdout or "").splitlines() if line.strip()]:
         try:
-            gone = subprocess.run([binary, "rm", "-f", cid], capture_output=True, text=True,
+            gone = subprocess.run([binary, "rm", "-v", "-f", cid], capture_output=True, text=True,
                                   stdin=subprocess.DEVNULL, timeout=DOCKER_TIMEOUT)
         except subprocess.TimeoutExpired:
             report.notes.append(f"service container {cid} kept: docker rm timed out after {DOCKER_TIMEOUT}s")
@@ -425,6 +446,23 @@ def write_resume_record(run_dir: Path, report: OrphanReport) -> Path:
     return path
 
 
+def reclaim_service_dirs(run_dir: Path, report: OrphanReport) -> None:
+    """Remove orphaned service snapshot directories (`run_dir/services/*`) of a dead run."""
+    svc_root = Path(run_dir) / "services"
+    if not svc_root.is_dir():
+        return
+    for child in sorted(svc_root.iterdir()):
+        if not child.is_dir():
+            continue
+        try:
+            subprocess.run(["chmod", "-R", "u+w", str(child)], capture_output=True, timeout=30)
+            shutil.rmtree(child, ignore_errors=True)
+            if not child.exists():
+                report.notes.append(f"removed service dir {child.name}")
+        except Exception as error:
+            report.notes.append(f"service dir {child.name} kept: {error}")
+
+
 def orphaned(run_id: str, run_dir: Path, *, target_repo: Path | None = None,
              gate_ids: list[str] | None = None, gatectl_path: str | None = None,
              docker_path: str | None = None) -> OrphanReport:
@@ -453,6 +491,10 @@ def orphaned(run_id: str, run_dir: Path, *, target_repo: Path | None = None,
         reclaim_service_containers(run_id, report, docker_path=docker_path)
     except Exception as error:
         report.notes.append(f"service container reclaim failed: {type(error).__name__}: {error}")
+    try:
+        reclaim_service_dirs(Path(run_dir), report)
+    except Exception as error:
+        report.notes.append(f"service dir reclaim failed: {type(error).__name__}: {error}")
     return report
 
 
