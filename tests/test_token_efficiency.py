@@ -86,7 +86,10 @@ class Fix1SmartRetryAllPassTests(RunFixture):
         sup._agent_stage = fake_agent_stage
         ok, _detail, _model = sup._parallel_gate_fanout(current, "high", worktree, [])
         self.assertTrue(ok)
-        self.assertEqual(sorted(calls), [("review-cascade", gate_base), ("security", gate_base)])
+        self.assertEqual(
+            sorted(calls),
+            [("review-cascade", gate_base), ("security", gate_base)],
+        )
 
     def test_all_pass_ci_delta_undetermined_changed_files_falls_back_to_delta_security(self) -> None:
         t_doc = {**task("a"), "tier": 2}
@@ -107,7 +110,10 @@ class Fix1SmartRetryAllPassTests(RunFixture):
                 mock.patch.object(sup, "_delta_changed_files", return_value=None):
             ok, _detail, _model = sup._parallel_gate_fanout(current, "high", worktree, [])
         self.assertTrue(ok)
-        self.assertEqual(sorted(calls), [("review-cascade", gate_base), ("security", gate_base)])
+        self.assertEqual(
+            sorted(calls),
+            [("review-cascade", gate_base), ("security", gate_base), ("test-audit", gate_base)],
+        )
 
 
 class Fix2TransientErrorsAndBranchLockTests(RunFixture):
@@ -247,11 +253,11 @@ class Fix3CompactThresholdTests(unittest.TestCase):
         self.assertEqual(H.compact_threshold_for("anthropic-local-flash-next"), 65_536)
         self.assertEqual(H.compact_threshold_for("anthropic-glm-5-turbo"), 102_400)
         self.assertEqual(H.compact_threshold_for("claude-haiku-4-5"), 100_000)
-        self.assertEqual(H.compact_threshold_for("anthropic-glm-5-4"), 140_000)
-        self.assertEqual(H.compact_threshold_for("gemini-4-neon-medium"), 140_000)
-        self.assertEqual(H.compact_threshold_for("claude-sonnet-4-6"), 140_000)
-        self.assertEqual(H.compact_threshold_for("claude-opus-4-6"), 140_000)
-        self.assertEqual(H.compact_threshold_for("unknown-future-model"), 140_000)
+        self.assertEqual(H.compact_threshold_for("anthropic-glm-5-4"), 200_000)
+        self.assertEqual(H.compact_threshold_for("gemini-4-neon-medium"), 200_000)
+        self.assertEqual(H.compact_threshold_for("claude-sonnet-4-6"), 200_000)
+        self.assertEqual(H.compact_threshold_for("claude-opus-4-6"), 200_000)
+        self.assertEqual(H.compact_threshold_for("unknown-future-model"), 200_000)
 
 
 class Fix4LeaseFenceCacheFilterAndCapTests(unittest.TestCase):
@@ -353,7 +359,7 @@ class Fix5SharedCachedPrefixAndFoldedMethodologyTests(unittest.TestCase):
             self.assertLessEqual(len(block), briefs.SHARED_DIFF_MAX_CHARS)
             self.assertIn("truncated at shared prefix cap", block)
 
-    def test_methodology_audit_folded_for_standard_tasks_and_separate_for_tier2_large_epic(self) -> None:
+    def test_methodology_audit_runs_on_all_high_tasks_and_helpers_work(self) -> None:
         std_s = {"id": "t1", "size": "S"}
         std_m = {"id": "t2", "size": "M"}
         tier2 = {"id": "t3", "size": "S", "tier": 2}
@@ -361,17 +367,9 @@ class Fix5SharedCachedPrefixAndFoldedMethodologyTests(unittest.TestCase):
         xlarge = {"id": "t5", "size": "XL"}
         epic = {"id": "t6", "epic": True}
 
-        self.assertEqual(
-            [s.name for s in rigor.parallel_gate_stages("high", task=std_s)],
-            ["review-cascade", "security", "test-audit"],
-        )
-        self.assertEqual(
-            [s.name for s in rigor.parallel_gate_stages("high", task=std_m)],
-            ["review-cascade", "security", "test-audit"],
-        )
-        for high_risk in (tier2, large, xlarge, epic):
+        for task in (std_s, std_m, tier2, large, xlarge, epic):
             self.assertEqual(
-                [s.name for s in rigor.parallel_gate_stages("high", task=high_risk)],
+                [s.name for s in rigor.parallel_gate_stages("high", task=task)],
                 ["review-cascade", "security", "test-audit", "methodology-audit"],
             )
         self.assertEqual(
@@ -379,12 +377,31 @@ class Fix5SharedCachedPrefixAndFoldedMethodologyTests(unittest.TestCase):
             ["review-cascade", "security", "test-audit", "methodology-audit"],
         )
 
-        # When folded, review-cascade brief carries the concise methodology check
-        folded_brief = briefs.render(
-            task=std_m, role="review", stage="review-cascade", attempt=0,
-            receipt=Path("/tmp/r.txt"), fold_methodology=True,
-        )
-        self.assertIn("verify methodology compliance", folded_brief)
+    def test_test_path_classifier_and_empty_diff_host_guard(self) -> None:
+        self.assertTrue(supervisor.Supervisor._is_test_path("src/auth/login.spec.ts"))
+        self.assertTrue(supervisor.Supervisor._is_test_path("src/auth/login.test.tsx"))
+        self.assertTrue(supervisor.Supervisor._is_test_path("src/memory/__tests__/export.ts"))
+        self.assertTrue(supervisor.Supervisor._is_test_path("tests/test_token_efficiency.py"))
+        self.assertFalse(supervisor.Supervisor._is_test_path("src/auth/login.service.ts"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            wt.git(repo, "init", "-b", "develop")
+            wt.git(repo, "config", "user.email", "t@example.com")
+            wt.git(repo, "config", "user.name", "T")
+            (repo / "a.txt").write_text("base\n", encoding="utf-8")
+            wt.git(repo, "add", "a.txt")
+            wt.git(repo, "commit", "-m", "base")
+
+            sup = object.__new__(supervisor.Supervisor)
+            self.assertTrue(sup._has_empty_diff(repo, "develop"))
+            wt.git(repo, "checkout", "-b", "jbi/t1")
+            (repo / "a.txt").write_text("changed\n", encoding="utf-8")
+            self.assertFalse(sup._has_empty_diff(repo, "develop"))
+            wt.git(repo, "add", "a.txt")
+            wt.git(repo, "commit", "-m", "change")
+            self.assertFalse(sup._has_empty_diff(repo, "develop"))
 
 
 if __name__ == "__main__":

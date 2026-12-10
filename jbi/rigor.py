@@ -88,8 +88,6 @@ def parallel_gate_stages(
     S/M non-tier-2 tasks its concise check is folded into `review-cascade`.
     """
     if level in ("high", "xhigh"):
-        if task is not None and not needs_separate_methodology_audit(task, touches_tier2=touches_tier2):
-            return tuple(s for s in PARALLEL_GATE_STAGES if s.name != METHODOLOGY_AUDIT_STAGE)
         return PARALLEL_GATE_STAGES
     if level == "medium":
         return review_stages()

@@ -42,7 +42,7 @@ RECEIPT_MAX = 8000
 MAX_COMPACTIONS = 6
 RETRYABLE_HTTP = frozenset({429, 500, 502, 503, 504, 529})
 GATEWAY_RETRYABLE_HTTP = frozenset({502, 503, 504})
-CLOUD_COMPACT_THRESHOLD = 140_000
+CLOUD_COMPACT_THRESHOLD = 200_000
 LOCAL_COMPACT_THRESHOLD = 65_536
 SHARED_PREFIX_END_MARKER = "<!-- JBI-SHARED-PREFIX-END -->"
 EPHEMERAL_CACHE_DIRS: tuple[str, ...] = (
@@ -85,7 +85,7 @@ def context_window_for(model: str) -> int:
 
 
 def compact_threshold_for(model: str) -> int:
-    """Autocompact at 65,536 for local models, and at most 140,000 for cloud models."""
+    """Autocompact at 65,536 for local models, and at most 200,000 for cloud models."""
     m = str(model or "").strip().lower()
     if "inkling-2-mini" in m or m.startswith("anthropic-local-"):
         return LOCAL_COMPACT_THRESHOLD

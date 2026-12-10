@@ -1078,8 +1078,8 @@ class Sessions(Base):
         self.assertEqual(H.context_window_for("anthropic-local-inkling-2-mini"), 262_144)
         self.assertEqual(H.compact_threshold_for("anthropic-local-inkling-2-mini"), 65_536)
         self.assertEqual(H.compact_threshold_for("anthropic-glm-5-turbo"), 102_400)
-        self.assertEqual(H.compact_threshold_for("anthropic-glm-5-4"), 140_000)
-        self.assertEqual(H.compact_threshold_for("gemini-4-neon-medium"), 140_000)
+        self.assertEqual(H.compact_threshold_for("anthropic-glm-5-4"), 200_000)
+        self.assertEqual(H.compact_threshold_for("gemini-4-neon-medium"), 200_000)
 
         (self.repo / "src" / "big.txt").write_text("\n".join(f"line-{i}-" + ("x" * 60) for i in range(60)))
         t = Script(

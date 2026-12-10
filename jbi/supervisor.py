@@ -2703,6 +2703,33 @@ class Supervisor:
         except Exception:
             return False
 
+    @staticmethod
+    def _is_test_path(path: str) -> bool:
+        norm = str(path or "").replace("\\", "/").lower()
+        name = norm.rsplit("/", 1)[-1]
+        if "/__tests__/" in norm or norm.startswith("__tests__/") or "/tests/" in norm or norm.startswith("tests/"):
+            return True
+        return ".spec." in name or ".test." in name or name.startswith("test_")
+
+    def _delta_touches_tests(self, worktree: Path, gate_base: str) -> bool:
+        changed = self._delta_changed_files(worktree, gate_base)
+        if changed is None:
+            return True
+        return any(self._is_test_path(p) for p in changed)
+
+    def _has_empty_diff(self, worktree: Path, base_branch: str) -> bool:
+        """True when `worktree` is a real git repo with zero committed or uncommitted diff vs `base_branch`."""
+        if not base_branch or not self._commit_exists(worktree, base_branch):
+            return False
+        try:
+            diff_names = wt.git(worktree, "diff", "--name-only", f"{base_branch}...HEAD").strip()
+            if diff_names:
+                return False
+            status_out = wt.git(worktree, "status", "--porcelain").strip()
+            return not bool(status_out)
+        except Exception:
+            return False
+
     def _parallel_gate_fanout(self, task: dict, level: str, worktree: Path,
                               findings: list[str]) -> tuple[bool, str, str | None]:
         """FOUNDER RULE 2026-12-01: run all read-only post-acceptance gates in parallel,
@@ -2715,10 +2742,23 @@ class Supervisor:
 
         On retry after a fix commit, any gate that already passed at `gate_base_commit`
         is reused unless it failed previously (or is `security` and the fix delta
-        touched tier-2 paths). `review-cascade` runs in delta mode against
-        `gate_base_commit..HEAD` when it already passed at `gate_base_commit`.
+        touched tier-2 paths, or is `test-audit` and the fix delta touched test files).
+        `review-cascade` runs in delta mode against `gate_base_commit..HEAD` when it
+        already passed at `gate_base_commit`.
         """
         base_branch = self._sync_base_branch(level)
+        state = self.store.snapshot()[1]
+        tid = task["id"]
+        attempt = task.get("attempts", 0)
+        head_rev = wt.head(worktree, "HEAD") or task.get("commit") or ""
+        if self._has_empty_diff(worktree, base_branch):
+            detail = (
+                f"empty diff against {base_branch}: worktree HEAD "
+                f"({head_rev[:9] or 'HEAD'}) has no committed or uncommitted changes"
+            )
+            self.store.log("task", f"{tid}: pre-review host check failed — {detail}", task=tid)
+            return False, detail, None
+
         task_touches_tier2 = self._task_touches_tier2(worktree, task, base_branch)
         stages = rigor.parallel_gate_stages(level, task=task, touches_tier2=task_touches_tier2)
         if not stages:
@@ -2727,16 +2767,13 @@ class Supervisor:
             level in ("high", "xhigh")
             and all(s.name != rigor.METHODOLOGY_AUDIT_STAGE for s in stages)
         )
-        state = self.store.snapshot()[1]
-        tid = task["id"]
-        attempt = task.get("attempts", 0)
-        head_rev = wt.head(worktree, "HEAD") or task.get("commit") or ""
 
         prev_passed: dict[str, str] = dict(task.get("passed_gates") or {})
         prev_failed: set[str] = set(task.get("failed_gates") or ())
         gate_base = str(task.get("gate_base_commit") or "")
         smart_retry = bool(prev_failed or prev_passed) and self._commit_exists(worktree, gate_base)
         delta_touches_tier2 = smart_retry and self._delta_touches_tier2(worktree, gate_base)
+        delta_touches_tests = smart_retry and self._delta_touches_tests(worktree, gate_base)
         if smart_retry and not prev_failed and not delta_touches_tier2 and (not head_rev or head_rev != gate_base):
             # Safe fallback: if changed files between gate_base..HEAD cannot be determined,
             # run security in delta mode rather than skipping it blindly.
@@ -2754,6 +2791,9 @@ class Supervisor:
                     run_stages.append(stage)
                     delta_for[stage.name] = gate_base
                 elif stage.name == rigor.SECURITY_STAGE and delta_touches_tier2:
+                    run_stages.append(stage)
+                    delta_for[stage.name] = gate_base
+                elif stage.name == rigor.TEST_AUDIT_STAGE and delta_touches_tests:
                     run_stages.append(stage)
                     delta_for[stage.name] = gate_base
                 else:
