@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from .worktrees import GitError, git, pin_git_metadata, trusted_git, unpin_git_metadata
+from .worktrees import GitError, branch_rename_lock, git, pin_git_metadata, trusted_git, unpin_git_metadata
 
 ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,63}$")
 SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -493,7 +493,8 @@ class Tracking:
                 raise LeaseError(f"parked ref {parked} already exists")
             trusted_git(git_dir, common_dir, wt, "checkout", "--detach", base)
             try:
-                trusted_git(git_dir, common_dir, wt, "branch", "-m", branch, parked)
+                with branch_rename_lock(common_dir):
+                    trusted_git(git_dir, common_dir, wt, "branch", "-m", branch, parked)
             except GitError:
                 trusted_git(git_dir, common_dir, wt, "checkout", branch, check=False)
                 raise

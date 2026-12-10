@@ -8,13 +8,15 @@ The configured CI service performs every merge. Host functions synchronize only 
 
 from __future__ import annotations
 
+import fcntl
 import fnmatch
 import hashlib
 import os
 import shutil
 import subprocess
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
 
 MAIN = "main"
 IDENTITY = ("-c", "user.name=just-build-it", "-c", "user.email=jbi@localhost")
@@ -40,6 +42,42 @@ def pin_git_metadata(worktree: Path, repository: Path | None = None) -> tuple[Pa
 
 def unpin_git_metadata(worktree: Path) -> None:
     _RUNTIME_GIT.pop(Path(worktree).resolve(), None)
+
+
+def _branch_rename_lock_path(repo_or_git_dir: Path | None = None) -> Path:
+    """Resolve the lockfile path used to serialize `git branch -m` reflog renames."""
+    if repo_or_git_dir is not None:
+        candidate = Path(repo_or_git_dir)
+        dot_git = candidate / ".git"
+        if dot_git.is_dir():
+            return dot_git / ".jbi-branch-rename.lock"
+        if candidate.is_dir() and (candidate.name == ".git" or (candidate / "HEAD").is_file()):
+            return candidate / ".jbi-branch-rename.lock"
+        if dot_git.is_file():
+            try:
+                common = git(candidate, "rev-parse", "--git-common-dir", check=False).strip()
+                if common:
+                    common_path = Path(common)
+                    if not common_path.is_absolute():
+                        common_path = (candidate / common_path).resolve()
+                    if common_path.is_dir():
+                        return common_path / ".jbi-branch-rename.lock"
+            except Exception:
+                pass
+    return Path.home() / ".just-build-it" / "git-branch-rename.lock"
+
+
+@contextmanager
+def branch_rename_lock(repo_or_git_dir: Path | None = None) -> Iterator[Path]:
+    """Serialize `git branch -m` across threads and processes via an flock lockfile."""
+    lock_path = _branch_rename_lock_path(repo_or_git_dir)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield lock_path
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 class GitError(RuntimeError):
@@ -382,7 +420,8 @@ def restore_worktree(repo: Path, task: str, base: str, root: Path, expected_head
             raise GitError(f"task {task} has files but no worktree metadata")
         git(repo, "worktree", "add", "-q", "--detach", str(path), matches[0])
     if matches[0] != branch:
-        git(repo, "branch", "-m", matches[0].removeprefix("refs/heads/"), branch)
+        with branch_rename_lock(Path(repo)):
+            git(repo, "branch", "-m", matches[0].removeprefix("refs/heads/"), branch)
     git(path, "checkout", branch)
     pin_git_metadata(path, Path(repo))
     return path

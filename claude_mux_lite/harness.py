@@ -41,6 +41,22 @@ BASH_OUT_MAX = 16000
 RECEIPT_MAX = 8000
 MAX_COMPACTIONS = 6
 RETRYABLE_HTTP = frozenset({429, 500, 502, 503, 504, 529})
+GATEWAY_RETRYABLE_HTTP = frozenset({502, 503, 504})
+CLOUD_COMPACT_THRESHOLD = 140_000
+LOCAL_COMPACT_THRESHOLD = 65_536
+SHARED_PREFIX_END_MARKER = "<!-- JBI-SHARED-PREFIX-END -->"
+EPHEMERAL_CACHE_DIRS: tuple[str, ...] = (
+    ".jest-cache",
+    ".turbo",
+    ".next/cache",
+    "__pycache__",
+    ".pytest_cache",
+)
+EPHEMERAL_CACHE_FILES: tuple[str, ...] = (
+    ".yarn/install-state.gz",
+)
+FENCE_DETAIL_MAX_CHARS = 1000
+FENCE_DETAIL_MAX_PATHS = 10
 RECEIPT_LINE = re.compile(r"^BRIEF\s+\S+\s*\|\s*(?:[0-9a-f]{7,64}|uncommitted)\s*\|\s*(?:PASS|FAIL)\s*$")
 COMPACT_PROMPT = (
     "Create a factual technical checkpoint of the work completed in the turns above so execution can continue "
@@ -69,11 +85,57 @@ def context_window_for(model: str) -> int:
 
 
 def compact_threshold_for(model: str) -> int:
-    """Autocompact at 50 percent of the context window, capped at 65,536 for local Inkling 4-slot KV headroom."""
+    """Autocompact at 65,536 for local models, and at most 140,000 for cloud models."""
     m = str(model or "").strip().lower()
-    if "inkling-2-mini" in m:
-        return 65_536
-    return context_window_for(model) // 2
+    if "inkling-2-mini" in m or m.startswith("anthropic-local-"):
+        return LOCAL_COMPACT_THRESHOLD
+    return min(context_window_for(model) // 2, CLOUD_COMPACT_THRESHOLD)
+
+
+def _is_ephemeral_cache_path(path: str) -> bool:
+    """True when `path` is a known ephemeral build/test cache file or directory."""
+    norm = str(path or "").replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.strip("/")
+    if not norm:
+        return False
+    for rel_file in EPHEMERAL_CACHE_FILES:
+        if norm == rel_file or norm.endswith("/" + rel_file):
+            return True
+    for rel_dir in EPHEMERAL_CACHE_DIRS:
+        if (
+            norm == rel_dir
+            or norm.startswith(rel_dir + "/")
+            or ("/" + rel_dir + "/") in norm
+            or norm.endswith("/" + rel_dir)
+        ):
+            return True
+    return False
+
+
+def _format_fence_detail(
+    reverted: list[str],
+    errors: list[str],
+    *,
+    max_paths: int = FENCE_DETAIL_MAX_PATHS,
+    max_chars: int = FENCE_DETAIL_MAX_CHARS,
+) -> str:
+    """Format a bounded lease-fence error detail string (<= max_chars, <= max_paths listed)."""
+    parts: list[str] = []
+    if reverted:
+        shown = reverted[:max_paths]
+        extra = len(reverted) - len(shown)
+        reverted_str = ", ".join(shown)
+        if extra > 0:
+            reverted_str += f" (+{extra} more)"
+        parts.append(f"reverted {reverted_str}")
+    parts.extend(errors)
+    detail = "; ".join(parts)
+    if len(detail) > max_chars:
+        suffix = "...[truncated]"
+        detail = detail[: max(0, max_chars - len(suffix))] + suffix
+    return detail
 
 
 def _value_chars(obj: Any) -> int:
@@ -356,11 +418,21 @@ def build_system(repo_context: str = "", frozen_contracts: str = "") -> list[dic
 
 
 def build_user_content(brief: str, first: bool) -> list[dict]:
-    """The first message holds the stable block, then the task block. Later messages hold the task."""
-    task = "Brief:\n" + (brief if brief.strip() else "(empty)")
+    """The first message holds the stable prefix block (cache-marked), then the volatile task block."""
     if first:
+        if SHARED_PREFIX_END_MARKER in brief:
+            stable_part, volatile_part = brief.split(SHARED_PREFIX_END_MARKER, 1)
+            stable_text = stable_part.strip()
+            volatile_text = volatile_part.lstrip("\r\n")
+            prefix_block = f"{STABLE_BRIEF_CONTEXT}\n\n{stable_text}" if stable_text else STABLE_BRIEF_CONTEXT
+            task = "Brief:\n" + (volatile_text if volatile_text.strip() else "(empty)")
+            return [{"type": "text", "text": prefix_block, "cache_control": dict(EPHEMERAL)},
+                    {"type": "text", "text": task}]
+        task = "Brief:\n" + (brief if brief.strip() else "(empty)")
         return [{"type": "text", "text": STABLE_BRIEF_CONTEXT, "cache_control": dict(EPHEMERAL)},
                 {"type": "text", "text": task}]
+    cleaned = brief.replace(SHARED_PREFIX_END_MARKER, "")
+    task = "Brief:\n" + (cleaned if cleaned.strip() else "(empty)")
     return [{"type": "text", "text": task}]
 
 
@@ -386,15 +458,26 @@ def _markable(block: Any) -> bool:
 
 
 def apply_cache_marks(messages: list[dict]) -> list[dict]:
-    """Deep copy with two marks: the first block of the first message, the last block of the history.
+    """Deep copy with two marks: the end of the shared stable prefix in message 0, and the last block.
 
     A mark never lands on tool_use, thinking, or empty content."""
     out = strip_marks(messages)
     if not out:
         return out
     first = out[0].get("content")
-    if isinstance(first, list) and first and _markable(first[0]):
-        first[0]["cache_control"] = dict(EPHEMERAL)
+    if isinstance(first, list) and first:
+        # Place the prefix breakpoint at the end of the shared stable prefix block,
+        # not wasted on a tiny 13-token constant when a larger shared prefix block follows.
+        prefix_idx = 0
+        if (
+            len(first) >= 3
+            and isinstance(first[0], dict)
+            and str(first[0].get("text") or "").strip() == STABLE_BRIEF_CONTEXT
+            and _markable(first[1])
+        ):
+            prefix_idx = 1
+        if _markable(first[prefix_idx]):
+            first[prefix_idx]["cache_control"] = dict(EPHEMERAL)
     last = out[-1].get("content")
     if isinstance(last, list):
         for block in reversed(last):
@@ -1809,10 +1892,10 @@ class ToolExecutor:
         if len(out) > BASH_OUT_MAX:
             out = out[:BASH_OUT_MAX // 2] + "\n...[truncated]...\n" + out[-BASH_OUT_MAX // 2:]
         reverted, errors = self.guard.reconcile()
-        reverted = [r for r in reverted if r != ".yarn/install-state.gz" and not r.endswith("/.yarn/install-state.gz")]
+        reverted = [r for r in reverted if not _is_ephemeral_cache_path(r)]
         body = f"{note}\n{out}"
         if reverted or errors:
-            detail = "; ".join(([f"reverted {', '.join(reverted)}"] if reverted else []) + errors)
+            detail = _format_fence_detail(reverted, errors)
             return f"ERROR: fence acted after the command: {detail}\n{body}"
         return body
 
@@ -2168,20 +2251,24 @@ class LiteHarness(ToolExecutor):
             save_checkpoint(self.checkpoint, self._messages, turns, final_text, self._secrets)
 
     def _call(self, payload: dict, deadline: float) -> tuple[dict | None, tuple[str, str] | None]:
-        """One model call with at most two retries. Returns (response, None) or (None, (kind, reason))."""
-        for attempt in range(3):
+        """One model call with retries (3 retries for HTTP 502/503/504, 2 for other retryable errors)."""
+        attempt = 0
+        while True:
             try:
                 resp = self.transport(payload)
             except HttpError as exc:
-                if exc.status in RETRYABLE_HTTP and attempt < 2:
+                max_retries = 3 if exc.status in GATEWAY_RETRYABLE_HTTP else 2
+                if exc.status in RETRYABLE_HTTP and attempt < max_retries:
                     if not self._wait(exc.retry_after, attempt, deadline):
                         return None, ("timeout", "deadline reached while waiting to retry")
+                    attempt += 1
                     continue
                 return None, ("http", redact(f"HTTP {exc.status}: {exc.body}", self._secrets))
             except TimeoutError:
                 if attempt < 2:
                     if not self._wait(None, attempt, deadline):
                         return None, ("timeout", "deadline reached while waiting to retry")
+                    attempt += 1
                     continue
                 return None, ("timeout", "endpoint timed out")
             except Exception as exc:
@@ -2189,7 +2276,6 @@ class LiteHarness(ToolExecutor):
             if not isinstance(resp, dict):
                 return None, ("protocol", "endpoint answer is not an object")
             return resp, None
-        return None, ("http", "retries exhausted")
 
     def _wait(self, retry_after: float | None, attempt: int, deadline: float) -> bool:
         delay = min(30.0, retry_after if retry_after is not None else 2.0 * (2 ** attempt))

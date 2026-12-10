@@ -86,16 +86,44 @@ def _permanent_model_error(detail: str) -> bool:
 TRANSIENT_PROVIDER_TOKENS = (
     "http 429",
     "rate_limit_error",
+    "http 502",
+    "http 503",
+    "http 504",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
     "http 529",
     "overloaded_error",
     "resource_exhausted",
 )
+
+TRANSIENT_MERGE_INFRA_TOKENS: tuple[str, ...] = (
+    "failed to connect to github.com",
+    "could not resolve host",
+    "no route to host",
+    "connection reset",
+    "unable to move logfile",
+    "grant-undecided",
+    "no-such-job",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+    "temporary failure in name resolution",
+)
+
+MERGE_TRANSIENT_BACKOFFS: tuple[float, ...] = (5.0, 15.0, 30.0)
 
 
 def _transient_provider_error(detail: str) -> bool:
     """True when a dispatch failed on provider rate-limiting or overload rather than task code."""
     lower = str(detail).lower()
     return any(token in lower for token in TRANSIENT_PROVIDER_TOKENS)
+
+
+def _is_transient_merge_infra_error(detail: str) -> bool:
+    """True when a merge failed on a transient host/network/git-lock/CI-infra error."""
+    lower = str(detail or "").lower()
+    return any(token in lower for token in TRANSIENT_MERGE_INFRA_TOKENS)
 
 
 QUOTA_FAILURE_LINE = exhaustion_mod.QUOTA_FAILURE_LINE
@@ -982,6 +1010,10 @@ class Supervisor:
         self._additive_cache: tuple[float | None, tuple[str, ...]] = (None, ())
         self.metrics = metrics_mod.RunMetrics(self.run_dir)
         self._last_gate_results: dict[str, dict[str, tuple[bool, str]]] = {}
+        self._merge_retry_backoffs: tuple[float, ...] = MERGE_TRANSIENT_BACKOFFS
+        self._folded_methodology: dict[str, bool] = {}
+        self._shared_diff_cache: dict[tuple[str, str, str], str] = {}
+        self._shared_diff_lock = threading.Lock()
 
     _summarize_findings = staticmethod(_summarize_findings)
 
@@ -2350,7 +2382,9 @@ class Supervisor:
                     # burning the task's attempt budget or halting on a request.
                     transient_reroutes += 1
                     continue
-            self._evict_failed_commits(tid, stage, worktree, implement_commits)
+            transient_merge_infra = stage.role == "merge" and _is_transient_merge_infra_error(detail)
+            if not transient_merge_infra:
+                self._evict_failed_commits(tid, stage, worktree, implement_commits)
             candidates = _extract_widenable_paths(
                 detail, worktree, (self.store.read(f"/plan/tasks/{tid}/owns") or []), repo=self.repo
             )
@@ -2453,8 +2487,15 @@ class Supervisor:
             history = [*prev_history, entry]
             self._task_update(tid, attempts=attempts, stage_stall_count=stage_stall_count,
                               findings=findings, attempt_history=history[-20:],
-                              resume_after=None)
-            stage_name = None
+                              resume_after=stage_name if transient_merge_infra else None)
+            if not transient_merge_infra:
+                stage_name = None
+            else:
+                self.store.log(
+                    "lane",
+                    f"{tid}: transient merge infra failure preserved stage position ({stage_name}); not resetting to implement",
+                    task=tid,
+                )
             if ownership_gaps:
                 # Unresolvable out-of-scope ownership gap (cannot be safely auto-widened):
                 # pause immediately with a targeted request instead of burning retries.
@@ -2473,7 +2514,7 @@ class Supervisor:
                 self._emit_task_terminal_metrics(tid, "request")
                 return
             if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
-                self._task_update(tid, resume_after=None)
+                self._task_update(tid, resume_after=stage_name if transient_merge_infra else None)
                 return
 
     def _reclaim_worktree(self, tid: str, worktree: Path) -> None:
@@ -2677,9 +2718,15 @@ class Supervisor:
         touched tier-2 paths). `review-cascade` runs in delta mode against
         `gate_base_commit..HEAD` when it already passed at `gate_base_commit`.
         """
-        stages = rigor.parallel_gate_stages(level)
+        base_branch = self._sync_base_branch(level)
+        task_touches_tier2 = self._task_touches_tier2(worktree, task, base_branch)
+        stages = rigor.parallel_gate_stages(level, task=task, touches_tier2=task_touches_tier2)
         if not stages:
             stages = rigor.review_stages()
+        folded_methodology = (
+            level in ("high", "xhigh")
+            and all(s.name != rigor.METHODOLOGY_AUDIT_STAGE for s in stages)
+        )
         state = self.store.snapshot()[1]
         tid = task["id"]
         attempt = task.get("attempts", 0)
@@ -2688,8 +2735,13 @@ class Supervisor:
         prev_passed: dict[str, str] = dict(task.get("passed_gates") or {})
         prev_failed: set[str] = set(task.get("failed_gates") or ())
         gate_base = str(task.get("gate_base_commit") or "")
-        smart_retry = bool(prev_failed) and self._commit_exists(worktree, gate_base)
+        smart_retry = bool(prev_failed or prev_passed) and self._commit_exists(worktree, gate_base)
         delta_touches_tier2 = smart_retry and self._delta_touches_tier2(worktree, gate_base)
+        if smart_retry and not prev_failed and not delta_touches_tier2 and (not head_rev or head_rev != gate_base):
+            # Safe fallback: if changed files between gate_base..HEAD cannot be determined,
+            # run security in delta mode rather than skipping it blindly.
+            if self._delta_changed_files(worktree, gate_base) is None:
+                delta_touches_tier2 = True
 
         run_stages: list[rigor.Stage] = []
         delta_for: dict[str, str | None] = {}
@@ -2719,6 +2771,7 @@ class Supervisor:
 
         results: dict[str, tuple[bool, str, str | None]] = {}
         lock = threading.Lock()
+        self._folded_methodology[tid] = folded_methodology
 
         def one(stage: rigor.Stage) -> None:
             try:
@@ -2732,12 +2785,15 @@ class Supervisor:
             with lock:
                 results[stage.name] = got
 
-        threads = [threading.Thread(target=one, args=(s,), name=f"jbi-{tid}-{s.name}",
-                                    daemon=True) for s in run_stages]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
+        try:
+            threads = [threading.Thread(target=one, args=(s,), name=f"jbi-{tid}-{s.name}",
+                                        daemon=True) for s in run_stages]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        finally:
+            self._folded_methodology.pop(tid, None)
         wt.discard_changes(worktree)
 
         ordered: list[tuple[bool, str, str | None]] = []
@@ -2781,6 +2837,13 @@ class Supervisor:
                     "detail": (f"[advisory-capped round {review_rounds}] {s_detail}" if (advisory_capped and not s_ok) else s_detail)[:2000],
                     "model": s_model,
                     "provider": self._stage_provider(tid, s.name, attempt) if s.name not in reused else "reused",
+                }
+            if folded_methodology:
+                recorded[rigor.METHODOLOGY_AUDIT_STAGE] = {
+                    "status": "passed" if passed else "failed",
+                    "detail": "folded into review-cascade (standard task)",
+                    "model": None,
+                    "provider": "folded",
                 }
             ch = (Changes()
                   .set("plan", "tasks", tid, "stages", recorded)
@@ -2882,11 +2945,26 @@ class Supervisor:
             except (OSError, ValueError):
                 pass
         base_branch = self._sync_base_branch(state.get("config", {}).get("rigor"))
+        shared_diff: str | None = None
+        if stage.role in ("review", "security") and stage.name != rigor.DRY_RUN_STAGE:
+            diff_base = delta_from or base_branch
+            head_rev = wt.head(worktree, "HEAD") or str(task.get("commit") or "")
+            cache_key = (tid, head_rev, str(diff_base or ""))
+            with self._shared_diff_lock:
+                cached_diff = self._shared_diff_cache.get(cache_key)
+            if cached_diff is None:
+                cached_diff = briefs.build_shared_diff_block(worktree, diff_base)
+                with self._shared_diff_lock:
+                    self._shared_diff_cache[cache_key] = cached_diff
+            shared_diff = cached_diff
+        fold_meth = bool(stage.name == rigor.REVIEW_CASCADE_STAGE and self._folded_methodology.get(tid, False))
         brief, receipt = briefs.write(self.run_dir, task=task, role=stage.role, stage=stage.name,
                                       attempt=attempt, findings=findings if stage.role == "implement" else None,
                                       shared_helpers=shared, checkpoint_note=ckpt_note,
                                       base_branch=base_branch, delta_from=delta_from,
-                                      service_catalog=self._service_catalog())
+                                      service_catalog=self._service_catalog(),
+                                      shared_diff=shared_diff,
+                                      fold_methodology=fold_meth)
         job = agents.AgentJob(choice.provider, choice.model, tid, stage.role, worktree, brief, receipt,
                               attempt, tuple(task.get("owns") or ()))
         if choice.provider != "simulator":
@@ -3429,6 +3507,53 @@ class Supervisor:
         return False, [msg]
 
     @staticmethod
+    def _delta_changed_files(worktree: Path, since_sha: str | None) -> list[str] | None:
+        """Return changed paths in `since_sha..HEAD`, or None when git diff cannot determine them."""
+        if not since_sha or not (worktree / ".git").exists():
+            return None
+        try:
+            raw_changed = wt.git(worktree, "diff", "--name-only", f"{since_sha}..HEAD", check=True)
+        except Exception:
+            return None
+        return [p.strip() for p in raw_changed.splitlines() if p.strip()]
+
+    @staticmethod
+    def _tier2_prefixes(worktree: Path) -> list[str] | None:
+        """Return configured tier-2 path prefixes, [] if file absent, or None if unreadable/empty."""
+        list_file = worktree / "scripts" / "lib" / "ci-tier2-paths"
+        if not list_file.is_file():
+            return []
+        prefixes: list[str] = []
+        try:
+            for raw in list_file.read_text(encoding="utf-8").splitlines():
+                line = raw.split("#", 1)[0].strip().rstrip("/")
+                if line:
+                    prefixes.append(line)
+        except OSError:
+            return None
+        return prefixes or None
+
+    @classmethod
+    def _task_touches_tier2(cls, worktree: Path, task: dict, base_branch: str | None) -> bool:
+        """True when task owns or branch diff against `base_branch` touches tier-2 paths."""
+        if not (worktree / ".git").exists():
+            return False
+        prefixes = cls._tier2_prefixes(worktree)
+        if prefixes is None:
+            return True
+        if not prefixes:
+            return False
+        candidates: list[str] = [str(p).strip().lstrip("./") for p in (task.get("owns") or []) if str(p).strip()]
+        if base_branch:
+            raw = wt.git(worktree, "diff", "--name-only", f"{base_branch}...HEAD", check=False)
+            candidates.extend(p.strip() for p in raw.splitlines() if p.strip())
+        for path in candidates:
+            for pref in prefixes:
+                if path == pref or path.startswith(pref + "/"):
+                    return True
+        return False
+
+    @staticmethod
     def _delta_touches_tier2(worktree: Path, since_sha: str | None) -> bool:
         """True when commits since `since_sha` touch any path in `scripts/lib/ci-tier2-paths`."""
         if not since_sha or not (worktree / ".git").exists():
@@ -3446,7 +3571,10 @@ class Supervisor:
             return True
         if not prefixes:
             return True
-        raw_changed = wt.git(worktree, "diff", "--name-only", f"{since_sha}..HEAD", check=False)
+        try:
+            raw_changed = wt.git(worktree, "diff", "--name-only", f"{since_sha}..HEAD", check=True)
+        except Exception:
+            return True
         changed = [p.strip() for p in raw_changed.splitlines() if p.strip()]
         for path in changed:
             for pref in prefixes:
@@ -3577,94 +3705,117 @@ class Supervisor:
         merge_base = target_branch or self._sync_base_branch(level)
         job = MergeJob(tid, f"jbi/{tid}", level, worktree, target_branch=target_branch)
         handover: ci_mod.HandoverResult | None = None
-        try:
-            # The handover lock covers creation, lookup, and the dict write only. The
-            # CI wait below never holds it: a poll runs 20-60 minutes, and a lock held
-            # across that wait serializes every other lane's merge behind it and
-            # deadlocks `ci_notice`, which needs the same lock to deliver its answer.
-            with self._handover_lock:
-                task = self.store.read(f"/plan/tasks/{tid}")
-                expected_head = wt.head(worktree, "HEAD") or task.get("commit")
-                handover = self._handovers.get(tid)
-                if handover is not None and expected_head and handover.head_sha != expected_head:
-                    handover = None
-                    self._handovers.pop(tid, None)
-                if expected_head and task.get("commit") != expected_head:
-                    self._task_update(tid, commit=expected_head)
-                    task = self.store.read(f"/plan/tasks/{tid}")
-                if handover is None:
-                    original = self.tracking.get_task(tid) or {}
-                    existing = [row for row in self.tracking.pending_ci(tid)
-                                if row["head_sha"] == task.get("commit")]
-                    if len(existing) == 1:
-                        row = existing[0]
-                        handover = ci_mod.HandoverResult(tid, f"jbi/{tid}", row["pr_number"], row["head_sha"],
-                                                         row["service_reply"], row["base_commit"])
-                    elif original.get("head_commit") == task.get("commit"):
-                        records = [row for row in self.tracking.fleet()["ci_submissions"]
-                                   if row["task_id"] == tid and row["state"] == "green"
-                                   and row["head_sha"] == task.get("commit")]
-                        if len(records) == 1:
-                            row = records[0]
-                            handover = ci_mod.HandoverResult(tid, f"jbi/{tid}", row["pr_number"], row["head_sha"],
-                                                             row["service_reply"], row["base_commit"])
-                    if handover is not None:
-                        self._handovers[tid] = handover
-            if handover is None:
-                head_before = wt.head(worktree, "HEAD")
-                synced, sync_findings = self._sync_with_origin_base(tid, worktree, merge_base)
-                if not synced:
-                    self._merge_failed(job, sync_findings)
-                    return False
-                pre_ok, pre_findings = self._run_host_pre_merge_checks(tid, worktree, merge_base)
-                if not pre_ok:
-                    self._merge_failed(job, pre_findings)
-                    return False
-                head_after = wt.head(worktree, "HEAD")
-                if head_after and head_after != head_before:
-                    task_for_acc = self.store.read(f"/plan/tasks/{tid}") or {}
-                    if str(task_for_acc.get("acceptance") or "").strip():
-                        acc_ok, acc_detail = self._run_acceptance_command(task_for_acc, worktree)
-                        if not acc_ok:
-                            self._merge_failed(job, _summarize_findings(acc_detail))
-                            return False
+        backoffs = tuple(self._merge_retry_backoffs)
+        for merge_attempt in range(len(backoffs) + 1):
+            handover = None
+            try:
+                # The handover lock covers creation, lookup, and the dict write only. The
+                # CI wait below never holds it: a poll runs 20-60 minutes, and a lock held
+                # across that wait serializes every other lane's merge behind it and
+                # deadlocks `ci_notice`, which needs the same lock to deliver its answer.
                 with self._handover_lock:
                     task = self.store.read(f"/plan/tasks/{tid}")
                     expected_head = wt.head(worktree, "HEAD") or task.get("commit")
+                    handover = self._handovers.get(tid)
+                    if handover is not None and expected_head and handover.head_sha != expected_head:
+                        handover = None
+                        self._handovers.pop(tid, None)
                     if expected_head and task.get("commit") != expected_head:
                         self._task_update(tid, commit=expected_head)
                         task = self.store.read(f"/plan/tasks/{tid}")
-                    handover = self._handovers.get(tid)
-                    if handover is None or (expected_head and handover.head_sha != expected_head):
-                        handover = self.ci_adapter.handover(self.repo, task, base=merge_base,
-                                                            tracking=self.tracking)
-                        self._handovers[tid] = handover
-            with self._handover_lock:
-                self._task_update(tid, status="merging", pr_number=handover.pr_number,
-                                  commit=handover.head_sha)
-            while not done.is_set() and self._stopping not in ("quit", "kill", "standdown"):
-                if self.ci_adapter.pending(self.repo, handover):
+                    if handover is None:
+                        original = self.tracking.get_task(tid) or {}
+                        existing = [row for row in self.tracking.pending_ci(tid)
+                                    if row["head_sha"] == task.get("commit")]
+                        if len(existing) == 1:
+                            row = existing[0]
+                            handover = ci_mod.HandoverResult(tid, f"jbi/{tid}", row["pr_number"], row["head_sha"],
+                                                             row["service_reply"], row["base_commit"])
+                        elif original.get("head_commit") == task.get("commit"):
+                            records = [row for row in self.tracking.fleet()["ci_submissions"]
+                                       if row["task_id"] == tid and row["state"] == "green"
+                                       and row["head_sha"] == task.get("commit")]
+                            if len(records) == 1:
+                                row = records[0]
+                                handover = ci_mod.HandoverResult(tid, f"jbi/{tid}", row["pr_number"], row["head_sha"],
+                                                                 row["service_reply"], row["base_commit"])
+                        if handover is not None:
+                            self._handovers[tid] = handover
+                if handover is None:
+                    head_before = wt.head(worktree, "HEAD")
+                    synced, sync_findings = self._sync_with_origin_base(tid, worktree, merge_base)
+                    if not synced:
+                        self._merge_failed(job, sync_findings)
+                        return False
+                    pre_ok, pre_findings = self._run_host_pre_merge_checks(tid, worktree, merge_base)
+                    if not pre_ok:
+                        self._merge_failed(job, pre_findings)
+                        return False
+                    head_after = wt.head(worktree, "HEAD")
+                    if head_after and head_after != head_before:
+                        task_for_acc = self.store.read(f"/plan/tasks/{tid}") or {}
+                        if str(task_for_acc.get("acceptance") or "").strip():
+                            acc_ok, acc_detail = self._run_acceptance_command(task_for_acc, worktree)
+                            if not acc_ok:
+                                self._merge_failed(job, _summarize_findings(acc_detail))
+                                return False
+                    with self._handover_lock:
+                        task = self.store.read(f"/plan/tasks/{tid}")
+                        expected_head = wt.head(worktree, "HEAD") or task.get("commit")
+                        if expected_head and task.get("commit") != expected_head:
+                            self._task_update(tid, commit=expected_head)
+                            task = self.store.read(f"/plan/tasks/{tid}")
+                        handover = self._handovers.get(tid)
+                        if handover is None or (expected_head and handover.head_sha != expected_head):
+                            handover = self.ci_adapter.handover(self.repo, task, base=merge_base,
+                                                                tracking=self.tracking)
+                            self._handovers[tid] = handover
+                with self._handover_lock:
+                    self._task_update(tid, status="merging", pr_number=handover.pr_number,
+                                      commit=handover.head_sha)
+                while not done.is_set() and self._stopping not in ("quit", "kill", "standdown"):
+                    if self.ci_adapter.pending(self.repo, handover):
+                        time.sleep(self.ci_poll_interval)
+                        continue
+                    # The wait stays parallel, but the confirm and the landing
+                    # serialize: two lanes confirming sibling squashes against one
+                    # moving base would diverge, and the service sequences trains.
+                    # Both locks are held for subprocess reads and one fast-forward.
+                    with self._handover_lock, self._ci_lock:
+                        if done.is_set():        # a notice answered while we polled
+                            break
+                        evidence = self.ci_adapter.confirm_merge(self.repo, handover, tracking=self.tracking)
+                        if not self._finish_verified_merge(job, handover, evidence["squash_sha"]):
+                            break
                     time.sleep(self.ci_poll_interval)
+                break
+            except (ci_mod.CIAdapterError, OSError, ValueError, KeyError) as error:
+                if self.store.read(f"/plan/tasks/{tid}/status") == "merged":
+                    return True
+                err_text = str(error)
+                if (
+                    _is_transient_merge_infra_error(err_text)
+                    and merge_attempt < len(backoffs)
+                    and self._stopping not in ("quit", "kill", "standdown")
+                ):
+                    self._handovers.pop(tid, None)
+                    delay = backoffs[merge_attempt]
+                    first_line = next((ln.strip() for ln in err_text.splitlines() if ln.strip()), err_text)
+                    self.store.log(
+                        "lane",
+                        f"{tid}: transient merge infra error (retry {merge_attempt + 1}/{len(backoffs)} "
+                        f"in {delay:.0f}s): {first_line[:200]}",
+                        task=tid,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
                     continue
-                # The wait stays parallel, but the confirm and the landing
-                # serialize: two lanes confirming sibling squashes against one
-                # moving base would diverge, and the service sequences trains.
-                # Both locks are held for subprocess reads and one fast-forward.
-                with self._handover_lock, self._ci_lock:
-                    if done.is_set():        # a notice answered while we polled
-                        break
-                    evidence = self.ci_adapter.confirm_merge(self.repo, handover, tracking=self.tracking)
-                    if not self._finish_verified_merge(job, handover, evidence["squash_sha"]):
-                        break
-                time.sleep(self.ci_poll_interval)
-        except (ci_mod.CIAdapterError, OSError, ValueError, KeyError) as error:
-            if self.store.read(f"/plan/tasks/{tid}/status") == "merged":
-                return True
-            bound = self._handovers.pop(tid, None)
-            if bound is not None and (self.tracking.get_task(tid) or {}).get("state") != "merged":
-                self._record_ci_failure(bound, str(error))
-            err_lines = [ln for ln in str(error).splitlines() if ln.strip()] or [str(error)]
-            self._merge_failed(job, err_lines)
+                bound = self._handovers.pop(tid, None)
+                if bound is not None and (self.tracking.get_task(tid) or {}).get("state") != "merged":
+                    self._record_ci_failure(bound, err_text)
+                err_lines = [ln for ln in err_text.splitlines() if ln.strip()] or [err_text]
+                self._merge_failed(job, err_lines)
+                break
         return self._merge_ok.pop(tid, False)
 
     def _record_ci_failure(self, handover: ci_mod.HandoverResult, detail: str) -> None:

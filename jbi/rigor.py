@@ -58,9 +58,38 @@ def review_stages() -> tuple[Stage, ...]:
     return (Stage(REVIEW_CASCADE_STAGE, "review", "Review (cascade model)"),)
 
 
-def parallel_gate_stages(level: str) -> tuple[Stage, ...]:
-    """Post-acceptance read-only gates that run concurrently in one barrier."""
+def needs_separate_methodology_audit(task: dict | None, *, touches_tier2: bool = False) -> bool:
+    """True when `task` warrants a separate 4th methodology-audit gate (tier-2, L/XL, epic, or tier-2 paths)."""
+    if touches_tier2:
+        return True
+    if not isinstance(task, dict):
+        return True
+    tier = task.get("tier")
+    if bool(task.get("tier2")) or tier == 2 or str(tier or "").strip().lower() in ("2", "tier-2", "tier2"):
+        return True
+    for key in ("size", "effort", "complexity"):
+        if str(task.get(key) or "").strip().upper() in ("L", "XL"):
+            return True
+    if bool(task.get("epic")) or str(task.get("kind") or "").strip().lower() == "epic":
+        return True
+    return False
+
+
+def parallel_gate_stages(
+    level: str,
+    task: dict | None = None,
+    *,
+    touches_tier2: bool = False,
+) -> tuple[Stage, ...]:
+    """Post-acceptance read-only gates that run concurrently in one barrier.
+
+    When `task` is supplied for `high`/`xhigh`, `methodology-audit` runs as a separate
+    4th parallel gate only for tier-2, L/XL, epic, or tier-2-path tasks; on standard
+    S/M non-tier-2 tasks its concise check is folded into `review-cascade`.
+    """
     if level in ("high", "xhigh"):
+        if task is not None and not needs_separate_methodology_audit(task, touches_tier2=touches_tier2):
+            return tuple(s for s in PARALLEL_GATE_STAGES if s.name != METHODOLOGY_AUDIT_STAGE)
         return PARALLEL_GATE_STAGES
     if level == "medium":
         return review_stages()

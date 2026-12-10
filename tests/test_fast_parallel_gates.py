@@ -95,7 +95,8 @@ class FastPipelineLayoutTests(unittest.TestCase):
 
 class ParallelGateExecutionTests(RunFixture):
     def test_all_four_post_acceptance_gates_run_in_parallel(self) -> None:
-        sup = self.make([task("a")], rigor="high")
+        t_a = {**task("a"), "tier": 2}
+        sup = self.make([t_a], rigor="high")
         GATES = ("review-cascade", "security", "test-audit", "methodology-audit")
         barrier = threading.Barrier(4, timeout=20)
         arrived: list[str] = []
@@ -116,7 +117,8 @@ class ParallelGateExecutionTests(RunFixture):
         self.assertEqual(sorted(arrived), sorted(GATES))
 
     def test_smart_retry_reruns_only_failed_gate_plus_delta_review(self) -> None:
-        sup = self.make([task("a")], rigor="high")
+        t_a = {**task("a"), "tier": 2}
+        sup = self.make([t_a], rigor="high")
         calls: list[tuple[str, str | None]] = []
         lock = threading.Lock()
         fail_once = {"test-audit": True}

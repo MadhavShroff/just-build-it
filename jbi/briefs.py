@@ -14,10 +14,18 @@ lines are the findings.
 from __future__ import annotations
 
 import re
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
 MAX_LINES = 100
+SHARED_DIFF_MAX_CHARS = 32_000
+SHARED_PREFIX_END_MARKER = "<!-- JBI-SHARED-PREFIX-END -->"
+FOLDED_METHODOLOGY_CHECK = (
+    " Also verify methodology compliance: confirm the built change matches the repository "
+    "specification, contracts/invariants, and CI evidence; tag any finding needing unowned "
+    "files as OUT_OF_SCOPE [<path>]: <reason>."
+)
 RECEIPT_HEAD = re.compile(r"^BRIEF\s+(\S+)\s*\|\s*(\S+)\s*\|\s*(PASS|FAIL)\s*$")
 
 # A shared instruction is declared ONCE, at the top level, and
@@ -147,13 +155,59 @@ def service_catalog_lines(services: list[str], catalog: dict[str, dict] | None) 
     return lines
 
 
+def build_shared_diff_block(
+    worktree: Path | None,
+    base_ref: str | None,
+    *,
+    max_chars: int = SHARED_DIFF_MAX_CHARS,
+) -> str:
+    """Compute a deterministic, task-shared diff block (stat + compact diff, capped at max_chars)."""
+    if worktree is None or not base_ref or not (Path(worktree) / ".git").exists():
+        return ""
+    wt_path = Path(worktree)
+
+    def _git(*args: str) -> str:
+        proc = subprocess.run(
+            ["git", "-C", str(wt_path), *args],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, check=False,
+        )
+        return proc.stdout if proc.returncode == 0 else ""
+
+    stat = _git("diff", "--stat", f"{base_ref}..HEAD").strip()
+    diff = _git("diff", "--no-color", "-U3", f"{base_ref}..HEAD").strip()
+    if not stat and not diff:
+        stat = _git("diff", "--stat", f"{base_ref}...HEAD").strip()
+        diff = _git("diff", "--no-color", "-U3", f"{base_ref}...HEAD").strip()
+    if not stat and not diff:
+        return ""
+    header = f"## Shared Task Diff ({base_ref}..HEAD)\n"
+    stat_section = f"### Diff Stat\n```text\n{stat}\n```\n" if stat else ""
+    prefix = header + stat_section
+    if not diff:
+        return prefix[:max_chars].rstrip()
+    diff_open = "### Diff\n```diff\n"
+    diff_close = "\n```"
+    overhead = len(prefix) + len(diff_open) + len(diff_close)
+    remaining = max(0, max_chars - overhead)
+    if len(diff) > remaining:
+        trunc_note = "\n... [diff truncated at shared prefix cap]"
+        keep = max(0, remaining - len(trunc_note))
+        diff_body = diff[:keep] + trunc_note
+    else:
+        diff_body = diff
+    return (prefix + diff_open + diff_body + diff_close).rstrip()
+
+
 def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
            findings: list[str] | None = None, goal: str | None = None,
            shared_helpers: list[str] | None = None,
            checkpoint_note: str | None = None,
            base_branch: str | None = None,
            delta_from: str | None = None,
-           service_catalog: dict[str, dict] | None = None) -> str:
+           service_catalog: dict[str, dict] | None = None,
+           shared_diff: str | None = None,
+           worktree: Path | None = None,
+           fold_methodology: bool = False) -> str:
     """The directive text for one step of one task, clipped to MAX_LINES.
 
     The common block is read once and the step block once, and the
@@ -161,6 +215,8 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
     """
     effective_base = delta_from[:10] if delta_from else base_branch
     step = step_directive(role, stage, base_branch=effective_base)
+    if step and fold_methodology and stage == "review-cascade":
+        step = (step[0], step[1] + FOLDED_METHODOLOGY_CHECK)
     # Stable top: COMMON rules, then the shared spec sections. Identical across tasks
     # and attempts where the inputs match, so a provider cache can reuse the prefix.
     stable_blocks: list[str] = []
@@ -262,8 +318,25 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
     owns = _flatten(["## Owns", *(f"- {p}" for p in owns_items), ""])
     footer = [*owns, *tail]
 
+    resolved_diff = ""
+    if diff_only_stage:
+        if shared_diff is not None:
+            resolved_diff = str(shared_diff).strip()
+        elif worktree is not None:
+            diff_base = delta_from or base_branch
+            resolved_diff = build_shared_diff_block(worktree, diff_base)
+
+    def _assemble(s_lines: list[str], h_lines: list[str], m_lines: list[str], f_lines: list[str]) -> str:
+        prefix_lines = list(s_lines)
+        if diff_only_stage:
+            if resolved_diff:
+                prefix_lines.extend([*resolved_diff.splitlines(), ""])
+            if prefix_lines:
+                prefix_lines.extend([SHARED_PREFIX_END_MARKER, ""])
+        return "\n".join([*prefix_lines, *h_lines, *m_lines, *f_lines]) + "\n"
+
     if len(stable) + len(header) + len(middle) + len(footer) <= MAX_LINES:
-        return "\n".join([*stable, *header, *middle, *footer]) + "\n"
+        return _assemble(stable, header, middle, footer)
 
     if len(owns_items) > 16:
         owns = _flatten(["## Owns", *owns_items[:16], f"- ... ({len(owns_items) - 16} more)", ""])
@@ -281,7 +354,7 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
         kept_middle = ["... (truncated)"]
     else:
         kept_middle = []
-    return "\n".join([*stable, *header, *kept_middle, *footer]) + "\n"
+    return _assemble(stable, header, kept_middle, footer)
 
 
 def write(run_dir: Path, *, task: dict, role: str, stage: str, attempt: int,
@@ -290,7 +363,10 @@ def write(run_dir: Path, *, task: dict, role: str, stage: str, attempt: int,
           checkpoint_note: str | None = None,
           base_branch: str | None = None,
           delta_from: str | None = None,
-          service_catalog: dict[str, dict] | None = None) -> tuple[Path, Path]:
+          service_catalog: dict[str, dict] | None = None,
+          shared_diff: str | None = None,
+          worktree: Path | None = None,
+          fold_methodology: bool = False) -> tuple[Path, Path]:
     """Write the brief for one stage. Returns (brief path, receipt path)."""
     path = brief_path(run_dir, task["id"], stage, attempt)
     receipt = receipt_path(run_dir, task["id"], stage, attempt)
@@ -300,7 +376,9 @@ def write(run_dir: Path, *, task: dict, role: str, stage: str, attempt: int,
     path.write_text(render(task=task, role=role, stage=stage, attempt=attempt, receipt=receipt,
                            findings=findings, goal=goal, shared_helpers=shared_helpers,
                            checkpoint_note=checkpoint_note, base_branch=base_branch,
-                           delta_from=delta_from, service_catalog=service_catalog))
+                           delta_from=delta_from, service_catalog=service_catalog,
+                           shared_diff=shared_diff, worktree=worktree,
+                           fold_methodology=fold_methodology))
     return path, receipt
 
 
