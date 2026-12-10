@@ -35,6 +35,7 @@ from . import (
     exhaustion as exhaustion_mod,
     guards,
     metrics as metrics_mod,
+    model_slots,
     models,
     peer_coordination,
     providers,
@@ -942,6 +943,7 @@ class Supervisor:
         if isinstance(saved_cooldowns, dict):
             self.cooldowns.restore(saved_cooldowns)
         self._persisted_cooldowns_sig: str = ""
+        self.model_slots = model_slots.ModelSlotPool()
         raw_pool = store.read("/config/provider_pool") or []
         self.provider_pool = models.ProviderPool(
             (item.get("provider"), item.get("model"))
@@ -2798,14 +2800,63 @@ class Supervisor:
         gate_models = ",".join(sorted({m for _ok, _d, m in ordered if m}))
         return passed, detail, gate_models or None
 
+    def _select_with_slot(self, state: dict, role: str, *, task: dict | None = None,
+                          attempts: int = 0) -> tuple[models.Choice, model_slots.ModelSlotLease]:
+        """Select the first cascade model with a free cross-wave concurrency slot."""
+        tid = str((task or {}).get("id") or "")
+        run_id = str(state.get("run", {}).get("id") or "")
+        skip_models: set[str] = set()
+        last_choice: models.Choice | None = None
+        for _ in range(16):
+            choice = models.select(
+                state, role, task=task, attempts=attempts,
+                pool=self.provider_pool, cooldowns=self.cooldowns,
+                skip_models=skip_models or None,
+            )
+            key = f"{choice.provider}/{choice.model}".lower()
+            if key in skip_models:
+                # Every cascade rung is capped and full; fall back to this choice without a slot.
+                return choice, model_slots.ModelSlotLease(provider=choice.provider, model=choice.model)
+            lease = self.model_slots.try_acquire(choice.provider, choice.model, task_id=tid, run_id=run_id)
+            if lease is not None:
+                return choice, lease
+            skip_models.add(key)
+            skip_models.add(choice.model.lower())
+            last_choice = choice
+        assert last_choice is not None
+        return last_choice, model_slots.ModelSlotLease(provider=last_choice.provider, model=last_choice.model)
+
     def _agent_stage(self, task: dict, stage: rigor.Stage, worktree: Path,
                      findings: list[str], *, discard: bool = True,
                      forced_choice: models.Choice | None = None,
                      delta_from: str | None = None) -> tuple[bool, str, str | None]:
         tid, attempt = task["id"], task.get("attempts", 0)
         state = self.store.snapshot()[1]
-        choice = forced_choice or models.select(state, stage.role, task=task, attempts=attempt,
-                                                pool=self.provider_pool, cooldowns=self.cooldowns)
+        run_id = str(state.get("run", {}).get("id") or "")
+        slot_lease: model_slots.ModelSlotLease | None = None
+        if forced_choice is not None:
+            slot_lease = self.model_slots.try_acquire(
+                forced_choice.provider, forced_choice.model, task_id=tid, run_id=run_id,
+            )
+            if slot_lease is not None:
+                choice = forced_choice
+            else:
+                choice, slot_lease = self._select_with_slot(state, stage.role, task=task, attempts=attempt)
+        else:
+            choice, slot_lease = self._select_with_slot(state, stage.role, task=task, attempts=attempt)
+        try:
+            return self._agent_stage_with_choice(
+                task, stage, worktree, findings, state=state, choice=choice,
+                discard=discard, delta_from=delta_from,
+            )
+        finally:
+            slot_lease.release()
+
+    def _agent_stage_with_choice(self, task: dict, stage: rigor.Stage, worktree: Path,
+                                 findings: list[str], *, state: dict, choice: models.Choice,
+                                 discard: bool = True,
+                                 delta_from: str | None = None) -> tuple[bool, str, str | None]:
+        tid, attempt = task["id"], task.get("attempts", 0)
         shared = briefs.discover_shared_helpers(worktree) if stage.role == "implement" else None
         limits = rigor.task_timeouts(task)
         ckpt_path = self.run_dir / "checkpoints" / f"{tid}.json"

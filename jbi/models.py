@@ -405,7 +405,8 @@ def cascade_status(
 
 
 def select(state: dict, role: str, *, task: dict | None = None, attempts: int = 0,
-           pool: ProviderPool | None = None, cooldowns: ProviderCooldowns | None = None) -> Choice:
+           pool: ProviderPool | None = None, cooldowns: ProviderCooldowns | None = None,
+           skip_models: set[str] | None = None) -> Choice:
     """The provider and model for one stage.
 
     The scheduler picks a model in this order: the task pin, the run cascade,
@@ -461,6 +462,12 @@ def select(state: dict, role: str, *, task: dict | None = None, attempts: int = 
             return bool(respect_provider_cooldown and cooldowns is not None
                         and cooldowns.cooling(provider))
 
+        def lane_skipped(provider: str, model: str) -> bool:
+            if not skip_models:
+                return False
+            p, m = provider.strip().lower(), str(model).strip().lower()
+            return f"{p}/{m}" in skip_models or m in skip_models
+
         for want in prefer:
             if not isinstance(want, dict):
                 continue
@@ -468,6 +475,8 @@ def select(state: dict, role: str, *, task: dict | None = None, attempts: int = 
             model = want.get("model")
             if provider and provider in up and not lane_burned(want, True):
                 model = model or catalog()["providers"][provider]["models"][tier]
+                if lane_skipped(provider, str(model)):
+                    continue
                 return _choice(provider, str(model), tier)
         if has_cascade:
             # Every usable entry in the explicit cascade is cooling: pick the least-cooled

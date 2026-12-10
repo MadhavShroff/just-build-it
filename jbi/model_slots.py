@@ -1,0 +1,206 @@
+"""Cross-wave, crash-safe per-model concurrency pool backed by OS fcntl.flock lockfiles.
+
+Each capped model (for example local Inkling capped at 4 slots, or GLM 5.4 capped at 6 slots)
+uses N numbered lockfiles under `~/.just-build-it/model-slots/`. Because Linux `fcntl.flock`
+locks per open file description, mutual exclusion holds across both threads in one JBI process
+and separate `jbi-waveN.service` processes, and the kernel releases every lock immediately if
+a process crashes or receives SIGKILL.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+DEFAULT_SLOTS_DIR = Path.home() / ".just-build-it" / "model-slots"
+DEFAULT_CAPS_FILE = Path.home() / ".just-build-it" / "model-caps.json"
+DEFAULT_MODEL_CAPS: dict[str, int] = {
+    "anthropic-local-inkling-2-mini": 4,
+    "anthropic-glm-5-4": 6,
+    "anthropic-glm-5-3": 6,
+    "anthropic-glm-5-3-flash": 6,
+}
+
+_SAFE_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+
+
+def _safe_key(name: str) -> str:
+    return _SAFE_RE.sub("_", str(name or "").strip().lower()).strip("_") or "model"
+
+
+def load_model_caps(caps_file: Path | None = None) -> dict[str, int]:
+    """Load per-model concurrency caps from JBI_MODEL_CAPS env, model-caps.json, or defaults."""
+    caps = dict(DEFAULT_MODEL_CAPS)
+    path = caps_file or Path(os.environ.get("JBI_MODEL_CAPS_FILE") or DEFAULT_CAPS_FILE)
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool):
+                        if v <= 0:
+                            caps.pop(k.strip().lower(), None)
+                        else:
+                            caps[k.strip().lower()] = v
+        except (OSError, ValueError):
+            pass
+    env_raw = (os.environ.get("JBI_MODEL_CAPS") or "").strip()
+    if env_raw:
+        try:
+            raw = json.loads(env_raw)
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool):
+                        if v <= 0:
+                            caps.pop(k.strip().lower(), None)
+                        else:
+                            caps[k.strip().lower()] = v
+        except ValueError:
+            pass
+    return caps
+
+
+@dataclass
+class ModelSlotLease:
+    """Active concurrency slot lease. Call `release()` (or use `with lease:`) when the stage ends."""
+    provider: str
+    model: str
+    slot: int | None = None
+    fd: int | None = None
+    path: Path | None = None
+
+    def release(self) -> None:
+        fd = self.fd
+        if fd is None:
+            return
+        self.fd = None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    def __enter__(self) -> "ModelSlotLease":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.release()
+
+
+class ModelSlotPool:
+    """Non-blocking cross-wave concurrency pool for capped models."""
+
+    def __init__(self, slots_dir: Path | None = None, caps_file: Path | None = None,
+                 caps_override: dict[str, int] | None = None):
+        env_dir = (os.environ.get("JBI_MODEL_SLOTS_DIR") or "").strip()
+        self.slots_dir = Path(slots_dir) if slots_dir is not None else (Path(env_dir) if env_dir else DEFAULT_SLOTS_DIR)
+        self.caps_file = Path(caps_file) if caps_file is not None else None
+        self.caps_override = {k.strip().lower(): int(v) for k, v in caps_override.items()} if caps_override is not None else None
+
+    def caps(self) -> dict[str, int]:
+        if self.caps_override is not None:
+            return dict(self.caps_override)
+        return load_model_caps(self.caps_file)
+
+    def cap_for(self, provider: str, model: str) -> tuple[str, int] | None:
+        """Return (canonical_key, cap) when `provider`/`model` is capped, else None."""
+        caps = self.caps()
+        p = str(provider or "").strip().lower()
+        m = str(model or "").strip().lower()
+        for key in (f"{p}/{m}", m, p):
+            if key and key in caps and caps[key] > 0:
+                return key, int(caps[key])
+        return None
+
+    def try_acquire(self, provider: str, model: str, *, task_id: str = "", run_id: str = "") -> ModelSlotLease | None:
+        """Acquire one non-blocking slot for `provider`/`model`, or return None when all slots are held."""
+        entry = self.cap_for(provider, model)
+        if entry is None:
+            return ModelSlotLease(provider=provider, model=model, slot=None, fd=None, path=None)
+        canon_key, cap = entry
+        try:
+            self.slots_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return ModelSlotLease(provider=provider, model=model, slot=None, fd=None, path=None)
+        prefix = _safe_key(canon_key)
+        for idx in range(cap):
+            lock_path = self.slots_dir / f"{prefix}-{idx}.lock"
+            fd: int | None = None
+            try:
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                continue
+            except OSError:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                continue
+            meta = json.dumps({
+                "pid": os.getpid(),
+                "run": run_id,
+                "task": task_id,
+                "provider": provider,
+                "model": model,
+                "slot": idx,
+                "cap": cap,
+                "ts": round(time.time(), 3),
+            }).encode("utf-8")
+            try:
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, meta)
+            except OSError:
+                pass
+            return ModelSlotLease(provider=provider, model=model, slot=idx, fd=fd, path=lock_path)
+        return None
+
+    def snapshot(self) -> dict[str, dict[str, Any]]:
+        """Probe lockfiles non-blockingly and return {key: {cap, held, holders}}."""
+        out: dict[str, dict[str, Any]] = {}
+        for key, cap in sorted(self.caps().items()):
+            prefix = _safe_key(key)
+            held = 0
+            holders: list[dict[str, Any]] = []
+            for idx in range(cap):
+                lock_path = self.slots_dir / f"{prefix}-{idx}.lock"
+                if not lock_path.is_file():
+                    continue
+                fd: int | None = None
+                try:
+                    fd = os.open(str(lock_path), os.O_RDWR)
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    held += 1
+                    try:
+                        raw = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+                        if raw:
+                            holders.append(json.loads(raw))
+                    except (OSError, ValueError):
+                        holders.append({"slot": idx})
+                except OSError:
+                    pass
+                finally:
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+            out[key] = {"cap": cap, "held": held, "holders": holders}
+        return out
