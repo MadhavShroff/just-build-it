@@ -1394,11 +1394,9 @@ class Supervisor:
         task = self.store.read(f"/plan/tasks/{task_id}") or {}
         lease = self._task_lease(task_id, cwd)
         raw_max_turns = int(rigor.task_timeouts(task)["max_turns"])
-        max_turns = raw_max_turns if role == "implement" else min(raw_max_turns, 16)
+        max_turns = (raw_max_turns if role == "implement" else min(raw_max_turns, 16)) if raw_max_turns > 0 else 0
         is_local = str(model or "").startswith("anthropic-local-")
-        eff_timeout = float(timeout_sec or 1800) if role == "implement" else min(float(timeout_sec or 1080), 1080.0)
-        if is_local and role == "implement":
-            eff_timeout = max(eff_timeout, 2700.0)
+        eff_timeout = float(timeout_sec) if (timeout_sec is not None and float(timeout_sec) > 0) else 0.0
         spec = {"tracking": str(self.tracking.path), "workdir": str(cwd), "model": model,
                 "task_id": task_id, "role": role, "owns": lease["owns"], "session_id": dispatch["session_id"],
                 "history_session_id": dispatch["history_session_id"],
@@ -1553,7 +1551,11 @@ class Supervisor:
         if not usage_path.is_file():
             if did is not None:
                 code = (session.status.get("exit_code") if session else None)
-                self.tracking.finish_dispatch(did, verdict="passed" if code == 0 else "failed")
+                if self._stopping in ("quit", "kill", "standdown") and code != 0:
+                    verdict = "interrupted"
+                else:
+                    verdict = "passed" if code == 0 else "failed"
+                self.tracking.finish_dispatch(did, verdict=verdict)
             return
         try:
             usage = json.loads(usage_path.read_text(encoding="utf-8"))
@@ -1566,7 +1568,10 @@ class Supervisor:
         self.tracking.record_cost(did, input_tokens=usage.get("input_tokens"),
                                   output_tokens=usage.get("output_tokens"),
                                   cache_read=usage.get("cache_read"), cache_write=usage.get("cache_write"))
-        phase = "passed" if usage.get("exit_code") == 0 else "failed"
+        if self._stopping in ("quit", "kill", "standdown") and usage.get("exit_code") != 0:
+            phase = "interrupted"
+        else:
+            phase = "passed" if usage.get("exit_code") == 0 else "failed"
         self.tracking.finish_dispatch(did, verdict=phase)
         target = session or self.sessions.get(sid)
         if target:

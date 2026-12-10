@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import queue
 import re
@@ -466,10 +467,10 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
     result = HarnessResult()
     secrets: list[str] = []
     run_start = time.monotonic()
-    followup_until = run_start + timeout_sec + FOLLOWUP_TIMEOUT_SEC
+    followup_until = math.inf if timeout_sec <= 0 else (run_start + timeout_sec + FOLLOWUP_TIMEOUT_SEC)
     budget = (f"\n\nTurn budget: this run allows {max_turns} model turns. Each reply that holds a tool call "
               f"uses one turn. Put your receipt in a reply that holds no tool call. "
-              f"The run stops after turn {max_turns}, and you can call no more tools.")
+              f"The run stops after turn {max_turns}, and you can call no more tools.") if max_turns > 0 else ""
     system_text = build_system(spec.get("repo_context", ""), spec.get("frozen_contracts", ""))[0]["text"] + budget
     system_file = None
     if len(system_text.encode("utf-8")) > ARGV_PROMPT_MAX:
@@ -548,7 +549,7 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
             inbox.ack(start_ids)
         proc = stream.proc
         keep = before_kids | {proc.pid}
-        deadline = run_start + timeout_sec
+        deadline = math.inf if timeout_sec <= 0 else (run_start + timeout_sec)
         message_ids: set[str] = set()
         last_text = ""
         final_event: dict | None = None
@@ -593,7 +594,7 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
                 if any(t.strip() for t in texts):
                     last_text = "\n".join(t for t in texts if t.strip())
                     transcript.append("[assistant]\n" + last_text)
-                if len(message_ids) > max_turns:
+                if max_turns > 0 and len(message_ids) > max_turns:
                     killed = "max_turns"
                     break
             elif kind == "user" and isinstance(event.get("message"), dict):
@@ -762,11 +763,13 @@ def main(arguments: list[str]) -> int:
             history, correction_note = _continuation_messages(tracking.session_history(history_key))
         else:
             correction_note = ""
-        timeout_sec = float(spec.get("timeout_sec", 1800))
-        max_turns = int(spec.get("max_turns", 200))
+        timeout_sec = float(spec.get("timeout_sec", 0.0))
+        max_turns = int(spec.get("max_turns", 0))
         if is_readonly_stage:
-            timeout_sec = min(timeout_sec, 1080.0)
-            max_turns = min(max_turns, 16)
+            if timeout_sec > 0:
+                timeout_sec = min(timeout_sec, 1080.0)
+            if max_turns > 0:
+                max_turns = min(max_turns, 16)
         inbox = Inbox(tracking, spec["session_id"])
 
         import threading

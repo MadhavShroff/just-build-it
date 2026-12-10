@@ -141,11 +141,11 @@ EFFORT_BY_ROLE: dict[str, str] = {
 
 # Task-effort-scaled timeout and turn ceilings (effort timeout table).
 TASK_TIMEOUT_BY_EFFORT: dict[str, dict[str, float | int]] = {
-    "XS": {"agent_timeout_s": 600.0, "idle_timeout_s": 240.0, "acceptance_timeout_s": 300.0, "max_turns": 36},
-    "S":  {"agent_timeout_s": 900.0, "idle_timeout_s": 300.0, "acceptance_timeout_s": 600.0, "max_turns": 60},
-    "M":  {"agent_timeout_s": 1800.0, "idle_timeout_s": 420.0, "acceptance_timeout_s": 900.0, "max_turns": 100},
-    "L":  {"agent_timeout_s": 2700.0, "idle_timeout_s": 600.0, "acceptance_timeout_s": 1500.0, "max_turns": 150},
-    "XL": {"agent_timeout_s": 3600.0, "idle_timeout_s": 600.0, "acceptance_timeout_s": 1800.0, "max_turns": 200},
+    "XS": {"agent_timeout_s": 0.0, "idle_timeout_s": 240.0, "acceptance_timeout_s": 300.0, "max_turns": 0},
+    "S":  {"agent_timeout_s": 0.0, "idle_timeout_s": 300.0, "acceptance_timeout_s": 600.0, "max_turns": 0},
+    "M":  {"agent_timeout_s": 0.0, "idle_timeout_s": 420.0, "acceptance_timeout_s": 900.0, "max_turns": 0},
+    "L":  {"agent_timeout_s": 0.0, "idle_timeout_s": 600.0, "acceptance_timeout_s": 1500.0, "max_turns": 0},
+    "XL": {"agent_timeout_s": 0.0, "idle_timeout_s": 600.0, "acceptance_timeout_s": 1800.0, "max_turns": 0},
 }
 
 PROFILES: dict[str, dict] = {

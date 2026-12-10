@@ -15,6 +15,7 @@ import copy
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -2000,7 +2001,7 @@ class ToolExecutor:
                 self.on_progress(f"[jbi.lite] task={self.task_id} services {action}: {message}")
         try:
             result = call_control(self.services_channel, request, on_beat=beat,
-                                  timeout=max(5.0, deadline - self.clock()))
+                                  timeout=max(5.0, min(600.0, deadline - self.clock())))
         except ServiceCallError as exc:
             raise ToolError(redact(str(exc), self._secrets)) from None
         return json.dumps(result, indent=1, sort_keys=True)[:BASH_OUT_MAX]
@@ -2030,7 +2031,8 @@ class LiteHarness(ToolExecutor):
                  home_allow: tuple[str, ...] = (), acceptance: str | None = None):
         # Order of 6c037ad: the transport and the checkpoint check come first, so a bad CLAUDE_MUX_HEADERS
         # or checkpoint leaks no shell temp dir.
-        self.transport = transport or HttpTransport(timeout=timeout_sec)
+        http_timeout = float(timeout_sec) if (timeout_sec is not None and float(timeout_sec) > 0) else 1800.0
+        self.transport = transport or HttpTransport(timeout=http_timeout)
         checkpoint_path = Path(checkpoint) if checkpoint else None
         if checkpoint_path is not None and inside(Path(os.path.realpath(workdir)),
                                                   Path(os.path.realpath(checkpoint_path))):
@@ -2070,12 +2072,14 @@ class LiteHarness(ToolExecutor):
                 return self._finish(result)
         self._messages.append({"role": "user", "content": build_user_content(brief, not self._messages)})
         self._ran = True
-        deadline = self.clock() + self.timeout_sec
+        deadline = math.inf if (self.timeout_sec is None or self.timeout_sec <= 0) else (self.clock() + self.timeout_sec)
         last_text = ""
         non_receipt_nudges = 0
         tracked_prompt_tokens = 0
         try:
-            for turn in range(1, self.max_turns + 1):
+            turn = 0
+            while self.max_turns <= 0 or turn < self.max_turns:
+                turn += 1
                 message = self.before_turn() if self.before_turn else ""
                 if message:
                     self._messages.append({"role": "user", "content": [{"type": "text", "text": message}]})
@@ -2125,7 +2129,7 @@ class LiteHarness(ToolExecutor):
                     if resp.get("stop_reason") == "max_tokens":
                         return self._fail(result, "output truncated at max_tokens", last_text)
                     first_line = last_text.strip().splitlines()[0] if last_text.strip() else ""
-                    if (self.require_receipt_line and turn < self.max_turns
+                    if (self.require_receipt_line and (self.max_turns <= 0 or turn < self.max_turns)
                             and non_receipt_nudges < 2 and not RECEIPT_LINE.match(first_line)):
                         non_receipt_nudges += 1
                         nudge = (
