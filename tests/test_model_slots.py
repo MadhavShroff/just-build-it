@@ -134,6 +134,58 @@ class ModelSlotPoolTests(unittest.TestCase):
             for lease in acquired:
                 lease.release()
 
+    def test_select_with_slot_waits_instead_of_bypassing_cap_when_all_rungs_capped(self) -> None:
+        from jbi.supervisor import Supervisor
+
+        class DummyStore:
+            def __init__(self, st: dict):
+                self._st = st
+            def snapshot(self):
+                return 1, self._st
+
+        state = {
+            "run": {"id": "r-test"},
+            "accounts": {"glm": {"enabled": True, "status": "connected"}},
+            "config": {
+                "profile": "balanced",
+                "rigor": "high",
+                "role_cascades": {
+                    "implement": [{"provider": "glm", "model": "anthropic-local-inkling-2-mini"}],
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            pool = model_slots.ModelSlotPool(slots_dir=Path(td), caps_override={"anthropic-local-inkling-2-mini": 2})
+            sup = object.__new__(Supervisor)
+            sup.model_slots = pool
+            sup.provider_pool = None
+            sup.cooldowns = models.ProviderCooldowns()
+            sup._stopping = None
+            sup._slot_poll_interval = 0.03
+            sup.store = DummyStore(state)
+
+            _, l1 = sup._select_with_slot(state, "implement", task={"id": "T1"})
+            _, l2 = sup._select_with_slot(state, "implement", task={"id": "T2"})
+            self.assertIsNotNone(l1.fd)
+            self.assertIsNotNone(l2.fd)
+
+            got_third: list[model_slots.ModelSlotLease] = []
+            def third_worker() -> None:
+                _, l3 = sup._select_with_slot(state, "implement", task={"id": "T3"})
+                got_third.append(l3)
+
+            th = threading.Thread(target=third_worker)
+            th.start()
+            threading.Event().wait(0.12)
+            # Must still be waiting, never bypassing the 2-slot cap!
+            self.assertEqual(len(got_third), 0)
+            l1.release()
+            th.join(timeout=2.0)
+            self.assertEqual(len(got_third), 1)
+            self.assertIsNotNone(got_third[0].fd)
+            got_third[0].release()
+            l2.release()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3343,31 +3343,36 @@ class Supervisor:
         gate_models = ",".join(sorted({m for _ok, _d, m in ordered if m}))
         return passed, detail, gate_models or None
 
+    _slot_poll_interval: float = 1.0
+
     def _select_with_slot(self, state: dict, role: str, *, task: dict | None = None,
                           attempts: int = 0, stage: str | None = None) -> tuple[models.Choice, model_slots.ModelSlotLease]:
-        """Select the first cascade model with a free cross-wave concurrency slot."""
+        """Select the first cascade model with a free cross-wave concurrency slot, waiting if all rungs are capped and full."""
         tid = str((task or {}).get("id") or "")
-        run_id = str(state.get("run", {}).get("id") or "")
-        skip_models: set[str] = set()
-        last_choice: models.Choice | None = None
-        for _ in range(16):
-            choice = models.select(
-                state, role, stage=stage, task=task, attempts=attempts,
-                pool=self.provider_pool, cooldowns=self.cooldowns,
-                skip_models=skip_models or None,
-            )
-            key = f"{choice.provider}/{choice.model}".lower()
-            if key in skip_models:
-                # Every cascade rung is capped and full; fall back to this choice without a slot.
-                return choice, model_slots.ModelSlotLease(provider=choice.provider, model=choice.model)
-            lease = self.model_slots.try_acquire(choice.provider, choice.model, task_id=tid, run_id=run_id)
-            if lease is not None:
-                return choice, lease
-            skip_models.add(key)
-            skip_models.add(choice.model.lower())
-            last_choice = choice
-        assert last_choice is not None
-        return last_choice, model_slots.ModelSlotLease(provider=last_choice.provider, model=last_choice.model)
+        while True:
+            run_id = str(state.get("run", {}).get("id") or "")
+            skip_models: set[str] = set()
+            last_choice: models.Choice | None = None
+            for _ in range(16):
+                choice = models.select(
+                    state, role, stage=stage, task=task, attempts=attempts,
+                    pool=self.provider_pool, cooldowns=self.cooldowns,
+                    skip_models=skip_models or None,
+                )
+                last_choice = choice
+                key = f"{choice.provider}/{choice.model}".lower()
+                if key in skip_models:
+                    break
+                lease = self.model_slots.try_acquire(choice.provider, choice.model, task_id=tid, run_id=run_id)
+                if lease is not None:
+                    return choice, lease
+                skip_models.add(key)
+                skip_models.add(choice.model.lower())
+            assert last_choice is not None
+            if self._stopping in ("quit", "kill", "standdown"):
+                return last_choice, model_slots.ModelSlotLease(provider=last_choice.provider, model=last_choice.model)
+            time.sleep(max(0.02, float(self._slot_poll_interval)))
+            state = self.store.snapshot()[1]
 
     def _agent_stage(self, task: dict, stage: rigor.Stage, worktree: Path,
                      findings: list[str], *, discard: bool = True,
