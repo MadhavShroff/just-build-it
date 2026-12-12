@@ -31,13 +31,19 @@ AGENT_PROVIDERS = ("agy", "glm", "claude", "codex", "openai-compatible")
 # glm comes after the original order: it is never the default, but `usable` must list it so
 # a cascade or a reviewer override that names it can run (2026-11-28).
 PREFERENCE = ("agy", "codex", "claude", "openai-compatible", "glm", "simulator")
-# The founder cascade, amended 2026-11-24: opus 5.5 first, then Gemini Neon, falling
-# back to Carbon. `--cascade founder` installs it as the run's provider order. No
-# morph model is in it: morph answers 401, and nothing in jbi may depend on it.
+# The founder cascade, amended 2026-12-12: opus 5.5 first, then Gemini Neon.
+# Gemini Carbon (gemini-4-carbon-*) is banned by founder rule 2026-12-12.
+# No morph model is in it: morph answers 401, and nothing in jbi may depend on it.
 FOUNDER_CASCADE = (
     {"provider": "claude", "model": "claude-opus-5-5"},
     {"provider": "agy", "model": "gemini-4-neon-high"},
-    {"provider": "agy", "model": "gemini-4-carbon-high"},
+)
+REVIEW_FAMILY_ROLES: tuple[str, ...] = (
+    "review",
+    "security",
+    "test-audit",
+    "methodology-audit",
+    "dry-run",
 )
 
 
@@ -72,6 +78,7 @@ class ProviderCooldowns:
         self._lock = threading.Lock()
         self._until: dict[str, float] = {}
         self._meta: dict[str, dict] = {}
+        self._expired_reprobes: set[str] = set()
 
     def mark(
         self,
@@ -81,6 +88,7 @@ class ProviderCooldowns:
         exhausted: bool = False,
         reason: str = "",
         scope: str = "lane",
+        reprobe: bool = False,
     ) -> None:
         if seconds <= 0:
             return
@@ -102,6 +110,7 @@ class ProviderCooldowns:
                 "exhausted": bool(exhausted or prev_meta.get("exhausted", False)),
                 "reason": str(reason or prev_meta.get("reason") or ""),
                 "scope": str(scope or prev_meta.get("scope") or "lane"),
+                "reprobe": bool(reprobe or prev_meta.get("reprobe", False)),
             }
 
     def cooling(self, provider: str) -> bool:
@@ -109,7 +118,9 @@ class ProviderCooldowns:
             until = self._until.get(provider, 0.0)
             if until <= self._clock():
                 self._until.pop(provider, None)
-                self._meta.pop(provider, None)
+                meta = self._meta.pop(provider, None)
+                if isinstance(meta, dict) and meta.get("reprobe"):
+                    self._expired_reprobes.add(provider)
                 return False
             return True
 
@@ -138,8 +149,17 @@ class ProviderCooldowns:
             expired = sorted(lane for lane, until in self._until.items() if until <= now)
             for lane in expired:
                 self._until.pop(lane, None)
-                self._meta.pop(lane, None)
+                meta = self._meta.pop(lane, None)
+                if isinstance(meta, dict) and meta.get("reprobe"):
+                    self._expired_reprobes.add(lane)
             return expired
+
+    def pop_expired_reprobes(self) -> list[str]:
+        """Pop and return sorted provider/lane keys whose re-probe cooldown expired."""
+        with self._lock:
+            out = sorted(self._expired_reprobes)
+            self._expired_reprobes.clear()
+            return out
 
     def lanes(self) -> dict[str, float]:
         """Every lane still cooling, with its remaining seconds. Never raises."""
@@ -171,6 +191,7 @@ class ProviderCooldowns:
                         "retired": True,
                         "reason": str(meta.get("reason") or ""),
                         "scope": str(meta.get("scope") or "lane"),
+                        "reprobe": bool(meta.get("reprobe", False)),
                     }
                 else:
                     rem = max(0.0, until - now_mono)
@@ -184,6 +205,7 @@ class ProviderCooldowns:
                         "retired": False,
                         "reason": str(meta.get("reason") or ""),
                         "scope": str(meta.get("scope") or "lane"),
+                        "reprobe": bool(meta.get("reprobe", False)),
                     }
             return out
 
@@ -202,6 +224,7 @@ class ProviderCooldowns:
                     exhausted=bool(entry.get("exhausted", False)),
                     reason=str(entry.get("reason") or ""),
                     scope=str(entry.get("scope") or "lane"),
+                    reprobe=bool(entry.get("reprobe", False)),
                 )
                 count += 1
                 continue
@@ -210,12 +233,16 @@ class ProviderCooldowns:
                 continue
             remaining = float(ep) - now_wall
             if remaining <= 0:
+                if entry.get("reprobe"):
+                    with self._lock:
+                        self._expired_reprobes.add(lane)
                 continue
             self.mark(
                 lane, remaining,
                 exhausted=bool(entry.get("exhausted", False)),
                 reason=str(entry.get("reason") or ""),
                 scope=str(entry.get("scope") or "lane"),
+                reprobe=bool(entry.get("reprobe", False)),
             )
             count += 1
         return count
@@ -226,10 +253,12 @@ class ProviderCooldowns:
             if lanes is None:
                 self._until.clear()
                 self._meta.clear()
+                self._expired_reprobes.clear()
                 return
             for lane in lanes:
                 self._until.pop(lane, None)
                 self._meta.pop(lane, None)
+                self._expired_reprobes.discard(lane)
 
 
 class ProviderPool:
@@ -304,6 +333,15 @@ def usable(state: dict) -> list[str]:
     return names or ["simulator"]
 
 
+def _cascade_usable(state: dict) -> list[str]:
+    """Providers usable inside an explicit cascade or preference list (includes simulator when enabled)."""
+    up = [name for name in usable(state) if name in AGENT_PROVIDERS]
+    sim = (state.get("accounts") or {}).get("simulator") or {}
+    if sim.get("enabled") and sim.get("status") not in ("failed", "missing") and "simulator" not in up:
+        up.append("simulator")
+    return up
+
+
 def _choice(provider: str, model: str, tier: str) -> Choice:
     return Choice(provider, model, tier)
 
@@ -314,20 +352,59 @@ def _resolved_model(provider: str, model: str | None, tier: str) -> str:
     return str(catalog()["providers"][provider]["models"][tier])
 
 
+def cascade_for_role(
+    state: dict,
+    role: str = "implement",
+    *,
+    stage: str | None = None,
+) -> list[dict] | None:
+    """Resolve the explicit cascade for `role`/`stage`, falling back to `provider_cascade`.
+
+    Review-family roles (`review`, `security`, `test-audit`, `methodology-audit`,
+    `dry-run`) never fall back to the `implement` role cascade, and `implement`
+    never consults review-family role cascades.
+    """
+    cfg = state.get("config") or {}
+    rc_raw = cfg.get("role_cascades")
+    role_cascades = rc_raw if isinstance(rc_raw, dict) else {}
+    if stage:
+        stage_key = str(stage).strip().lower()
+        cand = role_cascades.get(stage_key)
+        if isinstance(cand, list) and cand:
+            return cand
+    role_key = str(role or "implement").strip().lower()
+    cand = role_cascades.get(role_key)
+    if isinstance(cand, list) and cand:
+        return cand
+    if role_key in ("test-audit", "methodology-audit", "dry-run"):
+        rev_cand = role_cascades.get("review")
+        if isinstance(rev_cand, list) and rev_cand:
+            return rev_cand
+    default_cascade = cfg.get("provider_cascade")
+    if isinstance(default_cascade, list) and default_cascade:
+        return default_cascade
+    if role_key in REVIEW_FAMILY_ROLES or role_key == "verify":
+        rev_cand = role_cascades.get("review")
+        if isinstance(rev_cand, list) and rev_cand:
+            return rev_cand
+    return None
+
+
 def cascade_status(
     state: dict,
     cooldowns: ProviderCooldowns | None = None,
     *,
     role: str = "implement",
+    stage: str | None = None,
     task: dict | None = None,
     attempts: int = 0,
 ) -> CascadeStatus:
-    """Evaluate the run's `provider_cascade` against enabled accounts and live cooldowns.
+    """Evaluate the effective cascade for `role`/`stage` against enabled accounts and live cooldowns.
 
     Reports the first available rung (`active`), whether every configured rung is
     exhausted/unavailable (`all_exhausted`), and the earliest finite limit-refresh time.
     """
-    cascade = (state.get("config") or {}).get("provider_cascade")
+    cascade = cascade_for_role(state, role, stage=stage)
     if not (isinstance(cascade, list) and cascade):
         return CascadeStatus(configured=False, active=None, all_exhausted=False)
 
@@ -335,7 +412,8 @@ def cascade_status(
     override = (task or {}).get("override") or {}
     profile = override.get("profile") or profile
     tier = rigor.tier_for(profile, role, attempts, complexity=(task or {}).get("complexity"))
-    up = [name for name in usable(state) if name in AGENT_PROVIDERS]
+    up = _cascade_usable(state)
+    accounts = state.get("accounts") or {}
     snap = cooldowns.snapshot() if cooldowns is not None else {}
 
     active: Choice | None = None
@@ -357,6 +435,29 @@ def cascade_status(
         prov_cooling = bool(cooldowns is not None and cooldowns.cooling(provider))
 
         if not is_usable:
+            acc_enabled = bool((accounts.get(provider) or {}).get("enabled"))
+            if acc_enabled and (lane_cooling or prov_cooling) and cooldowns is not None:
+                rem_lane = cooldowns.remaining(lane) if lane_cooling else 0.0
+                rem_prov = cooldowns.remaining(provider) if prov_cooling else 0.0
+                effective_rem = max(rem_lane, rem_prov)
+                if not math.isinf(effective_rem) and effective_rem > 0:
+                    ep_lane = cooldowns.until_epoch(lane) if lane_cooling else None
+                    ep_prov = cooldowns.until_epoch(provider) if prov_cooling else None
+                    epochs = [e for e in (ep_lane, ep_prov) if isinstance(e, (int, float))]
+                    effective_ep = max(epochs) if epochs else None
+                    if earliest_s is None or effective_rem < earliest_s:
+                        earliest_s = effective_rem
+                        earliest_ep = effective_ep
+                    meta = snap.get(provider) or snap.get(lane) or {}
+                    rungs.append({
+                        "provider": provider,
+                        "model": model,
+                        "state": "cooling",
+                        "remaining_s": round(effective_rem, 1),
+                        "reset_at": _iso_utc(effective_ep) if effective_ep is not None else meta.get("reset_at"),
+                        "reason": meta.get("reason") or "provider probe failed; scheduled for re-probe",
+                    })
+                    continue
             rungs.append({"provider": provider, "model": model, "state": "disabled", "remaining_s": None, "reset_at": None, "reason": "provider disabled or probe failed"})
             continue
 
@@ -404,9 +505,78 @@ def cascade_status(
     )
 
 
+def review_family_status(
+    state: dict,
+    cooldowns: ProviderCooldowns | None = None,
+    *,
+    roles: Iterable[str | tuple[str, str | None]] = REVIEW_FAMILY_ROLES,
+    task: dict | None = None,
+    attempts: int = 0,
+) -> CascadeStatus:
+    """Aggregate availability across the required review-family role cascades.
+
+    `roles` accepts role names (e.g. `"review"`, `"security"`, `"test-audit"`) or
+    `(role, stage_name)` pairs. Review is considered exhausted/unavailable whenever
+    any configured required review role cascade has `all_exhausted == True`.
+    """
+    statuses: list[CascadeStatus] = []
+    for item in roles:
+        if isinstance(item, tuple):
+            role_name, stage_name = item
+        else:
+            role_name, stage_name = str(item), str(item)
+        statuses.append(
+            cascade_status(
+                state, cooldowns, role=role_name, stage=stage_name, task=task, attempts=attempts,
+            )
+        )
+    configured_list = [cs for cs in statuses if cs.configured]
+    if not configured_list:
+        return CascadeStatus(configured=False, active=None, all_exhausted=False)
+    exhausted_list = [cs for cs in configured_list if cs.all_exhausted]
+    merged_rungs: list[dict] = []
+    seen_rungs: set[tuple[str, str]] = set()
+    for cs in configured_list:
+        for r in cs.rungs:
+            key = (str(r.get("provider") or ""), str(r.get("model") or ""))
+            if key not in seen_rungs:
+                seen_rungs.add(key)
+                merged_rungs.append(r)
+    if exhausted_list:
+        reset_s: float | None = None
+        reset_ep: float | None = None
+        if all(cs.earliest_reset_s is not None for cs in exhausted_list):
+            bottleneck = max(exhausted_list, key=lambda cs: cs.earliest_reset_s or 0.0)
+            reset_s = bottleneck.earliest_reset_s
+            reset_ep = bottleneck.earliest_reset_epoch
+        else:
+            finite = [cs for cs in exhausted_list if cs.earliest_reset_s is not None]
+            if finite:
+                earliest = min(finite, key=lambda cs: cs.earliest_reset_s or 0.0)
+                reset_s = earliest.earliest_reset_s
+                reset_ep = earliest.earliest_reset_epoch
+        return CascadeStatus(
+            configured=True,
+            active=None,
+            all_exhausted=True,
+            earliest_reset_s=reset_s,
+            earliest_reset_epoch=reset_ep,
+            rungs=merged_rungs,
+        )
+    first_active = next((cs.active for cs in configured_list if cs.active is not None), None)
+    return CascadeStatus(
+        configured=True,
+        active=first_active,
+        all_exhausted=first_active is None,
+        earliest_reset_s=None,
+        earliest_reset_epoch=None,
+        rungs=merged_rungs,
+    )
+
+
 def select(state: dict, role: str, *, task: dict | None = None, attempts: int = 0,
            pool: ProviderPool | None = None, cooldowns: ProviderCooldowns | None = None,
-           skip_models: set[str] | None = None) -> Choice:
+           skip_models: set[str] | None = None, stage: str | None = None) -> Choice:
     """The provider and model for one stage.
 
     The scheduler picks a model in this order: the task pin, the run cascade,
@@ -441,16 +611,13 @@ def select(state: dict, role: str, *, task: dict | None = None, attempts: int = 
     if isinstance(pinned, dict) and pinned.get("provider") and pinned.get("model"):
         return _choice(str(pinned["provider"]).strip().lower(), str(pinned["model"]), tier)
 
-    # An explicit role cascade (e.g. Fable 5.2 for review/security) outranks the
-    # default run cascade, which outranks soft task preferences. Only a hard PIN
-    # outranks the run/role cascade.
-    cfg = state.get("config") or {}
-    role_cascades = cfg.get("role_cascades")
-    role_cascade = role_cascades.get(role) if isinstance(role_cascades, dict) else None
-    cascade = role_cascade if (isinstance(role_cascade, list) and role_cascade) else cfg.get("provider_cascade")
+    # An explicit role cascade outranks the default run cascade, which outranks soft
+    # task preferences. Only a hard PIN outranks the run/role cascade.
+    cascade = cascade_for_role(state, role, stage=stage)
     has_cascade = isinstance(cascade, list) and bool(cascade)
     prefer = cascade if has_cascade else override.get("prefer")
     if isinstance(prefer, list) and prefer:
+        prefer_up = _cascade_usable(state)
         def lane_burned(want: dict, respect_provider_cooldown: bool) -> bool:
             provider = str(want.get("provider") or "").strip().lower()
             model = want.get("model")
@@ -473,7 +640,7 @@ def select(state: dict, role: str, *, task: dict | None = None, attempts: int = 
                 continue
             provider = str(want.get("provider") or "").strip().lower()
             model = want.get("model")
-            if provider and provider in up and not lane_burned(want, True):
+            if provider and provider in prefer_up and not lane_burned(want, True):
                 model = model or catalog()["providers"][provider]["models"][tier]
                 if lane_skipped(provider, str(model)):
                     continue
@@ -487,7 +654,7 @@ def select(state: dict, role: str, *, task: dict | None = None, attempts: int = 
                 if not isinstance(want, dict):
                     continue
                 provider = str(want.get("provider") or "").strip().lower()
-                if provider and provider in up:
+                if provider and provider in prefer_up:
                     model = str(want.get("model") or catalog()["providers"][provider]["models"][tier])
                     rem = max(
                         cooldowns.remaining(f"{provider}/{model}") if cooldowns is not None else 0.0,
@@ -497,13 +664,24 @@ def select(state: dict, role: str, *, task: dict | None = None, attempts: int = 
             if usable_rungs:
                 _rem, provider, model = min(usable_rungs, key=lambda item: item[0])
                 return _choice(provider, model, tier)
+            # Every configured provider in the explicit cascade is disabled/failed: keep the
+            # first configured cascade entry rather than falling off onto an unconfigured
+            # provider or another role's cascade. `blocked()` prevents dispatch until usable.
+            for want in prefer:
+                if not isinstance(want, dict):
+                    continue
+                provider = str(want.get("provider") or "").strip().lower()
+                if provider:
+                    raw_m = want.get("model")
+                    resolved_m = _resolved_model(provider, raw_m, tier) if provider in catalog()["providers"] else str(raw_m or "")
+                    return _choice(provider, resolved_m, tier)
         else:
             for want in prefer:
                 if not isinstance(want, dict):
                     continue
                 provider = str(want.get("provider") or "").strip().lower()
                 model = want.get("model")
-                if provider and provider in up and not lane_burned(want, False):
+                if provider and provider in prefer_up and not lane_burned(want, False):
                     model = model or catalog()["providers"][provider]["models"][tier]
                     return _choice(provider, str(model), tier)
         # None of the preferred providers is usable. Fall through to the pool or the account preference.
@@ -576,6 +754,11 @@ def parse_cascade(spec: str | list[dict]) -> list[dict[str, str]]:
                 f"morph_refused: cascade entry '{provider}/{model}' is a morph model; "
                 "morph answers 401 and nothing in jbi may depend on it"
             )
+        if "gemini-4-carbon" in model.casefold():
+            raise ValueError(
+                "gemini-4-carbon-* is banned by founder rule 2026-12-12; "
+                "use gemini-4-neon-* or gemini-4-hydrogen-*"
+            )
         if provider not in known:
             raise ValueError(
                 f"cascade_invalid: unknown provider {provider!r} (known: {', '.join(sorted(known))})"
@@ -595,13 +778,14 @@ def blocked(
     *,
     cooldowns: ProviderCooldowns | None = None,
     role: str = "implement",
+    stage: str | None = None,
     attempts: int = 0,
 ) -> str | None:
-    """Why a task must wait, or None when it may start.
+    """Why a task must wait for `role`/`stage`, or None when that role may start.
 
     A hard PIN waits when its provider is unavailable or cooling/exhausted.
-    An explicit `provider_cascade` waits (pauses JBI) when every model in the
-    cascade is exhausted/cooling until the earliest limit refreshes.
+    An explicit role or run cascade waits when every model in that cascade is
+    exhausted, cooling, or disabled until the earliest limit refreshes.
     """
     override = (task or {}).get("override") or {}
     pinned = override.get("pin")
@@ -626,10 +810,9 @@ def blocked(
                 return f"pinned to {provider} / {model}, exhausted (resets in {int(rem)}s)"
         return None
 
-    if cooldowns is not None:
-        cs = cascade_status(state, cooldowns, role=role, task=task, attempts=attempts)
-        if cs.all_exhausted:
-            if cs.earliest_reset_epoch is not None:
-                return f"all cascade models exhausted; paused until {_iso_utc(cs.earliest_reset_epoch)}"
-            return "all cascade models exhausted or unavailable; update cascade with 'jbi model'"
+    cs = cascade_status(state, cooldowns, role=role, stage=stage, task=task, attempts=attempts)
+    if cs.configured and cs.all_exhausted:
+        if cs.earliest_reset_epoch is not None:
+            return f"all cascade models exhausted; paused until {_iso_utc(cs.earliest_reset_epoch)}"
+        return "all cascade models exhausted or unavailable; update cascade with 'jbi model'"
     return None

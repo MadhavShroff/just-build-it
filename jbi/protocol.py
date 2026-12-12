@@ -20,7 +20,7 @@ STOP_MODES = ("quit", "standdown", "finish", "kill")
 CI_VERDICTS = ("red", "void", "merge-blocked", "green", "merged")
 TASK_STATUSES = ("blocked", "ready", "running", "verifying", "queued",
                  "merging", "merged", "failed", "paused", "request", "skipped",
-                 "waiting-model")
+                 "waiting-model", "awaiting_review")
 TASK_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,39}$")
 COMMAND_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 ANY_PHASE = PHASES
@@ -102,10 +102,11 @@ COMMANDS: dict[str, Command] = {c.type: c for c in (
     Command("stack.back", ("stack", "bootstrap"),
             "Return to intake from stack, or to stack after a failed bootstrap."),
     Command("bootstrap.retry", ("bootstrap",), "Run bootstrap again after it failed."),
-    Command("run.configure", ("configure", "execute"), "Set the rigor level, model profile, target branch, or session cap.",
+    Command("run.configure", ("configure", "execute"), "Set the rigor level, model profile, target branch, session cap, or implement-ahead toggle.",
             {"rigor": _enum(RIGOR_LEVELS, False), "profile": _enum(PROFILES, False),
              "branch": Field("string", required=False, max_length=120),
-             "max_sessions": Field("int", required=False)}),
+             "max_sessions": Field("int", required=False),
+             "implement_ahead": Field("bool", required=False)}),
     Command("model.set", ANY_PHASE, "Set the live provider and model cascade for this run.",
             {"cascade": Field("string", max_length=4000),
              "clear_cooldowns": Field("bool", required=False),
@@ -274,7 +275,8 @@ def initial_state(run_id: str, created: str, *, name: str, mode: str, target: st
     return {
         "run": {"id": run_id, "name": name, "phase": "intake", "mode": mode, "target": target,
                 "created": created, "stopping": None, "busy": None, "tmux": tmux},
-        "config": {"rigor": "high", "profile": "balanced", "max_sessions": max_sessions, "lanes": lanes},
+        "config": {"rigor": "high", "profile": "balanced", "max_sessions": max_sessions, "lanes": lanes,
+                   "implement_ahead": True},
         "accounts": {
             "simulator": {
                 "label": "Offline simulator",

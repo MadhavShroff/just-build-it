@@ -18,13 +18,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 AGENT_TEXT_MARKER = "\nLast agent text:"
 
 # Only the harness's own HTTP 429 failure line (optionally prefixed with a JBI
-# parallel review stage name like `review-cascade: `) counts as a provider 429 line.
+# parallel gate stage name such as `review-cascade: ` or `security: `) counts as a provider 429 line.
+_GATE_STAGE_PREFIX = r"(?:(?:review-[a-z0-9_-]+|security|test-audit|methodology-audit|dry-run|verify):\s+)?"
 QUOTA_FAILURE_LINE = re.compile(
-    r"^(?:review-[a-z0-9_-]+:\s+)?ERROR: HTTP 429: (?P<body>.*)$",
+    rf"^{_GATE_STAGE_PREFIX}ERROR: HTTP 429: (?P<body>.*)$",
     re.MULTILINE,
 )
 HARNESS_ERROR_LINE = re.compile(
-    r"^(?:review-[a-z0-9_-]+:\s+)?ERROR:\s*(?P<body>.*)$",
+    rf"^{_GATE_STAGE_PREFIX}ERROR:\s*(?P<body>.*)$",
     re.MULTILINE,
 )
 
@@ -69,6 +70,23 @@ QUOTA_FALLBACK_COOLDOWN_S = 900.0
 # Billing/entitlement failures (e.g., payment past due) require operator renewal;
 # circuit-break for 24h instead of thrashing every 900s (`jbi model` clears immediately).
 BILLING_CIRCUIT_BREAK_S = 86400.0
+# Sign-in / expired-session errors (e.g., `agy` "Please sign in") cool the provider lane
+# for a short re-probe window so JBI notices sign-in recovery and resumes reviews automatically.
+AUTH_REPROBE_COOLDOWN_S = 300.0
+AUTH_SIGNIN_RE = re.compile(
+    r"please\s+sign\s+in"
+    r"|not\s+signed\s+in"
+    r"|sign[- ]in\s+(?:required|with|to|first)"
+    r"|login\s+required"
+    r"|agy\s+lists\s+no\s+models"
+    r"|auth(?:entication)?\s+(?:required|expired)"
+    r"|\bunauthenticated\b",
+    re.IGNORECASE,
+)
+AGY_AUTH_ERROR_RE = re.compile(
+    r"\b(?:http\s+401|401\s+unauthorized|authentication_error)\b",
+    re.IGNORECASE,
+)
 BILLING_ERROR_RE = re.compile(
     r"can't\s+use\s+your\s+claude\s+subscription"
     r"|payment\s+is\s+past\s+due"
@@ -112,7 +130,7 @@ SUBSCRIPTION_EXHAUSTION_RE = re.compile(
 )
 
 # Model-scoped limits cool only `provider/model` so another model on the same provider
-# in the cascade (for example, Opus -> Sonnet or agy neon -> agy carbon) can still run.
+# in the cascade (for example, Opus -> Sonnet or agy neon -> agy hydrogen) can still run.
 MODEL_SCOPED_LIMIT_RE = re.compile(
     r"\b(?:opus|sonnet|haiku|fable)\s+limit\b"
     r"|\bseven_day_(?:opus|sonnet)\b"
@@ -148,6 +166,7 @@ class ExhaustionEvent:
     reset_seconds: float | None      # stated seconds until reset, or None if estimated
     cooldown_seconds: float          # cooldown duration to apply (includes safety margin)
     reset_estimated: bool = False
+    auth_reprobe: bool = False
 
 
 def harness_text(detail: str) -> str:
@@ -300,17 +319,20 @@ def detect_exhaustion(
                 reset_estimated=False,
             )
 
-    # Pass 2: harness ERROR lines (429 or explicit provider CLI quota error) that
-    # clearly indicate subscription/usage exhaustion even without a stated reset time.
+    # Pass 2: harness ERROR lines (429 or explicit provider CLI quota/auth error) that
+    # clearly indicate subscription/usage exhaustion or sign-in outage.
     for match in HARNESS_ERROR_LINE.finditer(harness):
         body = match.group("body")
         if TRANSIENT_LIMIT_RE.search(body) and not HARD_EXHAUSTION_OVERRIDE_RE.search(body):
             continue
-        if not SUBSCRIPTION_EXHAUSTION_RE.search(body):
+        is_auth = bool(AUTH_SIGNIN_RE.search(body) or (prov == "agy" and AGY_AUTH_ERROR_RE.search(body)))
+        if not SUBSCRIPTION_EXHAUSTION_RE.search(body) and not is_auth:
             continue
         reset_s = _parse_reset_body(body, now=now)
         if reset_s is not None:
             cooldown_s = reset_s + QUOTA_RESET_MARGIN_S
+        elif is_auth:
+            cooldown_s = AUTH_REPROBE_COOLDOWN_S
         elif BILLING_ERROR_RE.search(body):
             cooldown_s = BILLING_CIRCUIT_BREAK_S
         else:
@@ -319,11 +341,26 @@ def detect_exhaustion(
             provider=prov,
             model=mod,
             lane=lane,
-            scope=_scope_for(body),
+            scope="provider" if is_auth else _scope_for(body),
             reason=_short_reason(body),
             reset_seconds=reset_s,
             cooldown_seconds=cooldown_s,
             reset_estimated=reset_s is None,
+            auth_reprobe=is_auth,
+        )
+
+    # Pass 3: raw provider sign-in failure in harness output before AGENT_TEXT_MARKER.
+    if AUTH_SIGNIN_RE.search(harness):
+        return ExhaustionEvent(
+            provider=prov,
+            model=mod,
+            lane=lane,
+            scope="provider",
+            reason=_short_reason(harness),
+            reset_seconds=None,
+            cooldown_seconds=AUTH_REPROBE_COOLDOWN_S,
+            reset_estimated=True,
+            auth_reprobe=True,
         )
 
     return None

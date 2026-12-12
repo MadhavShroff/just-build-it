@@ -214,7 +214,8 @@ def tier_for(profile: str, role: str, attempts: int = 0, complexity: object = No
     An S-effort build is small work: its implementer runs the S tier of its
     profile's ladder no matter where the profile starts it (audit 4.2), and the
     escalation rule still applies above that floor."""
-    tier = PROFILES[profile]["tiers"].get(role, "S")
+    tier_role = "review" if role in (TEST_AUDIT_STAGE, METHODOLOGY_AUDIT_STAGE, DRY_RUN_STAGE) else role
+    tier = PROFILES[profile]["tiers"].get(tier_role, "S")
     if role == "implement" and norm_complexity(complexity) == "S":
         tier = "S"
     if role == "implement" and attempts >= ESCALATE_AFTER:

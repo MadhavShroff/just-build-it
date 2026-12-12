@@ -145,7 +145,7 @@ class PersistentCooldownAndCascadeStatusTests(unittest.TestCase):
                 "provider_cascade": [
                     {"provider": "claude", "model": "claude-opus-5-5"},
                     {"provider": "agy", "model": "gemini-4-neon-high"},
-                    {"provider": "agy", "model": "gemini-4-carbon-high"},
+                    {"provider": "agy", "model": "gemini-4-hydrogen-high"},
                 ],
             },
             "accounts": {
@@ -170,10 +170,10 @@ class PersistentCooldownAndCascadeStatusTests(unittest.TestCase):
         cd.mark("agy/gemini-4-neon-high", 1800.0, exhausted=True, reason="neon quota", scope="lane")
         cs2 = models.cascade_status(state, cd)
         self.assertFalse(cs2.all_exhausted)
-        self.assertEqual((cs2.active.provider, cs2.active.model), ("agy", "gemini-4-carbon-high"))
+        self.assertEqual((cs2.active.provider, cs2.active.model), ("agy", "gemini-4-hydrogen-high"))
 
         # Exhaust rung 3 -> ALL exhausted; earliest refresh is 1800s (agy/gemini-4-neon-high)
-        cd.mark("agy/gemini-4-carbon-high", 3600.0, exhausted=True, reason="carbon quota", scope="lane")
+        cd.mark("agy/gemini-4-hydrogen-high", 3600.0, exhausted=True, reason="hydrogen quota", scope="lane")
         cs3 = models.cascade_status(state, cd)
         self.assertTrue(cs3.all_exhausted)
         self.assertIsNone(cs3.active)

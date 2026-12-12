@@ -277,8 +277,14 @@ class Engine:
                 raise ProtocolError("payload_invalid", "max_sessions must be between 1 and 16.", field="max_sessions")
             changes.replace("config", "max_sessions", ms)
             parts.append(f"max_sessions {ms}")
+        if payload.get("implement_ahead") is not None:
+            ia = bool(payload["implement_ahead"])
+            changes.set("config", "implement_ahead", ia)
+            parts.append(f"implement_ahead {str(ia).lower()}")
         self.store.log("config", ", ".join(parts) or "Configuration unchanged",
                        extra=changes, etype="run.config")
+        if self.runtime and callable(getattr(self.runtime, "_reconcile_quota_pause", None)):
+            self.runtime._reconcile_quota_pause()
         if self.runtime and self.store.read("/run/phase") == "execute":
             self.runtime.wake()
 

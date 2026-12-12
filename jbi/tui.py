@@ -48,6 +48,7 @@ STATUS_ORDER = (
     "running",
     "verifying",
     "merging",
+    "awaiting_review",
     "request",
     "waiting-model",
     "failed",
@@ -62,6 +63,7 @@ STATUS_BADGE = {
     "running": ("RUN ", GREEN),
     "verifying": ("REV ", CYAN),
     "merging": ("MRG ", MAGENTA),
+    "awaiting_review": ("AWRV", YELLOW),
     "request": ("REQ ", RED),
     "waiting-model": ("WAIT", YELLOW),
     "failed": ("FAIL", RED),
@@ -269,6 +271,8 @@ def render_frame(
                 blocker_lines.append(f"  {c(RED, 'REQ')} {r['id']} ({r.get('task')}): {r['title']}  {c(DIM, first)}")
             for t in blockers["paused_tasks"][:4]:
                 blocker_lines.append(f"  {c(YELLOW, 'PAUS')} {t['id']} (by={t.get('paused_by') or '?'}, att={t['attempts']}) {c(DIM, t.get('last_finding', '')[:70])}")
+            for t in blockers.get("awaiting_review_tasks", [])[:4]:
+                blocker_lines.append(f"  {c(YELLOW, 'AWRV')} {t['id']}: commit={str(t.get('commit') or '-')[:10]}")
             for t in blockers["waiting_model_tasks"][:4]:
                 blocker_lines.append(f"  {c(YELLOW, 'WAIT')} {t['id']}: {t.get('waiting_reason', '')}")
             for lc in blockers["lease_conflicts"][:3]:

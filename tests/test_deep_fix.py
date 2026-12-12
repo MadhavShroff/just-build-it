@@ -221,7 +221,7 @@ class Defect2CascadeReachesDispatch(unittest.TestCase):
         ], 1)
         store = Store(self.run_dir / "run.db", state)
         self.addCleanup(store.close)
-        cli.install_cascade(store, "founder")
+        cli.install_cascade(store, "claude/claude-opus-5-5,agy/gemini-4-neon-high,agy/gemini-4-hydrogen-high")
         sup = Supervisor(store, _NoopHooks(), self.run_dir, self.repo, use_tmux=False)
         self.addCleanup(sup.tracking.close)
         worktree = wt.create_worktree(self.repo, "T1", self.base, self.run_dir / "worktrees")
@@ -237,7 +237,7 @@ class Defect2CascadeReachesDispatch(unittest.TestCase):
         self.assertEqual(store.read("/sessions/s-T1-implement-1/model"), "claude-opus-5-5")
         self.assertEqual(store.read("/sessions/s-T1-implement-1/provider"), "claude")
 
-    def test_dispatch_cascades_opus_to_neon_to_carbon_on_rate_limit(self):
+    def test_dispatch_cascades_opus_to_neon_to_hydrogen_on_rate_limit(self):
         from http.server import BaseHTTPRequestHandler, HTTPServer
         import threading
 
@@ -286,7 +286,7 @@ class Defect2CascadeReachesDispatch(unittest.TestCase):
         ], 1)
         store = Store(self.run_dir / "run.db", state)
         self.addCleanup(store.close)
-        cli.install_cascade(store, "founder")
+        cli.install_cascade(store, "claude/claude-opus-5-5,agy/gemini-4-neon-high,agy/gemini-4-hydrogen-high")
         sup = Supervisor(store, _NoopHooks(), self.run_dir, self.repo, use_tmux=False)
         self.addCleanup(sup.tracking.close)
         worktree = wt.create_worktree(self.repo, "T1", self.base, self.run_dir / "worktrees")
@@ -304,7 +304,7 @@ class Defect2CascadeReachesDispatch(unittest.TestCase):
                 if ok:
                     break
         self.assertTrue(ok, detail)
-        self.assertEqual(dispatched, ["claude-opus-5-5", "gemini-4-neon-high", "gemini-4-carbon-high"])
+        self.assertEqual(dispatched, ["claude-opus-5-5", "gemini-4-neon-high", "gemini-4-hydrogen-high"])
         self.assertNotIn("gemini-4-argon-high", seen_models)
         self.assertEqual(log.read_text().split(), ["claude-opus-5-5"])
 
@@ -335,7 +335,7 @@ class Defect3CascadeEnablesClaude(unittest.TestCase):
         store = Store(self.run_dir / "run.db", state)
         self.addCleanup(store.close)
         self.assertFalse(store.read("/accounts/claude/enabled"))
-        cli.install_cascade(store, "founder")
+        cli.install_cascade(store, "claude/claude-opus-5-5,agy/gemini-4-neon-high,agy/gemini-4-hydrogen-high")
         self.assertTrue(store.read("/accounts/claude/enabled"))
         self.assertTrue(store.read("/accounts/agy/enabled"))
 

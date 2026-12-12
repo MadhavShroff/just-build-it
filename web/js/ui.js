@@ -107,7 +107,7 @@ function trapFocus(event, container) {
 export const TASK_TONE = {
   blocked: 'gray', ready: 'teal', running: 'blue', verifying: 'violet', queued: 'amber',
   merging: 'violet', merged: 'green', failed: 'red', paused: 'amber', request: 'amber', skipped: 'gray',
-  'waiting-model': 'amber',
+  'waiting-model': 'amber', awaiting_review: 'amber',
 };
 export const NODE_TONE = { planned: 'gray', building: 'blue', built: 'green', failed: 'red' };
 export const ACCOUNT_TONE = { ok: 'green', failed: 'red', missing: 'amber', unknown: 'gray' };

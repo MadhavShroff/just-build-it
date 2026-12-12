@@ -1771,9 +1771,17 @@ class Supervisor:
         starts an agent."""
         state = self.store.snapshot()[1]
         wanted: dict[str, set[str]] = {}
-        for entry in (state.get("config") or {}).get("provider_cascade") or []:
+        cfg = state.get("config") or {}
+        for entry in cfg.get("provider_cascade") or []:
             if isinstance(entry, dict) and entry.get("provider") and entry.get("model"):
                 wanted.setdefault(str(entry["provider"]).strip().lower(), set()).add(str(entry["model"]))
+        rc = cfg.get("role_cascades")
+        if isinstance(rc, dict):
+            for entries in rc.values():
+                if isinstance(entries, list):
+                    for entry in entries:
+                        if isinstance(entry, dict) and entry.get("provider") and entry.get("model"):
+                            wanted.setdefault(str(entry["provider"]).strip().lower(), set()).add(str(entry["model"]))
         for task in ((state.get("plan") or {}).get("tasks") or {}).values():
             override = task.get("override") or {}
             pin = override.get("pin")
@@ -1797,6 +1805,15 @@ class Supervisor:
                 account.update(status=result.status, detail=result.detail)
                 self.store.commit("account.status", Changes().set("accounts", provider, account),
                                   {"provider": provider})
+                if result.status == "failed" and account.get("enabled"):
+                    self.cooldowns.mark(
+                        provider,
+                        exhaustion_mod.AUTH_REPROBE_COOLDOWN_S,
+                        exhausted=False,
+                        reason=result.detail,
+                        scope="provider",
+                        reprobe=True,
+                    )
                 self.store.log("account", f"preflight: {provider} probe failed, the account is "
                                           f"disabled until a probe passes: {result.detail}")
                 continue
@@ -1813,7 +1830,14 @@ class Supervisor:
         """Persist active cooldowns/exhaustions into `/config/cooldowns` so restarts remember reset times."""
         snap = self.cooldowns.snapshot()
         sig_payload = {
-            k: (v.get("until_epoch"), v.get("exhausted"), v.get("retired"), v.get("reason"), v.get("scope"))
+            k: (
+                v.get("until_epoch"),
+                v.get("exhausted"),
+                v.get("retired"),
+                v.get("reason"),
+                v.get("scope"),
+                v.get("reprobe"),
+            )
             for k, v in snap.items()
         }
         sig = json.dumps(sig_payload, sort_keys=True)
@@ -1825,23 +1849,164 @@ class Supervisor:
         except Exception:
             pass
 
-    def _reconcile_quota_pause(self) -> bool:
-        """Maintain run-level quota pause when every model in `provider_cascade` is exhausted.
+    def _implement_ahead_enabled(self, config: dict | None = None) -> bool:
+        cfg = config if isinstance(config, dict) else (self.store.read("/config") or {})
+        return cfg.get("implement_ahead") is not False
 
-        Returns True while the run must stay paused waiting for limits to refresh.
-        Clears expired cooldowns and automatically resumes execution as soon as a
-        cascade rung refreshes (or after a runtime cascade update introduces a fresh rung).
+    def _review_stages_for_task(
+        self, task: dict, level: str, *, worktree: Path | None = None
+    ) -> list[rigor.Stage]:
+        """Return the LLM review-gate stages required by `task` at rigor `level`."""
+        stages: list[rigor.Stage] = []
+        base_branch = self._sync_base_branch(level)
+        touches_t2 = (
+            self._task_touches_tier2(worktree, task, base_branch)
+            if (worktree is not None and (worktree / ".git").exists())
+            else False
+        )
+        parallel_names = {
+            s.name for s in rigor.parallel_gate_stages(level, task=task, touches_tier2=touches_t2)
+        }
+        for st in rigor.pipeline(level):
+            if st.role not in ("review", "security", "verify"):
+                continue
+            if st.name == rigor.DRY_RUN_STAGE and not self._needs_llm_dry_run(task):
+                continue
+            if level in ("high", "xhigh") and st.name != rigor.DRY_RUN_STAGE and st.name not in parallel_names:
+                continue
+            stages.append(st)
+        return stages
+
+    def _review_blocked(
+        self,
+        state: dict,
+        task: dict,
+        config: dict | None = None,
+        *,
+        worktree: Path | None = None,
+    ) -> str | None:
+        """Return why any required review-gate model for `task` is unavailable, or None when ready."""
+        cfg = config if isinstance(config, dict) else (state.get("config") or {})
+        level, _ = rigor.effective(task, cfg)
+        attempts = int(task.get("attempts") or 0)
+        for st in self._review_stages_for_task(task, level, worktree=worktree):
+            reason = models.blocked(
+                state,
+                task,
+                cooldowns=self.cooldowns,
+                role=st.role,
+                stage=st.name,
+                attempts=attempts,
+            )
+            if reason:
+                return reason
+        return None
+
+    def _reprobe_expired_providers(self, expired_keys: list[str]) -> None:
+        """Re-probe failed enabled providers whose auth/sign-in cooldown window expired."""
+        if self.store.read("/config/dry_run"):
+            return
+        seen: set[str] = set()
+        known = providers.catalog()["providers"]
+        for key in expired_keys:
+            prov = str(key).split("/", 1)[0].strip().lower()
+            if not prov or prov in seen or prov not in known or prov == "simulator":
+                continue
+            seen.add(prov)
+            account = self.store.read(f"/accounts/{prov}")
+            if not isinstance(account, dict) or not account.get("enabled"):
+                continue
+            if account.get("status") not in ("failed", "missing"):
+                continue
+            result = providers.probe(prov)
+            updated = {
+                **account,
+                "status": result.status,
+                "detail": result.detail,
+                "models": result.models or account.get("models") or [],
+            }
+            self.store.commit("account.status", Changes().set("accounts", prov, updated), {"provider": prov})
+            if result.status == "ok":
+                self.cooldowns.clear([prov])
+                self.store.log("account", f"{prov} re-probe succeeded ({result.detail}); resuming waiting reviews")
+            else:
+                self.cooldowns.mark(
+                    prov,
+                    exhaustion_mod.AUTH_REPROBE_COOLDOWN_S,
+                    exhausted=False,
+                    reason=result.detail,
+                    scope="provider",
+                    reprobe=True,
+                )
+
+    def _reconcile_quota_pause(self) -> bool:
+        """Maintain run-level quota pause when no active role cascade can dispatch work.
+
+        With `implement_ahead` enabled (default True), `implement` availability comes strictly
+        from the `implement` role cascade and review availability from the review-family
+        cascades. Ready tasks keep running `implement` while review cools, and parked
+        `awaiting_review` tasks drain through review even when `implement` cools. The run
+        pauses globally only when neither `implement` nor runnable `awaiting_review` work
+        can proceed (or under `implement_ahead=False` when either cascade is exhausted).
         """
         expired = self.cooldowns.prune()
-        if expired:
+        reprobes = self.cooldowns.pop_expired_reprobes()
+        if reprobes:
+            self._reprobe_expired_providers(reprobes)
+        if expired or reprobes:
             self._persist_cooldowns()
-            self.store.log("cascade", f"Quota/cooldown refreshed for: {', '.join(expired)}")
+            if expired:
+                self.store.log("cascade", f"Quota/cooldown refreshed for: {', '.join(expired)}")
         state = self.store.snapshot()[1]
-        cs = models.cascade_status(state, self.cooldowns)
+        config = state.get("config") or {}
+        implement_ahead = self._implement_ahead_enabled(config)
+        tasks = ((state.get("plan") or {}).get("tasks") or {})
+        run_level = str(config.get("rigor") or "high")
+        if tasks:
+            any_needs_review = any(
+                bool(self._review_stages_for_task(td, rigor.effective(td, config)[0]))
+                for td in tasks.values()
+                if isinstance(td, dict) and td.get("status") not in ("merged", "skipped")
+            )
+        else:
+            any_needs_review = run_level not in ("vibe", "wave-epic")
+
+        cs_impl = models.cascade_status(state, self.cooldowns, role="implement")
+        cs_rev = models.review_family_status(state, self.cooldowns)
+        impl_exhausted = cs_impl.configured and cs_impl.all_exhausted
+        rev_exhausted = any_needs_review and cs_rev.configured and cs_rev.all_exhausted
+        has_runnable_reviews = (not rev_exhausted) and any(
+            isinstance(td, dict)
+            and (
+                td.get("status") == "awaiting_review"
+                or (td.get("status") == "waiting-model" and td.get("resume_after") not in (None, ""))
+            )
+            for td in tasks.values()
+        )
+
+        if not implement_ahead:
+            should_pause = impl_exhausted or rev_exhausted
+        else:
+            should_pause = (impl_exhausted and rev_exhausted) or (impl_exhausted and not has_runnable_reviews)
+
         current_pause = (state.get("run") or {}).get("quota_pause")
         was_paused = isinstance(current_pause, dict) and bool(current_pause.get("paused"))
-        if cs.all_exhausted:
-            resume_at = models._iso_utc(cs.earliest_reset_epoch) if cs.earliest_reset_epoch is not None else None
+        if should_pause:
+            epochs: list[float] = []
+            rungs: list[dict] = []
+            seen_rungs: set[tuple[str, str]] = set()
+            for active_flag, cs_item in ((impl_exhausted, cs_impl), (rev_exhausted, cs_rev)):
+                if not active_flag:
+                    continue
+                if isinstance(cs_item.earliest_reset_epoch, (int, float)):
+                    epochs.append(float(cs_item.earliest_reset_epoch))
+                for r in cs_item.rungs:
+                    key = (str(r.get("provider") or ""), str(r.get("model") or ""))
+                    if key not in seen_rungs:
+                        seen_rungs.add(key)
+                        rungs.append(r)
+            earliest_ep = min(epochs) if epochs else None
+            resume_at = models._iso_utc(earliest_ep) if earliest_ep is not None else None
             pause_doc = {
                 "paused": True,
                 "reason": (
@@ -1850,8 +2015,8 @@ class Supervisor:
                     "All cascade models exhausted or unavailable; update cascade with 'jbi model'"
                 ),
                 "resume_at": resume_at,
-                "resume_at_epoch": cs.earliest_reset_epoch,
-                "rungs": cs.rungs,
+                "resume_at_epoch": earliest_ep,
+                "rungs": rungs,
             }
             changed = (
                 not was_paused
@@ -1865,11 +2030,84 @@ class Supervisor:
             return True
         if was_paused:
             self.store.commit("run.config", Changes().set("run", "quota_pause", None), {})
-            if cs.active is not None:
-                self.store.log("cascade", f"Quota pause cleared: {cs.active.provider}/{cs.active.model} is available; resuming queued work")
+            active_choice = cs_impl.active or cs_rev.active
+            if active_choice is not None:
+                self.store.log("cascade", f"Quota pause cleared: {active_choice.provider}/{active_choice.model} is available; resuming queued work")
             else:
                 self.store.log("cascade", "Quota pause cleared; resuming queued work")
         return False
+
+    def _park_awaiting_review(
+        self,
+        tid: str,
+        worktree: Path,
+        stage_name: str | None,
+        next_stage_name: str | None,
+        reason: str,
+    ) -> None:
+        """Commit verified edits on `jbi/<tid>`, hold the `owns` lease, and exit into `awaiting_review`."""
+        self._end_task_services(tid)
+        task_doc = self.store.read(f"/plan/tasks/{tid}") or {}
+        owns = task_doc.get("owns") or []
+        if (worktree / ".git").exists():
+            dirty = wt.dirty_paths(worktree)
+            if dirty:
+                if all(wt.path_owned(p, owns) for p in dirty):
+                    wt.commit_all(worktree, f"{tid}: implement verified")
+                else:
+                    wt.discard_changes(worktree)
+        head_sha = wt.head(worktree, "HEAD") if (worktree / ".git").exists() else task_doc.get("commit")
+        if head_sha:
+            try:
+                self.tracking.record_commit(tid, head_sha)
+            except Exception:
+                pass
+        prev_sha = task_doc.get("awaiting_review_commit")
+        prev_since = task_doc.get("awaiting_review_since")
+        since_iso = (
+            str(prev_since)
+            if (prev_since and prev_sha and prev_sha == head_sha)
+            else datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        )
+        self._task_update(
+            tid,
+            status="awaiting_review",
+            stage=next_stage_name,
+            resume_after=stage_name,
+            commit=head_sha,
+            awaiting_review_commit=head_sha,
+            awaiting_review_since=since_iso,
+            waiting_reason=reason,
+        )
+        self.store.log(
+            "cascade",
+            f"{tid}: parked in awaiting_review at {(head_sha or '')[:10]} ({reason}); lease preserved, 0 sessions held",
+            task=tid,
+        )
+        self._reconcile_quota_pause()
+
+    def _ensure_awaiting_review_lease(self, tid: str, task: dict) -> None:
+        """Ensure an `awaiting_review` task holds its worktree and live `owns` lease after restart."""
+        with self._lock:
+            if any(row["task_id"] == tid and row["released_at"] is None for row in self.tracking.fleet()["leases"]):
+                return
+            base = wt.head(self.repo, self.store.read("/bootstrap/base_branch") or self.base_branch)
+            existing = self.tracking.get_task(tid)
+            if existing is not None and existing.get("base_commit"):
+                base = existing["base_commit"]
+            if base is None:
+                return
+            expected = task.get("awaiting_review_commit") or (existing or {}).get("head_commit")
+            try:
+                worktree = wt.restore_worktree(
+                    self.repo, tid, base, self.run_dir / "worktrees", expected_head=expected
+                )
+                self._task_lease(tid, worktree)
+                head_now = wt.head(worktree, "HEAD")
+                if head_now:
+                    self.tracking.record_commit(tid, head_now)
+            except Exception as error:
+                self.store.log("lease", f"{tid}: awaiting_review lease restore warning: {error}", task=tid)
 
     def _pause_task_for_quota(self, tid: str, stage_name: str | None, reason: str) -> None:
         """Park a task cleanly in `waiting-model` while preserving stage progress and attempt count."""
@@ -1930,8 +2168,12 @@ class Supervisor:
         self._restore_handovers()
         self._close_stale_requests(None, "start sweep: task does not wait on it")
         for tid, task in ((self.store.read("/plan") or {}).get("tasks") or {}).items():
-            if isinstance(task, dict) and task.get("status") in ("paused", "request"):
+            if not isinstance(task, dict):
+                continue
+            if task.get("status") in ("paused", "request"):
                 self._release_paused_lease(tid)   # a restart leaves no session behind a pause or a request
+            elif task.get("status") == "awaiting_review" and (self.repo / ".git").exists():
+                self._ensure_awaiting_review_lease(tid, task)
         self._scheduler = threading.Thread(target=self._schedule, name="jbi-scheduler", daemon=True)
         self._scheduler.start()
 
@@ -2023,15 +2265,43 @@ class Supervisor:
                 for row in self.tracking.fleet()["leases"]
                 if row.get("released_at") is None and str(row.get("task_id") or "") in plan["tasks"]
             ]
-            active_holders = list(dict.fromkeys([*running, *live_lease_tasks]))
+            awaiting_all = [
+                tid for tid, td in (plan.get("tasks") or {}).items()
+                if isinstance(td, dict) and td.get("status") == "awaiting_review"
+            ]
+            for aw_tid in awaiting_all:
+                if aw_tid not in live_lease_tasks and (self.repo / ".git").exists():
+                    self._ensure_awaiting_review_lease(aw_tid, plan["tasks"][aw_tid])
+                    if any(
+                        row.get("released_at") is None and str(row.get("task_id") or "") == aw_tid
+                        for row in self.tracking.fleet()["leases"]
+                    ):
+                        live_lease_tasks.append(aw_tid)
+            active_holders = list(dict.fromkeys([*running, *live_lease_tasks, *awaiting_all]))
             additive = self._additive_paths()
-            for tid in waves.prioritize_ready(plan, config=config):
+            implement_ahead = self._implement_ahead_enabled(config)
+            awaiting_candidates = waves.prioritize_ready(
+                plan, waves.awaiting_review_tasks(plan), config=config
+            )
+            ready_candidates = waves.prioritize_ready(plan, config=config)
+            candidates = list(dict.fromkeys([*awaiting_candidates, *ready_candidates]))
+            for tid in candidates:
                 task_doc = plan["tasks"][tid]
+                is_awaiting_review = task_doc.get("status") == "awaiting_review"
                 merge_only = self._is_merge_only(tid, task_doc, config)
                 if not merge_only and len(active_running) >= config["max_sessions"]:
                     continue
                 if quota_paused and not merge_only:
                     continue
+                if not merge_only and is_awaiting_review:
+                    wt_cand = self.run_dir / "worktrees" / tid
+                    if self._review_blocked(
+                        state,
+                        task_doc,
+                        config,
+                        worktree=wt_cand if (wt_cand / ".git").exists() else None,
+                    ):
+                        continue
                 others = [h for h in active_holders if h != tid]
                 if (
                     tid in running
@@ -2054,20 +2324,41 @@ class Supervisor:
                                 task=tid,
                             )
                         continue
-                # A task that waits for a pinned model or an exhausted cascade is offered
-                # again on every pump. Skip it here while still blocked, so a wait costs no
-                # thread and no write. The moment the provider/limit refreshes the task is
-                # admitted and resumes automatically. Pending CI merges always proceed.
-                if not merge_only and task_doc["status"] == "waiting-model" and models.blocked(
-                    state, task_doc, cooldowns=self.cooldowns
-                ):
-                    continue
+                if not merge_only and not is_awaiting_review:
+                    level_cand, _ = rigor.effective(task_doc, config)
+                    nxt_cand = rigor.next_stage(level_cand, task_doc.get("resume_after"))
+                    att_cand = int(task_doc.get("attempts") or 0)
+                    if nxt_cand is not None and nxt_cand.role in ("implement", "acceptance"):
+                        cs_impl_cand = models.cascade_status(
+                            state, self.cooldowns, role="implement", task=task_doc, attempts=att_cand
+                        )
+                        if cs_impl_cand.configured and cs_impl_cand.all_exhausted:
+                            impl_reason = models.blocked(
+                                state, task_doc, cooldowns=self.cooldowns, role="implement", attempts=att_cand
+                            )
+                            if impl_reason and (
+                                task_doc.get("status") != "waiting-model"
+                                or task_doc.get("waiting_reason") != impl_reason
+                            ):
+                                self._task_update(tid, status="waiting-model", waiting_reason=impl_reason)
+                            continue
+                        if task_doc["status"] == "waiting-model":
+                            if models.blocked(
+                                state, task_doc, cooldowns=self.cooldowns, role="implement", attempts=att_cand
+                            ):
+                                continue
+                            if not implement_ahead and self._review_blocked(state, task_doc, config):
+                                continue
+                    elif nxt_cand is not None and nxt_cand.role in ("review", "security", "verify"):
+                        if task_doc["status"] == "waiting-model" and self._review_blocked(state, task_doc, config):
+                            continue
                 thread = threading.Thread(target=self._run_task, args=(tid,), name=f"jbi-{tid}", daemon=True)
                 self._running[tid] = thread
                 running.append(tid)
                 if not merge_only:
                     active_running.append(tid)
-                active_holders.append(tid)
+                if tid not in active_holders:
+                    active_holders.append(tid)
                 thread.start()
 
     # ---- one task --------------------------------------------------------------------
@@ -2083,7 +2374,7 @@ class Supervisor:
         if state not in ("skipped", "waiting-model"):
             target = {"request": "blocked", "ready": "running"}.get(state, state)
             states = {r["id"]: r for r in self.tracking.fleet()["tasks"]}
-            if tid in states and target in ("running", "verifying", "queued", "merging", "failed", "paused", "blocked", "abandoned"):
+            if tid in states and target in ("running", "verifying", "awaiting_review", "queued", "merging", "failed", "paused", "blocked", "abandoned"):
                 if not (states[tid]["state"] == "merged" and target != "merged"):
                     if states[tid]["state"] == "abandoned" and target == "paused":
                         return
@@ -2133,6 +2424,8 @@ class Supervisor:
         finally:
             self._end_task_services(tid)        # a lease never outlives its task
             self._release_paused_lease(tid)     # a paused task holds no lease once its session ends
+            if not self._stopping:
+                self.wake()
 
     def _stage_provider(self, tid: str, stage: str, attempt: int) -> str | None:
         """The provider that ran one stage, read from its session record.
@@ -2152,16 +2445,44 @@ class Supervisor:
         # and leaves nothing behind. The task is not failed: the scheduler admits
         # it again on a later pump, once the provider is usable.
         config_now = self.store.read("/config") or {}
-        reason = (None if self._is_merge_only(tid, task, config_now)
-                  else models.blocked(self.store.snapshot()[1], task, cooldowns=self.cooldowns))
-        if reason:
-            # Write only on a change. The scheduler offers a waiting task again on
-            # every pump, and a write on each pump would wake the scheduler again
-            # and spin. An unchanged wait is silent.
-            if task.get("status") != "waiting-model" or task.get("waiting_reason") != reason:
-                self._task_update(tid, status="waiting-model", waiting_reason=reason)
-                self.store.log("task", f"{tid} waits: {reason}", task=tid)
-            return
+        state_now = self.store.snapshot()[1]
+        implement_ahead_now = self._implement_ahead_enabled(config_now)
+        was_awaiting_review = task.get("status") == "awaiting_review"
+        parked_sha = str(task.get("awaiting_review_commit") or "").strip() or None
+        if not self._is_merge_only(tid, task, config_now):
+            if was_awaiting_review:
+                wt_existing = self.run_dir / "worktrees" / tid
+                rev_reason = self._review_blocked(
+                    state_now,
+                    task,
+                    config_now,
+                    worktree=wt_existing if (wt_existing / ".git").exists() else None,
+                )
+                if rev_reason:
+                    if task.get("waiting_reason") != rev_reason:
+                        self._task_update(tid, waiting_reason=rev_reason)
+                    return
+            else:
+                level_now, _ = rigor.effective(task, config_now)
+                nxt_now = rigor.next_stage(level_now, task.get("resume_after"))
+                att_now = int(task.get("attempts") or 0)
+                reason: str | None = None
+                if nxt_now is not None and nxt_now.role in ("implement", "acceptance"):
+                    reason = models.blocked(
+                        state_now, task, cooldowns=self.cooldowns, role="implement", attempts=att_now
+                    )
+                    if reason is None and not implement_ahead_now:
+                        reason = self._review_blocked(state_now, task, config_now)
+                elif nxt_now is not None and nxt_now.role in ("review", "security", "verify"):
+                    reason = self._review_blocked(state_now, task, config_now)
+                if reason:
+                    # Write only on a change. The scheduler offers a waiting task again on
+                    # every pump, and a write on each pump would wake the scheduler again
+                    # and spin. An unchanged wait is silent.
+                    if task.get("status") != "waiting-model" or task.get("waiting_reason") != reason:
+                        self._task_update(tid, status="waiting-model", waiting_reason=reason)
+                        self.store.log("task", f"{tid} waits: {reason}", task=tid)
+                    return
         base = wt.head(self.repo, self.base_branch)
         if base is None:
             raise wt.GitError(f"base branch {self.base_branch} has no commit")
@@ -2183,8 +2504,25 @@ class Supervisor:
             base = existing["base_commit"]
         if not self._capability_preflight(tid):
             return
+        wt_target = self.run_dir / "worktrees" / tid
+        wt_existed_before = (wt_target / ".git").exists()
+        branch_name = f"jbi/{tid}"
+        parked_refs_before = [
+            ref for ref in wt.git(self.repo, "for-each-ref", "--format=%(refname)", "refs/heads/jbi-parked/", check=False).splitlines()
+            if ref.removeprefix("refs/heads/jbi-parked/").startswith(f"{tid}-")
+        ]
+        branch_existed_before = (
+            wt.head(self.repo, branch_name) is not None
+            or bool(parked_refs_before)
+            or (wt_existed_before and wt.current_branch_or_none(wt_target) == branch_name)
+        )
+        expected_restore_head = (
+            None
+            if (was_awaiting_review and not branch_existed_before)
+            else (existing or {}).get("head_commit")
+        )
         worktree = wt.restore_worktree(self.repo, tid, base, self.run_dir / "worktrees",
-                                       expected_head=(existing or {}).get("head_commit"))
+                                       expected_head=expected_restore_head)
         wt.pin_git_metadata(worktree, self.repo)
         setup_cmds = self.store.read("/config/worktree_setup_commands") or ()
         wt.prepare_worktree(worktree, repo=self.repo, setup_commands=setup_cmds, cache_key=base)
@@ -2200,6 +2538,58 @@ class Supervisor:
         exhaustion_reroutes = 0
         last_synced_attempt = -1
         implement_commits: set[str] = set()   # commits the implement stage made or a hit restored
+        if was_awaiting_review:
+            level_resume, _ = rigor.effective(task, self.store.read("/config") or {})
+            pipe_names = [s.name for s in rigor.pipeline(level_resume)]
+            has_acceptance = "acceptance" in pipe_names
+            branch_lost = (
+                not branch_existed_before
+                or head_now is None
+                or (parked_sha is not None and head_now == base and parked_sha != base)
+            )
+            if branch_lost:
+                stage_name = None
+                self._task_update(
+                    tid,
+                    status="running",
+                    resume_after=None,
+                    awaiting_review_commit=None,
+                    awaiting_review_since=None,
+                    waiting_reason=None,
+                )
+                self.store.log("task", f"{tid}: branch lost while awaiting_review; re-running implement", task=tid)
+            elif wt_existed_before and parked_sha and head_now == parked_sha:
+                stage_name = "acceptance" if has_acceptance else "implement"
+                last_synced_attempt = int(task.get("attempts", 0) or 0)
+                self._task_update(
+                    tid,
+                    status="verifying",
+                    resume_after=stage_name,
+                    waiting_reason=None,
+                )
+                self.store.log(
+                    "task",
+                    f"{tid}: resuming from awaiting_review directly to review gates at {head_now[:10]}",
+                    task=tid,
+                )
+            else:
+                stage_name = "implement" if has_acceptance else None
+                last_synced_attempt = int(task.get("attempts", 0) or 0)
+                self._task_update(
+                    tid,
+                    status="verifying",
+                    commit=head_now,
+                    resume_after=stage_name,
+                    awaiting_review_commit=None,
+                    awaiting_review_since=None,
+                    waiting_reason=None,
+                )
+                why_rerun = "worktree recreated" if not wt_existed_before else "worktree HEAD moved"
+                self.store.log(
+                    "task",
+                    f"{tid}: {why_rerun} while awaiting_review; re-running acceptance at {(head_now or '')[:10]}",
+                    task=tid,
+                )
         while not self._stopping or self._stopping == "finish":
             task = self.store.read(f"/plan/tasks/{tid}")
             if task.get("status") == "paused":     # stop after the current stage; keep progress
@@ -2226,9 +2616,25 @@ class Supervisor:
             if stage is None:
                 self._reclaim_worktree(tid, worktree)
                 return
+            if stage.role in ("review", "security", "verify"):
+                cfg_cur = self.store.read("/config") or {}
+                state_cur = self.store.snapshot()[1]
+                rev_block = self._review_blocked(state_cur, task, cfg_cur, worktree=worktree)
+                if rev_block:
+                    if self._implement_ahead_enabled(cfg_cur):
+                        self._park_awaiting_review(tid, worktree, stage_name, stage.name, rev_block)
+                        return
+                    self._pause_task_for_quota(tid, stage_name, rev_block)
+                    return
             if stage.role == "merge" and not task.get("full_review_passed"):
                 head_rev = wt.head(worktree, "HEAD") or task.get("commit")
-                self._task_update(tid, full_review_passed=True, full_review_commit=head_rev)
+                self._task_update(
+                    tid,
+                    full_review_passed=True,
+                    full_review_commit=head_rev,
+                    awaiting_review_commit=None,
+                    awaiting_review_since=None,
+                )
                 task = self.store.read(f"/plan/tasks/{tid}") or task
             key = self._taskkey(tid, stage, base, findings)
             hit = taskkey.consult(self._task_cache, key, stage, repo=self.repo, worktree=worktree)
@@ -2354,17 +2760,25 @@ class Supervisor:
                 exhausted_ev = exhaustion_mod.detect_exhaustion(detail, now=datetime.now(timezone.utc))
                 if exhausted_ev is not None:
                     cur_state = self.store.snapshot()[1]
+                    cur_cfg = cur_state.get("config") or {}
                     cur_task = self.store.read(f"/plan/tasks/{tid}") or task
-                    block_reason = models.blocked(
-                        cur_state, cur_task, cooldowns=self.cooldowns,
-                        role=stage.role, attempts=cur_attempts,
+                    block_reason = (
+                        self._review_blocked(cur_state, cur_task, cur_cfg, worktree=worktree)
+                        if stage.role in ("review", "security", "verify")
+                        else models.blocked(
+                            cur_state, cur_task, cooldowns=self.cooldowns,
+                            role=stage.role, stage=stage.name, attempts=cur_attempts,
+                        )
                     )
                     if block_reason:
+                        if stage.role in ("review", "security", "verify") and self._implement_ahead_enabled(cur_cfg):
+                            self._park_awaiting_review(tid, worktree, stage_name, stage.name, block_reason)
+                            return
                         # Every model in the cascade (or the pinned model) is exhausted:
                         # pause JBI until the earliest limit refreshes without burning an attempt.
                         self._pause_task_for_quota(tid, stage_name, block_reason)
                         return
-                    cascade_len = len((cur_state.get("config") or {}).get("provider_cascade") or ())
+                    cascade_len = len(models.cascade_for_role(cur_state, stage.role, stage=stage.name) or ())
                     if exhaustion_reroutes < max(cascade_len + 2, 6):
                         exhaustion_reroutes += 1
                         continue
@@ -2372,15 +2786,23 @@ class Supervisor:
             self._zero_work_reroute.discard(tid)
             if not guard_failed and (_transient_provider_error(detail) or zero_work_failed):
                 cur_state = self.store.snapshot()[1]
+                cur_cfg = cur_state.get("config") or {}
                 cur_task = self.store.read(f"/plan/tasks/{tid}") or task
-                block_reason = models.blocked(
-                    cur_state, cur_task, cooldowns=self.cooldowns,
-                    role=stage.role, attempts=cur_attempts,
+                block_reason = (
+                    self._review_blocked(cur_state, cur_task, cur_cfg, worktree=worktree)
+                    if stage.role in ("review", "security", "verify")
+                    else models.blocked(
+                        cur_state, cur_task, cooldowns=self.cooldowns,
+                        role=stage.role, stage=stage.name, attempts=cur_attempts,
+                    )
                 )
                 if block_reason:
+                    if stage.role in ("review", "security", "verify") and self._implement_ahead_enabled(cur_cfg):
+                        self._park_awaiting_review(tid, worktree, stage_name, stage.name, block_reason)
+                        return
                     self._pause_task_for_quota(tid, stage_name, block_reason)
                     return
-                cascade_len = len((cur_state.get("config") or {}).get("provider_cascade") or ())
+                cascade_len = len(models.cascade_for_role(cur_state, stage.role, stage=stage.name) or ())
                 if transient_reroutes < max(3, cascade_len):
                     # Rate limits (HTTP 429 / 529 / 503) already cooled the failing lane in
                     # `_maybe_cool_lane`; fall through to the next cascade rung without
@@ -2492,7 +2914,9 @@ class Supervisor:
             history = [*prev_history, entry]
             self._task_update(tid, attempts=attempts, stage_stall_count=stage_stall_count,
                               findings=findings, attempt_history=history[-20:],
-                              resume_after=stage_name if transient_merge_infra else None)
+                              resume_after=stage_name if transient_merge_infra else None,
+                              awaiting_review_commit=None if not transient_merge_infra else latest_task.get("awaiting_review_commit"),
+                              awaiting_review_since=None if not transient_merge_infra else latest_task.get("awaiting_review_since"))
             if not transient_merge_infra:
                 stage_name = None
             else:
@@ -2810,7 +3234,7 @@ class Supervisor:
         choices: dict[str, models.Choice] = {}
         for stage in run_stages:
             choices[stage.name] = models.select(
-                state, stage.role, task=task, attempts=attempt,
+                state, stage.role, stage=stage.name, task=task, attempts=attempt,
                 pool=self.provider_pool, cooldowns=self.cooldowns,
             )
 
@@ -2859,11 +3283,22 @@ class Supervisor:
         self._last_gate_results[tid] = {
             s.name: (ok, d) for s, (ok, d, _m) in zip(stages, ordered)
         }
-        review_rounds = int(task.get("review_rounds", 0) or 0) + 1
         passed = all(ok for ok, _detail, _model in ordered)
+        failing_details = [d for ok, d, _m in ordered if not ok]
+        provider_outage = (
+            not passed
+            and bool(failing_details)
+            and any(
+                exhaustion_mod.detect_exhaustion(d) is not None
+                or _transient_provider_error(d)
+                or _permanent_model_error(d)
+                for d in failing_details
+            )
+        )
+        prev_rounds = int(task.get("review_rounds", 0) or 0)
+        review_rounds = prev_rounds if provider_outage else (prev_rounds + 1)
         advisory_capped = False
-        if not passed and review_rounds >= 2:
-            failing_details = [d for ok, d, _m in ordered if not ok]
+        if not passed and not provider_outage and review_rounds >= 2:
             if failing_details and not any(_has_blocking_severity(d) for d in failing_details):
                 passed = True
                 advisory_capped = True
@@ -2909,7 +3344,7 @@ class Supervisor:
         return passed, detail, gate_models or None
 
     def _select_with_slot(self, state: dict, role: str, *, task: dict | None = None,
-                          attempts: int = 0) -> tuple[models.Choice, model_slots.ModelSlotLease]:
+                          attempts: int = 0, stage: str | None = None) -> tuple[models.Choice, model_slots.ModelSlotLease]:
         """Select the first cascade model with a free cross-wave concurrency slot."""
         tid = str((task or {}).get("id") or "")
         run_id = str(state.get("run", {}).get("id") or "")
@@ -2917,7 +3352,7 @@ class Supervisor:
         last_choice: models.Choice | None = None
         for _ in range(16):
             choice = models.select(
-                state, role, task=task, attempts=attempts,
+                state, role, stage=stage, task=task, attempts=attempts,
                 pool=self.provider_pool, cooldowns=self.cooldowns,
                 skip_models=skip_models or None,
             )
@@ -2949,9 +3384,13 @@ class Supervisor:
             if slot_lease is not None:
                 choice = forced_choice
             else:
-                choice, slot_lease = self._select_with_slot(state, stage.role, task=task, attempts=attempt)
+                choice, slot_lease = self._select_with_slot(
+                    state, stage.role, stage=stage.name, task=task, attempts=attempt
+                )
         else:
-            choice, slot_lease = self._select_with_slot(state, stage.role, task=task, attempts=attempt)
+            choice, slot_lease = self._select_with_slot(
+                state, stage.role, stage=stage.name, task=task, attempts=attempt
+            )
         try:
             return self._agent_stage_with_choice(
                 task, stage, worktree, findings, state=state, choice=choice,
@@ -3153,9 +3592,23 @@ class Supervisor:
             now=datetime.now(timezone.utc),
         )
         if ev is not None:
-            self.cooldowns.mark(lane_key, ev.cooldown_seconds, exhausted=True, reason=ev.reason, scope=ev.scope)
+            self.cooldowns.mark(
+                lane_key,
+                ev.cooldown_seconds,
+                exhausted=True,
+                reason=ev.reason,
+                scope=ev.scope,
+                reprobe=bool(ev.auth_reprobe),
+            )
             if ev.scope == "provider":
-                self.cooldowns.mark(choice.provider, ev.cooldown_seconds, exhausted=True, reason=ev.reason, scope="provider")
+                self.cooldowns.mark(
+                    choice.provider,
+                    ev.cooldown_seconds,
+                    exhausted=True,
+                    reason=ev.reason,
+                    scope="provider",
+                    reprobe=bool(ev.auth_reprobe),
+                )
             if hasattr(self, "_persist_cooldowns"):
                 self._persist_cooldowns()
             next_note = ""
@@ -4111,6 +4564,19 @@ class Supervisor:
             self.store.log("message", f"Message accepted for {message['target']}", target=message["target"])
 
 
+    def _refresh_review_lanes_for_task(self, task_doc: dict) -> None:
+        """Clear review-role cooldowns and re-probe failed review providers for manual retry."""
+        state = self.store.snapshot()[1]
+        cfg = state.get("config") or {}
+        level, _ = rigor.effective(task_doc, cfg)
+        entries: list[dict] = []
+        for st in self._review_stages_for_task(task_doc, level):
+            for entry in models.cascade_for_role(state, st.role, stage=st.name) or ():
+                if isinstance(entry, dict) and entry not in entries:
+                    entries.append(entry)
+        if entries:
+            self.on_cascade_updated(entries, clear_cooldowns=True)
+
     def control(self, task: str, action: str) -> None:
         if action == "pause":
             # `paused_by` keeps a user pause across a restart (F3); `paused_from` keeps the
@@ -4120,27 +4586,67 @@ class Supervisor:
             self._release_paused_lease(task)
             self._end_idle_task_services(task)
         elif action == "skip":
-            self._task_update(task, status="skipped")
+            self._task_update(
+                task,
+                status="skipped",
+                awaiting_review_commit=None,
+                awaiting_review_since=None,
+            )
             self._block_dependents(task)
             self._end_idle_task_services(task)
+            self._release_paused_lease(task, include_skipped=True)
         elif action == "resume":
             # Continue from the stage after the last completed one, with the same attempts.
             # A released lease is taken again the normal way when the scheduler admits the task.
             # A task whose in-run dependencies are not yet merged returns to "blocked", never "ready",
             # so summary views stay truthful while ready_tasks waits for its deps.
+            task_doc = self.store.read(f"/plan/tasks/{task}") or {}
             tasks = (self.store.read("/plan/tasks") or {})
-            deps = (tasks.get(task) or {}).get("deps") or []
+            deps = task_doc.get("deps") or []
             deps_met = all((tasks.get(d) or {}).get("status") == waves.DONE for d in deps)
-            next_status = "ready" if deps_met else "blocked"
-            self._task_update(task, status=next_status, paused_by=None, paused_from=None, hold=None)
+            if deps_met and (
+                task_doc.get("paused_from") == "awaiting_review" or task_doc.get("awaiting_review_commit")
+            ):
+                self._task_update(task, status="awaiting_review", paused_by=None, paused_from=None, hold=None)
+                if (self.repo / ".git").exists():
+                    self._ensure_awaiting_review_lease(task, self.store.read(f"/plan/tasks/{task}") or task_doc)
+            else:
+                next_status = "ready" if deps_met else "blocked"
+                self._task_update(task, status=next_status, paused_by=None, paused_from=None, hold=None)
         else:
-            # Retry: back to implement. Attempts and attempt_history stay for escalation;
-            # consecutive stage_stall_count and retry_attempts_anchor reset so a user retry gets a fresh window.
-            cur_attempts = int((self.store.read(f"/plan/tasks/{task}") or {}).get("attempts", 0) or 0)
-            self._task_update(task, status="ready", stage=None, resume_after=None,
-                              stage_stall_count=0, retry_attempts_anchor=cur_attempts,
-                              review_rounds=0,
-                              paused_by=None, paused_from=None, hold=None)
+            task_doc = self.store.read(f"/plan/tasks/{task}") or {}
+            cur_attempts = int(task_doc.get("attempts", 0) or 0)
+            if task_doc.get("status") == "awaiting_review":
+                self._refresh_review_lanes_for_task(task_doc)
+                self._task_update(
+                    task,
+                    status="awaiting_review",
+                    stage_stall_count=0,
+                    retry_attempts_anchor=cur_attempts,
+                    review_rounds=0,
+                    waiting_reason=None,
+                    paused_by=None,
+                    paused_from=None,
+                    hold=None,
+                )
+            else:
+                # Retry: back to implement. Attempts and attempt_history stay for escalation;
+                # consecutive stage_stall_count and retry_attempts_anchor reset so a user retry gets a fresh window.
+                self._task_update(
+                    task,
+                    status="ready",
+                    stage=None,
+                    resume_after=None,
+                    awaiting_review_commit=None,
+                    awaiting_review_since=None,
+                    waiting_reason=None,
+                    stage_stall_count=0,
+                    retry_attempts_anchor=cur_attempts,
+                    review_rounds=0,
+                    paused_by=None,
+                    paused_from=None,
+                    hold=None,
+                )
         self.wake()
 
     def _end_idle_task_services(self, tid: str) -> None:
@@ -4151,7 +4657,7 @@ class Supervisor:
             return
         self._end_task_services(tid)
 
-    def _release_paused_lease(self, tid: str) -> bool:
+    def _release_paused_lease(self, tid: str, *, include_skipped: bool = False) -> bool:
         """Release the live lease of a paused task, or a task that waits on a request, that has no running session.
 
         A paused lease blocks every sibling that needs one of its paths, and nothing
@@ -4162,7 +4668,8 @@ class Supervisor:
         is logged. Return True when a lease was released."""
         with self._lock:
             task = self.store.read(f"/plan/tasks/{tid}") or {}
-            if task.get("status") not in ("paused", "request") or task.get("paused_from") == "merging":
+            allowed = ("paused", "request", "skipped") if include_skipped else ("paused", "request")
+            if task.get("status") not in allowed or task.get("paused_from") == "merging":
                 return False
             thread = self._running.get(tid)
             if thread is not None and thread.is_alive() and thread is not threading.current_thread():
@@ -4232,6 +4739,9 @@ class Supervisor:
 
     def _stand_down_task(self, tid: str) -> None:
         """Commit, park and release one running task at stand-down. Call it under self._lock."""
+        cur_status = self.store.read(f"/plan/tasks/{tid}/status")
+        if cur_status in ("merged", "awaiting_review"):
+            return
         worktree = self.run_dir / "worktrees" / tid
         if not any(row["task_id"] == tid and row["released_at"] is None
                    for row in self.tracking.fleet()["leases"]):
@@ -4249,7 +4759,7 @@ class Supervisor:
             except wt.GitError as error:
                 self.store.log("task", f"{tid}: uncommitted work preserved: {error}", task=tid)
         cur_status = self.store.read(f"/plan/tasks/{tid}/status")
-        if cur_status == "merged":
+        if cur_status in ("merged", "awaiting_review"):
             return
         self.tracking.mark_task_state(tid, "paused")
         try:

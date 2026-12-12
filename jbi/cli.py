@@ -348,6 +348,11 @@ def prepare_resume(store: Store, *, offline: bool = False) -> list[str]:
     cascade = store.read("/config/provider_cascade")
     if isinstance(cascade, list) and cascade:
         _enable_cascade_accounts(store, cascade, offline=offline)
+    role_cascades = store.read("/config/role_cascades")
+    if isinstance(role_cascades, dict):
+        for entries in role_cascades.values():
+            if isinstance(entries, list) and entries:
+                _enable_cascade_accounts(store, entries, offline=offline)
     # A resumed run never seeds its accounts again, so a reviewer provider added to
     # data/models.json after the run started is enabled here (2026-11-28 review).
     from . import models as models_mod
@@ -429,9 +434,20 @@ def prepare_resume(store: Store, *, offline: bool = False) -> list[str]:
                 resume_after = last_passed
             deps = task.get("deps") or []
             deps_met = all((tasks.get(d) or {}).get("status") == "merged" for d in deps)
-            changes.set("plan", "tasks", tid, "status", "ready" if deps_met else "blocked")
+            target_status = (
+                "awaiting_review"
+                if (deps_met and task.get("awaiting_review_commit") and status in ("verifying", "paused"))
+                else ("ready" if deps_met else "blocked")
+            )
+            changes.set("plan", "tasks", tid, "status", target_status)
             changes.set("plan", "tasks", tid, "resume_after", resume_after)
             if deps_met:
+                resumed_tasks.append(tid)
+        elif status == "awaiting_review":
+            deps = task.get("deps") or []
+            if deps and not all((tasks.get(d) or {}).get("status") == "merged" for d in deps):
+                changes.set("plan", "tasks", tid, "status", "blocked")
+            else:
                 resumed_tasks.append(tid)
         elif status == "ready":
             deps = task.get("deps") or []
@@ -1166,10 +1182,12 @@ def client_command(args: argparse.Namespace) -> int:
                 saved_cd = (snap.get("config") or {}).get("cooldowns") or {}
                 cd = models_mod.ProviderCooldowns()
                 cd.restore(saved_cd)
-                cs = models_mod.cascade_status(snap, cd)
+                cs = models_mod.cascade_status(snap, cd, role="implement")
+                cs_rev = models_mod.review_family_status(snap, cd)
                 out = {
                     "provider_cascade": (snap.get("config") or {}).get("provider_cascade") or [],
                     "role_cascades": (snap.get("config") or {}).get("role_cascades") or {},
+                    "implement_ahead": (snap.get("config") or {}).get("implement_ahead") is not False,
                     "enabled_accounts": sorted(
                         name for name, acc in (snap.get("accounts") or {}).items()
                         if acc.get("enabled")
@@ -1178,7 +1196,16 @@ def client_command(args: argparse.Namespace) -> int:
                         {"provider": cs.active.provider, "model": cs.active.model}
                         if cs.active is not None else None
                     ),
+                    "implement_active": (
+                        {"provider": cs.active.provider, "model": cs.active.model}
+                        if cs.active is not None else None
+                    ),
+                    "review_active": (
+                        {"provider": cs_rev.active.provider, "model": cs_rev.active.model}
+                        if cs_rev.active is not None else None
+                    ),
                     "all_exhausted": cs.all_exhausted,
+                    "review_exhausted": cs_rev.configured and cs_rev.all_exhausted,
                     "rungs": cs.rungs,
                     "cooldowns": cd.snapshot(),
                     "quota_pause": (snap.get("run") or {}).get("quota_pause"),

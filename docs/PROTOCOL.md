@@ -135,7 +135,7 @@ POST /api/v1/commands
 | `stack.accept` | stack | `target`: string, optional `name`: string |
 | `stack.back` | stack, bootstrap | — From `stack`: back to `intake`. From `bootstrap`: only when `/bootstrap/status` is `failed`; back to `stack`. |
 | `bootstrap.retry` | bootstrap | — Only when `/bootstrap/status` is `failed`. Runs bootstrap again at the same target. |
-| `run.configure` | configure, execute | `rigor`: level, `profile`: profile |
+| `run.configure` | configure, execute | optional `rigor`: level, optional `profile`: profile, optional `branch`: string, optional `max_sessions`: int, optional `implement_ahead`: bool |
 | `model.set` | any | `cascade`: string, optional `clear_cooldowns`: bool |
 | `run.start` | configure, execute | — |
 | `task.override` | configure, execute | `task`: id, optional `rigor`, optional `profile`, optional `model` |
@@ -208,7 +208,7 @@ An `api_key` goes to the keychain. The server never echoes the key, never stores
 
 `run.busy` is `null` when no model work runs. While the planner works on a model call, `run.busy` is `{label, since}`: `label` names the step for the user, and `since` is the start time. A `run.config` event sets and clears it. A second model command during this time gets `409 conflict`.
 
-A task `status` `request` means the task waits for an answer to an open request. A task `status` is one of `blocked`, `ready`, `running`, `verifying`, `queued`, `merging`, `merged`, `failed`, `paused`, `request`, `skipped`, or `waiting-model`. `skipped` means the user chose to skip the task. A skipped task has no merge commit, and its dependents stay `blocked`. `waiting-model` means the task pins a model that is not available. A waiting task starts no agent and is not failed. The scheduler offers it again on a later pump, and it starts when the pinned provider becomes usable.
+A task `status` `request` means the task waits for an answer to an open request. A task `status` is one of `blocked`, `ready`, `running`, `verifying`, `queued`, `merging`, `merged`, `failed`, `paused`, `request`, `skipped`, `waiting-model`, or `awaiting_review`. `skipped` means the user chose to skip the task. A skipped task has no merge commit, and its dependents stay `blocked`. `waiting-model` means the task pins a model that is not available. A waiting task starts no agent and is not failed. The scheduler offers it again on a later pump, and it starts when the pinned provider becomes usable. `awaiting_review` means the task completed `implement` and host `acceptance`, committed its edits to its task branch, holds its `owns` lease while consuming zero active session slots, and awaits an available review-gate model.
 
 The runtime also writes these task fields:
 
@@ -220,6 +220,8 @@ The runtime also writes these task fields:
 | `resume_after` | The stage after which a paused task continues. |
 | `blocked_reason` | Why a task cannot start, for example `dependency core was skipped`. |
 | `waiting_reason` | Why a task waits for its model, for example `pinned to claude / claude-opus-5-5, which is not available`. |
+| `awaiting_review_commit` | The commit SHA verified by host `acceptance` and parked for review. |
+| `awaiting_review_since` | The UTC ISO 8601 timestamp when the task entered `awaiting_review`. |
 
 `bootstrap.branch` names the repository branch that tasks merge into. A new repository uses `main`. An existing repository keeps its own current branch.
 

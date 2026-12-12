@@ -70,21 +70,36 @@ def _live_sessions_by_task(state: dict) -> dict[str, dict]:
 
 
 def _cascade_snapshot(state: dict, info: dict | None = None) -> dict:
-    saved_cd = (state.get("config") or {}).get("cooldowns") or {}
+    cfg = state.get("config") or {}
+    saved_cd = cfg.get("cooldowns") or {}
     cd = models_mod.ProviderCooldowns()
     cd.restore(saved_cd)
     for lane, secs in ((info or {}).get("cooldowns") or {}).items():
         if isinstance(secs, (int, float)) and secs > 0 and not cd.cooling(lane):
             cd.mark(str(lane), float(secs))
-    cs = models_mod.cascade_status(state, cd)
+    cs = models_mod.cascade_status(state, cd, role="implement")
+    cs_rev = models_mod.review_family_status(state, cd)
     return {
-        "provider_cascade": (state.get("config") or {}).get("provider_cascade") or [],
+        "provider_cascade": cfg.get("provider_cascade") or [],
+        "role_cascades": cfg.get("role_cascades") or {},
+        "implement_ahead": cfg.get("implement_ahead") is not False,
         "active_model": (
             {"provider": cs.active.provider, "model": cs.active.model}
             if cs.active is not None else None
         ),
         "all_exhausted": cs.all_exhausted,
+        "implement_active": (
+            {"provider": cs.active.provider, "model": cs.active.model}
+            if cs.active is not None else None
+        ),
+        "implement_exhausted": cs.configured and cs.all_exhausted,
+        "review_active": (
+            {"provider": cs_rev.active.provider, "model": cs_rev.active.model}
+            if cs_rev.active is not None else None
+        ),
+        "review_exhausted": cs_rev.configured and cs_rev.all_exhausted,
         "rungs": cs.rungs,
+        "review_rungs": cs_rev.rungs,
         "cooldowns": cd.snapshot(),
         "quota_pause": (state.get("run") or {}).get("quota_pause"),
     }
@@ -114,7 +129,7 @@ def build_summary(envelope: dict) -> dict:
         if t.get("status") == "merged":
             rec["merged"] += 1
 
-    order = ["running", "verifying", "merging", "request", "waiting-model", "ready", "paused", "failed", "blocked", "skipped"]
+    order = ["running", "verifying", "merging", "awaiting_review", "request", "waiting-model", "ready", "paused", "failed", "blocked", "skipped"]
     extra = sorted({str(t.get("status") or "unknown") for t in tasks.values()} - set(order) - {"merged"})
     by_status: dict[str, list[dict]] = {}
     for st in order + extra:
@@ -130,6 +145,10 @@ def build_summary(envelope: dict) -> dict:
                 item["paused_by"] = t["paused_by"]
             if t.get("waiting_reason"):
                 item["waiting_reason"] = t["waiting_reason"]
+            if t.get("awaiting_review_commit"):
+                item["awaiting_review_commit"] = t["awaiting_review_commit"]
+            if t.get("awaiting_review_since"):
+                item["awaiting_review_since"] = t["awaiting_review_since"]
             entries.append(item)
         if entries:
             by_status[st] = entries
@@ -164,6 +183,7 @@ def format_summary(data: dict) -> str:
         "running": "Running",
         "verifying": "In review",
         "merging": "Merging",
+        "awaiting_review": "Awaiting review",
         "request": "Waits on an answer",
         "waiting-model": "Waiting for model",
         "ready": "Ready",
@@ -183,21 +203,43 @@ def format_summary(data: dict) -> str:
                 s += f" [paused_by={item['paused_by']}]"
             if item.get("open_requests"):
                 s += f" [{item['open_requests']} open req]"
-            if item.get("waiting_reason"):
+            if item.get("waiting_reason") and st != "awaiting_review":
                 s += f" [{item['waiting_reason']}]"
             parts.append(s)
         lines.append(f"{labels.get(st, st)} ({len(items)}): {', '.join(parts)}")
 
     cas = data.get("cascade") or {}
     rungs = cas.get("provider_cascade") or []
-    if rungs:
-        r_str = ", ".join(
-            f"{e['provider']}/{e['model']}" if e.get("model") else f"{e['provider']} (by tier)"
-            for e in rungs
-        )
-        active = cas.get("active_model")
-        active_str = f"{active['provider']}/{active['model']}" if active else "NONE (all exhausted)"
-        lines.append(f"Cascade: {r_str}  [active: {active_str}]")
+    role_cascades = cas.get("role_cascades") or {}
+    if rungs or role_cascades:
+        if rungs:
+            r_str = ", ".join(
+                f"{e['provider']}/{e['model']}" if e.get("model") else f"{e['provider']} (by tier)"
+                for e in rungs
+            )
+        else:
+            seen_entries: list[str] = []
+            for entries in role_cascades.values():
+                if not isinstance(entries, list):
+                    continue
+                for e in entries:
+                    if isinstance(e, dict) and e.get("provider"):
+                        label = f"{e['provider']}/{e['model']}" if e.get("model") else f"{e['provider']} (by tier)"
+                        if label not in seen_entries:
+                            seen_entries.append(label)
+            r_str = ", ".join(seen_entries) or "role_cascades"
+        impl_act = cas.get("implement_active")
+        rev_act = cas.get("review_active")
+        if cas.get("review_exhausted") and impl_act:
+            impl_str = f"{impl_act['provider']}/{impl_act['model']}"
+            lines.append(f"Cascade: {r_str}  [implement active: {impl_str}, review: cooling/awaiting]")
+        elif cas.get("implement_exhausted") and rev_act:
+            rev_str = f"{rev_act['provider']}/{rev_act['model']}"
+            lines.append(f"Cascade: {r_str}  [implement: cooling, review active: {rev_str}]")
+        else:
+            active = cas.get("active_model")
+            active_str = f"{active['provider']}/{active['model']}" if active else "NONE (all exhausted)"
+            lines.append(f"Cascade: {r_str}  [active: {active_str}]")
     qp = cas.get("quota_pause")
     if isinstance(qp, dict) and qp.get("paused"):
         lines.append(f"QUOTA PAUSE: {qp.get('reason') or 'all cascade models exhausted'}")
@@ -266,6 +308,7 @@ def build_blockers(envelope: dict, fleet: dict | None = None) -> dict:
 
     paused_tasks = []
     waiting_model_tasks = []
+    awaiting_review_tasks = []
     failed_tasks = []
     for tid in sorted(tasks):
         t = tasks[tid]
@@ -288,6 +331,14 @@ def build_blockers(envelope: dict, fleet: dict | None = None) -> dict:
                 "resume_after": t.get("resume_after"),
                 "attempts": int(t.get("attempts") or 0),
             })
+        elif st == "awaiting_review":
+            awaiting_review_tasks.append({
+                "id": tid,
+                "commit": t.get("awaiting_review_commit") or t.get("commit"),
+                "since": t.get("awaiting_review_since"),
+                "waiting_reason": t.get("waiting_reason") or "",
+                "attempts": int(t.get("attempts") or 0),
+            })
         elif st == "failed":
             failed_tasks.append({
                 "id": tid,
@@ -308,6 +359,7 @@ def build_blockers(envelope: dict, fleet: dict | None = None) -> dict:
         + len(open_requests)
         + len(paused_tasks)
         + len(waiting_model_tasks)
+        + len(awaiting_review_tasks)
         + len(failed_tasks)
         + len(leases)
     )
@@ -319,6 +371,7 @@ def build_blockers(envelope: dict, fleet: dict | None = None) -> dict:
         "open_requests": open_requests,
         "paused_tasks": paused_tasks,
         "waiting_model_tasks": waiting_model_tasks,
+        "awaiting_review_tasks": awaiting_review_tasks,
         "failed_tasks": failed_tasks,
         "lease_conflicts": leases,
     }
@@ -338,6 +391,19 @@ def format_blockers(data: dict) -> str:
             state = "retired" if meta.get("retired") else (f"resets {meta['reset_at']}" if meta.get("reset_at") else f"{meta.get('remaining_s')}s")
             reason = f" — {meta['reason']}" if meta.get("reason") else ""
             lines.append(f"    - {lane}: {state}{reason}")
+        if data.get("awaiting_review_tasks"):
+            lines.append(f"    Awaiting review ({len(data['awaiting_review_tasks'])}):")
+            for t in data["awaiting_review_tasks"]:
+                sha = str(t.get("commit") or "")[:10] or "-"
+                since = f" since {t['since']}" if t.get("since") else ""
+                lines.append(f"      - {t['id']}: commit={sha}{since}")
+    elif data.get("awaiting_review_tasks"):
+        lines.append("  Cooling / unavailable review lanes:")
+        lines.append(f"    Awaiting review ({len(data['awaiting_review_tasks'])}):")
+        for t in data["awaiting_review_tasks"]:
+            sha = str(t.get("commit") or "")[:10] or "-"
+            since = f" since {t['since']}" if t.get("since") else ""
+            lines.append(f"      - {t['id']}: commit={sha}{since}")
     if data["open_requests"]:
         lines.append(f"  Open requests ({len(data['open_requests'])}):")
         for r in data["open_requests"]:
@@ -408,6 +474,8 @@ def build_task_detail(envelope: dict, task_id: str, *, run_dir: Path | None = No
         "attempts": int(task.get("attempts") or 0),
         "paused_by": task.get("paused_by"),
         "waiting_reason": task.get("waiting_reason"),
+        "awaiting_review_commit": task.get("awaiting_review_commit"),
+        "awaiting_review_since": task.get("awaiting_review_since"),
         "branch": task.get("branch"),
         "commit": task.get("commit"),
         "deps": deps,
@@ -438,6 +506,11 @@ def format_task_detail(data: dict) -> str:
         lines.append(f"  Paused by: {data['paused_by']}")
     if data.get("waiting_reason"):
         lines.append(f"  Waiting: {data['waiting_reason']}")
+    if data.get("awaiting_review_commit") or data.get("awaiting_review_since"):
+        lines.append(
+            f"  Awaiting review: commit={str(data.get('awaiting_review_commit') or '-')[:12]}"
+            + (f" since {data['awaiting_review_since']}" if data.get("awaiting_review_since") else "")
+        )
     if data.get("resume_after"):
         lines.append(f"  Resume after: {data['resume_after']}")
     if data.get("live_session"):

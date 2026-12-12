@@ -1,9 +1,9 @@
 """Tests for --base/--branch and the founder provider cascade.
 
 Brief w19-jbi-base-branch. Part 1: the base a task cuts from and the branch where
-verified work lands are two names, set once at start. Part 2, amended 2026-11-24:
-the cascade is two rungs, claude-opus-5-5 then Gemini Neon falling back to Carbon;
-no morph model may appear in the catalog or in a cascade override.
+verified work lands are two names, set once at start. Part 2, amended 2026-12-12:
+the cascade is two rungs, claude-opus-5-5 then Gemini Neon (Gemini Carbon is banned);
+no morph or carbon model may appear in a cascade override.
 """
 
 from __future__ import annotations
@@ -366,7 +366,7 @@ class BranchSplitRun(RunFixture):
 
 
 class CascadeOverride(unittest.TestCase):
-    """The cascade is a run override: claude opus 5.5, then Neon, then Carbon. No morph."""
+    """The cascade is a run override: claude opus 5.5, then Neon. No morph or Carbon."""
 
     def state(self, cascade=True, accounts=None) -> dict:
         state = {"config": {"profile": "balanced"},
@@ -385,9 +385,9 @@ class CascadeOverride(unittest.TestCase):
 
     def test_the_founder_cascade_names_two_rungs(self):
         self.assertEqual([e["provider"] for e in models.FOUNDER_CASCADE],
-                         ["claude", "agy", "agy"])
+                         ["claude", "agy"])
         self.assertEqual([e["model"] for e in models.FOUNDER_CASCADE],
-                         ["claude-opus-5-5", "gemini-4-neon-high", "gemini-4-carbon-high"])
+                         ["claude-opus-5-5", "gemini-4-neon-high"])
 
     def test_the_default_preference_order_is_unchanged(self):
         self.assertEqual(models.PREFERENCE, ("agy", "codex", "claude", "openai-compatible", "glm", "simulator"))
@@ -402,12 +402,14 @@ class CascadeOverride(unittest.TestCase):
         choice = models.select(self.state(accounts=accounts), "implement")
         self.assertEqual((choice.provider, choice.model), ("agy", "gemini-4-neon-high"))
 
-    def test_neon_falls_back_to_carbon_on_a_model_lane_cooldown(self):
+    def test_neon_falls_back_to_hydrogen_on_a_model_lane_cooldown(self):
+        st = self.state()
+        st["config"]["provider_cascade"].append({"provider": "agy", "model": "gemini-4-hydrogen-high"})
         cooldowns = models.ProviderCooldowns()
         cooldowns.mark("claude", 60.0)                  # rung 1 is cooling
         cooldowns.mark("agy/gemini-4-neon-high", 60.0)  # and Neon's own lane is burned
-        choice = models.select(self.state(), "implement", cooldowns=cooldowns)
-        self.assertEqual((choice.provider, choice.model), ("agy", "gemini-4-carbon-high"))
+        choice = models.select(st, "implement", cooldowns=cooldowns)
+        self.assertEqual((choice.provider, choice.model), ("agy", "gemini-4-hydrogen-high"))
 
     def test_a_cooling_provider_is_skipped_to_the_next_cascade_level(self):
         cooldowns = models.ProviderCooldowns()

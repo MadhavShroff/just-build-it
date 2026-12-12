@@ -213,6 +213,14 @@ def ready_tasks(plan: dict) -> list[str]:
             and all(tasks[d]["status"] == DONE for d in tasks[tid]["deps"])]
 
 
+def awaiting_review_tasks(plan: dict) -> list[str]:
+    """Tasks that passed implement and host acceptance and await review-gate models."""
+    tasks = plan.get("tasks", {})
+    return [tid for tid in plan.get("order", [])
+            if tasks[tid].get("status") == "awaiting_review"
+            and all(tasks[d]["status"] == DONE for d in tasks[tid].get("deps", ()))]
+
+
 def _norm_own(path: str) -> str:
     p = path.strip()
     while p.startswith("./"):

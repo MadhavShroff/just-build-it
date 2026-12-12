@@ -206,7 +206,7 @@ class QuotaResetTests(unittest.TestCase):
         self.assertTrue(cooldowns.cooling("agy/gemini-4-neon-medium"))
         self.assertGreater(cooldowns.remaining("agy/gemini-4-neon-medium"), 113 * 3600)
         self.assertFalse(math.isinf(cooldowns.remaining("agy/gemini-4-neon-medium")))
-        self.assertFalse(cooldowns.cooling("agy/gemini-4-carbon-high"))
+        self.assertFalse(cooldowns.cooling("agy/gemini-4-hydrogen-high"))
 
     def test_a_plain_429_still_cools_only_the_lane_for_two_minutes(self) -> None:
         cooldowns = self._cool('ERROR: HTTP 429: {"type":"rate_limit_error"}')

@@ -28,7 +28,7 @@ SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 GLOB_CHARS = "*?["
 CI_STATES = ("submitted", "green", "failed")
-TASK_STATES = ("created", "dispatched", "running", "verifying", "queued", "merging", "merged",
+TASK_STATES = ("created", "dispatched", "running", "verifying", "awaiting_review", "queued", "merging", "merged",
                "failed", "paused", "blocked", "abandoned")
 SESSION_STATUSES = ("idle", "busy", "reset", "failed", "ended", "lost")
 DELIVERY_STATES = ("queued", "sent", "delivered", "failed", "read")

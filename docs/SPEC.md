@@ -149,7 +149,7 @@ The compiler computes waves as Kahn topological levels in plan order.
 A cycle is refused with its path named, for example `a -> b -> c -> a`.
 A wave is a display group only. A task starts when its own dependencies are merged. It never waits for its wave.
 
-Task status values: `blocked`, `ready`, `running`, `verifying`, `queued`, `merging`, `merged`, `failed`, `paused`, `request`, `skipped`, `waiting-model`.
+Task status values: `blocked`, `ready`, `running`, `verifying`, `queued`, `merging`, `merged`, `failed`, `paused`, `request`, `skipped`, `waiting-model`, `awaiting_review`.
 A skipped task never counts as merged. Its dependents stay `blocked` and show the reason.
 
 ## 10. Execution

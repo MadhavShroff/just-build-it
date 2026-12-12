@@ -571,7 +571,7 @@ class RetiredModelTest(unittest.TestCase):
             if len(calls) == 1:
                 return False, ("no valid receipt (exit 1); agent: ERROR: "
                                "model not recognized: gemini-4-neon-high"), "gemini-4-neon-high"
-            return True, "ok", "gemini-4-carbon-high"
+            return True, "ok", "gemini-4-hydrogen-high"
         with mock.patch.object(sup, "_run_stage", fake_run_stage), \
                 mock.patch.object(sup, "_merge", lambda *a, **k: True):
             sup._run_task_body("T1")
@@ -611,11 +611,11 @@ class RetiredModelTest(unittest.TestCase):
         state["config"]["provider_cascade"] = [
             {"provider": "claude", "model": "claude-opus-5-5"},
             {"provider": "agy", "model": "gemini-4-neon-high"},
-            {"provider": "agy", "model": "gemini-4-carbon-high"},
+            {"provider": "agy", "model": "gemini-4-hydrogen-high"},
         ]
         sup, store = self._supervisor(state, "preflight")
         probes = {"claude": providers.ProbeResult("failed", "claude auth status gave no JSON", []),
-                  "agy": providers.ProbeResult("ok", "1 models listed", ["gemini-4-carbon-high"])}
+                  "agy": providers.ProbeResult("ok", "1 models listed", ["gemini-4-hydrogen-high"])}
         with mock.patch.object(Supervisor, "_schedule", lambda self: None), \
                 mock.patch.object(resume, "reclaim_start_orphans",
                                   lambda *a, **k: resume.OrphanReport()), \
@@ -625,7 +625,7 @@ class RetiredModelTest(unittest.TestCase):
                          "a dead provider stayed enabled for the first task")
         self.assertEqual(sup.cooldowns.remaining("agy/gemini-4-neon-high"), float("inf"),
                          "a model the provider no longer lists was left hot")
-        self.assertEqual(sup.cooldowns.remaining("agy/gemini-4-carbon-high"), 0.0,
+        self.assertEqual(sup.cooldowns.remaining("agy/gemini-4-hydrogen-high"), 0.0,
                          "a healthy model was cooled")
 
 
