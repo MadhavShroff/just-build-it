@@ -29,6 +29,7 @@ FILL = {
     "services": [{"none": "the acceptance needs no running service"}], "acceptance": "jest src/__tests__/x.spec.ts",
     "invariants": [{"none": "no rule beyond the behaviours in this task"}], "complexity": "S", "effort": "S",
     "feature_flag": {"name": "contactHistory", "default": False},
+    "e2e_acceptance": "jest src/__tests__/x.spec.ts", "test_surface": "/contacts",
 }
 
 

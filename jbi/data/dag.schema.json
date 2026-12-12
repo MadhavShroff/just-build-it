@@ -28,8 +28,12 @@
       }
     },
     "completed_deps": {"type": "array", "items": {"$ref": "#/$defs/id"}},
+    "external_completed_deps": {"type": "array", "items": {"$ref": "#/$defs/id"},
+                                "description": "Alias for completed_deps: upstream task IDs already merged before this DAG."},
     "pending_deps": {"type": "array", "items": {"$ref": "#/$defs/id"},
                      "description": "Outside tasks that have not merged yet. A task that depends on one, and every task after it, starts paused with a hold."},
+    "features": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/feature"},
+                 "description": "Complete, end-to-end testable features delivered by this DAG."},
     "nodes": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/node"}}
   },
   "$defs": {
@@ -39,6 +43,17 @@
     "none": {
       "type": "object", "additionalProperties": false, "required": ["none"],
       "properties": {"none": {"type": "string", "minLength": 12}}
+    },
+    "feature": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "title", "tasks", "e2e_acceptance", "test_surface"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "title": {"$ref": "#/$defs/text"},
+        "tasks": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/id"}},
+        "e2e_acceptance": {"$ref": "#/$defs/text"},
+        "test_surface": {"$ref": "#/$defs/text"}
+      }
     },
     "node": {
       "type": "object", "additionalProperties": false,

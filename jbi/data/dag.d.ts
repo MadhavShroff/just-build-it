@@ -11,6 +11,14 @@ export interface None {
   none: string;
 }
 
+export interface Feature {
+  id: Id;
+  title: Text;
+  tasks: Array<Id>;
+  e2e_acceptance: Text;
+  test_surface: Text;
+}
+
 export interface Node {
   id: Id;
   title: Text;
@@ -191,6 +199,8 @@ export interface Dag {
     receipt: Text;
   }>;
   completed_deps: Array<Id>;
+  external_completed_deps?: Array<Id>;
   pending_deps?: Array<Id>;
+  features?: Array<Feature>;
   nodes: Array<Node>;
 }

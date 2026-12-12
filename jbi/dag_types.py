@@ -10,9 +10,19 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from .schema_check import SCHEMA_PATH
+
+FEATURE_REQUIRED_FIELDS = ("id", "title", "tasks", "e2e_acceptance", "test_surface")
+
+
+class FeatureSpec(TypedDict):
+    id: str
+    title: str
+    tasks: list[str]
+    e2e_acceptance: str
+    test_surface: str
 
 OUT_PATH = SCHEMA_PATH.with_name("dag.d.ts")
 HEADER = ("// GENERATED from dag.schema.json by `python3 -m jbi.dag_types`. Do not edit by hand.\n"

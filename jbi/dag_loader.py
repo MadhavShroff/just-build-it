@@ -311,11 +311,19 @@ def parse_dag_json(text: str) -> dict[str, Any]:
         else:
             raise Invalid("DAG JSON must contain a 'nodes' or 'tasks' list")
         tasks, expanded = expand_node_subtasks(items)
-    raw_completed = raw.get("completed_deps") if "completed_deps" in raw else raw.get("satisfied_deps")
-    if raw_completed is not None:
-        if not isinstance(raw_completed, list) or not all(isinstance(d, str) for d in raw_completed):
-            raise Invalid("field 'completed_deps' must be a list of strings")
-        completed_set = set(raw_completed)
+    completed_list: list[str] = []
+    has_completed_key = False
+    for ckey in ("completed_deps", "satisfied_deps", "external_completed_deps"):
+        if ckey in raw and raw[ckey] is not None:
+            has_completed_key = True
+            cval = raw[ckey]
+            if not isinstance(cval, list) or not all(isinstance(d, str) for d in cval):
+                raise Invalid(f"field '{ckey}' must be a list of strings")
+            for dep in cval:
+                if dep not in completed_list:
+                    completed_list.append(dep)
+    if has_completed_key:
+        completed_set = set(completed_list)
         active_ids = {str(t.get("id") or "") for t in tasks if isinstance(t, dict)}
         for task in tasks:
             deps = task.get("deps")
@@ -367,6 +375,12 @@ def parse_dag_json(text: str) -> dict[str, Any]:
     validated = validate(doc)
     if manual_groups is not None and "wave_groups" not in validated:
         validated["wave_groups"] = manual_groups
+    if "features" in raw:
+        validated["features"] = raw["features"]
+    if has_completed_key:
+        validated["completed_deps"] = completed_list
+    if "pending_deps" in raw and raw["pending_deps"] is not None:
+        validated["pending_deps"] = list(raw["pending_deps"])
     return validated
 
 
@@ -388,7 +402,9 @@ def _apply_pending_deps(raw: dict[str, Any], tasks: list[dict[str, Any]]) -> Non
     clash = sorted(pending_set & active_ids)
     if clash:
         raise Invalid(f"'pending_deps' names a task in this file: {', '.join(clash)}")
-    completed = set(raw.get("completed_deps") or ())
+    completed = set(raw.get("completed_deps") or ()) | set(raw.get("satisfied_deps") or ()) | set(
+        raw.get("external_completed_deps") or ()
+    )
     both = sorted(pending_set & completed)
     if both:
         raise Invalid(f"a task id is in both 'pending_deps' and 'completed_deps': {', '.join(both)}")
@@ -486,6 +502,10 @@ def load(source: str | Path, *, revision: int = 1, strict_spec: bool = False,
             for tid in group:
                 if tid in plan["tasks"]:
                     plan["tasks"][tid]["wave"] = number
+    if "features" in doc:
+        plan["features"] = doc["features"]
+    if "completed_deps" in doc:
+        plan["completed_deps"] = list(doc["completed_deps"])
     if forbid_wave_owns_conflicts:
         conflicts = waves.detect_wave_owns_conflicts(plan)
         if conflicts:
@@ -505,16 +525,36 @@ def lint_document(doc: dict[str, Any], *, repo: str | Path | None = None, base: 
     """Run dag-lint on a loaded document against its repo and base (docs/DAG-WRITER-REQUIREMENTS.md R2).
 
     Returns (errors, warnings). A document whose repo is not a git repository, or that names no
-    base, returns ([], []): there is no tree to check against. A base that cannot be read raises
-    `Invalid`, because a DAG that names a base JBI cannot read is itself wrong."""
+    base, still runs feature-completeness checks when `features` is present, and otherwise returns
+    ([], []). A base that cannot be read raises `Invalid`, because a DAG that names a base JBI
+    cannot read is itself wrong."""
     from . import dag_lint
+    ver = int(version or doc.get("schemaVersion") or 1)
+    features = doc["features"] if "features" in doc else dag_lint.OMITTED
+    completed_deps = doc.get("completed_deps")
+    pending_deps = doc.get("pending_deps")
     target = Path(repo or doc.get("repo") or ".").expanduser()
     commit = base or doc.get("base")
     if not commit or not (target / ".git").exists():
+        if features is not dag_lint.OMITTED:
+            return dag_lint.check_features(
+                doc["tasks"],
+                features=features,
+                completed_deps=completed_deps,
+                pending_deps=pending_deps,
+                version=ver,
+            )
         return [], []
     try:
-        return dag_lint.check(doc["tasks"], repo=target, base=str(commit),
-                              version=int(version or doc.get("schemaVersion") or 1))
+        return dag_lint.check(
+            doc["tasks"],
+            repo=target,
+            base=str(commit),
+            version=ver,
+            features=features,
+            completed_deps=completed_deps,
+            pending_deps=pending_deps,
+        )
     except dag_lint.TreeUnavailable as exc:
         raise Invalid(str(exc)) from exc
 

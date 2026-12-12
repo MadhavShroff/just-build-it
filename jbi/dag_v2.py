@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 from . import schema_check
+from .dag_types import FEATURE_REQUIRED_FIELDS
 
 
 class Invalid(ValueError):
@@ -71,6 +72,28 @@ def cross_check(doc: dict[str, Any]) -> list[str]:
             if len(owners) != 1:
                 problems.append(f"node {nid} behaviour {bid}: must be proven by exactly one task, "
                                 f"found {len(owners)} ({', '.join(owners) or 'none'})")
+    if "features" in doc:
+        seen_features: set[str] = set()
+        covered_tasks: set[str] = set()
+        for idx, feat in enumerate(doc.get("features") or ()):
+            if not isinstance(feat, dict):
+                continue
+            fid = str(feat.get("id") or f"features[{idx}]")
+            if fid in seen_features:
+                problems.append(f"feature {fid}: feature id repeats")
+            seen_features.add(fid)
+            for key in FEATURE_REQUIRED_FIELDS:
+                if key == "tasks":
+                    continue
+                if not str(feat.get(key) or "").strip():
+                    problems.append(f"feature {fid}: '{key}' must be non-empty")
+            for tid in feat.get("tasks") or ():
+                if tid not in seen_tasks:
+                    problems.append(f"feature {fid}: names unknown task {tid} (do not split a feature across DAGs)")
+                else:
+                    covered_tasks.add(tid)
+        for tid in sorted(seen_tasks - covered_tasks):
+            problems.append(f"task {tid}: not covered by any feature in 'features'")
     return problems
 
 

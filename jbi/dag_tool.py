@@ -1,15 +1,18 @@
 """CLI utility for constructing, inspecting, and editing `just-build-it` DAG files.
 
 Subcommands:
-  - `new`           Create a new DAG file (`.json` or `.yaml`).
-  - `add-task`      Add a task or node and validate the resulting DAG.
-  - `add-dep`       Add a dependency edge between two tasks and validate.
-  - `remove-task`   Remove a task (and clean explicit wave groups) and validate.
-  - `set-wave`      Place tasks to a 1-based explicit wave group and validate.
-  - `add-subtask`   Add a subtask/batch under a parent node and validate expansion.
-  - `list-subtasks` List subtasks/batches defined on one or all nodes.
-  - `validate`      Validate a DAG file and report wave count and task count.
-  - `show`          Render the compiled waves, parallel tasks, critical path, and ETAs.
+  - `new`            Create a new DAG file (`.json` or `.yaml`).
+  - `add-task`       Add a task or node and validate the resulting DAG.
+  - `add-dep`        Add a dependency edge between two tasks and validate.
+  - `remove-task`    Remove a task (and clean explicit wave groups) and validate.
+  - `set-wave`       Place tasks to a 1-based explicit wave group and validate.
+  - `add-subtask`    Add a subtask/batch under a parent node and validate expansion.
+  - `list-subtasks`  List subtasks/batches defined on one or all nodes.
+  - `add-feature`    Add or update a complete feature declaration in `features`.
+  - `list-features`  List complete features declared on a JSON DAG.
+  - `remove-feature` Remove a feature declaration by id.
+  - `validate`       Validate a DAG file and report wave count and task count.
+  - `show`           Render the compiled waves, parallel tasks, critical path, and ETAs.
 
 Every mutating command validates the edited document through `jbi.dag_loader.load` before
 writing to disk and refuses to write an invalid DAG.
@@ -24,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from . import dag_loader, dag_query, dag_template, walkthrough, waves
+from .protocol import TASK_ID
 
 
 def _split_csv(values: list[str] | None) -> list[str]:
@@ -106,24 +110,25 @@ def _serialize_doc(doc: dict[str, Any], is_yaml: bool) -> str:
     return json.dumps(doc, indent=2) + "\n"
 
 
-def _lint_keys(text: str) -> set[tuple[str, str, str]]:
+def _lint_keys(text: str, *, ignore_codes: set[str] | None = None) -> set[tuple[str, str, str]]:
     """The (rule, task, path) of each dag-lint ERROR in a DAG text; empty when there is no tree."""
+    skip = ignore_codes or set()
     errors, _ = dag_loader.lint_document(dag_loader.load_document(text))
-    return {(f.code, f.task, f.path) for f in errors}
+    return {(f.code, f.task, f.path) for f in errors if f.code not in skip}
 
 
-def _refuse_new_lint_errors(path: Path, text: str) -> None:
+def _refuse_new_lint_errors(path: Path, text: str, *, ignore_codes: set[str] | None = None) -> None:
     """Refuse an edit that ADDS a dag-lint error (docs/DAG-WRITER-REQUIREMENTS.md R2).
 
     An error that the file already held is not the edit's fault, so the writer can still
     work on a file with old errors; it cannot make the file worse."""
-    after = _lint_keys(text)
+    after = _lint_keys(text, ignore_codes=ignore_codes)
     if not after:
         return
     before: set[tuple[str, str, str]] = set()
     if path.exists():
         try:
-            before = _lint_keys(path.read_text(encoding="utf-8"))
+            before = _lint_keys(path.read_text(encoding="utf-8"), ignore_codes=ignore_codes)
         except dag_loader.Invalid:
             before = set()          # the old file did not load; every error is new to a loadable file
     added = sorted(after - before)
@@ -133,7 +138,14 @@ def _refuse_new_lint_errors(path: Path, text: str) -> None:
                                  lint=lines)
 
 
-def _validate_and_write(path: Path, doc: dict[str, Any], is_yaml: bool, *, allow_empty: bool = False) -> dict[str, Any] | None:
+def _validate_and_write(
+    path: Path,
+    doc: dict[str, Any],
+    is_yaml: bool,
+    *,
+    allow_empty: bool = False,
+    ignore_lint_codes: set[str] | None = None,
+) -> dict[str, Any] | None:
     text = _serialize_doc(doc, is_yaml)
     items = doc.get("nodes") if "nodes" in doc else doc.get("tasks")
     if allow_empty and isinstance(items, list) and len(items) == 0:
@@ -148,12 +160,71 @@ def _validate_and_write(path: Path, doc: dict[str, Any], is_yaml: bool, *, allow
         plan = None
     else:
         plan = dag_loader.load(text)
-        _refuse_new_lint_errors(path, text)
+        _refuse_new_lint_errors(path, text, ignore_codes=ignore_lint_codes)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(text, encoding="utf-8")
     tmp.replace(path)
     return plan
+
+
+def _build_feature_entry(
+    *,
+    fid: str,
+    title: str,
+    tasks: list[str],
+    e2e_acceptance: str,
+    test_surface: str,
+    known_tasks: set[str] | None = None,
+) -> dict[str, Any]:
+    clean_id = (fid or "").strip()
+    if not clean_id or not TASK_ID.match(clean_id):
+        raise dag_loader.Invalid(f"invalid feature id '{fid}'; must match {TASK_ID.pattern}")
+    clean_title = (title or "").strip()
+    if not clean_title:
+        raise dag_loader.Invalid(f"feature '{clean_id}' requires a non-empty --title")
+    clean_e2e = (e2e_acceptance or "").strip()
+    if not clean_e2e:
+        raise dag_loader.Invalid(f"feature '{clean_id}' requires a non-empty --e2e-acceptance command")
+    clean_surface = (test_surface or "").strip()
+    if not clean_surface:
+        raise dag_loader.Invalid(f"feature '{clean_id}' requires a non-empty --test-surface")
+    dedup_tasks: list[str] = []
+    for tid in tasks:
+        if tid not in dedup_tasks:
+            dedup_tasks.append(tid)
+    if not dedup_tasks:
+        raise dag_loader.Invalid(f"feature '{clean_id}' requires at least one task id in --tasks")
+    if known_tasks is not None:
+        unknown = [tid for tid in dedup_tasks if tid not in known_tasks]
+        if unknown:
+            raise dag_loader.Invalid(
+                f"feature '{clean_id}' references unknown task '{unknown[0]}' outside this DAG; "
+                "do not split a feature across separate DAGs"
+            )
+    return {
+        "id": clean_id,
+        "title": clean_title,
+        "tasks": dedup_tasks,
+        "e2e_acceptance": clean_e2e,
+        "test_surface": clean_surface,
+    }
+
+
+def _attach_task_to_feature(doc: dict[str, Any], feature_id: str, task_id: str) -> None:
+    feats = doc.get("features")
+    if not isinstance(feats, list):
+        raise dag_loader.Invalid(f"unknown feature '{feature_id}'")
+    for entry in feats:
+        if isinstance(entry, dict) and entry.get("id") == feature_id:
+            ftasks = entry.get("tasks")
+            if not isinstance(ftasks, list):
+                ftasks = []
+                entry["tasks"] = ftasks
+            if task_id not in ftasks:
+                ftasks.append(task_id)
+            return
+    raise dag_loader.Invalid(f"unknown feature '{feature_id}'")
 
 
 def cmd_new(args: argparse.Namespace) -> int:
@@ -166,6 +237,10 @@ def cmd_new(args: argparse.Namespace) -> int:
         "waves": args.waves,
         "tasks": [],
     }
+    if getattr(args, "base", None):
+        doc["base"] = args.base
+    if getattr(args, "completed_deps", None):
+        doc["completed_deps"] = _split_csv(args.completed_deps)
     if args.waves == "explicit":
         doc["wave_groups"] = []
     if args.id:
@@ -181,7 +256,23 @@ def cmd_new(args: argparse.Namespace) -> int:
         doc["tasks"].append(task)
         if args.waves == "explicit":
             doc["wave_groups"] = [[args.id]]
-    _validate_and_write(path, doc, is_yaml, allow_empty=not bool(args.id))
+    ignore_codes: set[str] = {"L029"}
+    if not is_yaml:
+        if getattr(args, "feature_id", None):
+            ftasks = _split_csv(args.feature_tasks) or ([args.id] if args.id else [])
+            known = {args.id} if args.id else None
+            doc["features"] = [_build_feature_entry(
+                fid=args.feature_id,
+                title=args.feature_title or "",
+                tasks=ftasks,
+                e2e_acceptance=args.e2e_acceptance or "",
+                test_surface=args.test_surface or "",
+                known_tasks=known,
+            )]
+        else:
+            doc["features"] = [dag_template.feature(task_ids=[args.id] if args.id else None)]
+            ignore_codes.add("L027")
+    _validate_and_write(path, doc, is_yaml, allow_empty=not bool(args.id), ignore_lint_codes=ignore_codes)
     return 0
 
 
@@ -206,6 +297,8 @@ def cmd_add_task(args: argparse.Namespace) -> int:
     if args.owner:
         task["owner"] = args.owner
     items.append(task)
+    if getattr(args, "feature", None):
+        _attach_task_to_feature(doc, args.feature, args.id)
     if doc.get("waves") == "explicit" and isinstance(doc.get("wave_groups"), list):
         if args.wave is not None:
             idx = max(1, int(args.wave)) - 1
@@ -214,7 +307,7 @@ def cmd_add_task(args: argparse.Namespace) -> int:
             doc["wave_groups"][idx].append(args.id)
         else:
             doc["wave_groups"].append([args.id])
-    _validate_and_write(path, doc, is_yaml)
+    _validate_and_write(path, doc, is_yaml, ignore_lint_codes={"L027", "L029"})
     return 0
 
 
@@ -236,7 +329,7 @@ def cmd_add_dep(args: argparse.Namespace) -> int:
         raise dag_loader.Invalid(f"task '{target_id}' repeats a dependency on '{dep_id}'")
     deps.append(dep_id)
     found["deps"] = deps
-    _validate_and_write(path, doc, is_yaml)
+    _validate_and_write(path, doc, is_yaml, ignore_lint_codes={"L027", "L029"})
     return 0
 
 
@@ -262,7 +355,7 @@ def cmd_remove_task(args: argparse.Namespace) -> int:
                 if isinstance(group, list)
             ]
             doc[wkey] = [group for group in cleaned if group]
-    _validate_and_write(path, doc, is_yaml)
+    _validate_and_write(path, doc, is_yaml, ignore_lint_codes={"L027", "L029"})
     return 0
 
 
@@ -301,7 +394,7 @@ def cmd_set_wave(args: argparse.Namespace) -> int:
         for item in items:
             if item.get("id") in group and "wave" in item:
                 item["wave"] = idx
-    _validate_and_write(path, doc, is_yaml)
+    _validate_and_write(path, doc, is_yaml, ignore_lint_codes={"L027", "L029"})
     return 0
 
 
@@ -338,7 +431,9 @@ def cmd_add_subtask(args: argparse.Namespace) -> int:
     if args.effort:
         sub["effort"] = args.effort
     subs.append(sub)
-    _validate_and_write(path, doc, is_yaml=False)
+    if getattr(args, "feature", None):
+        _attach_task_to_feature(doc, args.feature, args.id)
+    _validate_and_write(path, doc, is_yaml=False, ignore_lint_codes={"L027", "L029"})
     return 0
 
 
@@ -373,6 +468,92 @@ def cmd_list_subtasks(args: argparse.Namespace) -> int:
         for row in rows:
             deps_txt = ",".join(row["deps"]) if row["deps"] else "-"
             sys.stdout.write(f'{row["node"]}\t{row["id"]}\tdeps={deps_txt}\t{row["title"]}\n')
+    return 0
+
+
+def _known_task_ids_in_doc(doc: dict[str, Any]) -> set[str]:
+    if doc.get("schemaVersion") == 2 and isinstance(doc.get("nodes"), list):
+        return {
+            str(t["id"])
+            for node in doc["nodes"] if isinstance(node, dict)
+            for t in (node.get("tasks") or ()) if isinstance(t, dict) and isinstance(t.get("id"), str)
+        }
+    temp = dict(doc)
+    temp.pop("features", None)
+    loaded = dag_loader.load_document(json.dumps(temp))
+    return {str(t["id"]) for t in loaded.get("tasks") or () if isinstance(t, dict) and isinstance(t.get("id"), str)}
+
+
+def cmd_add_feature(args: argparse.Namespace) -> int:
+    path = Path(args.file)
+    doc, is_yaml = _read_raw_doc(path)
+    if is_yaml:
+        raise dag_loader.Invalid("features are supported on JSON DAG files")
+    known = _known_task_ids_in_doc(doc)
+    entry = _build_feature_entry(
+        fid=args.id,
+        title=args.title,
+        tasks=_split_csv(args.tasks),
+        e2e_acceptance=args.e2e_acceptance,
+        test_surface=args.test_surface,
+        known_tasks=known,
+    )
+    raw_features = doc.get("features")
+    existing: list[dict[str, Any]] = []
+    if isinstance(raw_features, list):
+        for item in raw_features:
+            if isinstance(item, dict) and not dag_template.has_unfilled(item):
+                existing.append(item)
+    replaced = False
+    for idx, item in enumerate(existing):
+        if item.get("id") == entry["id"]:
+            existing[idx] = entry
+            replaced = True
+            break
+    if not replaced:
+        existing.append(entry)
+    doc["features"] = existing
+    if doc.get("schemaVersion") == 2 and dag_template.has_unfilled(doc):
+        # Allow populating features on an in-progress v2 template before every node field is filled.
+        text = _serialize_doc(doc, is_yaml=False)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+        return 0
+    _validate_and_write(path, doc, is_yaml=False, ignore_lint_codes={"L029"})
+    return 0
+
+
+def cmd_list_features(args: argparse.Namespace) -> int:
+    path = Path(args.file)
+    doc, _ = _read_raw_doc(path)
+    feats = doc.get("features")
+    rows = [f for f in (feats if isinstance(feats, list) else ()) if isinstance(f, dict)]
+    if args.json:
+        sys.stdout.write(json.dumps(rows, indent=2) + "\n")
+    else:
+        for feat in rows:
+            fid = feat.get("id")
+            tasks_val = feat.get("tasks")
+            tasks_txt = ",".join(str(t) for t in tasks_val) if isinstance(tasks_val, list) else str(tasks_val)
+            sys.stdout.write(f'{fid}\ttasks={tasks_txt}\tsurface={feat.get("test_surface")}\t{feat.get("title")}\n')
+    return 0
+
+
+def cmd_remove_feature(args: argparse.Namespace) -> int:
+    path = Path(args.file)
+    doc, is_yaml = _read_raw_doc(path)
+    if is_yaml:
+        raise dag_loader.Invalid("features are supported on JSON DAG files")
+    feats = doc.get("features")
+    if not isinstance(feats, list):
+        raise dag_loader.Invalid(f"unknown feature '{args.id}'")
+    kept = [f for f in feats if not (isinstance(f, dict) and f.get("id") == args.id)]
+    if len(kept) == len(feats):
+        raise dag_loader.Invalid(f"unknown feature '{args.id}'")
+    doc["features"] = kept
+    _validate_and_write(path, doc, is_yaml=False, ignore_lint_codes={"L027", "L029"})
     return 0
 
 
@@ -472,6 +653,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("--deps", action="append", default=[])
     p_new.add_argument("--owns", action="append", default=[])
     p_new.add_argument("--acceptance", default="true")
+    p_new.add_argument("--base", default=None)
+    p_new.add_argument("--completed-deps", action="append", default=[])
+    p_new.add_argument("--feature-id", default=None)
+    p_new.add_argument("--feature-title", default=None)
+    p_new.add_argument("--feature-tasks", action="append", default=[])
+    p_new.add_argument("--e2e-acceptance", default=None)
+    p_new.add_argument("--test-surface", default=None)
     p_new.set_defaults(func=cmd_new)
 
     p_add = sub.add_parser("add-task", help="Add a task to a DAG file")
@@ -487,6 +675,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--effort", default=None)
     p_add.add_argument("--owner", default=None)
     p_add.add_argument("--wave", type=int, default=None)
+    p_add.add_argument("--feature", default=None, help="Existing feature id to attach this task to")
     p_add.set_defaults(func=cmd_add_task)
 
     p_dep = sub.add_parser("add-dep", help="Add a dependency edge to a task")
@@ -518,6 +707,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sub.add_argument("--acceptance", default=None)
     p_sub.add_argument("--batch", default=None)
     p_sub.add_argument("--effort", default=None)
+    p_sub.add_argument("--feature", default=None, help="Existing feature id to attach this subtask to")
     p_sub.set_defaults(func=cmd_add_subtask)
 
     p_lsub = sub.add_parser("list-subtasks", help="List subtasks/batches on a JSON DAG")
@@ -525,6 +715,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_lsub.add_argument("--node", default=None)
     p_lsub.add_argument("--json", action="store_true")
     p_lsub.set_defaults(func=cmd_list_subtasks)
+
+    p_feat = sub.add_parser("add-feature", help="Add or update a complete feature declaration in a JSON DAG")
+    p_feat.add_argument("file")
+    p_feat.add_argument("--id", required=True)
+    p_feat.add_argument("--title", required=True)
+    p_feat.add_argument("--tasks", action="append", required=True)
+    p_feat.add_argument("--e2e-acceptance", required=True)
+    p_feat.add_argument("--test-surface", required=True)
+    p_feat.set_defaults(func=cmd_add_feature)
+
+    p_lfeat = sub.add_parser("list-features", help="List declared features on a JSON DAG")
+    p_lfeat.add_argument("file")
+    p_lfeat.add_argument("--json", action="store_true")
+    p_lfeat.set_defaults(func=cmd_list_features)
+
+    p_rfeat = sub.add_parser("remove-feature", help="Remove a declared feature from a JSON DAG")
+    p_rfeat.add_argument("file")
+    p_rfeat.add_argument("--id", required=True)
+    p_rfeat.set_defaults(func=cmd_remove_feature)
 
     p_new2 = sub.add_parser("new-v2", help="Write a schema v2 DAG skeleton for one node")
     p_new2.add_argument("file")
@@ -538,7 +747,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_new2.add_argument("--force", action="store_true")
     p_new2.set_defaults(func=cmd_new_v2)
 
-    p_unfilled = sub.add_parser("unfilled", help="List the unfilled fields of a schema v2 DAG")
+    p_unfilled = sub.add_parser("unfilled", help="List the unfilled fields of a JSON DAG")
     p_unfilled.add_argument("file")
     p_unfilled.set_defaults(func=cmd_unfilled)
 

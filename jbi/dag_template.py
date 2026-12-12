@@ -82,6 +82,20 @@ def task(node_id: str, number: int, behaviour_ids: list[str] | None = None) -> d
     }
 
 
+def feature(node_id: str | None = None, number: int = 1,
+            task_ids: list[str] | None = None) -> dict[str, Any]:
+    fid: Any = (f"{node_id}-F{number:02d}" if node_id
+                else fill("Feature id matching ^[A-Za-z][A-Za-z0-9_-]{0,39}$, e.g. F01."))
+    return {
+        "id": fid,
+        "title": fill("Short user-facing title of the complete feature shipped in this DAG."),
+        "tasks": (list(task_ids) if task_ids is not None
+                  else fill("Non-empty list of task or subtask ids in this DAG that build and verify this feature.")),
+        "e2e_acceptance": fill("Non-empty shell command that verifies the complete feature end-to-end and exits 0."),
+        "test_surface": fill("Exact route, screen, API endpoint, or CLI command used to exercise this feature."),
+    }
+
+
 def node(node_id: str, title: str, behaviours: int = 1) -> dict[str, Any]:
     return {
         "id": node_id,
@@ -128,8 +142,14 @@ def document(*, project: str, repo: str, base: str, node_id: str, title: str,
                     "model": writer_model or fill("The model id that writes this DAG."),
                     "receipt": fill("Path of the writer's receipt file.")}],
         "completed_deps": [],
+        "features": [feature(node_id, 1, [f"{node_id}-1"])],
         "nodes": [node(node_id, title, behaviours)],
     }
+
+
+def has_unfilled(value: Any) -> bool:
+    """Return True when `value` still holds at least one unfilled `{"fill": ...}` marker."""
+    return any(True for _ in unfilled(value))
 
 
 def unfilled(value: Any, path: str = "$") -> Iterator[tuple[str, str]]:

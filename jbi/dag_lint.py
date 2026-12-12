@@ -45,6 +45,11 @@ Checks (each finding carries its code):
   L024 ci-gate-edit            The task owns scripts/ci, scripts/lib/ci-*, .github/** or jest projects, with no
                          `ci_machinery: true`.
   L025 own-mechanism           (warning) The task builds its own lease, outbox, receipt or grant.
+  L026 features-missing        (warning) Top-level 'features' is omitted (legacy DAG compatibility).
+  L027 feature-invalid         Top-level 'features' is empty, malformed, missing required fields, or has unfilled markers.
+  L028 feature-split-task      A feature lists a task id outside this DAG (feature split across DAGs).
+  L029 feature-orphan-task     A task in this DAG is not covered by any declared feature.
+  L030 feature-external-dep    A task depends on an external task id not listed in completed_deps.
   R15 (docs/DAG-WRITER-REQUIREMENTS.md): L019, L020, L022, L023, L024 are errors on v2 and warnings on v1;
   L021 and L025 are warnings on both. `jbi dag-lint --questions` turns L020 to L023 into founder questions.
 
@@ -70,9 +75,14 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any, Iterable
 
+from . import dag_template
+from .dag_types import FEATURE_REQUIRED_FIELDS
 from .waves import _owns_overlap, _paths_overlap
 
 GLOB_CHARS = set("*?[")
+_FEATURE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,39}$")
+OMITTED = object()
+_UNSET = object()
 # A token that looks like a repo-relative file path: has a "/" and a file
 # extension, or is a known script directory reference. Flags and URLs are skipped.
 _PATH_TOKEN = re.compile(r"^[A-Za-z0-9_.@-][A-Za-z0-9_./@-]*/[A-Za-z0-9_.@-]+\.[A-Za-z0-9]+$")
@@ -95,8 +105,8 @@ class Finding:
 
 ERROR, WARNING = "error", "warning"
 _V2_ERRORS = {"L001", "L003", "L004", "L005", "L006", "L016", "L017", "L018",
-              "L019", "L020", "L022", "L023", "L024"}
-_V1_ERRORS = {"L005", "L016", "L018"}
+              "L019", "L020", "L022", "L023", "L024", "L027", "L028", "L029", "L030"}
+_V1_ERRORS = {"L005", "L016", "L018", "L027", "L028", "L029", "L030"}
 _FORBIDDEN_ACCEPTANCE_ENV_RE = re.compile(
     r"(?:^|[\s;&|(])(NODE_OPTIONS|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_INSERT_LIBRARIES)\s*=",
 )
@@ -752,7 +762,188 @@ def questions(findings: list[Finding]) -> list[str]:
     return out
 
 
-def lint_tasks(tasks_list: list[dict[str, Any]], tree: Tree) -> list[Finding]:
+def lint_features(
+    tasks_list: list[dict[str, Any]],
+    features: Any = OMITTED,
+    *,
+    completed_deps: Iterable[str] | None = None,
+    pending_deps: Iterable[str] | None = None,
+) -> list[Finding]:
+    """Check complete-feature declarations (L026 to L030).
+
+    - When `features is _UNSET`: caller passed a bare task list without a DAG document; emit nothing.
+    - When `features is OMITTED`: legacy DAG without top-level `features`; emit WARNING L026 only.
+    - When `features` is present: emit ERRORs L027 to L030 for empty/unfilled/incomplete features,
+      unknown/external task ids in a feature (split feature), orphan tasks not covered by any feature,
+      or task deps outside this DAG that are not in explicit completed external deps."""
+    if features is _UNSET:
+        return []
+    if features is OMITTED:
+        return [Finding(
+            "L026",
+            "DAG",
+            "DAG omits top-level 'features'; declare complete end-to-end testable features with "
+            "'e2e_acceptance' and 'test_surface'",
+            "features",
+        )]
+
+    findings: list[Finding] = []
+    known_ids: list[str] = [
+        str(t["id"]) for t in tasks_list if isinstance(t, dict) and isinstance(t.get("id"), str) and t["id"].strip()
+    ]
+    known_set = set(known_ids)
+    completed_set = {str(d) for d in (completed_deps or ()) if isinstance(d, str) and d.strip()}
+    pending_set = {str(d) for d in (pending_deps or ()) if isinstance(d, str) and d.strip()}
+
+    # External task dependency check (L030) runs whenever `features` is declared on the DAG.
+    reported_ext: set[tuple[str, str]] = set()
+    for t in tasks_list:
+        if not isinstance(t, dict):
+            continue
+        tid = str(t.get("id") or "?")
+        raw_deps = list(t.get("deps") or ()) if isinstance(t.get("deps"), list) else []
+        up_deps = list(t.get("upstream_deps") or ()) if isinstance(t.get("upstream_deps"), list) else []
+        for dep in [*raw_deps, *up_deps]:
+            if not isinstance(dep, str) or not dep.strip():
+                continue
+            if dep in known_set or dep in completed_set:
+                continue
+            if (tid, dep) not in reported_ext:
+                reported_ext.add((tid, dep))
+                findings.append(Finding(
+                    "L030",
+                    tid,
+                    f"task '{tid}' depends on external task '{dep}' that is not in 'completed_deps'; "
+                    "do not depend on an unmerged task in another unfinished DAG",
+                    dep,
+                ))
+    for dep in sorted(pending_set - completed_set - known_set):
+        if not any(d == dep for _, d in reported_ext):
+            findings.append(Finding(
+                "L030",
+                "DAG",
+                f"pending_deps names unmerged external task '{dep}' not in 'completed_deps'; "
+                "do not depend on an unmerged task in another unfinished DAG",
+                dep,
+            ))
+
+    if not isinstance(features, list) or len(features) == 0:
+        findings.append(Finding(
+            "L027",
+            "DAG",
+            "top-level 'features' must be a non-empty list of complete feature objects",
+            "features",
+        ))
+        return findings
+
+    seen_fids: set[str] = set()
+    covered_tasks: set[str] = set()
+    has_unfilled_feature = False
+
+    for idx, entry in enumerate(features):
+        label = f"features[{idx}]"
+        if not isinstance(entry, dict):
+            findings.append(Finding("L027", label, "each entry in 'features' must be an object", label))
+            continue
+        unfilled_items = list(dag_template.unfilled(entry, label))
+        if unfilled_items:
+            has_unfilled_feature = True
+            first_where, _ = unfilled_items[0]
+            raw_id = entry.get("id")
+            ftask = str(raw_id) if isinstance(raw_id, str) and raw_id.strip() else label
+            findings.append(Finding(
+                "L027",
+                ftask,
+                f"feature '{ftask}' has {len(unfilled_items)} unfilled template field(s) (first: {first_where})",
+                first_where,
+            ))
+            for tid in entry.get("tasks") or () if isinstance(entry.get("tasks"), list) else ():
+                if isinstance(tid, str) and tid in known_set:
+                    covered_tasks.add(tid)
+            continue
+
+        raw_fid = entry.get("id")
+        if not isinstance(raw_fid, str) or not raw_fid.strip():
+            fid = label
+            findings.append(Finding("L027", fid, "feature is missing non-empty string field 'id'", "id"))
+        else:
+            fid = raw_fid.strip()
+            if not _FEATURE_ID_RE.match(fid):
+                findings.append(Finding(
+                    "L027", fid, f"feature id '{fid}' must match {_FEATURE_ID_RE.pattern}", "id",
+                ))
+            elif fid in seen_fids:
+                findings.append(Finding("L027", fid, f"duplicate feature id '{fid}'", "id"))
+            seen_fids.add(fid)
+
+        for req_key in FEATURE_REQUIRED_FIELDS:
+            if req_key in ("id", "tasks"):
+                continue
+            val = entry.get(req_key)
+            if not isinstance(val, str) or not val.strip():
+                findings.append(Finding(
+                    "L027", fid, f"feature '{fid}' is missing non-empty string field '{req_key}'", req_key,
+                ))
+
+        ftasks = entry.get("tasks")
+        if not isinstance(ftasks, list) or len(ftasks) == 0:
+            findings.append(Finding(
+                "L027", fid, f"feature '{fid}' must declare a non-empty 'tasks' list", "tasks",
+            ))
+            continue
+
+        for tid in ftasks:
+            if not isinstance(tid, str) or not tid.strip():
+                findings.append(Finding(
+                    "L027", fid, f"feature '{fid}' contains an empty or non-string entry in 'tasks'", "tasks",
+                ))
+                continue
+            if tid not in known_set:
+                findings.append(Finding(
+                    "L028",
+                    fid,
+                    f"feature '{fid}' references unknown task '{tid}' outside this DAG; "
+                    "do not split a feature across separate DAGs",
+                    tid,
+                ))
+            else:
+                covered_tasks.add(tid)
+
+    if not has_unfilled_feature or any(not dag_template.has_unfilled(e) for e in features if isinstance(e, dict)):
+        for tid in known_ids:
+            if tid not in covered_tasks:
+                findings.append(Finding(
+                    "L029",
+                    tid,
+                    f"task '{tid}' is not covered by any feature in top-level 'features'",
+                    "features",
+                ))
+
+    return findings
+
+
+def check_features(
+    tasks: list[dict[str, Any]],
+    *,
+    features: Any = OMITTED,
+    completed_deps: Iterable[str] | None = None,
+    pending_deps: Iterable[str] | None = None,
+    version: int = 1,
+) -> tuple[list[Finding], list[Finding]]:
+    """Run complete-feature checks without requiring a git tree and split into (errors, warnings)."""
+    findings = lint_features(tasks, features, completed_deps=completed_deps, pending_deps=pending_deps)
+    errors = [f for f in findings if severity(f, version) == ERROR]
+    return errors, [f for f in findings if f not in errors]
+
+
+def lint_tasks(
+    tasks_list: list[dict[str, Any]],
+    tree: Tree,
+    *,
+    features: Any = _UNSET,
+    completed_deps: Iterable[str] | None = None,
+    pending_deps: Iterable[str] | None = None,
+) -> list[Finding]:
     tasks = {t["id"]: t for t in tasks_list}
     anc = _ancestors(tasks)
     findings: list[Finding] = []
@@ -824,10 +1015,25 @@ def lint_tasks(tasks_list: list[dict[str, Any]], tree: Tree) -> list[Finding]:
                 shown = ", ".join(shared[:3]) + (f" and {len(shared) - 3} more" if len(shared) > 3 else "")
                 findings.append(Finding("L002", a, f"owns overlap with '{b}' on {shown}, and deps do not "
                                         "order the two tasks", b))
+    findings.extend(lint_features(
+        tasks_list,
+        features,
+        completed_deps=completed_deps,
+        pending_deps=pending_deps,
+    ))
     return findings
 
 
-def check(tasks: list[dict[str, Any]], *, repo: str | Path, base: str, version: int) -> tuple[list[Finding], list[Finding]]:
+def check(
+    tasks: list[dict[str, Any]],
+    *,
+    repo: str | Path,
+    base: str,
+    version: int,
+    features: Any = _UNSET,
+    completed_deps: Iterable[str] | None = None,
+    pending_deps: Iterable[str] | None = None,
+) -> tuple[list[Finding], list[Finding]]:
     """The one lint entry point for JBI's pipeline. Returns (errors, warnings).
 
     `repo` must be a git repository that holds `base`; a caller with no tree passes a
@@ -838,7 +1044,13 @@ def check(tasks: list[dict[str, Any]], *, repo: str | Path, base: str, version: 
     except (OSError, subprocess.CalledProcessError) as exc:
         detail = exc.stderr.decode().strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
         raise TreeUnavailable(f"cannot read base '{base}' in {repo}: {detail}") from exc
-    findings = lint_tasks(tasks, tree)
+    findings = lint_tasks(
+        tasks,
+        tree,
+        features=features,
+        completed_deps=completed_deps,
+        pending_deps=pending_deps,
+    )
     errors = [f for f in findings if severity(f, version) == ERROR]
     return errors, [f for f in findings if f not in errors]
 
@@ -855,27 +1067,95 @@ def describe(errors: list[Finding], limit: int = 12) -> str:
     return f"dag-lint: {len(errors)} error(s):\n  " + "\n  ".join(lines)
 
 
+def _extract_raw_tasks_for_feature_lint(raw: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract task ids and deps from a raw JSON DAG even when schema v2 or wave-compiler refused it."""
+    out: list[dict[str, Any]] = []
+    if raw.get("schemaVersion") == 2 and isinstance(raw.get("nodes"), list):
+        for node in raw["nodes"]:
+            if isinstance(node, dict) and isinstance(node.get("tasks"), list):
+                for t in node["tasks"]:
+                    if isinstance(t, dict) and isinstance(t.get("id"), str):
+                        out.append({"id": t["id"], "deps": t.get("deps") if isinstance(t.get("deps"), list) else []})
+        return out
+    items = raw.get("nodes") if "nodes" in raw else raw.get("tasks")
+    if isinstance(items, dict):
+        items = list(items.values())
+    if not isinstance(items, list):
+        return out
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        subs = item.get("subtasks") if "subtasks" in item else item.get("batches")
+        parent_deps = item.get("deps") if isinstance(item.get("deps"), list) else []
+        if isinstance(subs, list) and subs:
+            for sub in subs:
+                if isinstance(sub, dict) and isinstance(sub.get("id"), str):
+                    sdeps = sub.get("deps") if isinstance(sub.get("deps"), list) else []
+                    out.append({"id": sub["id"], "deps": [*parent_deps, *sdeps]})
+        elif isinstance(item.get("id"), str):
+            out.append({"id": item["id"], "deps": list(parent_deps)})
+    return out
+
+
+def _raw_feature_findings_on_invalid(source: str | Path) -> tuple[int, list[Finding]] | None:
+    """When `load_document` fails on a JSON DAG due to `features` or uncompleted external `deps`,
+    return the L027..L030 findings directly so `dag-lint` reports exact rule codes."""
+    from . import dag_loader
+    try:
+        text, is_json = dag_loader._read_source(source)
+        if not is_json:
+            return None
+        raw = json.loads(text)
+    except Exception:
+        return None
+    if not isinstance(raw, dict) or "features" not in raw:
+        return None
+    raw_tasks = _extract_raw_tasks_for_feature_lint(raw)
+    completed: list[str] = []
+    for ckey in ("completed_deps", "satisfied_deps", "external_completed_deps"):
+        cval = raw.get(ckey)
+        if isinstance(cval, list):
+            completed.extend(d for d in cval if isinstance(d, str))
+    pending = [d for d in (raw.get("pending_deps") or ()) if isinstance(d, str)] if isinstance(raw.get("pending_deps"), list) else []
+    feat_findings = lint_features(raw_tasks, raw["features"], completed_deps=completed, pending_deps=pending)
+    if not feat_findings:
+        return None
+    return int(raw.get("schemaVersion") or 1), feat_findings
+
+
 def lint_document_findings(source: str | Path, *, repo: Path | None = None,
                            base: str | None = None) -> tuple[int, list[Finding]]:
     """(schema version, findings) of a DAG file. The version decides which findings are errors."""
     from . import dag_loader
-    doc = dag_loader.load_document(source)
+    try:
+        doc = dag_loader.load_document(source)
+    except dag_loader.Invalid:
+        fallback = _raw_feature_findings_on_invalid(source)
+        if fallback is not None:
+            return fallback
+        raise
     repo = Path(repo or doc.get("repo") or ".").expanduser()
     base = base or str(doc.get("base") or "HEAD")
-    return int(doc.get("schemaVersion") or 1), lint_tasks(doc["tasks"], Tree(repo, base))
+    features = doc["features"] if "features" in doc else OMITTED
+    return (
+        int(doc.get("schemaVersion") or 1),
+        lint_tasks(
+            doc["tasks"],
+            Tree(repo, base),
+            features=features,
+            completed_deps=doc.get("completed_deps"),
+            pending_deps=doc.get("pending_deps"),
+        ),
+    )
 
 
 def lint(source: str | Path, *, repo: Path | None = None, base: str | None = None) -> list[Finding]:
-    from . import dag_loader                      # the loader imports this module
-    doc = dag_loader.load_document(source)
-    repo = Path(repo or doc.get("repo") or ".").expanduser()
-    base = base or str(doc.get("base") or "HEAD")
-    return lint_tasks(doc["tasks"], Tree(repo, base))
+    return lint_document_findings(source, repo=repo, base=base)[1]
 
 
 def add_parser(subparsers: Any) -> Any:
     """Register `jbi dag-lint` on the main CLI."""
-    p = subparsers.add_parser("dag-lint", help="check a DAG against its base commit (rules L001 to L025)")
+    p = subparsers.add_parser("dag-lint", help="check a DAG against its base commit (rules L001 to L030)")
     _arguments(p)
     return p
 
