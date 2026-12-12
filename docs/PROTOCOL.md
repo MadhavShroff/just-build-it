@@ -150,6 +150,8 @@ POST /api/v1/commands
 | `account.set` | any | `provider`: id, `enabled`: bool, optional `api_key`: string |
 | `account.probe` | any | `provider`: id |
 | `architecture.refresh` | configure, execute, complete | — |
+| `run.pause` | execute | — |
+| `run.resume` | execute | optional `include_user`: bool |
 | `run.stop` | any | `mode`: `quit` \| `standdown` \| `finish` \| `kill` |
 
 An `api_key` goes to the keychain. The server never echoes the key, never stores the key in the event log, and never logs the key.

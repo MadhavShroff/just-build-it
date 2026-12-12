@@ -186,6 +186,158 @@ class CliAffordancesTests(unittest.TestCase):
             runtime.control.assert_called_once_with("T1", "skip")
             store.close()
 
+    def test_status_defaults_to_human_readable_and_supports_json(self) -> None:
+        env1 = _sample_envelope(Path("/tmp/r-wave6"))
+        env2 = _sample_envelope(Path("/tmp/r-wave7"))
+        env2["state"]["run"] = {
+            "id": "r-wave7", "name": "tangram-v1-wave7", "phase": "execute",
+            "operator_pause": {"paused": True, "since": "2026-12-12T18:00:00Z", "paused_tasks": ["A03-B6"]},
+        }
+        c1, c2 = mock.MagicMock(), mock.MagicMock()
+        c1.state.return_value = env1
+        c2.state.return_value = env2
+        ctrl1 = mock.MagicMock(url="http://127.0.0.1:8128/jbi/wave6")
+        ctrl2 = mock.MagicMock(url="http://127.0.0.1:8130/jbi/wave7")
+        live = [(Path("/tmp/r-wave6"), ctrl1, c1), (Path("/tmp/r-wave7"), ctrl2, c2)]
+
+        buf_txt = io.StringIO()
+        with mock.patch.object(cli, "discover_live_runs", return_value=live), mock.patch("sys.stdout", buf_txt):
+            rc = cli.main(["status"])
+        self.assertEqual(rc, 0)
+        txt = buf_txt.getvalue()
+        self.assertIn("JBI Status — 2 instance(s) (1 paused, 1 active)", txt)
+        self.assertIn("=== tangram-v1-wave5 (r-test) [ACTIVE]", txt)
+        self.assertIn("=== tangram-v1-wave7 (r-wave7) [PAUSED]", txt)
+        self.assertIn("OPERATOR PAUSE: paused since 2026-12-12T18:00:00Z", txt)
+        self.assertFalse(txt.lstrip().startswith("{"))
+
+        buf_json = io.StringIO()
+        with mock.patch.object(cli, "discover_live_runs", return_value=live), mock.patch("sys.stdout", buf_json):
+            rc_j = cli.main(["status", "--json"])
+        self.assertEqual(rc_j, 0)
+        parsed = json.loads(buf_json.getvalue())
+        self.assertEqual(parsed["instances"], 2)
+        self.assertEqual(len(parsed["runs"]), 2)
+
+        # Single-run --json returns the exact raw state document envelope
+        buf_single = io.StringIO()
+        with mock.patch.object(cli, "run_client", return_value=c1), mock.patch("sys.stdout", buf_single):
+            rc_s = cli.main(["status", "/tmp/r-wave6", "--json"])
+        self.assertEqual(rc_s, 0)
+        self.assertEqual(json.loads(buf_single.getvalue())["state"]["run"]["id"], "r-test")
+
+    def test_pause_all_and_resume_all_across_multiple_live_instances(self) -> None:
+        paused_env = _sample_envelope(Path("/tmp/r-w6"))
+        paused_env["state"]["run"]["operator_pause"] = {
+            "paused": True, "since": "2026-12-12T18:00:00Z", "paused_tasks": ["A03-B6"],
+        }
+        resumed_env = _sample_envelope(Path("/tmp/r-w6"))
+        resumed_env["state"]["run"]["operator_pause"] = None
+
+        c1, c2 = mock.MagicMock(), mock.MagicMock()
+        c1.send.return_value = {"protocol": 1, "accepted": True, "seq": 10}
+        c2.send.return_value = {"protocol": 1, "accepted": True, "seq": 20}
+        c1.state.return_value = paused_env
+        c2.state.return_value = paused_env
+        live = [(Path("/tmp/r-w6"), mock.MagicMock(), c1), (Path("/tmp/r-w7"), mock.MagicMock(), c2)]
+
+        buf_p = io.StringIO()
+        with mock.patch.object(cli, "discover_live_runs", return_value=live), mock.patch("sys.stdout", buf_p):
+            rc_p = cli.main(["pause", "all"])
+        self.assertEqual(rc_p, 0)
+        c1.send.assert_called_once_with("run.pause", {})
+        c2.send.assert_called_once_with("run.pause", {})
+        self.assertIn("PAUSED immediately", buf_p.getvalue())
+
+        c1.send.reset_mock()
+        c2.send.reset_mock()
+        c1.state.return_value = resumed_env
+        c2.state.return_value = resumed_env
+        buf_r = io.StringIO()
+        with mock.patch.object(cli, "discover_live_runs", return_value=live), mock.patch("sys.stdout", buf_r):
+            rc_r = cli.main(["resume", "all"])
+        self.assertEqual(rc_r, 0)
+        c1.send.assert_called_once_with("run.resume", {})
+        c2.send.assert_called_once_with("run.resume", {})
+        self.assertIn("RESUMED immediately", buf_r.getvalue())
+
+    def test_supervisor_pause_all_interrupts_immediately_and_resume_all_preserves_user_and_hold_pauses(self) -> None:
+        import subprocess
+        import time
+        from jbi.supervisor import Supervisor, Hooks
+        from jbi import worktrees as wt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            wt.git(repo, "init", "-b", "main")
+            wt.git(repo, "config", "user.email", "t@example.com")
+            wt.git(repo, "config", "user.name", "T")
+            (repo / "a.txt").write_text("base\n", encoding="utf-8")
+            wt.git(repo, "add", "a.txt")
+            wt.git(repo, "commit", "-m", "init")
+
+            run_dir = root / "run"
+            run_dir.mkdir()
+            state = protocol.initial_state("r-pause-live", "2026-12-12T00:00:00Z", name="pause-test",
+                                           mode="existing", target=str(repo), max_sessions=2, lanes=1, tmux="")
+            state["config"]["rigor"] = "vibe"
+            state["accounts"]["simulator"]["enabled"] = True
+            state["accounts"]["simulator"]["status"] = "ok"
+            state["plan"]["tasks"] = {
+                "T_RUN": {"id": "T_RUN", "title": "Running", "status": "ready", "wave": 1, "deps": [], "owns": ["a.txt"], "acceptance": "true"},
+                "T_USER": {"id": "T_USER", "title": "User paused", "status": "paused", "paused_by": "user", "wave": 1, "deps": [], "owns": ["u.txt"], "acceptance": "true"},
+                "T_HOLD": {"id": "T_HOLD", "title": "Hold paused", "status": "paused", "paused_by": "hold", "wave": 1, "deps": [], "owns": ["h.txt"], "acceptance": "true"},
+            }
+            state["plan"]["order"] = ["T_RUN", "T_USER", "T_HOLD"]
+            state["plan"]["waves"] = [["T_RUN", "T_USER", "T_HOLD"]]
+            store = Store(run_dir / "run.db", state)
+            store.commit("run.phase", Changes().replace("run", "phase", "execute"))
+
+            sup = Supervisor(store, mock.MagicMock(), run_dir, repo, use_tmux=False)
+            # Slow simulator command (sleeps 30s unless interrupted immediately by pause_all)
+            orig_cmd = sup.run_session
+            started_ev = mock.MagicMock()
+
+            def slow_first_session(task, role, cmd, cwd, provider, model, attempt, **kw):
+                if not started_ev.called:
+                    started_ev()
+                    (cwd / "a.txt").write_text("wip-edit-before-pause\n", encoding="utf-8")
+                    cmd = ["python3", "-c", "import time; time.sleep(30)"]
+                return orig_cmd(task, role, cmd, cwd, provider, model, attempt, **kw)
+
+            with mock.patch.object(sup, "run_session", side_effect=slow_first_session):
+                sup.start_execution()
+                deadline = time.monotonic() + 5.0
+                while not started_ev.called and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(started_ev.called)
+                time.sleep(0.2)
+
+                t0 = time.monotonic()
+                paused = sup.pause_all()
+                dt = time.monotonic() - t0
+                # Immediate interruption: well under 30s!
+                self.assertLess(dt, 8.0)
+                self.assertIn("T_RUN", paused)
+                self.assertEqual(store.read("/plan/tasks/T_RUN/status"), "paused")
+                self.assertEqual(store.read("/plan/tasks/T_RUN/paused_by"), "run_pause")
+                self.assertTrue((store.read("/run/operator_pause") or {}).get("paused"))
+                # Checkpoint saved and attempt count was NOT burned
+                self.assertEqual(int(store.read("/plan/tasks/T_RUN/attempts") or 0), 0)
+                self.assertTrue((run_dir / "checkpoints" / "T_RUN.json").is_file())
+
+                # Resume all: T_RUN resumes immediately, while T_USER and T_HOLD stay paused!
+                resumed = sup.resume_all()
+                self.assertEqual(resumed, ["T_RUN"])
+                self.assertIsNone(store.read("/run/operator_pause"))
+                self.assertEqual(store.read("/plan/tasks/T_USER/status"), "paused")
+                self.assertEqual(store.read("/plan/tasks/T_HOLD/status"), "paused")
+
+                sup.stop("quit")
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

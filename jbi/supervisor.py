@@ -984,6 +984,9 @@ class Supervisor:
         self._gate_retry_interval: float = 20.0
         self._wake = threading.Event()
         self._stopping: str | None = None
+        saved_op_pause = store.read("/run/operator_pause")
+        self._operator_paused: bool = bool(isinstance(saved_op_pause, dict) and saved_op_pause.get("paused"))
+        self._paused_interrupting: set[str] = set()
         self._running: dict[str, threading.Thread] = {}
         self._waiting_for_lease: set[str] = set()
         self._merge_done: dict[str, threading.Event] = {}
@@ -1473,6 +1476,8 @@ class Supervisor:
         last_beat = time.monotonic()
         try:
             while not session.done():
+                if self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(task):
+                    break
                 self._record(session)
                 if provider != "simulator" and (time.monotonic() - last_beat) >= 15.0:
                     last_beat = time.monotonic()
@@ -1551,7 +1556,8 @@ class Supervisor:
         if not usage_path.is_file():
             if did is not None:
                 code = (session.status.get("exit_code") if session else None)
-                if self._stopping in ("quit", "kill", "standdown") and code != 0:
+                t_name = session.task if session else None
+                if (self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(t_name)) and code != 0:
                     verdict = "interrupted"
                 else:
                     verdict = "passed" if code == 0 else "failed"
@@ -1568,7 +1574,8 @@ class Supervisor:
         self.tracking.record_cost(did, input_tokens=usage.get("input_tokens"),
                                   output_tokens=usage.get("output_tokens"),
                                   cache_read=usage.get("cache_read"), cache_write=usage.get("cache_write"))
-        if self._stopping in ("quit", "kill", "standdown") and usage.get("exit_code") != 0:
+        t_name = session.task if session else None
+        if (self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(t_name)) and usage.get("exit_code") != 0:
             phase = "interrupted"
         else:
             phase = "passed" if usage.get("exit_code") == 0 else "failed"
@@ -2238,8 +2245,14 @@ class Supervisor:
                 self.store.log("peer", f"{tid}: released cross-run hold (merged upstream: {', '.join(waits)})", task=tid)
         return snap
 
+    def _is_task_interrupted_by_pause(self, tid: str | None = None) -> bool:
+        return bool(
+            getattr(self, "_operator_paused", False)
+            or (tid is not None and tid in getattr(self, "_paused_interrupting", ()))
+        )
+
     def _admit(self) -> None:
-        if self._stopping:
+        if self._stopping or self._operator_paused:
             return
         with self._lock:
             quota_paused = self._reconcile_quota_pause()
@@ -2664,16 +2677,16 @@ class Supervisor:
                                    task=tid)
                 elif stage.role != "acceptance":
                     failed = self._start_task_services(tid, worktree)
-                    while failed and self._is_transient_gate_refusal(failed) and not self._stopping:
+                    while failed and self._is_transient_gate_refusal(failed) and not self._stopping and not self._is_task_interrupted_by_pause(tid):
                         self.store.log("services", f"{tid}: waiting for GATE capacity ({failed[:160]})", task=tid)
                         waited = 0.0
-                        while waited < self._gate_retry_interval and not self._stopping:
+                        while waited < self._gate_retry_interval and not self._stopping and not self._is_task_interrupted_by_pause(tid):
                             step = min(0.25, self._gate_retry_interval - waited)
                             time.sleep(step)
                             waited += step
                         if self._stopping:
                             return
-                        if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
+                        if self._is_task_interrupted_by_pause(tid) or self.store.read(f"/plan/tasks/{tid}/status") == "paused":
                             self._task_update(tid, resume_after=stage_name)
                             return
                         failed = self._start_task_services(tid, worktree)
@@ -2685,6 +2698,9 @@ class Supervisor:
                 ok, detail, model = self._run_stage(task, stage, level, worktree, findings)
             stage_dt = time.monotonic() - stage_t0
             if self._stopping in ("quit", "kill", "standdown"):
+                return
+            if self._is_task_interrupted_by_pause(tid):
+                self._task_update(tid, resume_after=stage_name)
                 return
             try:
                 gate_res = self._last_gate_results.pop(tid, None) if stage.name == rigor.REVIEW_CASCADE_STAGE else None
@@ -3369,7 +3385,7 @@ class Supervisor:
                 skip_models.add(key)
                 skip_models.add(choice.model.lower())
             assert last_choice is not None
-            if self._stopping in ("quit", "kill", "standdown"):
+            if self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid):
                 return last_choice, model_slots.ModelSlotLease(provider=last_choice.provider, model=last_choice.model)
             time.sleep(max(0.02, float(self._slot_poll_interval)))
             state = self.store.snapshot()[1]
@@ -3476,6 +3492,34 @@ class Supervisor:
                                        choice.model, attempt)
         if self._stopping in ("quit", "kill", "standdown"):
             return False, f"stopped by {self._stopping}", choice.model
+        if self._is_task_interrupted_by_pause(tid):
+            if stage.role == "implement" and (worktree / ".git").exists():
+                owns = task.get("owns") or []
+                dirty = [p for p in wt.dirty_paths(worktree) if wt.path_owned(p, owns)] if owns else wt.dirty_paths(worktree)
+                unsafe = [p for p in wt.dirty_paths(worktree) if owns and not wt.path_owned(p, owns)]
+                wip = None
+                if not unsafe:
+                    try:
+                        wip = wt.commit_all(worktree, f"{tid}: work in progress (operator pause)") or wt.head(worktree, "HEAD")
+                    except wt.GitError:
+                        wip = wt.head(worktree, "HEAD")
+                    if wip:
+                        self._task_update(tid, commit=wip)
+                        self.tracking.record_commit(tid, wip)
+                try:
+                    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+                    ckpt_path.write_text(json.dumps({
+                        "task": tid,
+                        "reason": "operator-pause",
+                        "provider": choice.provider,
+                        "model": choice.model,
+                        "commit": wip,
+                        "files": dirty,
+                        "ts": now(),
+                    }), encoding="utf-8")
+                except OSError:
+                    pass
+            return False, "paused by operator", choice.model
         reason = session.status.get("reason")
         result = briefs.parse_receipt(receipt)
         wip_sha: str | None = None
@@ -4581,6 +4625,83 @@ class Supervisor:
                     entries.append(entry)
         if entries:
             self.on_cascade_updated(entries, clear_cooldowns=True)
+
+    def pause_all(self) -> list[str]:
+        """Pause the run immediately, interrupting active sessions and preserving uncommitted work."""
+        self._operator_paused = True
+        with self._lock:
+            tasks = (self.store.read("/plan/tasks") or {})
+            live_threads = {tid: th for tid, th in self._running.items() if th.is_alive()}
+            active_tids = sorted({
+                *live_threads.keys(),
+                *(
+                    tid for tid, td in tasks.items()
+                    if isinstance(td, dict) and td.get("status") in ("running", "verifying", "queued")
+                ),
+            })
+            prior_by_tid = {tid: (tasks.get(tid) or {}).get("status") for tid in active_tids}
+            self._paused_interrupting.update(active_tids)
+            self.store.commit(
+                "run.config",
+                Changes().set("run", "operator_pause", {
+                    "paused": True,
+                    "since": now(),
+                    "paused_tasks": active_tids,
+                }),
+                {"paused_tasks": active_tids},
+            )
+        self._signal_sessions(signal.SIGINT, groups_too=False)
+        self._wait_sessions(1.0)
+        if self._live_sessions():
+            self._signal_sessions(signal.SIGTERM, groups_too=True)
+            self._wait_sessions(3.0)
+        deadline = time.monotonic() + 6.0
+        for th in live_threads.values():
+            rem = max(0.05, deadline - time.monotonic())
+            th.join(timeout=rem)
+        with self._lock:
+            for tid in active_tids:
+                cur = self.store.read(f"/plan/tasks/{tid}/status")
+                if cur in ("merged", "awaiting_review", "skipped"):
+                    continue
+                if cur == "paused" and self.store.read(f"/plan/tasks/{tid}/paused_by") in ("user", "hold"):
+                    continue
+                worktree = self.run_dir / "worktrees" / tid
+                if (worktree / ".git").exists():
+                    t_meta = self.tracking.get_task(tid) or (self.store.read(f"/plan/tasks/{tid}") or {})
+                    owns = t_meta.get("owns") or []
+                    unsafe = [rel for rel in wt.dirty_paths(worktree) if owns and not wt.path_owned(rel, owns)]
+                    if not unsafe:
+                        try:
+                            sha = wt.commit_all(worktree, f"{tid}: work in progress (operator pause)") or wt.head(worktree, "HEAD")
+                            if sha:
+                                self._task_update(tid, commit=sha)
+                                self.tracking.record_commit(tid, sha)
+                        except wt.GitError:
+                            pass
+                prior = prior_by_tid.get(tid) or cur
+                self._task_update(tid, status="paused", paused_by="run_pause", paused_from=prior)
+                self._release_paused_lease(tid)
+                self._end_idle_task_services(tid)
+            self._paused_interrupting.difference_update(active_tids)
+        return active_tids
+
+    def resume_all(self, *, include_user: bool = False) -> list[str]:
+        """Clear operator pause and immediately resume tasks paused by `pause_all`."""
+        resumed: list[str] = []
+        with self._lock:
+            self._operator_paused = False
+            self._paused_interrupting.clear()
+            self.store.commit("run.config", Changes().set("run", "operator_pause", None), {})
+            tasks = (self.store.read("/plan/tasks") or {})
+            allowed_sources = ("run_pause", "user") if include_user else ("run_pause",)
+            for tid in sorted(tasks):
+                td = tasks.get(tid) or {}
+                if td.get("status") == "paused" and td.get("paused_by") in allowed_sources:
+                    self.control(tid, "resume")
+                    resumed.append(tid)
+        self.wake()
+        return resumed
 
     def control(self, task: str, action: str) -> None:
         if action == "pause":

@@ -157,6 +157,9 @@ COMMANDS: dict[str, Command] = {c.type: c for c in (
     Command("message.send", ANY_PHASE, "Send one message to a session, or to every session.",
             {"target": Field("string", max_length=64), "text": Field("string", max_length=20000),
              "all_sessions": Field("bool", required=False)}),
+    Command("run.pause", ("execute",), "Pause all running tasks in this run immediately."),
+    Command("run.resume", ("execute",), "Resume tasks paused by run.pause immediately.",
+            {"include_user": Field("bool", required=False)}),
     Command("run.stop", ANY_PHASE, "Stop the run with one of four modes.", {"mode": _enum(STOP_MODES)}),
 )}
 
@@ -274,7 +277,7 @@ def initial_state(run_id: str, created: str, *, name: str, mode: str, target: st
     """The state document of a new run. Every client renders this shape."""
     return {
         "run": {"id": run_id, "name": name, "phase": "intake", "mode": mode, "target": target,
-                "created": created, "stopping": None, "busy": None, "tmux": tmux},
+                "created": created, "stopping": None, "busy": None, "operator_pause": None, "tmux": tmux},
         "config": {"rigor": "high", "profile": "balanced", "max_sessions": max_sessions, "lanes": lanes,
                    "implement_ahead": True},
         "accounts": {

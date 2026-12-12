@@ -153,10 +153,18 @@ def build_summary(envelope: dict) -> dict:
         if entries:
             by_status[st] = entries
 
+    op_pause = run.get("operator_pause")
+    is_op_paused = bool(isinstance(op_pause, dict) and op_pause.get("paused"))
+    cfg = state.get("config") or {}
     return {
         "run_id": run.get("id"),
         "name": run.get("name"),
         "phase": run.get("phase"),
+        "operator_pause": op_pause if is_op_paused else None,
+        "max_sessions": cfg.get("max_sessions"),
+        "rigor": cfg.get("rigor"),
+        "url": (info or {}).get("url"),
+        "run_dir": (info or {}).get("run_dir"),
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "progress": {"merged": merged, "total": total, "percent": round(100 * merged / total) if total else 0},
         "nodes": nodes,
@@ -169,8 +177,10 @@ def build_summary(envelope: dict) -> dict:
 def format_summary(data: dict) -> str:
     """Render `build_summary()` as a compact, human-readable status block."""
     prog = data["progress"]
+    op_pause = data.get("operator_pause")
+    badge = " [PAUSED]" if op_pause else ""
     lines = [
-        f"JBI {data.get('name') or data.get('run_id') or 'run'} ({data.get('phase') or '?'}), {data['timestamp']}",
+        f"JBI {data.get('name') or data.get('run_id') or 'run'} ({data.get('phase') or '?'}){badge}, {data['timestamp']}",
         f"Total  {_bar(prog['merged'], prog['total'], 20)}",
     ]
     nodes = data.get("nodes") or {}
@@ -241,6 +251,8 @@ def format_summary(data: dict) -> str:
             active_str = f"{active['provider']}/{active['model']}" if active else "NONE (all exhausted)"
             lines.append(f"Cascade: {r_str}  [active: {active_str}]")
     qp = cas.get("quota_pause")
+    if isinstance(op_pause, dict) and op_pause.get("paused"):
+        lines.append(f"OPERATOR PAUSE: paused since {op_pause.get('since') or '?'} (resume with: jbi resume all)")
     if isinstance(qp, dict) and qp.get("paused"):
         lines.append(f"QUOTA PAUSE: {qp.get('reason') or 'all cascade models exhausted'}")
     cooling = cas.get("cooldowns") or {}
@@ -544,4 +556,74 @@ def format_task_detail(data: dict) -> str:
         lines.append(f"  Latest log ({Path(data['latest_log']).name if data.get('latest_log') else '?'}):")
         for ln in data["log_tail"]:
             lines.append(f"    {ln[:200]}")
+    return "\n".join(lines)
+
+
+def format_status_page(
+    envelopes: list[tuple[Path | None, dict]],
+    *,
+    model_slots_snap: dict | None = None,
+) -> str:
+    """Render a human-readable status page for one or more running JBI instances."""
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    if not envelopes:
+        return f"JBI Status ({now_str}): no running JBI instances found."
+
+    summaries = [(rdir, env, build_summary(env)) for rdir, env in envelopes]
+    paused_cnt = sum(1 for _, _, s in summaries if s.get("operator_pause"))
+    total_merged = sum(s["progress"]["merged"] for _, _, s in summaries)
+    total_tasks = sum(s["progress"]["total"] for _, _, s in summaries)
+    lines: list[str] = []
+
+    if len(summaries) > 1 or model_slots_snap:
+        state_note = f"{paused_cnt} paused, {len(summaries) - paused_cnt} active" if paused_cnt else f"{len(summaries)} active"
+        pct = round(100 * total_merged / total_tasks) if total_tasks else 0
+        lines.append(
+            f"JBI Status — {len(summaries)} instance(s) ({state_note}) · "
+            f"Fleet {total_merged}/{total_tasks} ({pct}%) · {now_str}"
+        )
+        if isinstance(model_slots_snap, dict):
+            slot_parts = []
+            for k, v in sorted(model_slots_snap.items()):
+                if not isinstance(v, dict):
+                    continue
+                cap = int(v.get("cap") or 0)
+                held = int(v.get("held") or 0)
+                if cap > 0 or held > 0:
+                    holders = [str(h.get("task") or "?") for h in (v.get("holders") or []) if isinstance(h, dict)]
+                    h_txt = f" [{', '.join(holders)}]" if holders else ""
+                    slot_parts.append(f"{k} {held}/{cap}{h_txt}")
+            if slot_parts:
+                lines.append(f"Model slots: {' · '.join(slot_parts)}")
+        lines.append("")
+
+    for idx, (rdir, env, summ) in enumerate(summaries):
+        if idx > 0:
+            lines.append("")
+        op_p = summ.get("operator_pause")
+        qp = (summ.get("cascade") or {}).get("quota_pause")
+        if op_p:
+            state_badge = "PAUSED"
+        elif isinstance(qp, dict) and qp.get("paused"):
+            state_badge = "QUOTA-PAUSED"
+        elif summ.get("phase") == "complete":
+            state_badge = "COMPLETE"
+        else:
+            state_badge = "ACTIVE"
+        name = summ.get("name") or summ.get("run_id") or (rdir.name if rdir else "run")
+        rid = summ.get("run_id") or (rdir.name if rdir else "")
+        title = f"{name} ({rid})" if rid and rid != name else str(name)
+        meta_parts = [f"phase={summ.get('phase') or '?'}"]
+        if summ.get("max_sessions") is not None:
+            meta_parts.append(f"max_sessions={summ['max_sessions']}")
+        if summ.get("rigor"):
+            meta_parts.append(f"rigor={summ['rigor']}")
+        url = summ.get("url") or ((env.get("info") or {}).get("url"))
+        if url:
+            meta_parts.append(f"url={url}")
+        lines.append(f"=== {title} [{state_badge}] ({', '.join(meta_parts)}) ===")
+        body_lines = format_summary(summ).splitlines()
+        # Skip format_summary's first header line since we printed the richer section header above
+        lines.extend("  " + bl for bl in body_lines[1:])
+
     return "\n".join(lines)

@@ -43,7 +43,9 @@ class Engine:
             "task.resume": self._task_control, "task.skip": self._task_control, "ci.notice": self._ci_notice,
             "request.answer": self._request_answer,
             "account.set": self._account_set, "account.probe": self._account_probe,
-            "architecture.refresh": self._architecture_refresh, "run.stop": self._run_stop,
+            "architecture.refresh": self._architecture_refresh,
+            "run.pause": self._run_pause, "run.resume": self._run_resume,
+            "run.stop": self._run_stop,
             "message.send": self._message_send,
         }
         missing = set(protocol.COMMANDS) - set(self._handlers)
@@ -520,6 +522,27 @@ class Engine:
 
     def stopped(self, mode: str) -> None:
         self.store.log("run", f"Stop mode {mode} complete", etype="run.stopping", mode=mode)
+
+    def _run_pause(self, ctype: str, payload: dict) -> None:
+        if self.runtime and callable(getattr(self.runtime, "pause_all", None)):
+            paused = self.runtime.pause_all()
+            self.store.log("run", f"Operator paused run ({len(paused)} active task(s) interrupted)",
+                           etype="run.config")
+        else:
+            self.store.log("run", "Operator paused run",
+                           extra=Changes().set("run", "operator_pause", {"paused": True, "since": now(), "paused_tasks": []}),
+                           etype="run.config")
+
+    def _run_resume(self, ctype: str, payload: dict) -> None:
+        inc_user = bool(payload.get("include_user", False))
+        if self.runtime and callable(getattr(self.runtime, "resume_all", None)):
+            resumed = self.runtime.resume_all(include_user=inc_user)
+            self.store.log("run", f"Operator resumed run ({len(resumed)} paused task(s) readied)",
+                           etype="run.config")
+        else:
+            self.store.log("run", "Operator resumed run",
+                           extra=Changes().set("run", "operator_pause", None),
+                           etype="run.config")
 
     def _run_stop(self, ctype: str, payload: dict) -> None:
         mode = payload["mode"]

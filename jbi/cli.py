@@ -96,8 +96,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     start.add_argument("--run-id", default=None,
                        help="name the new run directory (used by `jbi execute`). Default: r-<timestamp>")
 
-    status = sub.add_parser("status", help="print the state document of a running dashboard")
-    status.add_argument("run_dir", nargs="?", type=Path)
+    status = sub.add_parser("status", help="print human-readable status of running JBI instances (or JSON with --json)")
+    status.add_argument("run_dir", nargs="?", default=None, help="optional run directory path, or 'all' for every live run")
+    status.add_argument("--run-dir", dest="run_dir_opt", type=Path)
+    status.add_argument("--all", dest="all_runs", action="store_true", help="inspect all running JBI instances on this machine")
+    status.add_argument("--json", action="store_true", help="emit machine-readable JSON state document")
     summary_cmd = sub.add_parser("summary", help="print a concise progress, active-session, cascade, and pause summary")
     summary_cmd.add_argument("run_dir", nargs="?", type=Path)
     summary_cmd.add_argument("--run-dir", dest="run_dir_opt", type=Path)
@@ -120,8 +123,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     task_cmd.add_argument("--run-dir", dest="run_dir_opt", type=Path)
     task_cmd.add_argument("--tail", type=int, default=15, help="lines to show from the task's latest session log (default: 15)")
     task_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
-    pause_cmd = sub.add_parser("pause", help="pause one task after its current stage")
-    pause_cmd.add_argument("task_id", help="task identifier")
+    pause_cmd = sub.add_parser("pause", help="pause one task, or 'all' to pause all running tasks across live JBI instances immediately")
+    pause_cmd.add_argument("task_id", nargs="?", default=None, help="task identifier, or 'all'")
+    pause_cmd.add_argument("--all", dest="all_runs", action="store_true", help="pause all running JBI instances on this machine")
     pause_cmd.add_argument("--run-dir", type=Path)
     pause_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     unpause_cmd = sub.add_parser("unpause", help="resume a paused task")
@@ -160,8 +164,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     model_cmd.add_argument("--role", default=None, help="comma-separated stage roles (e.g. review,security) to set a role-specific cascade")
     model_cmd.add_argument("--keep-cooldowns", action="store_true", help="keep existing provider cooldowns")
     model_cmd.add_argument("--run-dir", type=Path)
-    resume = sub.add_parser("resume", help="reopen a stored run and continue from stored task states")
-    resume.add_argument("run_dir", nargs="?", type=Path)
+    resume = sub.add_parser("resume", help="reopen a stored run, or 'all' to resume all paused live JBI instances immediately")
+    resume.add_argument("run_dir", nargs="?", default=None, help="stored run directory, or 'all' for every live JBI instance")
+    resume.add_argument("--run-dir", dest="run_dir_opt", type=Path, help="target one specific live run when using 'resume all'")
+    resume.add_argument("--include-user", action="store_true", help="with 'resume all', also unpause tasks with paused_by=user")
+    resume.add_argument("--json", action="store_true", help="with 'resume all', emit machine-readable JSON")
     resume.add_argument("--port", type=int, default=0, help="the dashboard port (default: a free port)")
     resume.add_argument("--cascade", default=None,
                         help="replace provider_cascade before resuming ('founder', JSON list, or provider/model entries)")
@@ -1039,8 +1046,129 @@ def recover_command(args: argparse.Namespace, *, then_resume: bool = True) -> in
     return serve(args, resume_dir=target_dir)
 
 
+def discover_live_runs(runs_root: Path | None = None) -> list[tuple[Path, Control, Client]]:
+    """Return all live running JBI instances on this machine sorted by run directory name."""
+    root = Path(runs_root) if runs_root is not None else (HOME / "runs")
+    if not root.is_dir():
+        return []
+    candidates: list[tuple[Path, Control]] = []
+    for rdir in sorted(root.iterdir()):
+        ctrl_path = rdir / "control.json"
+        if not rdir.is_dir() or not ctrl_path.is_file():
+            continue
+        try:
+            ctrl = Control.load(ctrl_path)
+        except (OSError, ValueError, KeyError):
+            continue
+        if ctrl.pid and ctrl.pid > 0 and Path("/proc").is_dir():
+            try:
+                cmdline = Path(f"/proc/{ctrl.pid}/cmdline").read_bytes().decode("utf-8", "replace")
+                if "jbi" not in cmdline and "just-build-it" not in cmdline:
+                    continue
+            except OSError:
+                continue
+        candidates.append((rdir, ctrl))
+
+    live: list[tuple[Path, Control, Client]] = []
+    for rdir, ctrl in candidates:
+        client = Client.from_control(ctrl)
+        try:
+            client.state()
+            live.append((rdir, ctrl, client))
+        except (ClientError, OSError):
+            continue
+    return live
+
+
+def _fleet_pause_or_resume(mode: str, *, target_run_dir: Path | None = None,
+                           include_user: bool = False, as_json: bool = False) -> int:
+    """Execute `run.pause` or `run.resume` immediately across one or all live JBI instances."""
+    import concurrent.futures
+    ctype = "run.pause" if mode == "pause" else "run.resume"
+    payload = {"include_user": True} if (mode == "resume" and include_user) else {}
+    if target_run_dir is not None:
+        rdir = Path(target_run_dir).expanduser().resolve()
+        ctrl = Control.load(rdir / "control.json")
+        targets = [(rdir, ctrl, Client.from_control(ctrl))]
+    else:
+        targets = discover_live_runs()
+
+    if not targets:
+        if as_json:
+            print(json.dumps({"action": ctype, "instances": 0, "results": []}, indent=2))
+        else:
+            print("No running JBI instances found on this machine.")
+        return 0
+
+    def _one(entry: tuple[Path, Control, Client]) -> dict:
+        rdir, _ctrl, client = entry
+        try:
+            res = client.send(ctype, payload)
+            env = client.state()
+            st = env.get("state") or {}
+            run = st.get("run") or {}
+            tasks = (st.get("plan") or {}).get("tasks") or {}
+            op_p = run.get("operator_pause")
+            paused_run_tasks = sorted(
+                tid for tid, td in tasks.items()
+                if isinstance(td, dict) and td.get("status") == "paused" and td.get("paused_by") == "run_pause"
+            )
+            running_now = sorted(
+                tid for tid, td in tasks.items()
+                if isinstance(td, dict) and td.get("status") in ("running", "verifying")
+            )
+            return {
+                "ok": True,
+                "run_dir": str(rdir),
+                "run_id": run.get("id") or rdir.name,
+                "name": run.get("name") or rdir.name,
+                "seq": res.get("seq"),
+                "operator_paused": bool(isinstance(op_p, dict) and op_p.get("paused")),
+                "paused_tasks": (op_p.get("paused_tasks") if isinstance(op_p, dict) else None) or paused_run_tasks,
+                "running_tasks": running_now,
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "run_dir": str(rdir),
+                "run_id": rdir.name,
+                "name": rdir.name,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(8, len(targets)))) as pool:
+        results = list(pool.map(_one, targets))
+
+    failed = [r for r in results if not r.get("ok")]
+    if as_json:
+        print(json.dumps({"action": ctype, "instances": len(results), "results": results}, indent=2))
+    else:
+        verb = "PAUSED" if mode == "pause" else "RESUMED"
+        for r in results:
+            if not r.get("ok"):
+                print(f"{r['name']} ({r['run_id']}): ERROR — {r['error']}", file=sys.stderr)
+                continue
+            if mode == "pause":
+                pt = r.get("paused_tasks") or []
+                detail = f"interrupted & checkpointed {len(pt)} active task(s): {', '.join(pt)}" if pt else "0 active tasks running"
+                print(f"{r['name']} ({r['run_id']}): {verb} immediately ({detail}) [seq {r.get('seq')}]")
+            else:
+                rt = r.get("running_tasks") or []
+                detail = f"running now: {', '.join(rt)}" if rt else "scheduler awake"
+                print(f"{r['name']} ({r['run_id']}): {verb} immediately ({detail}) [seq {r.get('seq')}]")
+    return 1 if failed else 0
+
+
 def resume_command(args: argparse.Namespace) -> int:
-    target_dir = getattr(args, "run_dir", None)
+    raw_target = getattr(args, "run_dir", None)
+    if isinstance(raw_target, str) and raw_target.strip().lower() == "all" and not (Path(raw_target) / "run.db").is_file():
+        return _fleet_pause_or_resume(
+            "resume",
+            target_run_dir=getattr(args, "run_dir_opt", None),
+            include_user=bool(getattr(args, "include_user", False)),
+            as_json=bool(getattr(args, "json", False)),
+        )
+    target_dir = Path(raw_target) if raw_target is not None else None
     if target_dir is None:
         runs = sorted((HOME / "runs").glob("r-*"), key=lambda p: p.stat().st_mtime)
         if not runs:
@@ -1117,6 +1245,83 @@ def client_command(args: argparse.Namespace) -> int:
             once=bool(getattr(args, "once", False)),
             color=(False if getattr(args, "no_color", False) else None),
         )
+    if args.command == "pause" and (
+        getattr(args, "all_runs", False)
+        or (isinstance(getattr(args, "task_id", None), str) and args.task_id.strip().lower() == "all")
+    ):
+        try:
+            return _fleet_pause_or_resume(
+                "pause",
+                target_run_dir=getattr(args, "run_dir", None),
+                as_json=bool(getattr(args, "json", False)),
+            )
+        except (ClientError, OSError, ValueError, KeyError) as error:
+            return _fail("unreachable", str(error))
+    if args.command == "pause" and not getattr(args, "task_id", None):
+        return _fail("payload_invalid", "Give a task_id or 'all' (e.g. 'jbi pause all').")
+    if args.command == "status":
+        from . import inspect_cli, model_slots
+        raw_rdir = getattr(args, "run_dir", None)
+        want_all = bool(getattr(args, "all_runs", False)) or (
+            isinstance(raw_rdir, str) and raw_rdir.strip().lower() == "all" and not (Path(raw_rdir) / "run.db").is_file()
+        )
+        explicit_dir = getattr(args, "run_dir_opt", None) or (
+            Path(raw_rdir) if (raw_rdir is not None and not want_all) else None
+        )
+        try:
+            if explicit_dir is not None:
+                c = run_client(explicit_dir)
+                env = c.state()
+                if getattr(args, "json", False):
+                    print(json.dumps(env, indent=2))
+                else:
+                    if isinstance(env.get("info"), dict) and not env["info"].get("url"):
+                        env = {**env, "info": {**env["info"], "url": c.base}}
+                    print(inspect_cli.format_status_page([(explicit_dir, env)]))
+                return 0
+            live = discover_live_runs()
+            if not live:
+                # Fall back to run_client(None) so single-client mocks and clear error exits still work
+                if want_all:
+                    if getattr(args, "json", False):
+                        print(json.dumps({"instances": 0, "runs": []}, indent=2))
+                    else:
+                        print(inspect_cli.format_status_page([]))
+                    return 0
+                c = run_client(None)
+                env = c.state()
+                if getattr(args, "json", False):
+                    print(json.dumps(env, indent=2))
+                else:
+                    print(inspect_cli.format_status_page([(None, env)]))
+                return 0
+            envelopes: list[tuple[Path | None, dict]] = []
+            for rdir, ctrl, c in live:
+                try:
+                    env = c.state()
+                    info = dict(env.get("info") or {})
+                    info.setdefault("url", ctrl.url)
+                    info.setdefault("run_dir", str(rdir))
+                    envelopes.append((rdir, {**env, "info": info}))
+                except (ClientError, OSError):
+                    continue
+            slots_snap = model_slots.ModelSlotPool().snapshot()
+            if getattr(args, "json", False):
+                if len(envelopes) == 1 and not want_all:
+                    print(json.dumps(envelopes[0][1], indent=2))
+                else:
+                    print(json.dumps({
+                        "instances": len(envelopes),
+                        "model_slots": slots_snap,
+                        "runs": [env for _, env in envelopes],
+                    }, indent=2))
+            else:
+                print(inspect_cli.format_status_page(envelopes, model_slots_snap=slots_snap))
+            return 0
+        except ClientError as error:
+            return _fail(error.code, error.message)
+        except OSError:
+            return _fail("unreachable", "The dashboard does not answer. The run has stopped.")
     if args.command == "send":
         try:
             _check_send(args)
