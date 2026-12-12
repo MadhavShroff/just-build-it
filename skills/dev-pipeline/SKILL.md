@@ -16,13 +16,16 @@ Use `interface-llm`, `ci-conductor`, and `just-build-it` (`jbi`) to compile task
 `jbi.dag_loader.load` validates restricted YAML (`.yaml`) and planning JSON (`dag.json`) before dispatch and refuses invalid IDs, unsafe `owns` paths, unknown `deps`, or cycles (`409 conflict`).
 - Construct and edit DAGs with `python3 -m jbi.dag_tool`:
   - `new <file> --project <P> --repo <R> --mode existing|new --waves auto|explicit [--id <ID> --title <T>]`
-  - `add-task <file> --id <ID> --title <T> --goal <G> --deps <D> --owns <PATHS> --acceptance <CMD> [--effort S|M|L]`
+  - `new-v2 <file> --node <NODE> --title <T> --repo <R> [--base <REF> --project <P> --behaviours <N>]`
+  - `add-task <file> --id <ID> --title <T> --goal <G> --deps <D> --owns <PATHS> --acceptance <CMD> [--effort S|M|L] [--feature <FID>]`
   - `add-dep <file> --task <ID> --dep <DEP>`
-  - `add-subtask <file> --node <NODE> --id <SUB_ID> --batch <B> --title <T> --deps <D> --owns <PATHS>`
+  - `add-subtask <file> --node <NODE> --id <SUB_ID> --batch <B> --title <T> --deps <D> --owns <PATHS> [--feature <FID>]`
   - `list-subtasks <file> [--node <NODE>] [--json]`
+  - `add-feature <file> --id <FID> --title <T> --tasks <ID1,ID2> --e2e-acceptance <CMD> --test-surface <SURFACE>`
+  - `list-features <file> [--json]` and `remove-feature <file> --id <FID>`
   - `set-wave <file> --wave <N> --tasks <ID1,ID2>`
   - `remove-task <file> --id <ID> [--prune-deps]`
-  - `validate <file> [--json]` and `show <file> [--json]`
+  - `unfilled <file>`, `validate <file> [--json]`, and `show <file> [--json]`
 
 ## 3. Standing Rule: Compiling Execution DAGs from Planning Docs
 When building an execution DAG from `.planning` `PLAN.md` and `SPEC.md` documents, follow these mandatory rules so smaller, simpler models can implement every task without guessing:
@@ -48,8 +51,18 @@ When building an execution DAG from `.planning` `PLAN.md` and `SPEC.md` document
    - Run a verification pass comparing the generated DAG against every source `PLAN.md`:
      - Verify every batch, every file in the plan's file table (including `Main`-owned and `infra/` files), every EARS test case (`T01..Tnn`), and every frame correction/amendment is accounted for in the DAG.
      - Verify that no test-only task (`owns` limited to test, spec, or e2e paths) requires or tests a missing production route, worker, or config file that no earlier dependency task owns or creates.
-     - Run `python3 -m jbi.dag_tool validate <dag-file>`, `python3 -m jbi.dag_lint <dag-file>`, and `python3 -m jbi.dag_tool show <dag-file>`, and confirm zero errors (including zero `L016` service-unlisted and `L017` test-only-unowned-prod-ref findings).
+     - Run `python3 -m jbi.dag_tool unfilled <dag-file>`, `python3 -m jbi.dag_tool validate <dag-file>`, `python3 -m jbi.dag_lint <dag-file>`, and `python3 -m jbi.dag_tool show <dag-file>`, and confirm zero errors (including zero `L016` service-unlisted, `L017` test-only-unowned-prod-ref, and `L027`–`L030` complete-feature findings).
 5. **Ownership-Gap Prevention Rules (Founder 2026-12-01)**:
    - Never drop a `Main`-owned, `all-admin`, or `infra/` row from a `PLAN.md` file table while still assigning a downstream test batch to verify that surface.
    - Check every route or worker a proof batch exercises before splitting the batch: if production only accepts (`202 pending`) without a finalizer or worker, add an explicit prerequisite production task in `deps`.
    - When a running task opens an `ownership_gap` request (`OUT_OF_SCOPE [<path>]: <reason>`), fix the DAG or land the missing production prerequisite before retrying the task.
+6. **Complete-Feature and Stable-End-State Rules (Founder 2026-12-11)**:
+   - Every DAG ships complete, end-to-end testable features and leaves the application in a stable, testable state.
+   - Do not split a feature across separate DAGs.
+   - Do not ship a backend without the UI or API surface, or a UI without the backend.
+   - Do not leave dead or unreachable code that waits for a later DAG.
+   - If a feature does not fit in the current DAG, move the complete feature to the next DAG.
+   - Do not make a task depend on an unmerged task in another unfinished DAG.
+   - List only merged upstream IDs in `completed_deps`.
+   - Declare the top-level `features` list in every DAG with `id`, `title`, `tasks`, `e2e_acceptance`, and `test_surface`.
+   - Add a final verification task that proves the application is stable and every declared feature works end-to-end.

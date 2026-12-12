@@ -28,8 +28,9 @@ The loader validates file syntax, schema fields, identifier syntax, owned paths,
 | `wave_groups` | YAML, JSON | `list[list[str]]` | Required when `waves == "explicit"` | Explicit ordered wave groups of task identifiers. |
 | `tasks` | YAML, JSON | `list[object]` | Required in YAML; alternative to `nodes` in JSON | Ordered list of task definitions. |
 | `nodes` | JSON | `list[object]` | Required in `.planning` `dag.json` when `tasks` is absent | Ordered list of planning node definitions. |
-| `completed_deps` | JSON | `list[str]` | Optional | Upstream node or task IDs already satisfied by earlier waves. Recorded on `task.upstream_deps` during single-wave compilation. |
-| `pending_deps` | JSON | `list[str]` | Optional | Upstream task IDs outside this file that have NOT merged yet. A task that depends on one, and every task after it, starts `paused` with a `hold` that names the IDs. Release it with `task.resume` after the outside task merges. An ID may not be in both lists. |
+| `features` | JSON | `list[object]` | Required on new DAGs (warning `L026` when omitted on legacy DAGs) | Complete, end-to-end testable features shipped by this DAG. Every task in the DAG must belong to at least one feature. |
+| `completed_deps` | JSON | `list[str]` | Optional | Upstream node or task IDs already satisfied and merged by earlier waves (`external_completed_deps` is accepted as an alias). Recorded on `task.upstream_deps` during single-wave compilation. |
+| `pending_deps` | JSON | `list[str]` | Optional (legacy only; refused by `L030` when `features` is present) | Upstream task IDs outside this file that have NOT merged yet. Complete-feature DAGs refuse unmerged external dependencies (`L030`). |
 
 ### 2.2 Task and Node Fields
 
@@ -80,6 +81,18 @@ When `jbi.dag_loader` loads a node with `subtasks` or `batches`, it expands that
 3. Any downstream node that depended on the parent node ID has that dependency rewritten to the expanded child task IDs.
 4. The wave compiler then arranges all expanded child tasks into topological waves for maximum parallelism.
 
+### 2.4 Feature Fields (`features`)
+
+Every newly authored JSON DAG declares a top-level `features` list. Each feature object requires:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `id` | string | Yes | Unique feature identifier matching `^[A-Za-z][A-Za-z0-9_-]{0,39}$`. |
+| `title` | string | Yes | Non-empty title of the complete feature shipped in this DAG. |
+| `tasks` | `list[str]` | Yes | Non-empty list of task or expanded subtask IDs in this DAG that build and verify the feature. |
+| `e2e_acceptance` | string | Yes | Non-empty shell command that verifies the complete feature end-to-end and exits `0`. |
+| `test_surface` | string | Yes | Non-empty route, screen, API endpoint, or CLI command that exercises the feature. |
+
 ---
 
 ## 3. Validation Rules and Refusals
@@ -109,6 +122,12 @@ The loader validates every DAG before dispatch and refuses the input when any ru
 7. **Restricted-YAML syntax rules**:
    - Tabs and `#` comments are forbidden.
    - Scalar values must be JSON double-quoted strings; list values must be JSON flow lists of strings (`["a", "b"]`).
+8. **Complete-feature rules (`features`, `dag_lint` `L026`–`L030`)**:
+   - When `features` is omitted on a legacy DAG, `dag_lint` emits warning `L026` (`features-missing`) and allows the load.
+   - When `features` is present, `dag_lint` emits an error if `features` is empty, lacks `id`, `title`, `tasks`, `e2e_acceptance`, or `test_surface`, or contains unfilled `{"fill": ...}` prompts (`L027`).
+   - `dag_lint` emits an error if any feature references a task ID outside this DAG (`L028`, split feature across DAGs).
+   - `dag_lint` emits an error if any task in this DAG is not covered by at least one feature (`L029`, orphan task).
+   - `dag_lint` emits an error if any task depends on an external ID that is not listed in `completed_deps` (`L030`, uncompleted external dependency).
 
 ---
 
@@ -144,6 +163,15 @@ tasks:
   "project": "tangram-v1",
   "repo": "/home/madhavshroff/tangram-workspace",
   "mode": "existing",
+  "features": [
+    {
+      "id": "F-ARTIFACTS",
+      "title": "Native storage and shared Artifact core",
+      "tasks": ["D02", "D03-B1", "D03-B2"],
+      "e2e_acceptance": "node scripts/verify-launch-artifact-core.mjs --require-cases 16",
+      "test_surface": "POST /api/artifacts"
+    }
+  ],
   "nodes": [
     {
       "id": "D02",
@@ -186,3 +214,18 @@ tasks:
   ]
 }
 ```
+
+---
+
+## 5. Standing Rule: Compiling Execution DAGs from Planning Docs
+
+1. **Complete-Feature and Stable-End-State Rules (Founder 2026-12-11)**:
+   - Every DAG ships complete, end-to-end testable features and leaves the application in a stable, testable state.
+   - Do not split a feature across separate DAGs.
+   - Do not ship a backend without the UI or API surface, or a UI without the backend.
+   - Do not leave dead or unreachable code that waits for a later DAG.
+   - If a feature does not fit in the current DAG, move the complete feature to the next DAG.
+   - Do not make a task depend on an unmerged task in another unfinished DAG.
+   - List only merged upstream IDs in `completed_deps`.
+   - Declare the top-level `features` list in every DAG with `id`, `title`, `tasks`, `e2e_acceptance`, and `test_surface`.
+   - Add a final verification task that proves the application is stable and every declared feature works end-to-end.
