@@ -219,6 +219,8 @@ class ProviderCooldowns:
             if not isinstance(lane, str) or not lane or not isinstance(entry, dict):
                 continue
             if entry.get("retired"):
+                if "anthropic-local-" in lane and entry.get("reason") == "not in provider live model list":
+                    continue
                 self.mark(
                     lane, math.inf,
                     exhausted=bool(entry.get("exhausted", False)),

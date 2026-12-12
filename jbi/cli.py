@@ -1318,6 +1318,8 @@ def client_command(args: argparse.Namespace) -> int:
             else:
                 print(inspect_cli.format_status_page(envelopes, model_slots_snap=slots_snap))
             return 0
+        except BrokenPipeError:
+            return 0
         except ClientError as error:
             return _fail(error.code, error.message)
         except OSError:
@@ -1437,6 +1439,8 @@ def client_command(args: argparse.Namespace) -> int:
             except json.JSONDecodeError as error:
                 raise ClientError(400, "payload_invalid", f"The payload is not valid JSON: {error.msg}.")
             print(json.dumps(client.send(args.type, payload)))
+    except BrokenPipeError:
+        return 0
     except ClientError as error:
         return _fail(error.code, error.message)
     except OSError:

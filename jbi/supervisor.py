@@ -1826,7 +1826,7 @@ class Supervisor:
                 continue
             live = set(result.models or ())
             for model in sorted(named):
-                if live and model not in live:
+                if live and model not in live and not str(model).startswith("anthropic-local-"):
                     lane = f"{provider}/{model}"
                     self.cooldowns.mark(lane, math.inf, reason="not in provider live model list", scope="lane")
                     self.store.log("cascade", f"preflight: {lane} is not in the provider's live "
