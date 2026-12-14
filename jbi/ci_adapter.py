@@ -127,10 +127,23 @@ class CIAdapter:
     def push_branch(self, repo: Path, branch: str) -> None:
         # HOST_CONFIG disables the repository's hooks (a pre-push guard would reject
         # every `jbi/<task>` branch under a tmux session), monitors, and external diff.
-        # Fetch the remote branch first (best-effort if new) and push with --force-with-lease
-        # so rebased/rebuilt jbi/<task> branches never fail non-fast-forward.
+        # Refresh the remote-tracking ref explicitly (not just FETCH_HEAD). If the remote
+        # branch was deleted on GitHub, prune the stale local refs/remotes/origin/<branch>
+        # so `--force-with-lease` never loops on `(stale info)`.
         try:
-            self.runner(["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-C", str(repo), "fetch", "-q", "origin", branch], repo)
+            refspec = f"+refs/heads/{branch}:refs/remotes/origin/{branch}"
+            res = self.runner(
+                ["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-C", str(repo), "fetch", "-q", "origin", refspec],
+                repo,
+            )
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout or "").lower()
+                if "couldn't find remote ref" in detail or "not found" in detail:
+                    self.runner(
+                        ["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-C", str(repo),
+                         "update-ref", "-d", f"refs/remotes/origin/{branch}"],
+                        repo,
+                    )
         except Exception:
             pass
         self._exec(["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-C", str(repo),

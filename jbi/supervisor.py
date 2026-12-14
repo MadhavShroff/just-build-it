@@ -314,7 +314,7 @@ SAFE_WIDENABLE_PREFIXES = (
     "tangram-backend/nest-backend/src/database/",
 )
 _PATH_TOKEN_RE = re.compile(
-    r"[A-Za-z0-9_./@\[\]()-]+/[A-Za-z0-9_./@\[\]()-]+|[A-Za-z0-9_.-]+\.(?:spec|test|e2e-spec|p02-rows|module)\.ts\b"
+    r"[A-Za-z0-9_./@\[\]()-]+/[A-Za-z0-9_./@\[\]()-]+|[A-Za-z0-9_.-]+\.(?:spec|test|e2e-spec|p02-rows|expected-indexes|module)\.tsx?\b"
 )
 _LINE_LEASE_GAP_RE = re.compile(
     r"(?:\[BLOCKED\]\[(?:LEASE|HIGH)\]|OUT_OF_SCOPE\b|LEASE GAP:|MISSING_LEASE:|blocked on unleased|refused the write|does not own|lease excludes|outside (?:the |this |[A-Za-z0-9._-]+\s+)?(?:current )?(?:owned\s+paths?\b|owns\b|write[- ]lease\b|lease\b)|unleased\b|Read-only file system|EROFS)",
@@ -439,7 +439,7 @@ def _is_safe_widenable_path(rel: str) -> bool:
     name = parts[-1]
     if any(seg in ("__tests__", "test", "e2e", "__mocks__") for seg in parts[:-1]):
         return True
-    if name.endswith((".spec.ts", ".test.ts", ".e2e-spec.ts", ".module.ts", ".p02-rows.ts")):
+    if name.endswith((".spec.ts", ".spec.tsx", ".test.ts", ".test.tsx", ".e2e-spec.ts", ".module.ts", ".p02-rows.ts", ".expected-indexes.ts")):
         return True
     if clean in SAFE_WIDENABLE_EXACT or any(clean.startswith(p) for p in SAFE_WIDENABLE_PREFIXES):
         return True
@@ -2854,7 +2854,17 @@ class Supervisor:
             gap_patterns = _gap_path_patterns(detail, current_owns_after, worktree)
             if gap_patterns:
                 gap_files, gap_refused = _resolve_gap_files(worktree, gap_patterns, current_owns_after)
-                if gap_files and not gap_refused:
+                if gap_refused:
+                    # A gap path added on origin/<base> after the worktree branched (e.g. a new
+                    # expected-indexes or census file) does not exist in the stale worktree yet.
+                    # Sync origin/<base> once and re-resolve before giving up on auto-grant.
+                    synced, _sync_findings = self._sync_with_origin_base(
+                        tid, worktree, self._sync_base_branch(level)
+                    )
+                    if synced:
+                        gap_patterns = _gap_path_patterns(detail, current_owns_after, worktree)
+                        gap_files, gap_refused = _resolve_gap_files(worktree, gap_patterns, current_owns_after)
+                if gap_files:
                     _granted, gap_conflicts = self._widen_unleased_or_collect_conflicts(tid, gap_files)
                     if gap_conflicts:
                         self.store.log(
