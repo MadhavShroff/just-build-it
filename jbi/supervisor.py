@@ -2954,6 +2954,10 @@ class Supervisor:
                 entry["env_reason"] = env_reason
             if ownership_gaps:
                 entry["ownership_gaps"] = ownership_gaps[:10]
+            raw_sig = (findings[0] if findings else "").strip()
+            failure_sig = re.sub(r"\b[0-9a-f]{7,40}\b", "<sha>", re.sub(r"\d+", "<n>", raw_sig))[:160] if raw_sig else ""
+            if failure_sig:
+                entry["failure_sig"] = failure_sig
             history = [*prev_history, entry]
             self._task_update(tid, attempts=attempts, stage_stall_count=stage_stall_count,
                               findings=findings, attempt_history=history[-20:],
@@ -2979,6 +2983,15 @@ class Supervisor:
                 # attempt meets the same environment, so ask instead of retrying (row H).
                 self._pause_for_environment(tid, f"environment failure repeated: {env_reason}",
                                             "\n".join(findings[:10]))
+                self._emit_task_terminal_metrics(tid, "request")
+                return
+            if (not transient_merge_infra and failure_sig and prev_history
+                    and (prev_history[-1] or {}).get("stage") == stage.name
+                    and (prev_history[-1] or {}).get("failure_sig") == failure_sig):
+                # Repeat-signature circuit breaker: stop after 2 identical consecutive failures
+                # on the same stage instead of burning LLM tokens on the same blocker.
+                self.store.log("task", f"{tid}: repeat failure signature at {stage.name}; stopping early to save tokens", task=tid)
+                self._open_request(tid, attempts, [f"repeat failure signature ({stage.name}): {raw_sig[:200]}", *findings[:9]])
                 self._emit_task_terminal_metrics(tid, "request")
                 return
             if stage_stall_count >= rigor.DECISION_AFTER or (attempts - anchor) >= rigor.MAX_CUMULATIVE_ATTEMPTS:
