@@ -799,6 +799,8 @@ class Tracking:
         _check_sha(base_commit, "base")
         owned = normalize_owns(owns)
         task = self._task(task_id)
+        if owned != task["owns"] and task["state"] != "merged" and set(task["owns"]).issubset(set(owned)):
+            task = self.update_task_owns(task_id, owned)
         for name, want, have in (("title", title, task["title"]), ("owns", owned, task["owns"]),
                                  ("branch", branch, task["branch"]),
                                  ("worktree", str(worktree), task["worktree"]),

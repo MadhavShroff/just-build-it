@@ -2427,6 +2427,23 @@ class Supervisor:
     def _run_task(self, tid: str) -> None:
         try:
             self._run_task_body(tid)
+            if hasattr(self, "_infra_retries"):
+                self._infra_retries.pop(tid, None)
+        except (tracking_mod.LeaseError, wt.GitError) as error:
+            note = f"{type(error).__name__}: {error}"
+            if not hasattr(self, "_infra_retries"):
+                self._infra_retries: dict[str, int] = {}
+            retries = self._infra_retries.get(tid, 0) + 1
+            self._infra_retries[tid] = retries
+            try:
+                if retries <= 3:
+                    self._task_update(tid, status="ready", findings=[f"self-heal infra retry {retries}/3: {note[:1800]}"])
+                    self.store.log("task", f"{tid} infra error (retry {retries}/3): {note[:300]}", task=tid)
+                else:
+                    self._task_update(tid, status="failed", findings=[note[:2000]])
+                    self.store.log("task", f"{tid} failed after {retries - 1} infra retries: {note[:300]}", task=tid)
+            except Exception:
+                pass
         except Exception as error:              # a failed task is marked, never re-admitted in a loop
             note = f"{type(error).__name__}: {error}"
             try:
@@ -4246,6 +4263,19 @@ class Supervisor:
 
     # ---- merging ---------------------------------------------------------------------
 
+    def _ensure_valid_worktree(self, tid: str, worktree: Path, base: str) -> Path:
+        """Verify that `worktree` has valid git metadata; recreate it from the task branch if missing."""
+        try:
+            wt.git(worktree, "rev-parse", "--git-dir")
+            return worktree
+        except wt.GitError as error:
+            task = self.store.read(f"/plan/tasks/{tid}") or {}
+            expected_head = task.get("commit")
+            self.store.log("ci", f"{tid}: worktree metadata invalid ({error}); restoring worktree", task=tid)
+            return wt.restore_worktree(
+                self.repo, tid, base, self.run_dir / "worktrees", expected_head=expected_head,
+            )
+
     def _merge(self, tid: str, level: str, worktree: Path) -> bool:
         dry_run = bool(self.store.read("/config/dry_run"))
         if dry_run:
@@ -4260,6 +4290,7 @@ class Supervisor:
         self._merge_ok.pop(tid, None)
         target_branch = self.store.read("/config/epic_branch") if level == "wave-epic" else None
         merge_base = target_branch or self._sync_base_branch(level)
+        worktree = self._ensure_valid_worktree(tid, worktree, merge_base)
         job = MergeJob(tid, f"jbi/{tid}", level, worktree, target_branch=target_branch)
         handover: ci_mod.HandoverResult | None = None
         backoffs = tuple(self._merge_retry_backoffs)
