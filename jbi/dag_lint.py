@@ -936,6 +936,43 @@ def check_features(
     return errors, [f for f in findings if f not in errors]
 
 
+_OWNS_PAIRING_RULES: tuple[tuple[re.Pattern[str], str, str], ...] = (
+    (
+        re.compile(r"pii[-_](?:inventory|registry)", re.I),
+        "deletion-attestation.registry.ts",
+        "PII inventory/registry",
+    ),
+    (
+        re.compile(r"(?:p02[-_/].*store[-_]?path|store[-_]?path.*p02|p02[-_]store)", re.I),
+        "p02-snapshot-promotion.spec.ts",
+        "P02 store-path",
+    ),
+)
+
+
+def owns_pairing_warnings(task: dict[str, Any]) -> list[Finding]:
+    """Warn when `owns` includes a file that normally requires a companion file in `owns`."""
+    tid = str(task.get("id") or "")
+    owns = [str(p).replace("\\", "/") for p in (task.get("owns") or ())]
+    if not owns:
+        return []
+    findings: list[Finding] = []
+    for trigger_re, companion, label in _OWNS_PAIRING_RULES:
+        matched = next((p for p in owns if trigger_re.search(p)), None)
+        if matched is None:
+            continue
+        if any(p.endswith(companion) or companion in p for p in owns):
+            continue
+        findings.append(Finding(
+            "L031",
+            tid,
+            f"owns includes {label} path '{matched}' without '{companion}'; "
+            f"add '{companion}' to owns if fan-out updates are needed",
+            matched,
+        ))
+    return findings
+
+
 def lint_tasks(
     tasks_list: list[dict[str, Any]],
     tree: Tree,
@@ -1004,6 +1041,7 @@ def lint_tasks(
 
         findings.extend(test_only_unowned_prod_refs(task, tasks, anc, tree))
         findings.extend(lock_in_findings(task, tasks, tree, exports))
+        findings.extend(owns_pairing_warnings(task))
 
     for i, a in enumerate(ids):
         for b in ids[i + 1:]:

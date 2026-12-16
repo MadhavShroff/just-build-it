@@ -424,9 +424,13 @@ class CIAdapter:
                 ev_match = _EVIDENCE_LINE_RE.search(text)
                 if ev_match:
                     ev_ref = ev_match.group(1)
-            if ev_ref and _count_failure_lines(text) < 10:
+            if not ev_ref:
+                ev_path_match = _EVIDENCE_PATH_RE.search(text)
+                if ev_path_match:
+                    ev_ref = ev_path_match.group(0)
+            if (ev_ref or job) and _count_failure_lines(text) < 10:
                 seen = set(detail_lines)
-                for extra in extract_evidence_failures(ev_ref, max_lines=80):
+                for extra in extract_evidence_failures(ev_ref, job_id=job, max_lines=25):
                     if extra not in seen:
                         seen.add(extra)
                         detail_lines.append(extra)
@@ -476,6 +480,12 @@ _FAILURE_LINE_MARKERS: tuple[str, ...] = (
 )
 _TS_ERROR_RE = re.compile(r"\bTS\d+:")
 _EVIDENCE_LINE_RE = re.compile(r"^\s*evidence(?:_url)?\s*[:=]?\s*(\S+)\s*$", re.M)
+_EVIDENCE_PATH_RE = re.compile(
+    r"(?:file://)?/[^\s'\"`]+/evidence/ci-conductor-[A-Za-z0-9_.-]+(?:/run\.log)?"
+)
+_JOB_ID_IN_TEXT_RE = re.compile(
+    r"\b(?:ci-conductor-|job(?:\s+id)?\s*[:=#]?\s*)([A-Za-z0-9_.-]{4,})\b", re.I
+)
 _MAX_EVIDENCE_BYTES = 16 * 1024 * 1024
 
 
@@ -505,30 +515,39 @@ def _count_failure_lines(text: str) -> int:
     return sum(1 for line in str(text or "").splitlines() if _is_ci_failure_line(line))
 
 
-def _resolve_evidence_run_log(evidence_ref: Any) -> Path | None:
-    if not isinstance(evidence_ref, str) or not evidence_ref.strip():
-        return None
-    clean = evidence_ref.strip()
-    if clean.startswith("file://"):
-        clean = clean[len("file://"):]
-    if "://" in clean:
-        return None
-    candidate = Path(clean)
-    try:
-        if candidate.is_dir():
-            log_file = candidate / "run.log"
-        elif candidate.is_file() and candidate.name == "run.log":
-            log_file = candidate
-        else:
-            return None
-        return log_file if log_file.is_file() else None
-    except OSError:
-        return None
+def _resolve_evidence_run_log(evidence_ref: Any, *, job_id: Any = None) -> Path | None:
+    if isinstance(evidence_ref, str) and evidence_ref.strip():
+        clean = evidence_ref.strip()
+        if clean.startswith("file://"):
+            clean = clean[len("file://"):]
+        if "://" not in clean:
+            candidate = Path(clean)
+            try:
+                if candidate.is_dir():
+                    log_file = candidate / "run.log"
+                elif candidate.is_file() and candidate.name == "run.log":
+                    log_file = candidate
+                else:
+                    log_file = None
+                if log_file is not None and log_file.is_file():
+                    return log_file
+            except OSError:
+                pass
+    if isinstance(job_id, str) and job_id.strip() and job_id.strip().lower() != "unknown":
+        clean_job = job_id.strip()
+        folder = clean_job if clean_job.startswith("ci-conductor-") else f"ci-conductor-{clean_job}"
+        candidate = Path.home() / ".tangram-dev" / "evidence" / folder / "run.log"
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            pass
+    return None
 
 
-def extract_evidence_failures(evidence_ref: Any, *, max_lines: int = 80) -> list[str]:
+def extract_evidence_failures(evidence_ref: Any, *, job_id: Any = None, max_lines: int = 25) -> list[str]:
     """Read up to `max_lines` relevant failure lines from `<evidence_dir>/run.log`."""
-    log_file = _resolve_evidence_run_log(evidence_ref)
+    log_file = _resolve_evidence_run_log(evidence_ref, job_id=job_id)
     if log_file is None or max_lines <= 0:
         return []
     try:
@@ -587,6 +606,29 @@ def extract_evidence_failures(evidence_ref: Any, *, max_lines: int = 80) -> list
     return out
 
 
+def extract_evidence_failures_from_text(
+    text: str, *, job_id: Any = None, max_lines: int = 25
+) -> list[str]:
+    """Extract failing lines from a host `run.log` referenced by evidence path or job id in `text`."""
+    body = str(text or "")
+    ev_ref: str | None = None
+    m_line = _EVIDENCE_LINE_RE.search(body)
+    if m_line:
+        ev_ref = m_line.group(1)
+    if not ev_ref:
+        m_path = _EVIDENCE_PATH_RE.search(body)
+        if m_path:
+            ev_ref = m_path.group(0)
+    resolved_job = job_id
+    if not resolved_job:
+        m_job = _JOB_ID_IN_TEXT_RE.search(body)
+        if m_job:
+            resolved_job = m_job.group(1)
+    if not ev_ref and not resolved_job:
+        return []
+    return extract_evidence_failures(ev_ref, job_id=resolved_job, max_lines=max_lines)
+
+
 def format_failure_findings(notice: dict[str, Any]) -> list[str]:
     """Turn a structured CI failure notice into bounded `findings` lines."""
     verdict = str(notice.get("verdict") or "red")
@@ -614,9 +656,15 @@ def format_failure_findings(notice: dict[str, Any]) -> list[str]:
             stripped = _clean_log_line(line)
             if stripped and not _is_ignored_log_noise(stripped):
                 lines.append(stripped)
-    if evidence:
+    ev_for_extract = evidence
+    if not ev_for_extract and excerpt:
+        m_path = _EVIDENCE_PATH_RE.search(excerpt)
+        if m_path:
+            ev_for_extract = m_path.group(0)
+    resolved_job = job_id if job_id and job_id != "unknown" else None
+    if ev_for_extract or resolved_job:
         seen = set(lines)
-        for extra in extract_evidence_failures(evidence, max_lines=80):
+        for extra in extract_evidence_failures(ev_for_extract, job_id=resolved_job, max_lines=25):
             if extra not in seen:
                 seen.add(extra)
                 lines.append(extra)

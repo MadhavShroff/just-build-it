@@ -126,6 +126,27 @@ def _is_transient_merge_infra_error(detail: str) -> bool:
     return any(token in lower for token in TRANSIENT_MERGE_INFRA_TOKENS)
 
 
+_FAILED_GATES_LINE_RE = re.compile(r"^\s*failed_gates?\s*:\s*(.+)$", re.M | re.I)
+
+
+def _is_suspected_unrelated_w01_flake(detail: str, owns: list[str] | tuple[str, ...]) -> bool:
+    """True when CI failed only on `w01-browser` and the task owns zero `e2e/w01/` paths."""
+    norm_owns = [str(p).replace("\\", "/") for p in (owns or ())]
+    if any(p.startswith("e2e/w01/") or "/e2e/w01/" in p or p == "e2e/w01" for p in norm_owns):
+        return False
+    text = str(detail or "")
+    matches = _FAILED_GATES_LINE_RE.findall(text)
+    if not matches:
+        return False
+    gates: list[str] = []
+    for raw in matches:
+        for part in raw.split(","):
+            token = part.strip().lower()
+            if token:
+                gates.append(token)
+    return bool(gates) and all(g == "w01-browser" for g in gates)
+
+
 QUOTA_FAILURE_LINE = exhaustion_mod.QUOTA_FAILURE_LINE
 QUOTA_RESET = exhaustion_mod.QUOTA_RESET
 QUOTA_RESET_PART = exhaustion_mod.QUOTA_RESET_PART
@@ -2842,7 +2863,18 @@ class Supervisor:
                     # burning the task's attempt budget or halting on a request.
                     transient_reroutes += 1
                     continue
-            transient_merge_infra = stage.role == "merge" and _is_transient_merge_infra_error(detail)
+            _cur_task_snap = self.store.read(f"/plan/tasks/{tid}") or task
+            _prior_w01_flake = any(
+                (h or {}).get("w01_flake_retry") for h in (_cur_task_snap.get("attempt_history") or [])
+            )
+            w01_flake_retry = (
+                stage.role == "merge"
+                and not _prior_w01_flake
+                and _is_suspected_unrelated_w01_flake(detail, _cur_task_snap.get("owns") or [])
+            )
+            transient_merge_infra = stage.role == "merge" and (
+                _is_transient_merge_infra_error(detail) or w01_flake_retry
+            )
             if not transient_merge_infra:
                 self._evict_failed_commits(tid, stage, worktree, implement_commits)
             candidates = _extract_widenable_paths(
@@ -2947,6 +2979,8 @@ class Supervisor:
             env_reason = services_mod.environment_reason(detail, services_mod.env_names(self.services_config),
                                                          acceptance_output=stage.role == "acceptance")
             entry = {"stage": stage.name, "findings": findings}
+            if w01_flake_retry:
+                entry["w01_flake_retry"] = True
             if preserve_budget:
                 entry["non_code_churn"] = True
                 self.store.log("git", f"{tid}: mechanical merge-conflict retry (attempt budget preserved)", task=tid)
@@ -4505,9 +4539,19 @@ class Supervisor:
             pass
 
     def _merge_failed(self, job: MergeJob, notes: list[str]) -> None:
+        enriched = list(notes)
+        joined = "\n".join(enriched)
+        if ci_mod._count_failure_lines(joined) < 10:
+            seen = set(enriched)
+            for extra in ci_mod.extract_evidence_failures_from_text(joined, max_lines=25):
+                if extra not in seen:
+                    seen.add(extra)
+                    enriched.append(extra)
+                    if len(enriched) >= 100:
+                        break
         self._merge_ok[job.task] = False
-        self._merge_notes[job.task] = list(notes)
-        self.store.log("lane", f"{job.task} failed in a lane: {notes[0] if notes else ''}", task=job.task)
+        self._merge_notes[job.task] = enriched
+        self.store.log("lane", f"{job.task} failed in a lane: {enriched[0] if enriched else ''}", task=job.task)
         if job.task in self._merge_done:
             self._merge_done[job.task].set()
 
