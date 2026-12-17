@@ -126,6 +126,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     pause_cmd = sub.add_parser("pause", help="pause one task, or 'all' to pause all running tasks across live JBI instances immediately")
     pause_cmd.add_argument("task_id", nargs="?", default=None, help="task identifier, or 'all'")
     pause_cmd.add_argument("--all", dest="all_runs", action="store_true", help="pause all running JBI instances on this machine")
+    pause_cmd.add_argument("--force", "--hard", dest="force", action="store_true",
+                           help="with 'pause all', interrupt active sessions (SIGINT) and commit WIP instead of SIGSTOP suspend")
     pause_cmd.add_argument("--run-dir", type=Path)
     pause_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     unpause_cmd = sub.add_parser("unpause", help="resume a paused task")
@@ -1081,11 +1083,14 @@ def discover_live_runs(runs_root: Path | None = None) -> list[tuple[Path, Contro
 
 
 def _fleet_pause_or_resume(mode: str, *, target_run_dir: Path | None = None,
-                           include_user: bool = False, as_json: bool = False) -> int:
+                           include_user: bool = False, force: bool = False, as_json: bool = False) -> int:
     """Execute `run.pause` or `run.resume` immediately across one or all live JBI instances."""
     import concurrent.futures
     ctype = "run.pause" if mode == "pause" else "run.resume"
-    payload = {"include_user": True} if (mode == "resume" and include_user) else {}
+    if mode == "pause":
+        payload = {"force": True} if force else {}
+    else:
+        payload = {"include_user": True} if include_user else {}
     if target_run_dir is not None:
         rdir = Path(target_run_dir).expanduser().resolve()
         ctrl = Control.load(rdir / "control.json")
@@ -1124,6 +1129,8 @@ def _fleet_pause_or_resume(mode: str, *, target_run_dir: Path | None = None,
                 "name": run.get("name") or rdir.name,
                 "seq": res.get("seq"),
                 "operator_paused": bool(isinstance(op_p, dict) and op_p.get("paused")),
+                "pause_mode": (op_p.get("mode") if isinstance(op_p, dict) else None),
+                "suspended_pgids": (op_p.get("suspended_pgids") if isinstance(op_p, dict) else None) or [],
                 "paused_tasks": (op_p.get("paused_tasks") if isinstance(op_p, dict) else None) or paused_run_tasks,
                 "running_tasks": running_now,
             }
@@ -1150,7 +1157,12 @@ def _fleet_pause_or_resume(mode: str, *, target_run_dir: Path | None = None,
                 continue
             if mode == "pause":
                 pt = r.get("paused_tasks") or []
-                detail = f"interrupted & checkpointed {len(pt)} active task(s): {', '.join(pt)}" if pt else "0 active tasks running"
+                if r.get("pause_mode") == "hard" or force:
+                    detail = f"interrupted & checkpointed {len(pt)} active task(s): {', '.join(pt)}" if pt else "0 active tasks running"
+                else:
+                    pgids = r.get("suspended_pgids") or []
+                    detail = (f"suspended {len(pt)} active task(s) ({len(pgids)} process group(s)): {', '.join(pt)}"
+                              if pt else "0 active tasks running")
                 print(f"{r['name']} ({r['run_id']}): {verb} immediately ({detail}) [seq {r.get('seq')}]")
             else:
                 rt = r.get("running_tasks") or []
@@ -1253,6 +1265,7 @@ def client_command(args: argparse.Namespace) -> int:
             return _fleet_pause_or_resume(
                 "pause",
                 target_run_dir=getattr(args, "run_dir", None),
+                force=bool(getattr(args, "force", False)),
                 as_json=bool(getattr(args, "json", False)),
             )
         except (ClientError, OSError, ValueError, KeyError) as error:

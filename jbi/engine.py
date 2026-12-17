@@ -524,13 +524,20 @@ class Engine:
         self.store.log("run", f"Stop mode {mode} complete", etype="run.stopping", mode=mode)
 
     def _run_pause(self, ctype: str, payload: dict) -> None:
+        force = bool(payload.get("force", False))
         if self.runtime and callable(getattr(self.runtime, "pause_all", None)):
-            paused = self.runtime.pause_all()
-            self.store.log("run", f"Operator paused run ({len(paused)} active task(s) interrupted)",
+            paused = self.runtime.pause_all(force=force)
+            verb = "interrupted" if force else "suspended"
+            self.store.log("run", f"Operator paused run ({len(paused)} active task(s) {verb})",
                            etype="run.config")
         else:
             self.store.log("run", "Operator paused run",
-                           extra=Changes().set("run", "operator_pause", {"paused": True, "since": now(), "paused_tasks": []}),
+                           extra=Changes().set("run", "operator_pause", {
+                               "paused": True,
+                               "mode": "hard" if force else "soft",
+                               "since": now(),
+                               "paused_tasks": [],
+                           }),
                            etype="run.config")
 
     def _run_resume(self, ctype: str, payload: dict) -> None:

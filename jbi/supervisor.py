@@ -1008,6 +1008,7 @@ class Supervisor:
         saved_op_pause = store.read("/run/operator_pause")
         self._operator_paused: bool = bool(isinstance(saved_op_pause, dict) and saved_op_pause.get("paused"))
         self._paused_interrupting: set[str] = set()
+        self._suspended_targets: list[tuple[int, str, bool]] = []
         self._running: dict[str, threading.Thread] = {}
         self._waiting_for_lease: set[str] = set()
         self._merge_done: dict[str, threading.Event] = {}
@@ -1570,39 +1571,140 @@ class Supervisor:
             self._verified_signal(pid, start, signal.SIGKILL, group=True)
             self._verified_signal(pid, start, signal.SIGKILL, group=False)
 
-    def _record_lite_usage(self, sid: str, session: Session | None = None) -> None:
+    @staticmethod
+    def _parse_partial_usage_from_log(log_path: Path) -> dict[str, int]:
+        """Extract any partial token usage from a session stdout/stderr log file."""
+        if not log_path.is_file():
+            return {}
+        try:
+            text = log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return {}
+        usage_obj = agents.Usage()
+        raw_in = 0
+        raw_out = 0
+        raw_cr = 0
+        raw_cw = 0
+        found_raw = False
+        for line in text.splitlines():
+            s = line.strip()
+            if not s.startswith("{"):
+                continue
+            try:
+                ev = json.loads(s)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            kind = ev.get("type")
+            if kind == "result":
+                agents.parse_usage("claude", s, usage_obj)
+                continue
+            if kind == "turn.completed":
+                agents.parse_usage("codex", s, usage_obj)
+                continue
+            # Also handle partial/streaming assistant/message_delta/usage objects or flat usage JSON
+            data = ev.get("usage") or ev.get("stats")
+            if not isinstance(data, dict):
+                msg = ev.get("message")
+                if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
+                    data = msg["usage"]
+                elif any(k in ev for k in ("input_tokens", "output_tokens", "tokens_in", "tokens_out")):
+                    data = ev
+            if isinstance(data, dict):
+                in_v = data.get("input_tokens") if data.get("input_tokens") is not None else data.get("tokens_in")
+                out_v = data.get("output_tokens") if data.get("output_tokens") is not None else data.get("tokens_out")
+                cr_v = data.get("cache_read_input_tokens") if data.get("cache_read_input_tokens") is not None else (
+                    data.get("cache_read") if data.get("cache_read") is not None else data.get("cached_input_tokens")
+                )
+                cw_v = data.get("cache_creation_input_tokens") if data.get("cache_creation_input_tokens") is not None else data.get("cache_write")
+                if any(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (in_v, out_v, cr_v, cw_v)):
+                    found_raw = True
+                    if isinstance(in_v, (int, float)) and not isinstance(in_v, bool):
+                        raw_in += int(in_v)
+                    if isinstance(out_v, (int, float)) and not isinstance(out_v, bool):
+                        raw_out += int(out_v)
+                    if isinstance(cr_v, (int, float)) and not isinstance(cr_v, bool):
+                        raw_cr += int(cr_v)
+                    if isinstance(cw_v, (int, float)) and not isinstance(cw_v, bool):
+                        raw_cw += int(cw_v)
+        parsed = usage_obj.as_dict() or {}
+        out: dict[str, int] = {}
+        if parsed.get("tokens_in") is not None:
+            out["input_tokens"] = int(parsed["tokens_in"])
+        elif found_raw and raw_in:
+            out["input_tokens"] = raw_in
+        if parsed.get("tokens_out") is not None:
+            out["output_tokens"] = int(parsed["tokens_out"])
+        elif found_raw and raw_out:
+            out["output_tokens"] = raw_out
+        if parsed.get("cache_read") is not None:
+            out["cache_read"] = int(parsed["cache_read"])
+        elif found_raw and raw_cr:
+            out["cache_read"] = raw_cr
+        if parsed.get("cache_write") is not None:
+            out["cache_write"] = int(parsed["cache_write"])
+        elif found_raw and raw_cw:
+            out["cache_write"] = raw_cw
+        return out
+
+    def _extract_partial_usage(self, sid: str, session: Session | None = None) -> dict[str, Any]:
+        """Collect token usage from usage.json, session.status, or the session log file."""
         base = self.run_dir / "sessions" / sid
         usage_path = base / "usage.json"
+        if usage_path.is_file():
+            try:
+                loaded = json.loads(usage_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    return loaded
+            except (OSError, ValueError):
+                pass
+        if session is not None and isinstance(session.status, dict):
+            st_usage = session.status.get("usage")
+            if isinstance(st_usage, dict):
+                mapped: dict[str, Any] = {}
+                in_v = st_usage.get("input_tokens") if st_usage.get("input_tokens") is not None else st_usage.get("tokens_in")
+                out_v = st_usage.get("output_tokens") if st_usage.get("output_tokens") is not None else st_usage.get("tokens_out")
+                cr_v = st_usage.get("cache_read") if st_usage.get("cache_read") is not None else st_usage.get("cache_read_input_tokens")
+                cw_v = st_usage.get("cache_write") if st_usage.get("cache_write") is not None else st_usage.get("cache_creation_input_tokens")
+                if in_v is not None:
+                    mapped["input_tokens"] = int(in_v)
+                if out_v is not None:
+                    mapped["output_tokens"] = int(out_v)
+                if cr_v is not None:
+                    mapped["cache_read"] = int(cr_v)
+                if cw_v is not None:
+                    mapped["cache_write"] = int(cw_v)
+                if mapped:
+                    return mapped
+        return self._parse_partial_usage_from_log(Path(f"{base}.log"))
+
+    def _record_lite_usage(self, sid: str, session: Session | None = None) -> None:
         did = self.active_dispatch.pop(sid, None)
-        if not usage_path.is_file():
-            if did is not None:
-                code = (session.status.get("exit_code") if session else None)
-                t_name = session.task if session else None
-                if (self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(t_name)) and code != 0:
-                    verdict = "interrupted"
-                else:
-                    verdict = "passed" if code == 0 else "failed"
-                self.tracking.finish_dispatch(did, verdict=verdict)
-            return
-        try:
-            usage = json.loads(usage_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            if did is not None:
-                self.tracking.finish_dispatch(did, verdict="failed")
-            return
         if did is None:
             return
-        self.tracking.record_cost(did, input_tokens=usage.get("input_tokens"),
-                                  output_tokens=usage.get("output_tokens"),
-                                  cache_read=usage.get("cache_read"), cache_write=usage.get("cache_write"))
+        usage = self._extract_partial_usage(sid, session)
+        has_tokens = any(
+            usage.get(k) is not None
+            for k in ("input_tokens", "output_tokens", "cache_read", "cache_write")
+        )
+        if has_tokens:
+            self.tracking.record_cost(
+                did,
+                input_tokens=usage.get("input_tokens"),
+                output_tokens=usage.get("output_tokens"),
+                cache_read=usage.get("cache_read"),
+                cache_write=usage.get("cache_write"),
+            )
+        code = usage.get("exit_code") if "exit_code" in usage else (session.status.get("exit_code") if session else None)
         t_name = session.task if session else None
-        if (self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(t_name)) and usage.get("exit_code") != 0:
+        if (self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(t_name)) and code != 0:
             phase = "interrupted"
         else:
-            phase = "passed" if usage.get("exit_code") == 0 else "failed"
+            phase = "passed" if code == 0 else "failed"
         self.tracking.finish_dispatch(did, verdict=phase)
         target = session or self.sessions.get(sid)
-        if target:
+        if target and usage and isinstance((self.store.read("/sessions") or {}).get(sid), dict):
             self.store.commit("session.status", Changes().set("sessions", sid, "usage", usage),
                               {"session": sid, "task": target.task})
 
@@ -4784,8 +4886,13 @@ class Supervisor:
         if entries:
             self.on_cascade_updated(entries, clear_cooldowns=True)
 
-    def pause_all(self) -> list[str]:
-        """Pause the run immediately, interrupting active sessions and preserving uncommitted work."""
+    def pause_all(self, *, force: bool = False) -> list[str]:
+        """Pause the run immediately.
+
+        By default (`force=False`), stops dispatching new work and suspends live child agent
+        process groups with SIGSTOP so in-flight work is frozen without killing sessions.
+        With `force=True`, interrupts active sessions (SIGINT/SIGTERM) and commits WIP.
+        """
         self._operator_paused = True
         with self._lock:
             tasks = (self.store.read("/plan/tasks") or {})
@@ -4798,15 +4905,70 @@ class Supervisor:
                 ),
             })
             prior_by_tid = {tid: (tasks.get(tid) or {}).get("status") for tid in active_tids}
+        if not force:
+            suspended_pids: list[int] = []
+            suspended_pgids: list[int] = []
+            seen_targets: set[tuple[int, bool]] = set()
+            for session in self._live_sessions():
+                self._record(session)
+                with self._lock:
+                    ident = dict(self.identities.get(session.sid, {}))
+                pid = session.status.get("pid")
+                shim = session.status.get("shim_pid")
+                if pid in ident and (pid, True) not in seen_targets:
+                    self._verified_signal(pid, ident[pid], signal.SIGSTOP, group=True)
+                    seen_targets.add((pid, True))
+                    suspended_pgids.append(pid)
+                    with self._lock:
+                        self._suspended_targets.append((pid, ident[pid], True))
+                if shim in ident and shim != pid and (shim, False) not in seen_targets:
+                    self._verified_signal(shim, ident[shim], signal.SIGSTOP, group=False)
+                    seen_targets.add((shim, False))
+                    suspended_pids.append(shim)
+                    with self._lock:
+                        self._suspended_targets.append((shim, ident[shim], False))
+                if session.direct is not None and session.direct.poll() is None:
+                    dpid = session.direct.pid
+                    if dpid and dpid not in (os.getpid(), os.getpgrp()) and (dpid, True) not in seen_targets:
+                        start = process_start(dpid)
+                        if start:
+                            self._verified_signal(dpid, start, signal.SIGSTOP, group=True)
+                            seen_targets.add((dpid, True))
+                            suspended_pgids.append(dpid)
+                            with self._lock:
+                                self._suspended_targets.append((dpid, start, True))
+            with self.groups._lock:
+                live_pgids = sorted(self.groups._live)
+            self.groups.signal_all(signal.SIGSTOP)
+            for pgid in live_pgids:
+                if pgid not in (os.getpid(), os.getpgrp()) and pgid not in suspended_pgids:
+                    suspended_pgids.append(pgid)
+            with self._lock:
+                self.store.commit(
+                    "run.config",
+                    Changes().set("run", "operator_pause", {
+                        "paused": True,
+                        "mode": "soft",
+                        "since": now(),
+                        "paused_tasks": active_tids,
+                        "suspended_pids": sorted(set(suspended_pids)),
+                        "suspended_pgids": sorted(set(suspended_pgids)),
+                    }),
+                    {"paused_tasks": active_tids, "mode": "soft"},
+                )
+            return active_tids
+
+        with self._lock:
             self._paused_interrupting.update(active_tids)
             self.store.commit(
                 "run.config",
                 Changes().set("run", "operator_pause", {
                     "paused": True,
+                    "mode": "hard",
                     "since": now(),
                     "paused_tasks": active_tids,
                 }),
-                {"paused_tasks": active_tids},
+                {"paused_tasks": active_tids, "mode": "hard"},
             )
         self._signal_sessions(signal.SIGINT, groups_too=False)
         self._wait_sessions(1.0)
@@ -4845,9 +5007,11 @@ class Supervisor:
         return active_tids
 
     def resume_all(self, *, include_user: bool = False) -> list[str]:
-        """Clear operator pause and immediately resume tasks paused by `pause_all`."""
+        """Clear operator pause, send SIGCONT to suspended groups, and resume paused tasks."""
         resumed: list[str] = []
         with self._lock:
+            targets = list(self._suspended_targets)
+            self._suspended_targets.clear()
             self._operator_paused = False
             self._paused_interrupting.clear()
             self.store.commit("run.config", Changes().set("run", "operator_pause", None), {})
@@ -4858,6 +5022,9 @@ class Supervisor:
                 if td.get("status") == "paused" and td.get("paused_by") in allowed_sources:
                     self.control(tid, "resume")
                     resumed.append(tid)
+        for pid, start, is_group in targets:
+            self._verified_signal(pid, start, signal.SIGCONT, group=is_group)
+        self.groups.signal_all(signal.SIGCONT)
         self.wake()
         return resumed
 
