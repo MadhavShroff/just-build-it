@@ -88,6 +88,8 @@ def parallel_gate_stages(
     S/M non-tier-2 tasks its concise check is folded into `review-cascade`.
     """
     if level in ("high", "xhigh"):
+        if task is not None and not needs_separate_methodology_audit(task, touches_tier2=touches_tier2):
+            return tuple(s for s in PARALLEL_GATE_STAGES if s.name != METHODOLOGY_AUDIT_STAGE)
         return PARALLEL_GATE_STAGES
     if level == "medium":
         return review_stages()
@@ -162,6 +164,7 @@ PROFILES: dict[str, dict] = {
 ESCALATE_AFTER = 2      # failed attempts before the implementer moves up one tier
 DECISION_AFTER = 5      # consecutive non-advancing failed attempts before asking the user
 MAX_CUMULATIVE_ATTEMPTS = 25   # hard circuit breaker across all pipeline stages
+MAX_TOTAL_DISPATCHES = 25      # hard task-level dispatch cap (even across provider_outage retries)
 
 
 def pipeline(level: str) -> tuple[Stage, ...]:

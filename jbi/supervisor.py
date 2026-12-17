@@ -2801,6 +2801,24 @@ class Supervisor:
                 continue
             guard_failed = tid in self._guard_failed
             self._guard_failed.discard(tid)
+            max_dispatches = int(getattr(rigor, "MAX_TOTAL_DISPATCHES", 25))
+            cur_doc_cap = self.store.read(f"/plan/tasks/{tid}") or task
+            total_dispatches = self._task_dispatch_count(tid, cur_doc_cap)
+            if total_dispatches > max_dispatches:
+                cap_attempts = int(cur_doc_cap.get("attempts", 0) or 0)
+                cap_findings = _summarize_findings(detail)
+                self.store.log(
+                    "task",
+                    f"{tid}: hard dispatch cap exceeded ({total_dispatches} > {max_dispatches}); escalating to request",
+                    task=tid,
+                )
+                self._open_request(
+                    tid,
+                    cap_attempts,
+                    [f"hard dispatch cap exceeded ({total_dispatches} > {max_dispatches})", *cap_findings[:9]],
+                )
+                self._emit_task_terminal_metrics(tid, "request")
+                return
             if not guard_failed and _permanent_model_error(detail) and permanent_reroutes < PERMANENT_REROUTE_LIMIT:
                 # A retired model is a run defect, not task work: `_maybe_cool_lane`
                 # already cooled the lane for the whole run, so the same stage re-runs
@@ -3035,6 +3053,19 @@ class Supervisor:
             if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
                 self._task_update(tid, resume_after=stage_name if transient_merge_infra else None)
                 return
+
+    def _task_dispatch_count(self, tid: str, task: dict | None = None) -> int:
+        """Return total dispatches recorded for `tid` from tracking and task state."""
+        count = 0
+        tracking = getattr(self, "tracking", None)
+        if tracking is not None and hasattr(tracking, "count_dispatches"):
+            try:
+                count = max(count, int(tracking.count_dispatches(tid) or 0))
+            except Exception:
+                pass
+        if isinstance(task, dict):
+            count = max(count, int(task.get("total_dispatches") or 0))
+        return count
 
     def _reclaim_worktree(self, tid: str, worktree: Path) -> None:
         """Release a clean lease. Its detached worktree remains at the base.
@@ -3385,6 +3416,13 @@ class Supervisor:
                 for d in failing_details
             )
         )
+        if provider_outage and head_rev:
+            preserved_passed = {
+                k: v for k, v in prev_passed.items()
+                if v == head_rev and k not in new_failed
+            }
+            preserved_passed.update(new_passed)
+            new_passed = preserved_passed
         prev_rounds = int(task.get("review_rounds", 0) or 0)
         review_rounds = prev_rounds if provider_outage else (prev_rounds + 1)
         advisory_capped = False
@@ -3638,6 +3676,15 @@ class Supervisor:
             else:
                 detail = f"no valid receipt (exit {code}, agent produced no stderr)"
             cooled_ev = self._maybe_cool_lane(tid, choice, session, detail)
+            circuit_s = self.cooldowns.record_failure(choice.provider, choice.model, reason or "no valid receipt")
+            if circuit_s is not None:
+                if hasattr(self, "_persist_cooldowns"):
+                    self._persist_cooldowns()
+                self.store.log(
+                    "cascade",
+                    f"{tid}: {choice.provider}/{choice.model} tripped consecutive-failure circuit breaker ({int(circuit_s)}s)",
+                    task=tid,
+                )
             zero_work = self._is_zero_work_error(choice, session, detail)
             if zero_work:
                 self._zero_work_reroute.add(tid)
@@ -3678,6 +3725,19 @@ class Supervisor:
                 preserved = [f for f in findings if not f.startswith("Prior implement attempt ended without a receipt")]
                 detail = "\n".join([note, *preserved[:80]])
             return False, detail, choice.model
+        if result.passed:
+            self.cooldowns.record_success(choice.provider, choice.model)
+        else:
+            fail_reason = (result.findings[0] if result.findings else "stage failed")[:160]
+            circuit_s = self.cooldowns.record_failure(choice.provider, choice.model, fail_reason)
+            if circuit_s is not None:
+                if hasattr(self, "_persist_cooldowns"):
+                    self._persist_cooldowns()
+                self.store.log(
+                    "cascade",
+                    f"{tid}: {choice.provider}/{choice.model} tripped consecutive-failure circuit breaker ({int(circuit_s)}s)",
+                    task=tid,
+                )
         return result.passed, "\n".join(result.findings), choice.model
 
     def _maybe_cool_lane(self, tid: str, choice: models.Choice, session: Session, detail: str) -> exhaustion_mod.ExhaustionEvent | None:

@@ -221,6 +221,59 @@ def path_matches(path: str, owns: Iterable[str]) -> bool:
     return False
 
 
+# Static per-model USD prices per 1M tokens: (input, output, cache_read, cache_write).
+MODEL_PRICES_PER_M: dict[str, tuple[float, float, float, float]] = {
+    "claude-opus-5-5": (15.0, 75.0, 1.5, 18.75),
+    "claude-opus-4": (15.0, 75.0, 1.5, 18.75),
+    "claude-sonnet-5-5": (3.0, 15.0, 0.3, 3.75),
+    "claude-sonnet-4": (3.0, 15.0, 0.3, 3.75),
+    "claude-haiku-4": (0.8, 4.0, 0.08, 1.0),
+    "gemini-4-neon-high": (1.25, 10.0, 0.3125, 1.25),
+    "gemini-4-neon": (1.25, 10.0, 0.3125, 1.25),
+    "gemini-4-hydrogen": (0.3, 2.5, 0.075, 0.3),
+    "gemini-2.5-pro": (1.25, 10.0, 0.3125, 1.25),
+    "gemini-2.5-flash": (0.3, 2.5, 0.075, 0.3),
+    "glm-5.3-flash": (0.1, 0.4, 0.025, 0.1),
+    "glm-5.3": (0.5, 2.0, 0.125, 0.5),
+    "kimi-k3.1-pro": (0.6, 2.5, 0.15, 0.6),
+    "gpt-5": (2.5, 10.0, 0.625, 2.5),
+    "anthropic-local-": (0.0, 0.0, 0.0, 0.0),
+    "simulator": (0.0, 0.0, 0.0, 0.0),
+}
+
+
+def estimate_cost_usd(
+    model: str | None,
+    *,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+    cache_read: int | None = None,
+    cache_write: int | None = None,
+) -> float | None:
+    """Estimate USD cost from `MODEL_PRICES_PER_M` when `model` and any token count are known."""
+    if not model:
+        return None
+    if all(v is None for v in (input_tokens, output_tokens, cache_read, cache_write)):
+        return None
+    key = str(model).strip().lower()
+    rates = MODEL_PRICES_PER_M.get(key)
+    if rates is None:
+        for prefix, cand in MODEL_PRICES_PER_M.items():
+            if key.startswith(prefix):
+                rates = cand
+                break
+    if rates is None:
+        return None
+    in_r, out_r, cr_r, cw_r = rates
+    total = (
+        (input_tokens or 0) * in_r
+        + (output_tokens or 0) * out_r
+        + (cache_read or 0) * cr_r
+        + (cache_write or 0) * cw_r
+    ) / 1_000_000.0
+    return round(total, 6)
+
+
 def _count(value: Any, what: str) -> int | None:
     if value is None:
         return None
@@ -551,6 +604,11 @@ class Tracking:
 
     # ---- cost --------------------------------------------------------------------------
 
+    def count_dispatches(self, task_id: str) -> int:
+        """Return total recorded dispatches for `task_id`."""
+        row = self._one("SELECT COUNT(*) AS n FROM dispatches WHERE task_id=?", (task_id,))
+        return int(row["n"]) if row is not None else 0
+
     def record_cost(self, dispatch_id: int, *, input_tokens: int | None = None,
                     output_tokens: int | None = None, cache_read: int | None = None,
                     cache_write: int | None = None, cost_usd: float | None = None) -> None:
@@ -563,8 +621,20 @@ class Tracking:
         if isinstance(dispatch_id, bool) or not isinstance(dispatch_id, int):
             raise InvalidInput("dispatch_id must be an integer")
         with self._tx() as db:
-            if db.execute("SELECT 1 FROM dispatches WHERE id=?", (dispatch_id,)).fetchone() is None:
+            drow = db.execute("SELECT model FROM dispatches WHERE id=?", (dispatch_id,)).fetchone()
+            if drow is None:
                 raise LeaseError(f"dispatch {dispatch_id} is unknown")
+            effective_cost = cost_usd
+            if effective_cost is None and any(c is not None for c in counts):
+                crow = db.execute("SELECT cost_usd FROM costs WHERE dispatch_id=?", (dispatch_id,)).fetchone()
+                if crow is None or crow["cost_usd"] is None:
+                    effective_cost = estimate_cost_usd(
+                        drow["model"],
+                        input_tokens=counts[0],
+                        output_tokens=counts[1],
+                        cache_read=counts[2],
+                        cache_write=counts[3],
+                    )
             db.execute(
                 "INSERT INTO costs (dispatch_id,input_tokens,output_tokens,cache_read,cache_write,cost_usd,"
                 "updated_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(dispatch_id) DO UPDATE SET "
@@ -573,7 +643,7 @@ class Tracking:
                 "cache_read=COALESCE(excluded.cache_read,cache_read),"
                 "cache_write=COALESCE(excluded.cache_write,cache_write),"
                 "cost_usd=COALESCE(excluded.cost_usd,cost_usd),updated_at=excluded.updated_at",
-                (dispatch_id, *counts, cost_usd, _now()))
+                (dispatch_id, *counts, effective_cost, _now()))
 
     # ---- CI and merge -------------------------------------------------------------------
 

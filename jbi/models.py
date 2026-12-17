@@ -72,6 +72,10 @@ class CascadeStatus:
 class ProviderCooldowns:
     """Thread-safe per-provider and per-lane cooldown/exhaustion tracker."""
 
+    CIRCUIT_WINDOW_S: float = 600.0
+    CIRCUIT_THRESHOLD: int = 3
+    CIRCUIT_COOLDOWNS: tuple[float, ...] = (300.0, 900.0, 3600.0)
+
     def __init__(self, clock=time.monotonic, wall_clock=time.time) -> None:
         self._clock = clock
         self._wall_clock = wall_clock
@@ -79,6 +83,48 @@ class ProviderCooldowns:
         self._until: dict[str, float] = {}
         self._meta: dict[str, dict] = {}
         self._expired_reprobes: set[str] = set()
+        self._fail_timestamps: dict[str, list[float]] = {}
+        self._trip_count: dict[str, int] = {}
+
+    def record_failure(self, provider: str, model: str, reason: str = "") -> float | None:
+        """Record a non-passing verdict on `(provider, model)` within a 10-minute window.
+
+        After 3 consecutive failures on a lane, places that lane on exponential cooldown
+        (300s -> 900s -> 3600s) and returns the cooldown duration in seconds.
+        """
+        if not provider or provider == "simulator":
+            return None
+        lane = f"{provider}/{model}" if model else provider
+        cooldown_s: float | None = None
+        with self._lock:
+            now = self._clock()
+            recent = [t for t in self._fail_timestamps.get(lane, ()) if (now - t) <= self.CIRCUIT_WINDOW_S]
+            recent.append(now)
+            if len(recent) >= self.CIRCUIT_THRESHOLD:
+                trips = self._trip_count.get(lane, 0)
+                cooldown_s = self.CIRCUIT_COOLDOWNS[min(trips, len(self.CIRCUIT_COOLDOWNS) - 1)]
+                self._trip_count[lane] = trips + 1
+                self._fail_timestamps[lane] = []
+            else:
+                self._fail_timestamps[lane] = recent
+        if cooldown_s is not None:
+            self.mark(
+                lane,
+                cooldown_s,
+                exhausted=False,
+                reason=reason or "consecutive failures",
+                scope="lane",
+            )
+        return cooldown_s
+
+    def record_success(self, provider: str, model: str) -> None:
+        """Reset consecutive-failure circuit-breaker state for `(provider, model)`."""
+        if not provider:
+            return
+        lane = f"{provider}/{model}" if model else provider
+        with self._lock:
+            self._fail_timestamps.pop(lane, None)
+            self._trip_count.pop(lane, None)
 
     def mark(
         self,
@@ -256,11 +302,15 @@ class ProviderCooldowns:
                 self._until.clear()
                 self._meta.clear()
                 self._expired_reprobes.clear()
+                self._fail_timestamps.clear()
+                self._trip_count.clear()
                 return
             for lane in lanes:
                 self._until.pop(lane, None)
                 self._meta.pop(lane, None)
                 self._expired_reprobes.discard(lane)
+                self._fail_timestamps.pop(lane, None)
+                self._trip_count.pop(lane, None)
 
 
 class ProviderPool:

@@ -973,6 +973,40 @@ def owns_pairing_warnings(task: dict[str, Any]) -> list[Finding]:
     return findings
 
 
+_KNOWN_GOD_FILES: tuple[str, ...] = (
+    "platform-direct-handler.registrar.ts",
+)
+
+
+def god_file_warnings(task: dict[str, Any]) -> list[Finding]:
+    """L032 (warning): warn when `owns` includes a known god-file without a sibling handler file."""
+    tid = str(task.get("id") or "")
+    owns = [str(p).replace("\\", "/") for p in (task.get("owns") or ()) if isinstance(p, str) and p.strip()]
+    if not owns:
+        return []
+    findings: list[Finding] = []
+    for god_name in _KNOWN_GOD_FILES:
+        matched = next((p for p in owns if Path(p).name == god_name), None)
+        if matched is None:
+            continue
+        god_dir = str(Path(matched).parent)
+        has_sibling_handler = any(
+            p != matched
+            and (str(Path(p).parent) == god_dir or "handler" in Path(p).name.lower())
+            and Path(p).name != god_name
+            for p in owns
+        )
+        if not has_sibling_handler:
+            findings.append(Finding(
+                "L032",
+                tid,
+                f"owns includes god-file '{matched}' without a sibling handler file; "
+                f"extract new logic into a sibling handler file instead of growing '{god_name}'",
+                matched,
+            ))
+    return findings
+
+
 def lint_tasks(
     tasks_list: list[dict[str, Any]],
     tree: Tree,
@@ -1042,6 +1076,7 @@ def lint_tasks(
         findings.extend(test_only_unowned_prod_refs(task, tasks, anc, tree))
         findings.extend(lock_in_findings(task, tasks, tree, exports))
         findings.extend(owns_pairing_warnings(task))
+        findings.extend(god_file_warnings(task))
 
     for i, a in enumerate(ids):
         for b in ids[i + 1:]:

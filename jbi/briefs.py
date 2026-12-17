@@ -13,10 +13,12 @@ lines are the findings.
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Iterable
 
 MAX_LINES = 100
 SHARED_DIFF_MAX_CHARS = 32_000
@@ -67,10 +69,11 @@ ROLE_DIRECTIVES: dict[str, tuple[int, str]] = {
                      "OUT_OF_SCOPE [<path>]: <reason> in a FAIL receipt instead of adding workarounds."),
     "verify": (9, "Check the result against the goal and acceptance from outside. "
                   "Do not edit any file."),
-    "review": (10, "Review the diff against main for correctness, quality and readability. "
-                   "Do not edit files. JBI's acceptance stage already passed at HEAD; do not re-run the acceptance command."),
-    "security": (11, "Check the diff for injection, secrets, authentication flaws and unsafe "
-                     "patterns. Do not edit files. JBI's acceptance stage already passed at HEAD; do not re-run the acceptance command."),
+    "review": (10, "Assess the diff against main for correctness, cohesion, DRY, SOLID, N+1 query/loop efficiency, "
+                   "and readability. Do not edit files. JBI's acceptance stage already passed at HEAD; do not re-run the acceptance command."),
+    "security": (11, "Assess the diff for injection, secrets, authentication/authorization flaws, tenant/project scoping on DB queries, "
+                     "fail-closed authz guards, DTO validation, raw secret logging, and unsafe patterns. "
+                     "Do not edit files. JBI's acceptance stage already passed at HEAD; do not re-run the acceptance command."),
     "bootstrap": (12, "Set up the repository only. Write no feature code."),
 }
 
@@ -113,15 +116,67 @@ def _flatten(blocks: list[str]) -> list[str]:
     return [line for block in blocks for line in (str(block).splitlines() or [""])]
 
 
+_SUBPACKAGE_HELPER_DIRS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("tangram-backend/", ("tangram-backend/nest-backend/src/common", "tangram-backend/nest-backend/src/shared")),
+    ("tangram-ui/", ("tangram-ui/lib", "tangram-ui/hooks")),
+    ("tg-ui/", ("tg-ui/src",)),
+    ("tg-module-spec/", ("tg-module-spec/src",)),
+)
+
+
+def _load_matching_exemplars(root: Path, owns: list[str], *, limit: int = 3) -> list[str]:
+    cfg = root / ".jbi" / "exemplars.json"
+    if not cfg.is_file():
+        return []
+    try:
+        raw = json.loads(cfg.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, dict):
+        return []
+    matched: list[str] = []
+    for prefix, paths in raw.items():
+        if not isinstance(prefix, str) or not isinstance(paths, list):
+            continue
+        norm_prefix = prefix.rstrip("/") + "/"
+        if owns and not any(o.startswith(norm_prefix) or o == prefix.rstrip("/") for o in owns):
+            continue
+        for rel in paths:
+            if not isinstance(rel, str) or not rel.strip():
+                continue
+            if (root / rel).is_file() and rel not in matched:
+                matched.append(rel)
+                if len(matched) >= limit:
+                    return matched
+    return matched
+
+
 def discover_shared_helpers(repo: Path | None,
+                            owns: Iterable[str] | None = None,
                             search_dirs: tuple[str, ...] = ("shared", "src/shared", "lib/shared"),
                             max_items: int = 12) -> list[str]:
-    """Scan common shared-helper directories so smaller models reuse existing utilities."""
+    """Scan shared-helper directories (including monorepo sub-packages for `owns`) and `.jbi/exemplars.json`."""
     if repo is None or not Path(repo).is_dir():
         return []
     root = Path(repo)
+    owns_list = [str(p).replace("\\", "/").lstrip("./") for p in (owns or ()) if isinstance(p, str) and p.strip()]
+    dirs: list[str] = []
+    for prefix, sub_dirs in _SUBPACKAGE_HELPER_DIRS:
+        if any(o.startswith(prefix) for o in owns_list):
+            for d in sub_dirs:
+                if d not in dirs:
+                    dirs.append(d)
+    for d in search_dirs:
+        if d not in dirs:
+            dirs.append(d)
+
     found: list[str] = []
-    for rel_dir in search_dirs:
+    for ex in _load_matching_exemplars(root, owns_list, limit=3):
+        found.append(f"exemplar: {ex}")
+        if len(found) >= max_items:
+            return found
+
+    for rel_dir in dirs:
         base = root / rel_dir
         if not base.is_dir():
             continue
@@ -131,9 +186,11 @@ def discover_shared_helpers(repo: Path | None,
             if any(part.startswith(".") or part == "node_modules" or part == "__pycache__" for part in path.parts):
                 continue
             if path.suffix.lower() in (".ts", ".tsx", ".js", ".mjs", ".py", ".h", ".hpp"):
-                found.append(str(path.relative_to(root)))
-                if len(found) >= max_items:
-                    return found
+                rel_str = str(path.relative_to(root))
+                if rel_str not in found:
+                    found.append(rel_str)
+                    if len(found) >= max_items:
+                        return found
     return found
 
 
@@ -175,9 +232,11 @@ def build_shared_diff_block(
 
     stat = _git("diff", "--stat", f"{base_ref}..HEAD").strip()
     diff = _git("diff", "--no-color", "-U3", f"{base_ref}..HEAD").strip()
+    numstat = _git("diff", "--numstat", f"{base_ref}..HEAD").strip()
     if not stat and not diff:
         stat = _git("diff", "--stat", f"{base_ref}...HEAD").strip()
         diff = _git("diff", "--no-color", "-U3", f"{base_ref}...HEAD").strip()
+        numstat = _git("diff", "--numstat", f"{base_ref}...HEAD").strip()
     if not stat and not diff:
         return ""
     header = f"## Shared Task Diff ({base_ref}..HEAD)\n"
@@ -190,6 +249,21 @@ def build_shared_diff_block(
     overhead = len(prefix) + len(diff_open) + len(diff_close)
     remaining = max(0, max_chars - overhead)
     if len(diff) > remaining:
+        index_lines: list[str] = []
+        for row in numstat.splitlines():
+            parts = row.split("\t")
+            if len(parts) >= 3:
+                added, deleted, fpath = parts[0], parts[1], parts[2]
+                index_lines.append(f"- {fpath} (+{added}/-{deleted})")
+        if index_lines:
+            index_section = (
+                "### Complete Per-File Diff Index (diff truncated; use read_file on omitted files)\n"
+                + "\n".join(index_lines)
+                + "\n"
+            )
+            prefix = header + index_section + stat_section
+            overhead = len(prefix) + len(diff_open) + len(diff_close)
+            remaining = max(0, max_chars - overhead)
         trunc_note = "\n... [diff truncated at shared prefix cap]"
         keep = max(0, remaining - len(trunc_note))
         diff_body = diff[:keep] + trunc_note
