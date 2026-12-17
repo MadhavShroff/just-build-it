@@ -3577,28 +3577,32 @@ class Supervisor:
 
     def _select_with_slot(self, state: dict, role: str, *, task: dict | None = None,
                           attempts: int = 0, stage: str | None = None) -> tuple[models.Choice, model_slots.ModelSlotLease]:
-        """Select the first cascade model with a free cross-wave concurrency slot, waiting if all rungs are capped and full."""
+        """Select the first healthy cascade model with a free cross-wave concurrency slot.
+
+        Walks the role's ordered priority queue `[rung_0, rung_1, ...]`, skipping any
+        cooling/exhausted rung or any rung whose concurrency cap is currently full,
+        and atomically acquires the first available slot. Only waits/blocks when
+        every healthy rung in the queue is at cap.
+        """
         tid = str((task or {}).get("id") or "")
         while True:
             run_id = str(state.get("run", {}).get("id") or "")
-            skip_models: set[str] = set()
-            last_choice: models.Choice | None = None
-            for _ in range(16):
-                choice = models.select(
-                    state, role, stage=stage, task=task, attempts=attempts,
-                    pool=self.provider_pool, cooldowns=self.cooldowns,
-                    skip_models=skip_models or None,
-                )
-                last_choice = choice
-                key = f"{choice.provider}/{choice.model}".lower()
-                if key in skip_models:
-                    break
-                lease = self.model_slots.try_acquire(choice.provider, choice.model, task_id=tid, run_id=run_id)
-                if lease is not None:
-                    return choice, lease
-                skip_models.add(key)
-                skip_models.add(choice.model.lower())
-            assert last_choice is not None
+            candidates = models.ordered_candidates(
+                state, role, stage=stage, task=task, attempts=attempts,
+                pool=self.provider_pool, cooldowns=self.cooldowns,
+            )
+            acquired = self.model_slots.try_acquire_priority(
+                [(c.provider, c.model) for c in candidates],
+                task_id=tid,
+                run_id=run_id,
+            )
+            if acquired is not None:
+                idx, lease = acquired
+                return candidates[idx], lease
+            last_choice = candidates[0] if candidates else models.select(
+                state, role, stage=stage, task=task, attempts=attempts,
+                pool=self.provider_pool, cooldowns=self.cooldowns,
+            )
             if self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid):
                 return last_choice, model_slots.ModelSlotLease(provider=last_choice.provider, model=last_choice.model)
             time.sleep(max(0.02, float(self._slot_poll_interval)))

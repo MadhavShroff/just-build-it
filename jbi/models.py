@@ -748,6 +748,78 @@ def select(state: dict, role: str, *, task: dict | None = None, attempts: int = 
     return _choice(provider, catalog()["providers"][provider]["models"][tier], tier)
 
 
+def ordered_candidates(
+    state: dict,
+    role: str,
+    *,
+    task: dict | None = None,
+    attempts: int = 0,
+    pool: ProviderPool | None = None,
+    cooldowns: ProviderCooldowns | None = None,
+    skip_models: set[str] | None = None,
+    stage: str | None = None,
+) -> list[Choice]:
+    """Return the ordered priority queue of healthy `Choice` candidates for `role`/`stage`.
+
+    Walks the role's configured cascade (or task `prefer` list) in priority order,
+    skipping disabled, cooling/exhausted, skipped, and banned (`gemini-4-carbon-*`)
+    rungs. A hard `pin` returns only the pinned choice. Falls back to `[select(...)]`
+    when no explicit cascade/prefer list yields a healthy rung.
+    """
+    profile = state["config"]["profile"]
+    override = (task or {}).get("override") or {}
+    profile = override.get("profile") or profile
+    tier = rigor.tier_for(profile, role, attempts, complexity=(task or {}).get("complexity"))
+
+    pinned = override.get("pin")
+    if isinstance(pinned, dict) and pinned.get("provider") and pinned.get("model"):
+        return [_choice(str(pinned["provider"]).strip().lower(), str(pinned["model"]), tier)]
+
+    cascade = cascade_for_role(state, role, stage=stage)
+    has_cascade = isinstance(cascade, list) and bool(cascade)
+    prefer = cascade if has_cascade else override.get("prefer")
+    if isinstance(prefer, list) and prefer:
+        prefer_up = _cascade_usable(state)
+        out: list[Choice] = []
+        seen: set[tuple[str, str]] = set()
+        for want in prefer:
+            if not isinstance(want, dict):
+                continue
+            provider = str(want.get("provider") or "").strip().lower()
+            if not provider or provider not in prefer_up:
+                continue
+            raw_model = want.get("model")
+            model = str(raw_model or catalog()["providers"][provider]["models"][tier])
+            if "gemini-4-carbon" in model.casefold():
+                continue
+            if cooldowns is not None and (cooldowns.cooling(f"{provider}/{model}") or cooldowns.cooling(provider)):
+                continue
+            if skip_models:
+                p_low, m_low = provider.lower(), model.strip().lower()
+                if f"{p_low}/{m_low}" in skip_models or m_low in skip_models:
+                    continue
+            key = (provider, model)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(_choice(provider, model, tier))
+        if out:
+            return out
+
+    return [
+        select(
+            state,
+            role,
+            task=task,
+            attempts=attempts,
+            pool=pool,
+            cooldowns=cooldowns,
+            skip_models=skip_models,
+            stage=stage,
+        )
+    ]
+
+
 def parse_cascade(spec: str | list[dict]) -> list[dict[str, str]]:
     """Parse a live or startup cascade specification into normalized {provider, model} entries.
 

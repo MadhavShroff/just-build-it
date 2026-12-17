@@ -15,7 +15,7 @@ import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 DEFAULT_SLOTS_DIR = Path.home() / ".just-build-it" / "model-slots"
 DEFAULT_CAPS_FILE = Path.home() / ".just-build-it" / "model-caps.json"
@@ -168,6 +168,25 @@ class ModelSlotPool:
             except OSError:
                 pass
             return ModelSlotLease(provider=provider, model=model, slot=idx, fd=fd, path=lock_path)
+        return None
+
+    def try_acquire_priority(
+        self,
+        candidates: Iterable[tuple[str, str]],
+        *,
+        task_id: str = "",
+        run_id: str = "",
+    ) -> tuple[int, ModelSlotLease] | None:
+        """Atomically acquire a slot on the first available `(provider, model)` in priority order.
+
+        Each candidate is tested and acquired in one OS `fcntl.flock(LOCK_EX | LOCK_NB)` call
+        (no check-then-acquire TOCTOU race). Returns `(index, lease)` for the first candidate
+        with a free slot (or no cap), or `None` when every candidate is currently at cap.
+        """
+        for idx, (provider, model) in enumerate(candidates):
+            lease = self.try_acquire(provider, model, task_id=task_id, run_id=run_id)
+            if lease is not None:
+                return idx, lease
         return None
 
     def snapshot(self) -> dict[str, dict[str, Any]]:
