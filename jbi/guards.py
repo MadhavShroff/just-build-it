@@ -499,6 +499,30 @@ def _check_intra_diff_duplication(file_texts: dict[str, str]) -> list[str]:
     return findings
 
 
+_HUNK_NEW_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_FINDING_LINE_RE = re.compile(r"^[^:]+:(\d+):")
+
+
+def _git_changed_line_numbers(worktree: Path, rel: str) -> set[int] | None:
+    """Return 1-based line numbers added or modified vs HEAD for `rel`, or None if untracked/unavailable."""
+    try:
+        diff = wt.git(worktree, "diff", "-U0", "HEAD", "--", rel, check=False)
+    except Exception:
+        return None
+    if not diff:
+        return set()
+    changed: set[int] = set()
+    for line in diff.splitlines():
+        m = _HUNK_NEW_RE.match(line)
+        if not m:
+            continue
+        start = int(m.group(1))
+        count = int(m.group(2)) if m.group(2) is not None else 1
+        for ln in range(start, start + max(count, 0)):
+            changed.add(ln)
+    return changed
+
+
 def check_code_quality(worktree: Path, changed_paths: Iterable[str]) -> list[str]:
     """Run deterministic AST/static quality gates on changed/added .ts, .tsx, and .py files."""
     findings: list[str] = []
@@ -529,9 +553,17 @@ def check_code_quality(worktree: Path, changed_paths: Iterable[str]) -> list[str
             )
         is_test = _is_test_source(rel)
         if suffix == ".py":
-            findings.extend(_check_python_quality(rel, text, is_test=is_test))
+            file_findings = _check_python_quality(rel, text, is_test=is_test)
         else:
-            findings.extend(_check_ts_quality(rel, text, is_test=is_test))
+            file_findings = _check_ts_quality(rel, text, is_test=is_test)
+        if old_lines is not None and file_findings:
+            changed_lines = _git_changed_line_numbers(worktree, rel)
+            if changed_lines is not None:
+                file_findings = [
+                    f for f in file_findings
+                    if (m := _FINDING_LINE_RE.match(f)) and int(m.group(1)) in changed_lines
+                ]
+        findings.extend(file_findings)
 
     non_test_texts = {rel: text for rel, text in file_texts.items() if not _is_test_source(rel)}
     if len(non_test_texts) >= 2:
