@@ -3156,8 +3156,8 @@ class Supervisor:
                 self._task_update(tid, resume_after=stage_name if transient_merge_infra else None)
                 return
 
-    def _task_dispatch_count(self, tid: str, task: dict | None = None) -> int:
-        """Return total dispatches recorded for `tid` from tracking and task state."""
+    def _raw_llm_dispatch_count(self, tid: str, task: dict | None = None) -> int:
+        """Return cumulative LLM dispatches recorded for `tid`."""
         count = 0
         tracking = getattr(self, "tracking", None)
         if tracking is not None and hasattr(tracking, "count_dispatches"):
@@ -3168,6 +3168,12 @@ class Supervisor:
         if isinstance(task, dict):
             count = max(count, int(task.get("total_dispatches") or 0))
         return count
+
+    def _task_dispatch_count(self, tid: str, task: dict | None = None) -> int:
+        """Return LLM dispatches for `tid` since the last operator retry anchor."""
+        raw = self._raw_llm_dispatch_count(tid, task)
+        anchor = int((task or {}).get("retry_dispatches_anchor", 0) or 0) if isinstance(task, dict) else 0
+        return max(0, raw - anchor)
 
     def _reclaim_worktree(self, tid: str, worktree: Path) -> None:
         """Release a clean lease. Its detached worktree remains at the base.
@@ -5071,6 +5077,7 @@ class Supervisor:
         else:
             task_doc = self.store.read(f"/plan/tasks/{task}") or {}
             cur_attempts = int(task_doc.get("attempts", 0) or 0)
+            cur_dispatches = self._raw_llm_dispatch_count(task, task_doc)
             if task_doc.get("status") == "awaiting_review":
                 self._refresh_review_lanes_for_task(task_doc)
                 self._task_update(
@@ -5078,6 +5085,7 @@ class Supervisor:
                     status="awaiting_review",
                     stage_stall_count=0,
                     retry_attempts_anchor=cur_attempts,
+                    retry_dispatches_anchor=cur_dispatches,
                     review_rounds=0,
                     waiting_reason=None,
                     paused_by=None,
@@ -5086,7 +5094,7 @@ class Supervisor:
                 )
             else:
                 # Retry: back to implement. Attempts and attempt_history stay for escalation;
-                # consecutive stage_stall_count and retry_attempts_anchor reset so a user retry gets a fresh window.
+                # consecutive stage_stall_count and retry anchors reset so a user retry gets a fresh window.
                 self._task_update(
                     task,
                     status="ready",
@@ -5097,6 +5105,7 @@ class Supervisor:
                     waiting_reason=None,
                     stage_stall_count=0,
                     retry_attempts_anchor=cur_attempts,
+                    retry_dispatches_anchor=cur_dispatches,
                     review_rounds=0,
                     paused_by=None,
                     paused_from=None,

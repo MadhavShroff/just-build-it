@@ -604,9 +604,16 @@ class Tracking:
 
     # ---- cost --------------------------------------------------------------------------
 
-    def count_dispatches(self, task_id: str) -> int:
-        """Return total recorded dispatches for `task_id`."""
-        row = self._one("SELECT COUNT(*) AS n FROM dispatches WHERE task_id=?", (task_id,))
+    def count_dispatches(self, task_id: str, *, llm_only: bool = True) -> int:
+        """Return total recorded dispatches for `task_id` (LLM dispatches only by default)."""
+        if llm_only:
+            row = self._one(
+                "SELECT COUNT(*) AS n FROM dispatches WHERE task_id=? "
+                "AND model IS NOT NULL AND model <> '' AND model <> 'acceptance'",
+                (task_id,),
+            )
+        else:
+            row = self._one("SELECT COUNT(*) AS n FROM dispatches WHERE task_id=?", (task_id,))
         return int(row["n"]) if row is not None else 0
 
     def record_cost(self, dispatch_id: int, *, input_tokens: int | None = None,
