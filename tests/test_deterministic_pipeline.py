@@ -780,6 +780,42 @@ def test_check_mechanical_methodology_pass_and_failure_modes(tmp_path: Path) -> 
     assert any("unresolved conflict markers" in f for f in marker_findings)
 
 
+def test_mechanical_methodology_prefers_origin_base_over_stale_local_branch(tmp_path: Path) -> None:
+    origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    # Seed a 900-line file on both local develop and origin/develop.
+    big = repo / "src" / "big.ts"
+    big.parent.mkdir(parents=True, exist_ok=True)
+    big.write_text("\n".join(f"export const v{i} = {i};" for i in range(900)) + "\n", encoding="utf-8")
+    wt.commit_all(repo, "seed 900-line big.ts")
+    _git(repo, "push", "-q", "origin", "develop:develop")
+    stale_local_sha = wt.head(repo, "develop")
+
+    # Advance origin/develop by +300 lines, leaving local `develop` stale.
+    origin_sha = _advance_origin(
+        tmp_path,
+        origin,
+        {"src/big.ts": "\n".join(f"export const v{i} = {i};" for i in range(1200)) + "\n"},
+        branch="develop",
+    )
+    _git(repo, "fetch", "-q", "origin")
+    assert wt.head(repo, "develop") == stale_local_sha
+
+    # Task branch based on origin/develop adds only +1 line + a test file.
+    worktree = wt.create_worktree(repo, "T-ORIGIN", origin_sha, tmp_path / "worktrees")
+    (worktree / "src" / "big.ts").write_text(
+        (worktree / "src" / "big.ts").read_text(encoding="utf-8") + "export const extra = 1;\n",
+        encoding="utf-8",
+    )
+    (worktree / "src" / "big.spec.ts").write_text("test('extra', () => {});\n", encoding="utf-8")
+    wt.commit_all(worktree, "add 1 line to big.ts")
+
+    assert guards._resolve_methodology_base(worktree, {"id": "T-ORIGIN"}, base_branch="develop") == "origin/develop"
+    findings = guards.check_mechanical_methodology(
+        worktree, {"id": "T-ORIGIN"}, ["src/big.ts", "src/big.spec.ts"], base_branch="develop"
+    )
+    assert findings == []
+
+
 def test_deterministic_dry_run_and_methodology_audit_in_supervisor(tmp_path: Path) -> None:
     _origin, repo, base = _make_repo_with_origin(tmp_path, branch="develop")
     sup, store = _make_supervisor(

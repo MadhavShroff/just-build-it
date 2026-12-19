@@ -797,15 +797,19 @@ def _resolve_methodology_base(
     """Resolve the best git base ref to diff `HEAD` against for mechanical methodology checks."""
     candidates: list[str] = []
     if base_branch:
-        candidates.extend([base_branch, f"origin/{base_branch}"])
+        b = base_branch.strip()
+        if b and not b.startswith("origin/") and len(b) < 40:
+            candidates.append(f"origin/{b}")
+        if b:
+            candidates.append(b)
     if isinstance(task, dict):
         for key in ("base_branch", "base_commit", "base"):
             val = task.get(key)
             if isinstance(val, str) and val.strip():
                 v = val.strip()
-                candidates.append(v)
                 if not v.startswith("origin/") and len(v) < 40:
                     candidates.append(f"origin/{v}")
+                candidates.append(v)
     candidates.extend(["origin/develop", "develop", "origin/main", "main"])
     seen: set[str] = set()
     for ref in candidates:

@@ -1289,7 +1289,7 @@ def client_command(args: argparse.Namespace) -> int:
                     print(json.dumps(env, indent=2))
                 else:
                     if isinstance(env.get("info"), dict) and not env["info"].get("url"):
-                        env = {**env, "info": {**env["info"], "url": c.base}}
+                        env = {**env, "info": {**env["info"], "url": getattr(c, "url", "")}}
                     print(inspect_cli.format_status_page([(explicit_dir, env)]))
                 return 0
             live = discover_live_runs()
