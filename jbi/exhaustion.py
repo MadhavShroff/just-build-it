@@ -136,6 +136,7 @@ MODEL_SCOPED_LIMIT_RE = re.compile(
     r"|\bseven_day_(?:opus|sonnet)\b"
     r"|\bmodel\s+quota\b"
     r"|\bquota\s+for\s+model\b"
+    r"|third[- ]party\s+usage\s+limit"
     r"|individual\s+quota\s+reached",
     re.IGNORECASE,
 )
@@ -264,7 +265,13 @@ def _short_reason(body: str) -> str:
     return clean[:180] if len(clean) > 180 else clean
 
 
-def _scope_for(body: str) -> str:
+def _scope_for(body: str, provider: str = "") -> str:
+    # Multi-bucket providers (`agy` serves independent Gemini vs third-party Claude/GPT quotas;
+    # `glm` serves remote Z.ai models alongside local Sparky `anthropic-local-inkling-2-mini`)
+    # must cool only the exhausted `provider/model` lane on usage limits so sibling buckets
+    # in the priority queue continue running.
+    if provider in ("agy", "glm"):
+        return "lane"
     if MODEL_SCOPED_LIMIT_RE.search(body) and not ACCOUNT_WIDE_LIMIT_RE.search(body):
         return "lane"
     return "provider"
@@ -312,7 +319,7 @@ def detect_exhaustion(
                 provider=prov,
                 model=mod,
                 lane=lane,
-                scope=_scope_for(body),
+                scope=_scope_for(body, prov),
                 reason=_short_reason(body),
                 reset_seconds=reset_s,
                 cooldown_seconds=reset_s + QUOTA_RESET_MARGIN_S,
@@ -341,7 +348,7 @@ def detect_exhaustion(
             provider=prov,
             model=mod,
             lane=lane,
-            scope="provider" if is_auth else _scope_for(body),
+            scope="provider" if is_auth else _scope_for(body, prov),
             reason=_short_reason(body),
             reset_seconds=reset_s,
             cooldown_seconds=cooldown_s,

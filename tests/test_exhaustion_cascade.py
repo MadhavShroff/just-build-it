@@ -90,8 +90,18 @@ class ExhaustionDetectorTests(unittest.TestCase):
         )
         ev = exhaustion.detect_exhaustion(detail, provider="glm", model="anthropic-glm-5-4", exit_code=1, now=now)
         self.assertIsNotNone(ev)
-        self.assertEqual(ev.scope, "provider")
+        # Lane-scoped so local glm/anthropic-local-inkling-2-mini stays available when Z.ai quota is spent.
+        self.assertEqual(ev.scope, "lane")
         self.assertEqual(ev.reset_seconds, 5400.0)
+
+    def test_agy_third_party_limit_is_lane_scoped(self) -> None:
+        detail = (
+            "ERROR: ProtocolError: agy error: 5-hour third-party usage limit reached. "
+            "Switch to Gemini models or wait for your limit to reset. Resets in 1h10m0s. (exit 1)"
+        )
+        ev = exhaustion.detect_exhaustion(detail, provider="agy", model="claude-opus-5-5-high", exit_code=1)
+        self.assertIsNotNone(ev)
+        self.assertEqual(ev.scope, "lane")
 
     def test_detects_codex_json_usage_limit(self) -> None:
         detail = 'ERROR: HTTP 429: {"error":{"type":"usage_limit_reached","resets_in_seconds":7200}} (exit 1)'
