@@ -2152,7 +2152,22 @@ class LiteHarness(ToolExecutor):
                 if self.on_progress is not None:
                     tool_summary = ",".join(str(b.get("name") or "?") for b in uses)
                     self.on_progress(f"[jbi.lite] task={self.task_id} turn={turn} tools={tool_summary}")
-                results = [self._tool_result(b, deadline) for b in uses]
+                results = []
+                span_entries: list[dict] = []
+                for b in uses:
+                    t0 = time.monotonic()
+                    res = self._tool_result(b, deadline)
+                    dur_ms = int(round((time.monotonic() - t0) * 1000))
+                    results.append(res)
+                    span_entries.append({
+                        "ts": round(time.time(), 3),
+                        "task": self.task_id,
+                        "turn": turn,
+                        "tool": str(b.get("name") or "?"),
+                        "duration_ms": dur_ms,
+                        "is_error": bool(res.get("is_error")),
+                    })
+                self._record_tool_spans(turn, span_entries)
                 self._messages.append({"role": "user", "content": results})
                 if tracked_prompt_tokens:
                     tracked_prompt_tokens += max(1, _value_chars(results) // 4)
@@ -2249,6 +2264,23 @@ class LiteHarness(ToolExecutor):
         result.final_text, result.exit_code, result.timed_out = text, code, timed_out
         self._save(result.turns, text)
         return result
+
+    def _record_tool_spans(self, turn: int, entries: list[dict]) -> None:
+        """Persist per-tool wall-clock latency spans to tool-spans.jsonl and log slow calls (>=500ms)."""
+        if not entries:
+            return
+        if self.checkpoint is not None:
+            try:
+                span_path = self.checkpoint.parent / "tool-spans.jsonl"
+                span_path.parent.mkdir(parents=True, exist_ok=True)
+                with span_path.open("a", encoding="utf-8") as fh:
+                    for entry in entries:
+                        fh.write(json.dumps(entry, separators=(",", ":")) + "\n")
+            except OSError:
+                pass
+        if self.on_progress is not None and any(e["duration_ms"] >= 500 for e in entries):
+            timing = ",".join(f"{e['tool']}:{e['duration_ms']}ms" for e in entries)
+            self.on_progress(f"[jbi.lite] task={self.task_id} turn={turn} tool_spans={timing}")
 
     def _save(self, turns: int, final_text: str) -> None:
         if self.checkpoint is not None:
