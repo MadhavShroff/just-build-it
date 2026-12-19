@@ -1176,13 +1176,43 @@ class Supervisor:
 
     def _needs_llm_dry_run(self, task: dict) -> bool:
         """True when a task requires an LLM dry-run stage (UI/browser service or explicit opt-in)."""
-        if bool(task.get("dry_run_required")):
-            return True
         config = self.store.read("/config") or {}
-        if bool(config.get("always_llm_dry_run")):
-            return True
-        ui_services = {"ui", "ui-standalone", "browser", "storybook"}
-        return any(str(name).strip().lower() in ui_services for name in self._task_services(task))
+        merged_task = dict(task or {})
+        merged_task["services"] = self._task_services(task or {})
+        return rigor.needs_llm_dry_run(merged_task, config=config)
+
+    def _active_service_ports(self, tid: str, task: dict) -> tuple[int | tuple[str, int] | Path, ...]:
+        """Collect active TCP ports or Unix sockets declared or running for `tid`."""
+        endpoints: list[int | tuple[str, int] | Path] = []
+        raw_ports = (task or {}).get("service_ports") or ()
+        for item in raw_ports:
+            if isinstance(item, int) and not isinstance(item, bool) and 0 < item < 65536:
+                endpoints.append(item)
+            elif (
+                isinstance(item, (list, tuple))
+                and len(item) == 2
+                and isinstance(item[0], str)
+                and isinstance(item[1], int)
+                and not isinstance(item[1], bool)
+                and 0 < item[1] < 65536
+            ):
+                endpoints.append((item[0], item[1]))
+            elif isinstance(item, str) and item.strip():
+                if item.strip().isdigit():
+                    endpoints.append(int(item.strip()))
+                else:
+                    endpoints.append(Path(item.strip()))
+        svc_mgr = getattr(self, "services", None)
+        leases = getattr(svc_mgr, "leases", None) if svc_mgr is not None else None
+        if isinstance(leases, dict):
+            lease = leases.get(tid)
+            running_map = getattr(lease, "running", None) if lease is not None else None
+            if isinstance(running_map, dict):
+                for r in running_map.values():
+                    sock = getattr(r, "socket", None)
+                    if isinstance(sock, Path):
+                        endpoints.append(sock)
+        return tuple(endpoints)
 
     @property
     def repo(self) -> Path:
@@ -2985,6 +3015,9 @@ class Supervisor:
                     self._reclaim_worktree(tid, worktree)
                     self._progress()
                     return
+                if stage.name == "implement" and not hit and (worktree / ".git").exists():
+                    pinned_impl = wt._RUNTIME_GIT.get(Path(worktree).resolve())
+                    self._maybe_refresh_derived_pins(tid, worktree, pinned_impl)
                 self._record_hit(tid, key, stage, ok, detail, model, worktree)
                 if stage.name == "implement" and not hit:
                     made = wt.head(worktree, "HEAD")
@@ -3566,12 +3599,85 @@ class Supervisor:
         if stage.name == rigor.REVIEW_CASCADE_STAGE:
             return self._parallel_gate_fanout(task, level, worktree, findings)
         if stage.name == rigor.DRY_RUN_STAGE and not self._needs_llm_dry_run(task):
+            base_branch = self._sync_base_branch(level)
+            wt_root = Path(worktree)
+            mech_findings: list[str] = []
+            if (wt_root / ".git").exists():
+                repo_root = Path(self.repo).resolve() if self.repo else None
+                same_base_repo = (
+                    repo_root is not None
+                    and wt_root.resolve() == repo_root
+                    and not task.get("owns")
+                    and wt.current_branch_or_none(wt_root) == base_branch
+                )
+                if same_base_repo:
+                    dirty = [
+                        p for p in wt.dirty_paths(wt_root)
+                        if p != ".yarn/install-state.gz" and not p.endswith("/.yarn/install-state.gz")
+                    ]
+                    if dirty:
+                        mech_findings.append(f"working tree is not clean: {', '.join(dirty[:10])}")
+                    markers = wt.has_conflict_markers(wt_root)
+                    if markers:
+                        mech_findings.append(f"unresolved conflict markers in {', '.join(markers[:10])}")
+                    if not wt.head(wt_root, "HEAD"):
+                        mech_findings.append("missing valid HEAD commit")
+                else:
+                    mech_findings = guards.check_mechanical_methodology(
+                        wt_root,
+                        task,
+                        task.get("owns") or (),
+                        base_branch=base_branch,
+                    )
+            if mech_findings:
+                detail = "dry-run (host): " + "; ".join(mech_findings)
+                self.store.log("task", f"{tid}: deterministic host dry-run failed — {detail}", task=tid)
+                return False, detail, None
             self.store.log(
                 "task",
-                f"{tid}: skipping LLM dry-run on non-UI task (deterministic host pre-flight runs before merge)",
+                f"{tid}: skipping LLM dry-run on non-UI task (deterministic host mechanical checks passed)",
                 task=tid,
             )
-            return True, "dry-run skipped: deterministic host pre-flight covers non-UI task", None
+            return True, "dry-run skipped: deterministic host mechanical checks passed", None
+        if stage.name == rigor.METHODOLOGY_AUDIT_STAGE:
+            base_branch = self._sync_base_branch(level)
+            wt_root = Path(worktree)
+            if (wt_root / ".git").exists():
+                mech_findings = guards.check_mechanical_methodology(
+                    wt_root,
+                    task,
+                    task.get("owns") or (),
+                    base_branch=base_branch,
+                )
+                if mech_findings:
+                    detail = "methodology-audit (host): " + "; ".join(mech_findings)
+                    self.store.log("task", f"{tid}: deterministic host methodology-audit failed — {detail}", task=tid)
+                    return False, detail, None
+            touches_tier2 = self._task_touches_tier2(wt_root, task, base_branch)
+            if not rigor.needs_llm_methodology_audit(task, touches_tier2=touches_tier2):
+                self.store.log(
+                    "task",
+                    f"{tid}: deterministic host methodology-audit passed (LLM skipped on non-tier-2 task)",
+                    task=tid,
+                )
+                return True, "methodology-audit (host): deterministic mechanical checks passed", None
+        if stage.role == "implement" and not bool(self.store.read("/config/dry_run")):
+            repo_path = self.repo if self.repo and (Path(self.repo) / ".git").exists() else None
+            if repo_path is not None or (Path(worktree) / ".git").exists():
+                pre_ok, pre_notes = wt.preflight_worktree(
+                    worktree,
+                    repo_path,
+                    service_ports=self._active_service_ports(tid, task),
+                    task=tid,
+                    base=self._sync_base_branch(level),
+                    expected_head=task.get("commit"),
+                )
+                if not pre_ok:
+                    detail = "worktree preflight failed: " + "; ".join(pre_notes)
+                    self.store.log("task", f"{tid}: {detail}", task=tid)
+                    return False, detail, None
+                if pre_notes:
+                    self.store.log("task", f"{tid}: worktree preflight: {'; '.join(pre_notes)}", task=tid)
         if stage.role == "implement" and task.get("frontier_escalate"):
             frontier_choice = self._select_frontier_choice(self.store.snapshot()[1])
             return self._agent_stage(task, stage, worktree, findings, forced_choice=frontier_choice)
@@ -3661,6 +3767,7 @@ class Supervisor:
             return False, detail, None
 
         task_touches_tier2 = self._task_touches_tier2(worktree, task, base_branch)
+        needs_llm_methodology = rigor.needs_llm_methodology_audit(task, touches_tier2=task_touches_tier2)
         stages = rigor.parallel_gate_stages(level, task=task, touches_tier2=task_touches_tier2)
         if not stages:
             stages = rigor.review_stages()
@@ -3668,6 +3775,34 @@ class Supervisor:
             level in ("high", "xhigh")
             and all(s.name != rigor.METHODOLOGY_AUDIT_STAGE for s in stages)
         )
+
+        # Deterministic host mechanical checks run for methodology-audit on every real git worktree.
+        mech_checked = level in ("high", "xhigh") and (Path(worktree) / ".git").exists()
+        mech_findings: list[str] = (
+            guards.check_mechanical_methodology(
+                worktree,
+                task,
+                task.get("owns") or (),
+                base_branch=base_branch,
+            )
+            if mech_checked
+            else []
+        )
+        mech_failed = bool(mech_findings)
+        host_results: dict[str, tuple[bool, str, str | None]] = {}
+        if any(s.name == rigor.METHODOLOGY_AUDIT_STAGE for s in stages):
+            if mech_failed:
+                host_results[rigor.METHODOLOGY_AUDIT_STAGE] = (
+                    False,
+                    "methodology-audit (host): " + "; ".join(mech_findings),
+                    None,
+                )
+            elif not needs_llm_methodology:
+                host_results[rigor.METHODOLOGY_AUDIT_STAGE] = (
+                    True,
+                    "methodology-audit (host): deterministic mechanical checks passed",
+                    None,
+                )
 
         prev_passed: dict[str, str] = dict(task.get("passed_gates") or {})
         prev_failed: set[str] = set(task.get("failed_gates") or ())
@@ -3685,6 +3820,8 @@ class Supervisor:
         delta_for: dict[str, str | None] = {}
         reused: dict[str, str] = {}
         for stage in stages:
+            if stage.name in host_results:
+                continue
             if smart_retry and stage.name not in prev_failed and prev_passed.get(stage.name) == gate_base:
                 if head_rev and head_rev == gate_base:
                     reused[stage.name] = f"reused from {gate_base[:9]} (same commit)"
@@ -3741,7 +3878,9 @@ class Supervisor:
         new_passed: dict[str, str] = {}
         new_failed: list[str] = []
         for s in stages:
-            if s.name in reused:
+            if s.name in host_results:
+                res = host_results[s.name]
+            elif s.name in reused:
                 res = (True, reused[s.name], None)
             else:
                 res = results.get(s.name, (False, f"{s.name} did not report", None))
@@ -3752,11 +3891,18 @@ class Supervisor:
             else:
                 new_failed.append(s.name)
 
-        self._last_gate_results[tid] = {
+        gate_result_map = {
             s.name: (ok, d) for s, (ok, d, _m) in zip(stages, ordered)
         }
-        passed = all(ok for ok, _detail, _model in ordered)
+        if folded_methodology and mech_failed:
+            mech_detail = "methodology-audit (host): " + "; ".join(mech_findings)
+            gate_result_map[rigor.METHODOLOGY_AUDIT_STAGE] = (False, mech_detail)
+            new_failed.append(rigor.METHODOLOGY_AUDIT_STAGE)
+        self._last_gate_results[tid] = gate_result_map
+        passed = all(ok for ok, _detail, _model in ordered) and not (folded_methodology and mech_failed)
         failing_details = [d for ok, d, _m in ordered if not ok]
+        if folded_methodology and mech_failed:
+            failing_details.append("methodology-audit (host): " + "; ".join(mech_findings))
         provider_outage = (
             not passed
             and bool(failing_details)
@@ -3777,7 +3923,7 @@ class Supervisor:
         prev_rounds = int(task.get("review_rounds", 0) or 0)
         review_rounds = prev_rounds if provider_outage else (prev_rounds + 1)
         advisory_capped = False
-        if not passed and not provider_outage and review_rounds >= 2:
+        if not passed and not provider_outage and not mech_failed and review_rounds >= 2:
             if failing_details and not any(_has_blocking_severity(d) for d in failing_details):
                 passed = True
                 advisory_capped = True
@@ -3791,19 +3937,36 @@ class Supervisor:
             recorded = dict(self.store.read(f"/plan/tasks/{tid}/stages") or {})
             for s, (s_ok, s_detail, s_model) in zip(stages, ordered):
                 effective_ok = s_ok or advisory_capped
+                provider_label = (
+                    "host"
+                    if s.name in host_results
+                    else ("reused" if s.name in reused else self._stage_provider(tid, s.name, attempt))
+                )
                 recorded[s.name] = {
                     "status": "passed" if effective_ok else "failed",
                     "detail": (f"[advisory-capped round {review_rounds}] {s_detail}" if (advisory_capped and not s_ok) else s_detail)[:2000],
                     "model": s_model,
-                    "provider": self._stage_provider(tid, s.name, attempt) if s.name not in reused else "reused",
+                    "provider": provider_label,
                 }
             if folded_methodology:
-                recorded[rigor.METHODOLOGY_AUDIT_STAGE] = {
-                    "status": "passed" if passed else "failed",
-                    "detail": "folded into review-cascade (standard task)",
-                    "model": None,
-                    "provider": "folded",
-                }
+                if mech_failed:
+                    recorded[rigor.METHODOLOGY_AUDIT_STAGE] = {
+                        "status": "failed",
+                        "detail": ("methodology-audit (host): " + "; ".join(mech_findings))[:2000],
+                        "model": None,
+                        "provider": "host",
+                    }
+                else:
+                    recorded[rigor.METHODOLOGY_AUDIT_STAGE] = {
+                        "status": "passed" if passed else "failed",
+                        "detail": (
+                            "deterministic host mechanical checks passed (folded into review-cascade)"
+                            if mech_checked
+                            else "folded into review-cascade (standard task)"
+                        ),
+                        "model": None,
+                        "provider": "host" if mech_checked else "folded",
+                    }
             ch = (Changes()
                   .set("plan", "tasks", tid, "stages", recorded)
                   .set("plan", "tasks", tid, "passed_gates", new_passed if not advisory_capped else {s.name: head_rev for s in stages if head_rev})
@@ -3816,9 +3979,14 @@ class Supervisor:
         if advisory_capped:
             detail = f"review cap reached (round {review_rounds}): passed with non-blocking advisory notes"
         else:
-            detail = "\n".join(
+            failure_lines = [
                 "%s: %s" % (s.name, d) for s, (ok, d, _m) in zip(stages, ordered) if not ok
-            ) or "all parallel gates passed"
+            ]
+            if folded_methodology and mech_failed:
+                failure_lines.append(
+                    f"{rigor.METHODOLOGY_AUDIT_STAGE}: methodology-audit (host): {'; '.join(mech_findings)}"
+                )
+            detail = "\n".join(failure_lines) or "all parallel gates passed"
         gate_models = ",".join(sorted({m for _ok, _d, m in ordered if m}))
         return passed, detail, gate_models or None
 
@@ -4126,6 +4294,19 @@ class Supervisor:
                         ckpt_path.unlink(missing_ok=True)
             else:
                 if check_syntax:
+                    dirty_for_fix = wt.dirty_paths(worktree)
+                    fixed_files = guards.autofix_worktree_edits(
+                        worktree,
+                        dirty_for_fix,
+                        owns,
+                        source_root=wt.deps_source_root(self.repo),
+                    )
+                    if fixed_files:
+                        self.store.log(
+                            "task",
+                            f"{tid}: host autofix formatted {len(fixed_files)} owned file(s): {', '.join(fixed_files[:5])}",
+                            task=tid,
+                        )
                     guard_errors = guards.validate_worktree_edits(worktree, owns)
                 elif owns:
                     unowned = [p for p in wt.dirty_paths(worktree) if not wt.path_owned(p, owns)]
@@ -4148,6 +4329,13 @@ class Supervisor:
                 self._task_update(tid, commit=sha, receipt=str(receipt))
                 if sha:
                     self.tracking.record_commit(tid, sha)
+                if result is not None and result.passed and (worktree / ".git").exists():
+                    pinned_impl = wt._RUNTIME_GIT.get(Path(worktree).resolve())
+                    refreshed = self._maybe_refresh_derived_pins(tid, worktree, pinned_impl)
+                    if refreshed:
+                        refreshed_sha = wt.head(worktree, "HEAD")
+                        if refreshed_sha:
+                            wip_sha = refreshed_sha
                 if result is not None:
                     ckpt_path.unlink(missing_ok=True)
         elif discard:
@@ -4518,38 +4706,294 @@ class Supervisor:
             self.store.wait(self.store.seq, self.sibling_lease_poll_interval)
         return False
 
-    def _maybe_refresh_derived_pins(self, tid: str, worktree: Path, pinned: tuple | None) -> None:
-        """Run the repo's deterministic pin-refresh hook (if present) after syncing origin/develop."""
-        hook = worktree / "scripts" / "lib" / "ops" / "refresh-a02-rc-pin.mjs"
-        if not hook.is_file():
+    def _host_commit_paths(
+        self,
+        worktree: Path,
+        pinned: tuple | None,
+        paths: list[str],
+        message: str,
+    ) -> str | None:
+        """Stage and commit ONLY `paths` on the host with `--no-verify`. Returns new HEAD or None."""
+        if not paths:
+            return None
+        wt_root = Path(worktree).resolve()
+        if pinned is not None:
+            add_proc = wt.trusted_git(*pinned, wt_root, "add", "--", *paths, check=False, result=True)
+            if add_proc.returncode != 0:
+                return None
+            commit_proc = wt.trusted_git(
+                *pinned, wt_root, "commit", "--no-verify", "--only", "-m", message, "--", *paths,
+                check=False, result=True,
+            )
+            if commit_proc.returncode != 0:
+                return None
+        else:
+            add_proc = subprocess.run(
+                ["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-C", str(wt_root), "add", "--", *paths],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, env=wt._host_env(),
+            )
+            if add_proc.returncode != 0:
+                return None
+            commit_proc = subprocess.run(
+                ["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-c", "commit.gpgSign=false",
+                 "-C", str(wt_root), "commit", "--no-verify", "--only", "-m", message, "--", *paths],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, env=wt._host_env(),
+            )
+            if commit_proc.returncode != 0:
+                return None
+        return wt.head(wt_root, "HEAD")
+
+    @staticmethod
+    def _revert_uncommitted_paths(worktree: Path, paths: list[str]) -> None:
+        """Best-effort revert of newly dirtied tracked/untracked files without touching unrelated edits."""
+        wt_root = Path(worktree).resolve()
+        for rel in paths:
+            tracked = wt.git(wt_root, "ls-files", "--error-unmatch", "--", rel, check=False)
+            if tracked:
+                wt.git(wt_root, "checkout", "--", rel, check=False)
+            else:
+                target = wt_root / rel
+                try:
+                    if target.is_file() or target.is_symlink():
+                        target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _widen_host_additive_owns(self, tid: str, paths: list[str]) -> None:
+        """Best-effort widen `owns` (and lease) for host-refreshed additive pin/registry paths."""
+        if not paths or self.store.read(f"/plan/tasks/{tid}") is None:
+            return
+        cur_owns = list(self.store.read(f"/plan/tasks/{tid}/owns") or [])
+        additive = self._additive_paths()
+        to_add = [
+            p for p in paths
+            if not wt.path_owned(p, cur_owns) and (not additive or tracking_mod.is_additive_path(p, additive))
+        ]
+        if not to_add:
             return
         try:
-            proc = subprocess.run(
-                ["node", str(hook)],
-                cwd=str(worktree), capture_output=True, text=True,
-                stdin=subprocess.DEVNULL, timeout=30, env=wt._host_env(),
-            )
-            if proc.returncode != 0:
-                return
-            changed = wt.git(worktree, "status", "--porcelain", "--", "tangram-backend/nest-backend/docs/runbooks/a02-auth-deployment.rc.json", check=False).strip()
-            if not changed:
-                return
-            pin_rel = "tangram-backend/nest-backend/docs/runbooks/a02-auth-deployment.rc.json"
-            if pinned is not None:
-                wt.trusted_git(*pinned, Path(worktree).resolve(), "add", pin_rel, check=False)
-                wt.trusted_git(*pinned, Path(worktree).resolve(), "commit", "-m", "chore(jbi): refresh a02-auth-deployment.rc.json storeRegistryHash after develop sync", check=False)
+            if self.tracking.get_task(tid) is not None:
+                self._widen_unleased_or_collect_conflicts(tid, to_add)
             else:
-                subprocess.run(
-                    ["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-c", "commit.gpgSign=false", "-C", str(worktree), "add", pin_rel],
-                    capture_output=True, text=True, stdin=subprocess.DEVNULL, env=wt._host_env(),
-                )
-                subprocess.run(
-                    ["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-c", "commit.gpgSign=false", "-C", str(worktree), "commit", "-m", "chore(jbi): refresh a02-auth-deployment.rc.json storeRegistryHash after develop sync"],
-                    capture_output=True, text=True, stdin=subprocess.DEVNULL, env=wt._host_env(),
-                )
-            self.store.log("git", f"{tid}: deterministically refreshed a02-auth-deployment.rc.json pin after develop sync", task=tid)
+                merged = list(dict.fromkeys([*cur_owns, *to_add]))
+                self._task_update(tid, owns=merged)
         except Exception:
             pass
+
+    @staticmethod
+    def _insert_sorted_tier2_expected_indexes(content: str, missing: list[str]) -> str:
+        """Insert `missing` `*.expected-indexes.ts` paths into `ci-tier2-paths` in sorted order."""
+        lines = content.splitlines()
+        idx_positions = [
+            i for i, raw in enumerate(lines)
+            if raw.split("#", 1)[0].strip().endswith(".expected-indexes.ts")
+        ]
+        if idx_positions and (idx_positions[-1] - idx_positions[0] + 1 == len(idx_positions)):
+            start, end = idx_positions[0], idx_positions[-1] + 1
+            existing_block = [lines[i].strip() for i in range(start, end)]
+            merged_block = sorted(dict.fromkeys([*existing_block, *missing]))
+            new_lines = [*lines[:start], *merged_block, *lines[end:]]
+        elif idx_positions:
+            new_lines = list(lines)
+            for path in sorted(missing):
+                inserted = False
+                for i, raw in enumerate(new_lines):
+                    val = raw.split("#", 1)[0].strip()
+                    if val.endswith(".expected-indexes.ts") and val > path:
+                        new_lines.insert(i, path)
+                        inserted = True
+                        break
+                if not inserted:
+                    last_idx = max(
+                        i for i, raw in enumerate(new_lines)
+                        if raw.split("#", 1)[0].strip().endswith(".expected-indexes.ts")
+                    )
+                    new_lines.insert(last_idx + 1, path)
+        else:
+            new_lines = list(lines)
+            new_lines.extend(sorted(missing))
+        return "\n".join(new_lines) + "\n"
+
+    def _sync_ci_tier2_expected_indexes(
+        self,
+        tid: str,
+        worktree: Path,
+        pinned: tuple | None,
+    ) -> list[str]:
+        """Deterministically append missing `*.expected-indexes.ts` entries to `scripts/lib/ci-tier2-paths`."""
+        tier2_rel = "scripts/lib/ci-tier2-paths"
+        tier2_file = worktree / tier2_rel
+        if not tier2_file.is_file() or tier2_file.is_symlink():
+            return []
+        task_doc = self.store.read(f"/plan/tasks/{tid}") or {}
+        owns = list(task_doc.get("owns") or [])
+        additive = self._additive_paths()
+        if not (wt.path_owned(tier2_rel, owns) or tracking_mod.is_additive_path(tier2_rel, additive)):
+            return []
+
+        base_candidates: list[str] = []
+        base_branch = self._sync_base_branch()
+        if base_branch:
+            base_candidates.extend([f"origin/{base_branch}", base_branch])
+        existing_task = self.tracking.get_task(tid) if hasattr(self, "tracking") and self.tracking is not None else None
+        if isinstance(existing_task, dict) and existing_task.get("base_commit"):
+            base_candidates.append(str(existing_task["base_commit"]))
+        base_ref = next((ref for ref in base_candidates if wt.head(worktree, ref)), None)
+
+        changed_files: list[str] = []
+        if base_ref:
+            raw = wt.git(worktree, "diff", "--name-only", "--diff-filter=AM", f"{base_ref}...HEAD", check=False)
+            changed_files.extend(p.strip() for p in raw.splitlines() if p.strip())
+        else:
+            raw = wt.git(worktree, "show", "--name-only", "--diff-filter=AM", "--pretty=format:", "HEAD", check=False)
+            changed_files.extend(p.strip() for p in raw.splitlines() if p.strip())
+        changed_files.extend(wt.dirty_paths(worktree))
+
+        expected_index_files = sorted({
+            p.replace("\\", "/").lstrip("./")
+            for p in changed_files
+            if p.strip().endswith(".expected-indexes.ts") and (worktree / p.strip()).is_file()
+        })
+        if not expected_index_files:
+            return []
+
+        try:
+            content = tier2_file.read_text(encoding="utf-8")
+        except OSError:
+            return []
+        existing_exact = {
+            raw.split("#", 1)[0].strip().rstrip("/")
+            for raw in content.splitlines()
+            if raw.split("#", 1)[0].strip()
+        }
+        missing = [p for p in expected_index_files if p not in existing_exact]
+        if not missing:
+            return []
+
+        updated = self._insert_sorted_tier2_expected_indexes(content, missing)
+        if updated == content:
+            return []
+        try:
+            tier2_file.write_text(updated, encoding="utf-8")
+        except OSError:
+            return []
+        commit_msg = f"chore(jbi): sync scripts/lib/ci-tier2-paths for {', '.join(missing[:3])}"
+        new_head = self._host_commit_paths(worktree, pinned, [tier2_rel], commit_msg)
+        if not new_head:
+            self._revert_uncommitted_paths(worktree, [tier2_rel])
+            return []
+        if self.store.read(f"/plan/tasks/{tid}") is not None:
+            self._task_update(tid, commit=new_head)
+        if existing_task is not None:
+            self.tracking.record_commit(tid, new_head)
+        self._widen_host_additive_owns(tid, [tier2_rel])
+        self.store.log(
+            "git",
+            f"{tid}: deterministically synced {tier2_rel} (+{len(missing)}: {', '.join(missing[:5])})",
+            task=tid,
+        )
+        return [tier2_rel]
+
+    def _maybe_refresh_derived_pins(self, tid: str, worktree: Path, pinned: tuple | None = None) -> list[str]:
+        """Run repo deterministic pin scripts (`scripts/lib/ops/refresh-*-pin.mjs`) and sync `ci-tier2-paths`."""
+        wt_root = Path(worktree)
+        if not wt_root.is_dir() or not (wt_root / ".git").exists():
+            return []
+        refreshed_paths: list[str] = []
+        ops_dir = wt_root / "scripts" / "lib" / "ops"
+        node_bin = shutil.which("node") or "node"
+        if ops_dir.is_dir():
+            for hook in sorted(ops_dir.glob("refresh-*-pin.mjs")):
+                if not hook.is_file() or hook.is_symlink():
+                    continue
+                pre_dirty = set(wt.dirty_paths(wt_root))
+                try:
+                    proc = subprocess.run(
+                        [node_bin, str(hook)],
+                        cwd=str(wt_root), capture_output=True, text=True,
+                        stdin=subprocess.DEVNULL, timeout=30, env=wt._host_env(),
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    new_dirty = [p for p in wt.dirty_paths(wt_root) if p not in pre_dirty]
+                    if new_dirty:
+                        self._revert_uncommitted_paths(wt_root, new_dirty)
+                    continue
+                new_dirty = [p for p in wt.dirty_paths(wt_root) if p not in pre_dirty]
+                if proc.returncode != 0:
+                    if new_dirty:
+                        self._revert_uncommitted_paths(wt_root, new_dirty)
+                    continue
+                script_changed = [
+                    p for p in new_dirty
+                    if not _is_protected_infra_path(p)
+                    and not p.endswith(".tsbuildinfo")
+                    and p != ".yarn/install-state.gz"
+                    and not p.endswith("/.yarn/install-state.gz")
+                ]
+                if not script_changed:
+                    continue
+                syntax_bad = [p for p in script_changed if guards.check_syntax(wt_root / p) is not None]
+                if syntax_bad:
+                    self._revert_uncommitted_paths(wt_root, script_changed)
+                    continue
+                commit_msg = f"chore(jbi): refresh derived pin via {hook.name} ({', '.join(script_changed[:3])})"
+                new_head = self._host_commit_paths(wt_root, pinned, script_changed, commit_msg)
+                if not new_head:
+                    self._revert_uncommitted_paths(wt_root, script_changed)
+                    continue
+                if self.store.read(f"/plan/tasks/{tid}") is not None:
+                    self._task_update(tid, commit=new_head)
+                if hasattr(self, "tracking") and self.tracking is not None and self.tracking.get_task(tid) is not None:
+                    self.tracking.record_commit(tid, new_head)
+                self._widen_host_additive_owns(tid, script_changed)
+                refreshed_paths.extend(script_changed)
+                self.store.log(
+                    "git",
+                    f"{tid}: deterministically refreshed derived pin via {hook.name} ({', '.join(script_changed)})",
+                    task=tid,
+                )
+
+        try:
+            tier2_synced = self._sync_ci_tier2_expected_indexes(tid, wt_root, pinned)
+            refreshed_paths.extend(tier2_synced)
+        except Exception:
+            pass
+        return refreshed_paths
+
+    def _post_sync_refresh(
+        self,
+        tid: str,
+        worktree: Path,
+        pinned: tuple | None,
+        head_before: str | None,
+    ) -> str | None:
+        """Refresh derived pins, rebuild changed workspace library `dist/` dirs, and purge tsbuildinfo after sync."""
+        self._maybe_refresh_derived_pins(tid, worktree, pinned)
+        head_after = wt.head(worktree, "HEAD")
+        source_root = wt.deps_source_root(self.repo)
+        rebuilt: list[str] = []
+        if head_before and head_after and head_before != head_after:
+            rebuilt = wt.rebuild_changed_workspace_dists(
+                worktree,
+                head_before,
+                head_after,
+                source_root=source_root,
+            )
+            if rebuilt:
+                self.store.log(
+                    "git",
+                    f"{tid}: deterministically rebuilt changed workspace dist(s) after sync: {', '.join(rebuilt)}",
+                    task=tid,
+                )
+        extra_rebuilt = wt.refresh_linked_workspace_dists(worktree, source_root=source_root)
+        if extra_rebuilt:
+            self.store.log(
+                "git",
+                f"{tid}: refreshed linked workspace dist(s): {', '.join(extra_rebuilt)}",
+                task=tid,
+            )
+        wt.purge_tsbuildinfo(worktree)
+        return wt.head(worktree, "HEAD")
 
     def _run_conflict_resolver_subagent(
         self,
@@ -4569,7 +5013,8 @@ class Supervisor:
         and the task acceptance command, and finalizes the host merge commit. Bounded to
         `rigor.CONFLICT_RESOLVER_MAX_ATTEMPTS` (2) attempts per base SHA.
         """
-        base_sha = wt.head(worktree, base_ref) or wt.head(worktree, "HEAD") or str(base_ref)
+        head_before = wt.head(worktree, "HEAD")
+        base_sha = wt.head(worktree, base_ref) or head_before or str(base_ref)
         attempts_cache = getattr(self, "_conflict_resolver_attempts", None)
         if attempts_cache is None:
             attempts_cache = {}
@@ -4589,6 +5034,7 @@ class Supervisor:
             )
             self.store.log("git", f"{tid}: {msg}", task=tid)
             return False, [msg]
+        prev_used = used
         used += 1
         attempts_cache[(tid, base_sha)] = used
         stored_map[base_sha] = used
@@ -4631,17 +5077,16 @@ class Supervisor:
                 clean, materialized = wt.start_merge_no_commit(worktree, base_ref)
                 if clean:
                     if wt.merge_in_progress(worktree):
-                        new_head = wt.finalize_merge_commit(
+                        wt.finalize_merge_commit(
                             worktree,
                             f"chore(jbi): sync {base_ref} ({base_sha[:10]})",
                         )
-                        self._maybe_refresh_derived_pins(tid, worktree, pinned)
-                        wt.refresh_linked_workspace_dists(worktree, source_root=wt.deps_source_root(self.repo))
-                        wt.purge_tsbuildinfo(worktree)
-                        if self.store.read(f"/plan/tasks/{tid}") is not None:
-                            self._task_update(tid, commit=new_head)
-                        if self.tracking.get_task(tid) is not None:
-                            self.tracking.record_commit(tid, new_head)
+                        new_head = self._post_sync_refresh(tid, worktree, pinned, head_before)
+                        if new_head:
+                            if self.store.read(f"/plan/tasks/{tid}") is not None:
+                                self._task_update(tid, commit=new_head)
+                            if self.tracking.get_task(tid) is not None:
+                                self.tracking.record_commit(tid, new_head)
                     return True, []
                 if not materialized:
                     wt.abort_merge(worktree)
@@ -4668,18 +5113,57 @@ class Supervisor:
                             return False, [f"waiting on sibling lease before conflict resolution: {wait_text}"]
                         clean2, _mat2 = wt.start_merge_no_commit(worktree, base_ref)
                         if clean2 and wt.merge_in_progress(worktree):
-                            new_head = wt.finalize_merge_commit(
+                            wt.finalize_merge_commit(
                                 worktree,
                                 f"chore(jbi): sync {base_ref} ({base_sha[:10]})",
                             )
-                            self._maybe_refresh_derived_pins(tid, worktree, pinned)
-                            wt.refresh_linked_workspace_dists(worktree, source_root=wt.deps_source_root(self.repo))
-                            wt.purge_tsbuildinfo(worktree)
-                            if self.store.read(f"/plan/tasks/{tid}") is not None:
-                                self._task_update(tid, commit=new_head)
-                            if self.tracking.get_task(tid) is not None:
-                                self.tracking.record_commit(tid, new_head)
+                            new_head = self._post_sync_refresh(tid, worktree, pinned, head_before)
+                            if new_head:
+                                if self.store.read(f"/plan/tasks/{tid}") is not None:
+                                    self._task_update(tid, commit=new_head)
+                                if self.tracking.get_task(tid) is not None:
+                                    self.tracking.record_commit(tid, new_head)
                             return True, []
+
+            # Before invoking the frontier LLM, try deterministic additive union merge on additive paths.
+            additive = self._additive_paths()
+            if additive and wt.merge_in_progress(worktree):
+                auto_resolved, remaining_files = wt.resolve_additive_conflicts(worktree, norm_files, additive)
+                if auto_resolved:
+                    self.store.log(
+                        "git",
+                        f"{tid}: deterministically resolved {len(auto_resolved)} additive conflict file(s): "
+                        f"{', '.join(auto_resolved[:5])}",
+                        task=tid,
+                    )
+                if auto_resolved and not remaining_files:
+                    try:
+                        wt.finalize_merge_commit(
+                            worktree,
+                            f"chore(jbi): auto-merge additive conflicts with {base_ref} ({base_sha[:10]})",
+                            paths=auto_resolved,
+                        )
+                    except wt.GitError as error:
+                        wt.abort_merge(worktree)
+                        return False, [f"additive merge commit finalization failed: {error}"]
+                    attempts_cache[(tid, base_sha)] = prev_used
+                    stored_map[base_sha] = prev_used
+                    if self.store.read(f"/plan/tasks/{tid}") is not None:
+                        self._task_update(tid, conflict_resolver_attempts=stored_map)
+                    new_head = self._post_sync_refresh(tid, worktree, pinned, head_before)
+                    if new_head:
+                        if self.store.read(f"/plan/tasks/{tid}") is not None:
+                            self._task_update(tid, commit=new_head)
+                        if self.tracking.get_task(tid) is not None:
+                            self.tracking.record_commit(tid, new_head)
+                    self.store.log(
+                        "git",
+                        f"{tid}: finalized additive merge of {base_ref} ({base_sha[:10]}) on host with 0 LLM tokens",
+                        task=tid,
+                    )
+                    return True, []
+                if auto_resolved and remaining_files:
+                    norm_files = remaining_files
 
             self._end_task_services(tid)
             resolver_findings = [
@@ -4748,9 +5232,7 @@ class Supervisor:
                 wt.abort_merge(worktree)
                 self.store.log("git", f"{tid}: merge commit finalization failed: {error}", task=tid)
                 return False, [f"merge commit finalization failed: {error}"]
-            self._maybe_refresh_derived_pins(tid, worktree, pinned)
-            wt.refresh_linked_workspace_dists(worktree, source_root=wt.deps_source_root(self.repo))
-            wt.purge_tsbuildinfo(worktree)
+            new_head = self._post_sync_refresh(tid, worktree, pinned, head_before) or new_head
             if new_head:
                 if self.store.read(f"/plan/tasks/{tid}") is not None:
                     self._task_update(tid, commit=new_head)
@@ -4820,10 +5302,7 @@ class Supervisor:
                     msg = f"origin/{base_branch} clean merge commit failed: {error}"
                     self.store.log("git", f"{tid}: {msg}", task=tid)
                     return False, [msg]
-            self._maybe_refresh_derived_pins(tid, worktree, pinned)
-            wt.refresh_linked_workspace_dists(worktree, source_root=wt.deps_source_root(self.repo))
-            wt.purge_tsbuildinfo(worktree)
-            new_head = wt.head(worktree, "HEAD")
+            new_head = self._post_sync_refresh(tid, worktree, pinned, head_sha)
             if new_head:
                 if self.store.read(f"/plan/tasks/{tid}") is not None:
                     self._task_update(tid, commit=new_head)
@@ -4858,6 +5337,46 @@ class Supervisor:
             msg = f"origin/{base_branch} conflicts on protected infrastructure paths: {files_text}."
             self.store.log("git", f"{tid}: {msg}", task=tid)
             return False, [msg]
+        # Deterministic additive-list union merge runs BEFORE invoking any LLM conflict resolver.
+        additive = self._additive_paths()
+        if additive:
+            auto_resolved, remaining_conflicts = wt.resolve_additive_conflicts(worktree, norm_conflicted, additive)
+            if auto_resolved:
+                self.store.log(
+                    "git",
+                    f"{tid}: deterministically resolved {len(auto_resolved)} additive conflict file(s): "
+                    f"{', '.join(auto_resolved[:5])}",
+                    task=tid,
+                )
+            if auto_resolved and not remaining_conflicts:
+                try:
+                    wt.finalize_merge_commit(
+                        worktree,
+                        f"chore(jbi): auto-merge additive conflicts with {origin_ref} ({origin_sha[:10]})",
+                        paths=auto_resolved,
+                    )
+                except wt.GitError as error:
+                    wt.abort_merge(worktree)
+                    msg = f"origin/{base_branch} additive auto-merge commit failed: {error}"
+                    self.store.log("git", f"{tid}: {msg}", task=tid)
+                    return False, [msg]
+                new_head = self._post_sync_refresh(tid, worktree, pinned, head_sha)
+                if new_head:
+                    if self.store.read(f"/plan/tasks/{tid}") is not None:
+                        self._task_update(tid, commit=new_head)
+                    if self.tracking.get_task(tid) is not None:
+                        self.tracking.record_commit(tid, new_head)
+                self.store.log(
+                    "git",
+                    f"{tid}: synced {origin_ref} ({origin_sha[:10]}) via deterministic additive merge at "
+                    f"{(new_head or '')[:10]} (0 LLM tokens)",
+                    task=tid,
+                )
+                return True, []
+            if auto_resolved and remaining_conflicts:
+                norm_conflicted = remaining_conflicts
+                conflicted = remaining_conflicts
+                files_text = ", ".join(remaining_conflicts)
         if self._frontier_resolver_available():
             return self._run_conflict_resolver_subagent(
                 tid, worktree, norm_conflicted, origin_ref, "merge_conflict"

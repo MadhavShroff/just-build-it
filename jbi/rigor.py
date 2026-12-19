@@ -58,14 +58,50 @@ def review_stages() -> tuple[Stage, ...]:
     return (Stage(REVIEW_CASCADE_STAGE, "review", "Review (cascade model)"),)
 
 
-def needs_separate_methodology_audit(task: dict | None, *, touches_tier2: bool = False) -> bool:
-    """True when `task` warrants a separate 4th methodology-audit gate (tier-2, L/XL, epic, or tier-2 paths)."""
+UI_DRY_RUN_SERVICES: frozenset[str] = frozenset({"ui", "ui-standalone", "browser", "storybook"})
+
+
+def needs_llm_methodology_audit(task: dict | None, *, touches_tier2: bool = False) -> bool:
+    """True when `methodology-audit` requires a full LLM pass (tier-2 surface or explicit override).
+
+    Standard non-tier-2 tasks run deterministic mechanical checks on the host with
+    zero LLM tokens; tier-2 tasks run mechanical checks first and then a full
+    frontier LLM methodology review.
+    """
     if touches_tier2:
         return True
     if not isinstance(task, dict):
+        return False
+    override = task.get("override") if isinstance(task.get("override"), dict) else {}
+    if bool(task.get("llm_methodology_audit")) or bool(override.get("llm_methodology_audit")):
         return True
     tier = task.get("tier")
     if bool(task.get("tier2")) or tier == 2 or str(tier or "").strip().lower() in ("2", "tier-2", "tier2"):
+        return True
+    return False
+
+
+def needs_llm_dry_run(task: dict | None, *, config: dict | None = None) -> bool:
+    """True when `dry-run` requires an LLM session (UI/browser service or explicit override).
+
+    When False, `dry-run` executes deterministically on the host with zero LLM tokens.
+    """
+    if isinstance(config, dict) and bool(config.get("always_llm_dry_run")):
+        return True
+    if not isinstance(task, dict):
+        return False
+    override = task.get("override") if isinstance(task.get("override"), dict) else {}
+    if bool(task.get("dry_run_required")) or bool(override.get("dry_run_required")):
+        return True
+    services = task.get("services") or ()
+    return any(str(name).strip().lower() in UI_DRY_RUN_SERVICES for name in services)
+
+
+def needs_separate_methodology_audit(task: dict | None, *, touches_tier2: bool = False) -> bool:
+    """True when `task` warrants a separate 4th methodology-audit gate (tier-2, L/XL, epic, or tier-2 paths)."""
+    if needs_llm_methodology_audit(task, touches_tier2=touches_tier2):
+        return True
+    if not isinstance(task, dict):
         return True
     for key in ("size", "effort", "complexity"):
         if str(task.get(key) or "").strip().upper() in ("L", "XL"):

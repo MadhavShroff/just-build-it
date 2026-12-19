@@ -10,6 +10,7 @@ import ast
 import difflib
 import fnmatch
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -312,12 +313,13 @@ def _strip_ts_literals(text: str) -> str:
     return _TS_STRING_OR_COMMENT_RE.sub(" ", text)
 
 
-def _git_head_line_count(worktree: Path, rel: str) -> int | None:
+def _git_head_line_count(worktree: Path, rel: str, ref: str = "HEAD") -> int | None:
     if not (worktree / ".git").exists():
         return None
     proc = subprocess.run(
-        ["git", "-C", str(worktree), "show", f"HEAD:{rel}"],
+        ["git", *wt.HOST_CONFIG, "-C", str(worktree), "show", f"{ref}:{rel}"],
         capture_output=True, text=True, stdin=subprocess.DEVNULL, check=False,
+        env=wt._host_env(),
     )
     if proc.returncode != 0:
         return None
@@ -515,10 +517,13 @@ _HUNK_NEW_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 _FINDING_LINE_RE = re.compile(r"^[^:]+:(\d+):")
 
 
-def _git_changed_line_numbers(worktree: Path, rel: str) -> set[int] | None:
-    """Return 1-based line numbers added or modified vs HEAD for `rel`, or None if untracked/unavailable."""
+def _git_changed_line_numbers(worktree: Path, rel: str, base_ref: str = "HEAD") -> set[int] | None:
+    """Return 1-based line numbers added or modified vs `base_ref` for `rel`, or None if unavailable."""
     try:
-        diff = wt.git(worktree, "diff", "-U0", "HEAD", "--", rel, check=False)
+        if base_ref == "HEAD":
+            diff = wt.git(worktree, "diff", "-U0", "HEAD", "--", rel, check=False)
+        else:
+            diff = wt.git(worktree, "diff", "-U0", base_ref, "HEAD", "--", rel, check=False)
     except Exception:
         return None
     if not diff:
@@ -535,11 +540,19 @@ def _git_changed_line_numbers(worktree: Path, rel: str) -> set[int] | None:
     return changed
 
 
-def check_code_quality(worktree: Path, changed_paths: Iterable[str]) -> list[str]:
+def check_code_quality(
+    worktree: Path,
+    changed_paths: Iterable[str],
+    *,
+    base_ref: str = "HEAD",
+) -> list[str]:
     """Run deterministic AST/static quality gates on changed/added .ts, .tsx, and .py files."""
     findings: list[str] = []
     file_texts: dict[str, str] = {}
     changed_by_file: dict[str, set[int] | None] = {}
+    compare_ref = "HEAD"
+    if base_ref != "HEAD" and (worktree / ".git").exists():
+        compare_ref = wt.git(worktree, "merge-base", base_ref, "HEAD", check=False).strip() or base_ref
     for rel in changed_paths:
         path = worktree / rel
         if not path.is_file():
@@ -553,8 +566,8 @@ def check_code_quality(worktree: Path, changed_paths: Iterable[str]) -> list[str
             continue
         file_texts[rel] = text
         line_count = len(text.splitlines())
-        old_lines = _git_head_line_count(worktree, rel)
-        changed_lines = _git_changed_line_numbers(worktree, rel) if old_lines is not None else None
+        old_lines = _git_head_line_count(worktree, rel, ref=compare_ref)
+        changed_lines = _git_changed_line_numbers(worktree, rel, base_ref=compare_ref) if old_lines is not None else None
         changed_by_file[rel] = changed_lines
         if old_lines is None:
             if line_count > MAX_NEW_FILE_LINES:
@@ -581,6 +594,317 @@ def check_code_quality(worktree: Path, changed_paths: Iterable[str]) -> list[str
     non_test_texts = {rel: text for rel, text in file_texts.items() if not _is_test_source(rel)}
     if len(non_test_texts) >= 2:
         findings.extend(_check_intra_diff_duplication(non_test_texts, changed_by_file))
+    return findings
+
+
+_AUTOFIX_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".json"})
+_ESLINT_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx"})
+_SOURCE_CODE_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".rs"})
+
+
+def _enclosing_package_dir(wt_root: Path, file_path: Path) -> Path:
+    """Return the nearest ancestor directory with `package.json` or `node_modules/.bin`, up to `wt_root`."""
+    cur = file_path.parent
+    while True:
+        if (cur / "package.json").is_file() or (cur / "node_modules" / ".bin").is_dir():
+            return cur
+        if cur == wt_root or wt_root not in cur.parents:
+            return wt_root
+        cur = cur.parent
+
+
+def _find_autofix_bin(
+    wt_root: Path,
+    pkg_dir: Path,
+    tool_name: str,
+    source_root: Path | None = None,
+) -> str | None:
+    """Locate `eslint` or `prettier` in package/root `node_modules/.bin`.
+
+    When `source_root` is supplied, resolves strictly under `source_root` and outside
+    `wt_root` (never executing agent-writable binaries inside the worktree).
+    """
+    wt_real = Path(os.path.realpath(wt_root))
+    ancestors: list[Path] = []
+    cur = pkg_dir
+    while True:
+        ancestors.append(cur)
+        if cur == wt_root or wt_root not in cur.parents:
+            break
+        cur = cur.parent
+
+    if source_root is not None:
+        src_real = Path(os.path.realpath(source_root))
+        if (
+            src_real == wt_real
+            or not src_real.is_dir()
+            or src_real in wt_real.parents
+            or wt_real in src_real.parents
+        ):
+            return None
+        for anc in ancestors:
+            try:
+                rel_anc = anc.relative_to(wt_root)
+            except ValueError:
+                continue
+            cand_raw = (src_real / rel_anc / "node_modules" / ".bin" / tool_name)
+            cand = Path(os.path.realpath(cand_raw))
+            if not (cand == src_real or src_real in cand.parents) or wt_real in cand.parents:
+                continue
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+        return None
+
+    for anc in ancestors:
+        cand = anc / "node_modules" / ".bin" / tool_name
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
+def autofix_worktree_edits(
+    worktree: Path,
+    dirty_paths: Iterable[str],
+    owns: Iterable[str] = (),
+    *,
+    timeout: int = 30,
+    source_root: Path | None = None,
+) -> list[str]:
+    """Run local `eslint --fix` and `prettier --write` on owned dirty JS/TS/JSON files.
+
+    Strictly scoped to owned dirty `.ts`/`.tsx`/`.js`/`.jsx`/`.json` regular non-protected
+    files. Fail-safe and non-blocking when a binary is absent, times out, or exits non-zero.
+    Returns sorted repository-relative paths whose contents changed.
+    """
+    wt_root = Path(worktree).resolve()
+    if not wt_root.is_dir():
+        return []
+    owns_list = [p for p in owns if isinstance(p, str) and p.strip()]
+    by_pkg: dict[Path, list[str]] = {}
+    seen: set[str] = set()
+    for raw in dirty_paths:
+        rel = str(raw or "").strip().replace("\\", "/").lstrip("./")
+        if not rel or rel in seen:
+            continue
+        seen.add(rel)
+        parts = rel.split("/")
+        if any(p in (".git", "node_modules", "dist") for p in parts):
+            continue
+        if is_protected(rel):
+            continue
+        if owns_list and not wt.path_owned(rel, owns_list):
+            continue
+        target = wt_root / rel
+        if not target.is_file() or target.is_symlink():
+            continue
+        if target.suffix.lower() not in _AUTOFIX_SUFFIXES:
+            continue
+        pkg_dir = _enclosing_package_dir(wt_root, target)
+        by_pkg.setdefault(pkg_dir, []).append(rel)
+
+    if not by_pkg:
+        return []
+
+    modified: list[str] = []
+    for pkg_dir, rels in by_pkg.items():
+        before_bytes: dict[str, bytes] = {}
+        valid_json_before: dict[str, bool] = {}
+        for rel in rels:
+            target = wt_root / rel
+            try:
+                data = target.read_bytes()
+            except OSError:
+                continue
+            before_bytes[rel] = data
+            if target.suffix.lower() == ".json":
+                try:
+                    json.loads(data.decode("utf-8"))
+                    valid_json_before[rel] = True
+                except Exception:
+                    valid_json_before[rel] = False
+
+        active_rels = [r for r in rels if r in before_bytes]
+        if not active_rels:
+            continue
+
+        eslint_bin = _find_autofix_bin(wt_root, pkg_dir, "eslint", source_root=source_root)
+        prettier_bin = _find_autofix_bin(wt_root, pkg_dir, "prettier", source_root=source_root)
+
+        eslint_rels = [r for r in active_rels if (wt_root / r).suffix.lower() in _ESLINT_SUFFIXES]
+        if eslint_bin and eslint_rels:
+            rel_args = [str((wt_root / r).relative_to(pkg_dir)) for r in eslint_rels]
+            try:
+                subprocess.run(
+                    [eslint_bin, "--fix", *rel_args],
+                    cwd=str(pkg_dir),
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=timeout,
+                    env=wt._host_env(),
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+        if prettier_bin:
+            rel_args = [str((wt_root / r).relative_to(pkg_dir)) for r in active_rels]
+            try:
+                subprocess.run(
+                    [prettier_bin, "--write", *rel_args],
+                    cwd=str(pkg_dir),
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=timeout,
+                    env=wt._host_env(),
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+        for rel in active_rels:
+            target = wt_root / rel
+            try:
+                after = target.read_bytes()
+            except OSError:
+                continue
+            if after == before_bytes[rel]:
+                continue
+            # Fail-safe rollback if a tool truncated a non-empty file or broke valid JSON.
+            broken = (len(before_bytes[rel]) > 0 and len(after) == 0)
+            if not broken and valid_json_before.get(rel):
+                try:
+                    json.loads(after.decode("utf-8"))
+                except Exception:
+                    broken = True
+            if broken:
+                try:
+                    target.write_bytes(before_bytes[rel])
+                except OSError:
+                    pass
+                continue
+            modified.append(rel)
+
+    return sorted(modified)
+
+
+def _resolve_methodology_base(
+    wt_root: Path,
+    task: dict | None,
+    base_branch: str | None = None,
+) -> str | None:
+    """Resolve the best git base ref to diff `HEAD` against for mechanical methodology checks."""
+    candidates: list[str] = []
+    if base_branch:
+        candidates.extend([base_branch, f"origin/{base_branch}"])
+    if isinstance(task, dict):
+        for key in ("base_branch", "base_commit", "base"):
+            val = task.get(key)
+            if isinstance(val, str) and val.strip():
+                v = val.strip()
+                candidates.append(v)
+                if not v.startswith("origin/") and len(v) < 40:
+                    candidates.append(f"origin/{v}")
+    candidates.extend(["origin/develop", "develop", "origin/main", "main"])
+    seen: set[str] = set()
+    for ref in candidates:
+        if ref in seen:
+            continue
+        seen.add(ref)
+        if wt.head(wt_root, ref):
+            return ref
+    return None
+
+
+def check_mechanical_methodology(
+    worktree: Path,
+    task: dict | None,
+    owns: Iterable[str] = (),
+    *,
+    base_branch: str | None = None,
+) -> list[str]:
+    """Run deterministic host mechanical methodology checks on a committed task worktree.
+
+    Verifies:
+    1. Valid git worktree and readable HEAD commit.
+    2. Clean working tree and no unfinished merge.
+    3. Zero git conflict markers across tracked and dirty files.
+    4. Non-empty diff against base.
+    5. Only owned paths changed against base.
+    6. Static AST code quality gate (`check_code_quality`) clean on branch diff.
+    7. Test coverage presence when non-test source files changed.
+    """
+    findings: list[str] = []
+    wt_root = Path(worktree)
+    if not wt_root.is_dir() or not (wt_root / ".git").exists():
+        return [f"invalid git worktree: {wt_root}"]
+    try:
+        wt.git(wt_root, "rev-parse", "--git-dir")
+    except wt.GitError as exc:
+        return [f"invalid git worktree metadata: {exc}"]
+    head_sha = wt.head(wt_root, "HEAD")
+    if not head_sha:
+        return ["missing valid HEAD commit in worktree"]
+
+    if wt.merge_in_progress(wt_root):
+        findings.append("unfinished git merge in progress (MERGE_HEAD present)")
+
+    dirty = [
+        p for p in wt.dirty_paths(wt_root)
+        if p != ".yarn/install-state.gz" and not p.endswith("/.yarn/install-state.gz")
+    ]
+    if dirty:
+        findings.append(f"working tree is not clean: uncommitted changes in {', '.join(dirty[:10])}")
+
+    markers = list(dict.fromkeys([
+        *wt.has_conflict_markers(wt_root),
+        *(wt.has_conflict_markers(wt_root, dirty) if dirty else []),
+    ]))
+    if markers:
+        findings.append(f"unresolved conflict markers in {', '.join(markers[:10])}")
+
+    base_ref = _resolve_methodology_base(wt_root, task, base_branch=base_branch)
+    changed_files: list[str] = []
+    if base_ref:
+        raw_changed = wt.git(wt_root, "diff", "--name-only", f"{base_ref}...HEAD", check=False)
+        changed_files = [p.strip() for p in raw_changed.splitlines() if p.strip()]
+        if not changed_files:
+            findings.append(f"empty diff against {base_ref}: HEAD ({head_sha[:9]}) has no committed changes")
+    else:
+        raw_changed = wt.git(wt_root, "show", "--name-only", "--pretty=format:", "HEAD", check=False)
+        changed_files = [p.strip() for p in raw_changed.splitlines() if p.strip()]
+        if not changed_files:
+            findings.append(f"empty commit at HEAD ({head_sha[:9]})")
+
+    owns_list = [p for p in owns if isinstance(p, str) and p.strip()]
+    if not owns_list and isinstance(task, dict):
+        owns_list = [p for p in (task.get("owns") or ()) if isinstance(p, str) and p.strip()]
+
+    if owns_list and changed_files:
+        unowned = [p for p in changed_files if not wt.path_owned(p, owns_list)]
+        if unowned:
+            findings.append(f"modified unowned path(s) vs {base_ref or 'base'}: {', '.join(unowned[:10])}")
+
+    if changed_files:
+        quality_base = base_ref or "HEAD~1"
+        if quality_base == "HEAD~1" and not wt.head(wt_root, "HEAD~1"):
+            quality_base = "HEAD"
+        findings.extend(check_code_quality(wt_root, changed_files, base_ref=quality_base))
+
+        non_test_sources = [
+            p for p in changed_files
+            if Path(p).suffix.lower() in _SOURCE_CODE_SUFFIXES
+            and not p.endswith(".d.ts")
+            and not _is_test_source(p)
+        ]
+        no_tests_ok = bool(isinstance(task, dict) and task.get("no_tests_ok"))
+        if non_test_sources and not no_tests_ok and not any(_is_test_source(p) for p in changed_files):
+            findings.append(
+                f"missing test coverage: non-test source file(s) changed without test files in diff "
+                f"({', '.join(non_test_sources[:5])})"
+            )
+
     return findings
 
 

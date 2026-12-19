@@ -8,12 +8,15 @@ The configured CI service performs every merge. Host functions synchronize only 
 
 from __future__ import annotations
 
+import difflib
 import fcntl
 import fnmatch
 import hashlib
+import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 from contextlib import contextmanager
 from pathlib import Path
@@ -572,6 +575,712 @@ def finalize_merge_commit(worktree: Path, message: str, *, paths: Iterable[str] 
     return new_head
 
 
+_ADDITIVE_GLOB_CHARS = "*?["
+_ADDITIVE_PLAIN_SUFFIXES = frozenset({"", ".paths", ".txt", ".list", ".gitignore", ".ignore", ".cfg", ".conf"})
+_ADDITIVE_CODE_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json", ".py"})
+_ADDITIVE_FORBIDDEN_PREFIX_RE = re.compile(
+    r"^(?:if|else|for|while|switch|case|default\s*:|return|throw|try|catch|finally|"
+    r"const|let|var|function|class|interface|type|enum|async|await|def|elif|with|yield|break|continue|"
+    r"export\s+(?:default|const|let|var|function|class|interface|type|enum|async))\b"
+)
+_ADDITIVE_PATH_LINE_RE = re.compile(r"^[A-Za-z0-9_@./*+\-]+(?:\s+#.*)?$")
+_ADDITIVE_JS_IMPORT_RE = re.compile(
+    r"^(?:import\s+(?:type\s+)?(?P<clause>[\s\S]+?)\s+from\s+['\"][^'\"]+['\"]|import\s+['\"][^'\"]+['\"]|"
+    r"export\s+(?:type\s+)?(?:\*|(?P<eclause>\{[\s\S]*?\}))\s+from\s+['\"][^'\"]+['\"])\s*;?$"
+)
+_ADDITIVE_PY_IMPORT_RE = re.compile(
+    r"^(?:import\s+(?P<mod>[A-Za-z_][\w.,\s]*(?:\s+as\s+[A-Za-z_]\w*)?)|"
+    r"from\s+[A-Za-z_.][\w.]*\s+import\s+(?P<names>[\s\S]+))$"
+)
+_ADDITIVE_PROP_RE = re.compile(
+    r"^(?:(?:\"([^\"\\]+)\"|'([^'\\]+)'|([A-Za-z_$][\w$-]*))\s*:\s*([\s\S]+?))\s*,?$"
+)
+_ADDITIVE_STR_ITEM_RE = re.compile(
+    r"^(?:'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|`(?:\\.|[^`\\])*`)\s*,?$"
+)
+_ADDITIVE_IDENT_ITEM_RE = re.compile(
+    r"^(?:\.\.\.)?[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\s*,?$"
+)
+_ADDITIVE_LITERAL_ITEM_RE = re.compile(
+    r"^(?:-?\d+(?:\.\d+)?|true|false|null|True|False|None)\s*,?$"
+)
+_ADDITIVE_OBJ_ID_RE = re.compile(
+    r"(?:[\"']?(id|name|key|collection|prefix|path|store|table|code|slug|route|family|module)[\"']?"
+    r"\s*:\s*(?:'([^'\\]*)'|\"([^\"\\]*)\"))"
+)
+_ADDITIVE_PROP_FORBIDDEN_KEYS = frozenset({
+    "case", "default", "return", "throw", "if", "else", "for", "while", "switch", "try", "catch", "finally",
+})
+
+
+def _matches_additive_path(rel: str, additive_paths: Iterable[str]) -> bool:
+    clean = _path_text(rel).replace("\\", "/")
+    if not clean or not additive_paths:
+        return False
+    for raw in additive_paths:
+        pat = _path_text(str(raw or "")).replace("\\", "/")
+        if not pat or pat == "*":
+            continue
+        if clean == pat:
+            return True
+        if any(ch in pat for ch in _ADDITIVE_GLOB_CHARS) and fnmatch.fnmatchcase(clean, pat):
+            return True
+    return False
+
+
+def _delimiter_delta(text: str) -> tuple[int, int, int]:
+    """Return net (curly, square, paren) nesting delta outside strings and line comments."""
+    c = s = p = 0
+    i = 0
+    n = len(text)
+    quote = ""
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            break
+        if ch in ("'", '"', "`"):
+            quote = ch
+            i += 1
+            continue
+        if ch == "{":
+            c += 1
+        elif ch == "}":
+            c -= 1
+        elif ch == "[":
+            s += 1
+        elif ch == "]":
+            s -= 1
+        elif ch == "(":
+            p += 1
+        elif ch == ")":
+            p -= 1
+        i += 1
+    return c, s, p
+
+
+def _context_inside_array(prev_text: str) -> bool:
+    """True when the nearest unclosed delimiter before a conflict block is `[`."""
+    stack: list[str] = []
+    quote = ""
+    i = 0
+    n = len(prev_text)
+    while i < n:
+        ch = prev_text[i]
+        nxt = prev_text[i + 1] if i + 1 < n else ""
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            nl = prev_text.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch == "/" and nxt == "*":
+            end = prev_text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            i += 1
+            continue
+        if ch in "{[(":
+            stack.append(ch)
+        elif ch in "}])" and stack:
+            stack.pop()
+        i += 1
+    return bool(stack and stack[-1] == "[")
+
+
+def _extract_js_import_symbols(clause: str) -> frozenset[str]:
+    symbols: set[str] = set()
+    text = clause.strip()
+    if not text:
+        return frozenset()
+    m_star = re.search(r"\*\s+as\s+([A-Za-z_$][\w$]*)", text)
+    if m_star:
+        symbols.add(f"sym:{m_star.group(1)}")
+    brace_m = re.search(r"\{([\s\S]*?)\}", text)
+    if brace_m:
+        for part in brace_m.group(1).split(","):
+            tok = re.sub(r"^type\s+", "", part.strip())
+            if not tok:
+                continue
+            as_m = re.match(r"^[A-Za-z_$][\w$]*\s+as\s+([A-Za-z_$][\w$]*)$", tok)
+            if as_m:
+                symbols.add(f"sym:{as_m.group(1)}")
+            elif re.match(r"^[A-Za-z_$][\w$]*$", tok):
+                symbols.add(f"sym:{tok}")
+        before_brace = text[:brace_m.start()].strip().rstrip(",").strip()
+        if re.match(r"^[A-Za-z_$][\w$]*$", before_brace):
+            symbols.add(f"sym:{before_brace}")
+    elif not m_star and re.match(r"^[A-Za-z_$][\w$]*$", text):
+        symbols.add(f"sym:{text}")
+    return frozenset(symbols)
+
+
+def _extract_py_import_symbols(m: re.Match[str]) -> frozenset[str]:
+    symbols: set[str] = set()
+    if m.group("mod"):
+        for part in m.group("mod").split(","):
+            tok = part.strip()
+            if not tok:
+                continue
+            as_m = re.match(r"^[A-Za-z_][\w.]*\s+as\s+([A-Za-z_]\w*)$", tok)
+            if as_m:
+                symbols.add(f"sym:{as_m.group(1)}")
+            else:
+                symbols.add(f"sym:{tok.split('.')[0]}")
+    elif m.group("names"):
+        cleaned = m.group("names").strip().strip("()")
+        for part in cleaned.split(","):
+            tok = part.strip()
+            if not tok or tok == "*":
+                continue
+            as_m = re.match(r"^[A-Za-z_]\w*\s+as\s+([A-Za-z_]\w*)$", tok)
+            if as_m:
+                symbols.add(f"sym:{as_m.group(1)}")
+            elif re.match(r"^[A-Za-z_]\w*$", tok):
+                symbols.add(f"sym:{tok}")
+    return frozenset(symbols)
+
+
+def _parse_additive_entries(
+    lines: list[str],
+    suffix: str,
+    prev_text: str,
+) -> list[dict] | None:
+    """Classify every logical entry in one conflict side, or return None if non-additive."""
+    entries: list[dict] = []
+    if suffix in _ADDITIVE_PLAIN_SUFFIXES:
+        for raw in lines:
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("#"):
+                entries.append({
+                    "kind": "comment",
+                    "raw_lines": [raw],
+                    "norm": stripped,
+                    "keys": frozenset(),
+                    "comma_sep": False,
+                })
+                continue
+            if not _ADDITIVE_PATH_LINE_RE.match(stripped):
+                return None
+            entries.append({
+                "kind": "path_entry",
+                "raw_lines": [raw],
+                "norm": stripped.split("#", 1)[0].strip(),
+                "keys": frozenset(),
+                "comma_sep": False,
+            })
+        return entries
+
+    if suffix not in _ADDITIVE_CODE_SUFFIXES:
+        return None
+
+    # Group lines into balanced chunks so multi-line imports, properties, or object list items stay intact.
+    chunks: list[list[str]] = []
+    cur_chunk: list[str] = []
+    dc = ds = dp = 0
+    for raw in lines:
+        stripped = raw.strip()
+        if not cur_chunk and not stripped:
+            continue
+        if not cur_chunk and (stripped.startswith("//") or (suffix == ".py" and stripped.startswith("#"))):
+            chunks.append([raw])
+            continue
+        cur_chunk.append(raw)
+        c, s, p = _delimiter_delta(raw)
+        dc += c
+        ds += s
+        dp += p
+        if dc < 0 or ds < 0 or dp < 0:
+            return None
+        if dc == 0 and ds == 0 and dp == 0:
+            chunks.append(cur_chunk)
+            cur_chunk = []
+    if cur_chunk or dc != 0 or ds != 0 or dp != 0:
+        return None
+
+    in_array = _context_inside_array(prev_text)
+    for chunk in chunks:
+        joined = "".join(chunk).strip()
+        if not joined:
+            continue
+        if len(chunk) == 1 and (joined.startswith("//") or (suffix == ".py" and joined.startswith("#"))):
+            entries.append({
+                "kind": "comment",
+                "raw_lines": chunk,
+                "norm": joined,
+                "keys": frozenset(),
+                "comma_sep": False,
+            })
+            continue
+        if _ADDITIVE_FORBIDDEN_PREFIX_RE.match(joined):
+            return None
+
+        # Strip single-line trailing // comment for classification when chunk is one line.
+        code_body = joined
+        if len(chunk) == 1 and suffix != ".py" and "//" in joined:
+            # Strip trailing // comment only when outside quotes.
+            in_q = ""
+            cut = -1
+            for idx, ch in enumerate(joined):
+                if in_q:
+                    if ch == "\\":
+                        continue
+                    if ch == in_q:
+                        in_q = ""
+                    continue
+                if ch in ("'", '"', "`"):
+                    in_q = ch
+                elif ch == "/" and idx + 1 < len(joined) and joined[idx + 1] == "/":
+                    cut = idx
+                    break
+            if cut >= 0:
+                code_body = joined[:cut].strip()
+
+        # 1. Import / re-export statements (non-JSON code files)
+        if suffix != ".json":
+            if suffix == ".py":
+                py_m = _ADDITIVE_PY_IMPORT_RE.match(code_body)
+                if py_m:
+                    entries.append({
+                        "kind": "import",
+                        "raw_lines": chunk,
+                        "norm": re.sub(r"\s+", " ", code_body),
+                        "keys": _extract_py_import_symbols(py_m),
+                        "comma_sep": False,
+                    })
+                    continue
+            else:
+                js_m = _ADDITIVE_JS_IMPORT_RE.match(code_body)
+                if js_m:
+                    syms = _extract_js_import_symbols(js_m.group("clause") or js_m.group("eclause") or "")
+                    entries.append({
+                        "kind": "import",
+                        "raw_lines": chunk,
+                        "norm": re.sub(r"\s+", " ", code_body),
+                        "keys": syms,
+                        "comma_sep": False,
+                    })
+                    continue
+
+        # 2. Object property line / balanced property entry (`key: value,`)
+        prop_m = _ADDITIVE_PROP_RE.match(code_body)
+        if prop_m and not code_body.startswith(("{", "[")):
+            prop_key = prop_m.group(1) or prop_m.group(2) or prop_m.group(3) or ""
+            prop_val = prop_m.group(4).strip()
+            if (
+                prop_key
+                and prop_key not in _ADDITIVE_PROP_FORBIDDEN_KEYS
+                and ";" not in prop_val
+                and not prop_val.startswith("=>")
+            ):
+                entries.append({
+                    "kind": "property",
+                    "raw_lines": chunk,
+                    "norm": re.sub(r"\s+", " ", code_body.rstrip(",").strip()),
+                    "keys": frozenset({f"prop:{prop_key}"}),
+                    "comma_sep": True,
+                })
+                continue
+
+        # 3. Array / list items (string literals, identifiers, literals, or balanced object/array items inside `[`)
+        if (
+            _ADDITIVE_STR_ITEM_RE.match(code_body)
+            or _ADDITIVE_IDENT_ITEM_RE.match(code_body)
+            or _ADDITIVE_LITERAL_ITEM_RE.match(code_body)
+        ):
+            entries.append({
+                "kind": "list_item",
+                "raw_lines": chunk,
+                "norm": re.sub(r"\s+", " ", code_body.rstrip(",").strip()),
+                "keys": frozenset(),
+                "comma_sep": True,
+            })
+            continue
+
+        stripped_comma = code_body.rstrip(",").strip()
+        if (
+            (stripped_comma.startswith("{") and stripped_comma.endswith("}"))
+            or (stripped_comma.startswith("[") and stripped_comma.endswith("]"))
+        ):
+            if not in_array:
+                # Top-level object/array conflict (e.g., whole JSON document modified by both sides) is semantic.
+                return None
+            obj_keys: set[str] = set()
+            if stripped_comma.startswith("{"):
+                for id_m in _ADDITIVE_OBJ_ID_RE.finditer(stripped_comma):
+                    field_name = id_m.group(1)
+                    field_val = id_m.group(2) if id_m.group(2) is not None else (id_m.group(3) or "")
+                    if field_name and field_val:
+                        obj_keys.add(f"id:{field_name}={field_val}")
+            entries.append({
+                "kind": "list_item",
+                "raw_lines": chunk,
+                "norm": re.sub(r"\s+", " ", stripped_comma),
+                "keys": frozenset(obj_keys),
+                "comma_sep": True,
+            })
+            continue
+
+        return None
+
+    return entries
+
+
+def _ensure_trailing_comma(lines: list[str], *, want: bool) -> list[str]:
+    """Ensure the last non-blank code line in `lines` ends (or does not end) with `,`."""
+    out = list(lines)
+    for idx in range(len(out) - 1, -1, -1):
+        raw = out[idx]
+        nl = "\r\n" if raw.endswith("\r\n") else ("\n" if raw.endswith("\n") else "")
+        body = raw[:-len(nl)] if nl else raw
+        if not body.strip():
+            continue
+        # Separate optional trailing // comment (outside quotes).
+        comment_idx = -1
+        in_q = ""
+        for pos, ch in enumerate(body):
+            if in_q:
+                if ch == "\\":
+                    continue
+                if ch == in_q:
+                    in_q = ""
+                continue
+            if ch in ("'", '"', "`"):
+                in_q = ch
+            elif ch == "/" and pos + 1 < len(body) and body[pos + 1] == "/":
+                comment_idx = pos
+                break
+        code_part = body[:comment_idx] if comment_idx >= 0 else body
+        comment_part = body[comment_idx:] if comment_idx >= 0 else ""
+        code_rstripped = code_part.rstrip()
+        trailing_ws = code_part[len(code_rstripped):]
+        if want and not code_rstripped.endswith(","):
+            out[idx] = f"{code_rstripped},{trailing_ws}{comment_part}{nl}"
+        elif not want and code_rstripped.endswith(","):
+            out[idx] = f"{code_rstripped[:-1]}{trailing_ws}{comment_part}{nl}"
+        break
+    return out
+
+
+def _merge_single_additive_hunk(
+    ours_lines: list[str],
+    theirs_lines: list[str],
+    suffix: str,
+    prev_text: str,
+    *,
+    followed_by_more: bool,
+) -> list[str] | None:
+    """Merge one pure-additive `(ours_lines, theirs_lines)` hunk, or return None if semantic."""
+    if not any(ln.strip() for ln in ours_lines) or not any(ln.strip() for ln in theirs_lines):
+        return None
+    ours_entries = _parse_additive_entries(ours_lines, suffix, prev_text)
+    theirs_entries = _parse_additive_entries(theirs_lines, suffix, prev_text)
+    if not ours_entries or not theirs_entries:
+        return None
+    ours_code = [e for e in ours_entries if e["kind"] != "comment"]
+    theirs_code = [e for e in theirs_entries if e["kind"] != "comment"]
+    if not ours_code or not theirs_code:
+        return None
+
+    kinds = {e["kind"] for e in (*ours_code, *theirs_code)}
+    if len(kinds) != 1:
+        return None
+
+    ours_key_map: dict[str, set[str]] = {}
+    for entry in ours_code:
+        for k in entry["keys"]:
+            ours_key_map.setdefault(k, set()).add(entry["norm"])
+    for entry in theirs_code:
+        for k in entry["keys"]:
+            if k in ours_key_map and entry["norm"] not in ours_key_map[k]:
+                return None
+
+    merged: list[dict] = []
+    seen_norms: set[str] = set()
+    seen_comments: set[str] = set()
+    for entry in (*ours_entries, *theirs_entries):
+        if entry["kind"] == "comment":
+            if entry["norm"] in seen_comments:
+                continue
+            seen_comments.add(entry["norm"])
+            merged.append(entry)
+        else:
+            if entry["norm"] in seen_norms:
+                continue
+            seen_norms.add(entry["norm"])
+            merged.append(entry)
+
+    comma_sep = bool(ours_code[0]["comma_sep"])
+    if comma_sep:
+        code_indices = [idx for idx, e in enumerate(merged) if e["kind"] != "comment"]
+        for idx in code_indices[:-1]:
+            merged[idx] = {**merged[idx], "raw_lines": _ensure_trailing_comma(merged[idx]["raw_lines"], want=True)}
+        if code_indices:
+            last_idx = code_indices[-1]
+            if followed_by_more:
+                merged[last_idx] = {
+                    **merged[last_idx],
+                    "raw_lines": _ensure_trailing_comma(merged[last_idx]["raw_lines"], want=True),
+                }
+            elif suffix == ".json":
+                merged[last_idx] = {
+                    **merged[last_idx],
+                    "raw_lines": _ensure_trailing_comma(merged[last_idx]["raw_lines"], want=False),
+                }
+
+    out: list[str] = []
+    for entry in merged:
+        out.extend(entry["raw_lines"])
+    return out
+
+
+def _first_next_code_char(lines: Iterable[str], suffix: str) -> str:
+    for raw_ln in lines:
+        s_ln = raw_ln.strip()
+        if not s_ln or s_ln.startswith("//") or (suffix == ".py" and s_ln.startswith("#")):
+            continue
+        return s_ln[0]
+    return ""
+
+
+def _resolve_additive_text(text: str, suffix: str) -> str | None:
+    """Resolve all pure-additive conflict blocks in `text`, or return None if any block is semantic."""
+    lines = text.splitlines(keepends=True)
+    segments: list[tuple[str, object]] = []
+    state = "NORMAL"
+    plain_buf: list[str] = []
+    ours: list[str] = []
+    base: list[str] | None = None
+    theirs: list[str] = []
+    conflict_count = 0
+
+    for line in lines:
+        stripped = line.rstrip("\r\n")
+        if state == "NORMAL":
+            if stripped.startswith("<<<<<<< "):
+                if plain_buf:
+                    segments.append(("plain", plain_buf))
+                    plain_buf = []
+                ours, base, theirs = [], None, []
+                state = "OURS"
+            elif stripped == "=======" or stripped.startswith(">>>>>>> "):
+                return None
+            else:
+                plain_buf.append(line)
+        elif state == "OURS":
+            if stripped.startswith("<<<<<<< ") or stripped.startswith(">>>>>>> "):
+                return None
+            if stripped.startswith("||||||| "):
+                base = []
+                state = "BASE"
+            elif stripped == "=======":
+                state = "THEIRS"
+            else:
+                ours.append(line)
+        elif state == "BASE":
+            if stripped.startswith("<<<<<<< ") or stripped.startswith("||||||| ") or stripped.startswith(">>>>>>> "):
+                return None
+            if stripped == "=======":
+                state = "THEIRS"
+            else:
+                assert base is not None
+                base.append(line)
+        elif state == "THEIRS":
+            if stripped.startswith("<<<<<<< ") or stripped.startswith("||||||| ") or stripped == "=======":
+                return None
+            if stripped.startswith(">>>>>>> "):
+                conflict_count += 1
+                segments.append(("conflict", (ours, base, theirs)))
+                state = "NORMAL"
+            else:
+                theirs.append(line)
+
+    if state != "NORMAL" or conflict_count == 0:
+        return None
+    if plain_buf:
+        segments.append(("plain", plain_buf))
+
+    out_parts: list[str] = []
+    for seg_idx, (seg_kind, payload) in enumerate(segments):
+        if seg_kind == "plain":
+            out_parts.extend(payload)  # type: ignore[arg-type]
+            continue
+        ours_lines, base_lines, theirs_lines = payload  # type: ignore[misc]
+        if not any(ln.strip() for ln in ours_lines) or not any(ln.strip() for ln in theirs_lines):
+            # One side empty indicates a delete/modify conflict, never pure additive.
+            return None
+        if base_lines is not None:
+            ours_norm_set = {re.sub(r"\s+", " ", ln.strip().rstrip(",")) for ln in ours_lines if ln.strip()}
+            theirs_norm_set = {re.sub(r"\s+", " ", ln.strip().rstrip(",")) for ln in theirs_lines if ln.strip()}
+            for bln in base_lines:
+                bn = re.sub(r"\s+", " ", bln.strip().rstrip(","))
+                if bn and (bn not in ours_norm_set or bn not in theirs_norm_set):
+                    return None
+
+        next_code_char = ""
+        for nxt_kind, nxt_payload in segments[seg_idx + 1:]:
+            if nxt_kind != "plain":
+                next_code_char = "x"
+                break
+            next_code_char = _first_next_code_char(nxt_payload, suffix)  # type: ignore[arg-type]
+            if next_code_char:
+                break
+        followed_by_more = bool(next_code_char and next_code_char not in "]}),;")
+
+        direct = _merge_single_additive_hunk(
+            ours_lines,
+            theirs_lines,
+            suffix,
+            "".join(out_parts),
+            followed_by_more=followed_by_more,
+        )
+        if direct is not None:
+            out_parts.extend(direct)
+            continue
+
+        # Git frequently coalesces two nearby additive insertions separated by shared unchanged
+        # lines into a single conflict block (e.g. an import + array entry in `*.module.ts`).
+        # Split on identical shared anchor lines when every differing sub-hunk is a two-sided
+        # `replace` of pure additive entries.
+        opcodes = difflib.SequenceMatcher(None, ours_lines, theirs_lines, autojunk=False).get_opcodes()
+        has_equal_anchor = any(tag == "equal" and any(ln.strip() for ln in ours_lines[i1:i2]) for tag, i1, i2, _, _ in opcodes)
+        if not has_equal_anchor or any(tag in ("delete", "insert") for tag, *_ in opcodes):
+            return None
+
+        sub_out: list[str] = []
+        running_prefix = "".join(out_parts)
+        for op_idx, (tag, i1, i2, j1, j2) in enumerate(opcodes):
+            if tag == "equal":
+                anchor_lines = ours_lines[i1:i2]
+                sub_out.extend(anchor_lines)
+                running_prefix += "".join(anchor_lines)
+                continue
+            sub_next_char = ""
+            for _nt, ni1, ni2, _nj1, _nj2 in opcodes[op_idx + 1:]:
+                if _nt == "equal":
+                    sub_next_char = _first_next_code_char(ours_lines[ni1:ni2], suffix)
+                    if sub_next_char:
+                        break
+            if not sub_next_char:
+                sub_next_char = next_code_char
+            sub_followed = bool(sub_next_char and sub_next_char not in "]}),;")
+            merged_sub = _merge_single_additive_hunk(
+                ours_lines[i1:i2],
+                theirs_lines[j1:j2],
+                suffix,
+                running_prefix,
+                followed_by_more=sub_followed,
+            )
+            if merged_sub is None:
+                return None
+            sub_out.extend(merged_sub)
+            running_prefix += "".join(merged_sub)
+        out_parts.extend(sub_out)
+
+    return "".join(out_parts)
+
+
+def resolve_additive_conflicts(
+    worktree: Path,
+    conflict_files: Iterable[str],
+    additive_paths: Iterable[str],
+) -> tuple[list[str], list[str]]:
+    """Deterministically union-merge pure additive conflicts in files matching `additive_paths`.
+
+    Returns `(resolved_files, unresolved_files)`. Every resolved file is syntax-validated via
+    `guards.check_syntax()` and verified to have zero remaining conflict markers before being
+    staged (when a git merge is in progress). Any non-additive or semantic conflict is left
+    untouched in `unresolved_files` for LLM resolution.
+    """
+    from . import guards
+
+    wt_root = Path(worktree).resolve()
+    additive_list = tuple(str(p) for p in additive_paths if isinstance(p, str) and p.strip())
+    resolved: list[str] = []
+    unresolved: list[str] = []
+    seen: set[str] = set()
+    active_merge = merge_in_progress(wt_root)
+    pinned = _RUNTIME_GIT.get(wt_root)
+
+    for raw in conflict_files:
+        rel = _path_text(str(raw or ""))
+        if not rel or rel in seen:
+            continue
+        seen.add(rel)
+        if not additive_list or not _matches_additive_path(rel, additive_list):
+            unresolved.append(rel)
+            continue
+        target = wt_root / rel
+        if not target.is_file() or target.is_symlink():
+            unresolved.append(rel)
+            continue
+        try:
+            orig_bytes = target.read_bytes()
+            orig_text = orig_bytes.decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            unresolved.append(rel)
+            continue
+
+        candidate = _resolve_additive_text(orig_text, target.suffix.lower())
+        if candidate is None:
+            unresolved.append(rel)
+            continue
+
+        try:
+            target.write_text(candidate, encoding="utf-8")
+            syntax_err = guards.check_syntax(target)
+            markers = has_conflict_markers(wt_root, [rel]) if (wt_root / ".git").exists() else (
+                [rel] if (
+                    re.search(r"^<<<<<<< ", candidate, re.M)
+                    and re.search(r"^=======$", candidate, re.M)
+                    and re.search(r"^>>>>>>> ", candidate, re.M)
+                ) else []
+            )
+            if syntax_err or markers:
+                target.write_bytes(orig_bytes)
+                unresolved.append(rel)
+                continue
+            if active_merge:
+                if pinned is not None:
+                    add_proc = trusted_git(*pinned, wt_root, "add", "--", rel, check=False, result=True)
+                else:
+                    add_proc = subprocess.run(
+                        ["git", *IDENTITY, *HOST_CONFIG, "-C", str(wt_root), "add", "--", rel],
+                        capture_output=True, text=True, stdin=subprocess.DEVNULL, env=_host_env(),
+                    )
+                if add_proc.returncode != 0:
+                    target.write_bytes(orig_bytes)
+                    unresolved.append(rel)
+                    continue
+            resolved.append(rel)
+        except OSError:
+            try:
+                target.write_bytes(orig_bytes)
+            except OSError:
+                pass
+            unresolved.append(rel)
+
+    return resolved, unresolved
+
+
 def squash_merge_tree(repo: Path, base: str, branch: str, tmp: Path) -> str:
     """Squash-merge `branch` onto `base` in a fresh detached worktree at `tmp`.
 
@@ -887,8 +1596,45 @@ def _find_tsc_executable(worktree: Path, pkg_dir: Path, source_root: Path | None
     return None
 
 
+WORKSPACE_LIB_PACKAGES: frozenset[str] = frozenset({
+    "tg-contracts",
+    "tg-module-spec",
+    "tg-ui",
+})
+_TSC_BUILD_CONFIG_RE = re.compile(r"\btsc\s+-p\s+([A-Za-z0-9_.\-]+)")
+
+
+def _package_tsconfig_build_files(pkg_dir: Path) -> list[str]:
+    """Return safe relative `tsconfig*.json` files built into `dist/` for `pkg_dir`."""
+    configs: list[str] = []
+    if (pkg_dir / "tsconfig.build.json").is_file():
+        configs.append("tsconfig.build.json")
+    pkg_json = pkg_dir / "package.json"
+    if pkg_json.is_file():
+        try:
+            data = json.loads(pkg_json.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        scripts = data.get("scripts") if isinstance(data, dict) else None
+        if isinstance(scripts, dict):
+            for name, cmd in sorted(scripts.items()):
+                if not isinstance(name, str) or not isinstance(cmd, str):
+                    continue
+                if name != "build" and not name.startswith("build:"):
+                    continue
+                for m in _TSC_BUILD_CONFIG_RE.finditer(cmd):
+                    cfg = m.group(1)
+                    if "/" in cfg or "\\" in cfg or ".." in cfg:
+                        continue
+                    if (pkg_dir / cfg).is_file() and cfg not in configs:
+                        configs.append(cfg)
+    return configs
+
+
 def refresh_linked_workspace_dists(worktree: Path, *, timeout: int = 120,
-                                   source_root: Path | None = None) -> list[str]:
+                                   source_root: Path | None = None,
+                                   only_packages: Iterable[str] | None = None,
+                                   force: bool = False) -> list[str]:
     """Rebuild gitignored `<pkg>/dist` folders in `worktree` when `<pkg>/src` outpaces linked `dist`.
 
     `tsc` runs only from `source_root` (the deps source root); without one nothing rebuilds."""
@@ -897,12 +1643,17 @@ def refresh_linked_workspace_dists(worktree: Path, *, timeout: int = 120,
     if not wt_root.is_dir() or not (wt_root / ".git").exists():
         return rebuilt
     skip = {".git", "node_modules", "worktrees", ".jbi"}
+    allow_pkgs = {str(p).strip().strip("/") for p in only_packages if str(p).strip()} if only_packages is not None else None
     for pkg_dir in sorted(wt_root.iterdir()):
         if pkg_dir.name in skip or pkg_dir.name.startswith("."):
             continue
+        if allow_pkgs is not None and pkg_dir.name not in allow_pkgs:
+            continue
         if not pkg_dir.is_dir() or pkg_dir.is_symlink():
             continue
-        if not (pkg_dir / "tsconfig.build.json").is_file() or not (pkg_dir / "src").is_dir():
+        tsconfigs = _package_tsconfig_build_files(pkg_dir)
+        has_build_cfg = "tsconfig.build.json" in tsconfigs and (pkg_dir / "src").is_dir()
+        if not has_build_cfg and not (allow_pkgs is not None and tsconfigs):
             continue
         chk = subprocess.run(
             ["git", *HOST_CONFIG, "-C", str(wt_root), "check-ignore", "-q", f"{pkg_dir.name}/dist/"],
@@ -913,7 +1664,7 @@ def refresh_linked_workspace_dists(worktree: Path, *, timeout: int = 120,
         sig = _package_src_signature(pkg_dir)
         dist_dir = pkg_dir / "dist"
         sig_file = dist_dir / ".jbi-src-sig"
-        if sig_file.is_file():
+        if not force and sig_file.is_file():
             try:
                 if sig_file.read_text(encoding="utf-8").strip() == sig:
                     continue
@@ -924,11 +1675,17 @@ def refresh_linked_workspace_dists(worktree: Path, *, timeout: int = 120,
             continue
         # Remove hardlinked `dist` directory first so JBI_DEPS_SOURCE files are never mutated.
         shutil.rmtree(dist_dir, ignore_errors=True)
-        proc = subprocess.run(
-            [tsc_bin, "-p", "tsconfig.build.json"],
-            cwd=str(pkg_dir), capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout,
-        )
-        if proc.returncode == 0 and dist_dir.is_dir():
+        run_configs = ["tsconfig.build.json"] if has_build_cfg else tsconfigs
+        all_ok = True
+        for cfg in run_configs:
+            proc = subprocess.run(
+                [tsc_bin, "-p", cfg],
+                cwd=str(pkg_dir), capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout,
+            )
+            if proc.returncode != 0:
+                all_ok = False
+                break
+        if all_ok and dist_dir.is_dir():
             try:
                 (dist_dir / ".jbi-linked-deps").write_text("", encoding="utf-8")
                 sig_file.write_text(sig + "\n", encoding="utf-8")
@@ -936,6 +1693,291 @@ def refresh_linked_workspace_dists(worktree: Path, *, timeout: int = 120,
                 pass
             rebuilt.append(f"{pkg_dir.name}/dist")
     return rebuilt
+
+
+def rebuild_changed_workspace_dists(
+    worktree: Path,
+    before_sha: str,
+    after_sha: str,
+    *,
+    source_root: Path | None = None,
+    timeout: int = 120,
+) -> list[str]:
+    """Inspect `git diff --name-only <before_sha>..<after_sha>` and rebuild changed workspace library `dist/` dirs.
+
+    Covers `tg-contracts/`, `tg-module-spec/`, `tg-ui/`, and any package with a `dist/`
+    TypeScript build configuration detected by `refresh_linked_workspace_dists`.
+    """
+    wt_root = Path(worktree).resolve()
+    if not before_sha or not after_sha or before_sha == after_sha:
+        return []
+    if not wt_root.is_dir() or not (wt_root / ".git").exists():
+        return []
+    diff_out = git(wt_root, "diff", "--name-only", f"{before_sha}..{after_sha}", check=False)
+    changed_paths = [p.strip() for p in diff_out.splitlines() if p.strip()]
+    if not changed_paths:
+        return []
+    changed_pkgs = sorted({p.split("/", 1)[0] for p in changed_paths if "/" in p})
+    target_pkgs: list[str] = []
+    for pkg in changed_pkgs:
+        pkg_dir = wt_root / pkg
+        if not pkg_dir.is_dir() or pkg_dir.is_symlink():
+            continue
+        if pkg in WORKSPACE_LIB_PACKAGES or _package_tsconfig_build_files(pkg_dir):
+            target_pkgs.append(pkg)
+    if not target_pkgs:
+        return []
+    return refresh_linked_workspace_dists(
+        wt_root,
+        timeout=timeout,
+        source_root=source_root,
+        only_packages=target_pkgs,
+        force=True,
+    )
+
+
+def _find_broken_linked_node_modules(worktree: Path, repo: Path | None) -> list[Path]:
+    """Return gitignored linked `node_modules` dirs in `worktree` with broken symlinks or missing links."""
+    wt_root = Path(worktree).resolve()
+    broken: list[Path] = []
+    skip_dirs = {".git", "worktrees", ".next", "dist", "build", "coverage", ".turbo", "__pycache__"}
+    seen: set[Path] = set()
+
+    for base, dirs, files in os.walk(wt_root, followlinks=False):
+        rel_base = Path(base).relative_to(wt_root)
+        depth = len(rel_base.parts)
+        if "node_modules" in files:
+            nm_file = Path(base) / "node_modules"
+            if nm_file.is_symlink() and not nm_file.exists() and nm_file not in seen:
+                seen.add(nm_file)
+                broken.append(nm_file)
+        if "node_modules" in dirs:
+            nm = Path(base) / "node_modules"
+            dirs.remove("node_modules")
+            is_broken = False
+            if nm.is_symlink():
+                is_broken = not nm.exists()
+            elif (nm / ".jbi-linked-deps").is_file() or _is_stale_symlink_dir(nm):
+                try:
+                    for entry in os.scandir(nm):
+                        if entry.is_symlink() and not os.path.exists(entry.path):
+                            is_broken = True
+                            break
+                        if entry.name.startswith("@") and entry.is_dir(follow_symlinks=False):
+                            for child in os.scandir(entry.path):
+                                if child.is_symlink() and not os.path.exists(child.path):
+                                    is_broken = True
+                                    break
+                            if is_broken:
+                                break
+                except OSError:
+                    is_broken = True
+            if is_broken and nm not in seen:
+                seen.add(nm)
+                broken.append(nm)
+        if depth >= 3:
+            dirs[:] = []
+            continue
+        dirs[:] = [d for d in dirs if d not in skip_dirs and not d.startswith(".")]
+
+    if repo is not None:
+        src_root = deps_source_root(repo)
+        if src_root != wt_root and src_root.is_dir():
+            for base, dirs, _files in os.walk(src_root, followlinks=False):
+                rel_base = Path(base).relative_to(src_root)
+                depth = len(rel_base.parts)
+                if "node_modules" in dirs:
+                    dirs.remove("node_modules")
+                    dst = wt_root / rel_base / "node_modules" if depth > 0 else wt_root / "node_modules"
+                    if dst.parent.is_dir() and not os.path.lexists(dst):
+                        rel_nm = (rel_base / "node_modules" if depth > 0 else Path("node_modules")).as_posix() + "/"
+                        chk = subprocess.run(
+                            ["git", *HOST_CONFIG, "-C", str(wt_root), "check-ignore", "-q", rel_nm],
+                            capture_output=True, stdin=subprocess.DEVNULL, env=_host_env(),
+                        )
+                        if chk.returncode == 0 and dst not in seen:
+                            seen.add(dst)
+                            broken.append(dst)
+                if depth >= 3:
+                    dirs[:] = []
+                    continue
+                dirs[:] = [d for d in dirs if d not in skip_dirs and not d.startswith(".")]
+
+    return broken
+
+
+def _check_service_endpoint(endpoint: int | tuple[str, int] | Path | str, *, timeout_s: float = 2.0) -> str | None:
+    """Verify one TCP port or Unix socket answers cleanly. Returns None on success, else error string."""
+    if isinstance(endpoint, Path) or (isinstance(endpoint, str) and not endpoint.isdigit()):
+        sock_path = Path(endpoint)
+        if not sock_path.exists():
+            return f"service socket {sock_path} is missing"
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout_s)
+        try:
+            sock.connect(str(sock_path))
+            return None
+        except OSError as exc:
+            return f"service socket {sock_path} did not answer ({exc})"
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    host = "127.0.0.1"
+    label = ""
+    if isinstance(endpoint, tuple) and len(endpoint) == 2:
+        raw_host, raw_port = endpoint
+        port = int(raw_port)
+        raw_host_str = str(raw_host).strip()
+        if raw_host_str in ("127.0.0.1", "localhost", "::1") or "." in raw_host_str or ":" in raw_host_str:
+            host = raw_host_str
+            label = f"{host}:{port}"
+        else:
+            label = f"{raw_host_str} (127.0.0.1:{port})"
+    else:
+        port = int(endpoint)
+        label = f"127.0.0.1:{port}"
+
+    try:
+        with socket.create_connection((host, port), timeout=timeout_s):
+            return None
+    except OSError as exc:
+        return f"service TCP port {label} did not answer ({exc})"
+
+
+def preflight_worktree(
+    worktree: Path,
+    repo: Path | None,
+    service_ports: Iterable[int | tuple[str, int] | Path | str] = (),
+    *,
+    task: str | None = None,
+    base: str | None = None,
+    expected_head: str | None = None,
+    port_timeout_s: float = 2.0,
+) -> tuple[bool, list[str]]:
+    """Run deterministic host environment readiness checks before launching an `implement` LLM turn.
+
+    1. Verifies `.git` worktree validity (auto-restoring from `repo` when broken).
+    2. Purges stale `*.tsbuildinfo` via `purge_tsbuildinfo()`.
+    3. Verifies linked `node_modules` symlinks are not broken (re-running `link_ignored_deps()` on missing targets).
+    4. Verifies active task service TCP ports / sockets answer cleanly before burning tokens.
+
+    Returns `(True, notes)` when ready, or `(False, errors)` when environment readiness failed.
+    """
+    notes: list[str] = []
+    errors: list[str] = []
+    wt_root = Path(worktree).resolve()
+    repo_root = Path(repo).resolve() if repo is not None else None
+
+    # 1. Verify actual on-disk `.git` worktree validity (bypassing cached `_RUNTIME_GIT` pins)
+    #    and auto-restore if broken.
+    git_ok = False
+    if wt_root.is_dir() and (wt_root / ".git").exists():
+        chk_dir = subprocess.run(
+            ["git", *HOST_CONFIG, "-C", str(wt_root), "rev-parse", "--git-dir"],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, env=_host_env(),
+        )
+        if chk_dir.returncode == 0:
+            chk_head = subprocess.run(
+                ["git", *HOST_CONFIG, "-C", str(wt_root), "rev-parse", "--verify", "-q", "HEAD^{commit}"],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, env=_host_env(),
+            )
+            git_ok = chk_head.returncode == 0 and bool(chk_head.stdout.strip())
+
+    if not git_ok:
+        unpin_git_metadata(wt_root)
+        if repo_root is None or not (repo_root / ".git").exists():
+            return False, [f"worktree {wt_root} has invalid .git metadata and no repository for restore"]
+        task_id = task or wt_root.name
+        restore_base = base or current_branch_or_none(repo_root) or MAIN
+        restored = False
+        restore_err = ""
+        # Attempt 1: repair `.git` pointer directly from registered repo worktree metadata if present.
+        try:
+            common = git(repo_root, "rev-parse", "--git-common-dir", check=False).strip()
+            common_dir = Path(common)
+            if not common_dir.is_absolute():
+                common_dir = (repo_root / common_dir).resolve()
+            reg_dir = common_dir / "worktrees" / wt_root.name
+            if wt_root.is_dir() and reg_dir.is_dir() and (reg_dir / "HEAD").is_file() and wt_root != repo_root:
+                dot_git = wt_root / ".git"
+                if dot_git.is_symlink() or dot_git.is_file():
+                    dot_git.unlink(missing_ok=True)
+                if not dot_git.exists():
+                    dot_git.write_text(f"gitdir: {reg_dir.resolve()}\n", encoding="utf-8")
+                    git(wt_root, "rev-parse", "--git-dir")
+                    if head(wt_root, "HEAD") is not None:
+                        pin_git_metadata(wt_root, repo_root)
+                        restored = True
+        except Exception as exc:
+            restore_err = str(exc)
+
+        # Attempt 2: full `restore_worktree` (removing broken non-repo directory if needed).
+        if not restored:
+            try:
+                if wt_root != repo_root and wt_root.exists():
+                    dot_git = wt_root / ".git"
+                    if dot_git.is_file() or dot_git.is_symlink():
+                        dot_git.unlink(missing_ok=True)
+                    git(repo_root, "worktree", "prune", check=False)
+                    if wt_root.exists() and (head(repo_root, f"jbi/{task_id}") is not None or not any(wt_root.iterdir())):
+                        shutil.rmtree(wt_root, ignore_errors=True)
+                restore_worktree(repo_root, task_id, restore_base, wt_root.parent, expected_head=expected_head)
+                pin_git_metadata(wt_root, repo_root)
+                git(wt_root, "rev-parse", "--git-dir")
+                if head(wt_root, "HEAD") is not None:
+                    restored = True
+            except Exception as exc:
+                restore_err = str(exc)
+
+        if not restored:
+            return False, [f"worktree .git invalid and auto-restore failed: {restore_err or 'unknown error'}"]
+        notes.append("auto-restored broken worktree .git metadata")
+
+    # 2. Purge stale *.tsbuildinfo files.
+    purged = purge_tsbuildinfo(wt_root)
+    if purged:
+        notes.append(f"purged {len(purged)} tsbuildinfo file(s)")
+
+    # 3. Verify linked node_modules symlinks are not broken; repair via link_ignored_deps.
+    broken_nm = _find_broken_linked_node_modules(wt_root, repo_root)
+    if broken_nm and repo_root is not None:
+        repaired_targets = 0
+        for nm in broken_nm:
+            if os.path.lexists(nm):
+                rel_nm = nm.relative_to(wt_root).as_posix() + "/"
+                chk = subprocess.run(
+                    ["git", *HOST_CONFIG, "-C", str(wt_root), "check-ignore", "-q", rel_nm],
+                    capture_output=True, stdin=subprocess.DEVNULL, env=_host_env(),
+                )
+                if chk.returncode == 0 and (nm.is_symlink() or (nm / ".jbi-linked-deps").is_file() or _is_stale_symlink_dir(nm)):
+                    try:
+                        if nm.is_symlink():
+                            nm.unlink()
+                        else:
+                            shutil.rmtree(nm)
+                        repaired_targets += 1
+                    except OSError:
+                        pass
+            else:
+                repaired_targets += 1
+        relinked = link_ignored_deps(repo_root, wt_root)
+        notes.append(f"repaired {repaired_targets} broken/missing node_modules dir(s) (relinked {len(relinked)})")
+
+    # 4. Verify active task service TCP ports / sockets answer cleanly.
+    ports_list = list(service_ports or ())
+    for ep in ports_list:
+        err = _check_service_endpoint(ep, timeout_s=port_timeout_s)
+        if err:
+            errors.append(err)
+    if errors:
+        return False, errors
+    if ports_list:
+        notes.append(f"verified {len(ports_list)} active service endpoint(s)")
+
+    return True, notes
 
 
 def prepare_worktree(worktree: Path, *, repo: Path | None = None, setup_commands: Iterable[str] = (),
