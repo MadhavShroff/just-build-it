@@ -470,14 +470,25 @@ def _check_ts_quality(rel: str, text: str, *, is_test: bool) -> list[str]:
     return findings
 
 
-def _check_intra_diff_duplication(file_texts: dict[str, str]) -> list[str]:
-    """Detect >= COPY_PASTE_WINDOW consecutive normalized non-trivial lines duplicated across touched files."""
-    seen: dict[tuple[str, ...], tuple[str, int]] = {}
+def _top_package(rel: str) -> str:
+    return rel.split("/", 1)[0] if "/" in rel else ""
+
+
+def _check_intra_diff_duplication(
+    file_texts: dict[str, str],
+    changed_by_file: dict[str, set[int] | None] | None = None,
+) -> list[str]:
+    """Detect >= COPY_PASTE_WINDOW consecutive normalized non-trivial lines duplicated across sibling files in the same package."""
+    seen: dict[tuple[str, tuple[str, ...]], tuple[str, int]] = {}
     reported_pairs: set[tuple[str, str]] = set()
     findings: list[str] = []
     for rel in sorted(file_texts):
+        pkg = _top_package(rel)
+        changed_set = (changed_by_file or {}).get(rel)
         norm_lines: list[tuple[int, str]] = []
         for lineno, raw in enumerate(file_texts[rel].splitlines(), start=1):
+            if changed_set is not None and lineno not in changed_set:
+                continue
             stripped = re.sub(r"\s+", " ", raw.strip())
             if not stripped or len(stripped) < 12 or _TRIVIAL_LINE_RE.match(stripped):
                 continue
@@ -485,9 +496,10 @@ def _check_intra_diff_duplication(file_texts: dict[str, str]) -> list[str]:
         for i in range(0, len(norm_lines) - COPY_PASTE_WINDOW + 1):
             window = tuple(norm_lines[j][1] for j in range(i, i + COPY_PASTE_WINDOW))
             lineno = norm_lines[i][0]
-            prev = seen.get(window)
+            key = (pkg, window)
+            prev = seen.get(key)
             if prev is None:
-                seen[window] = (rel, lineno)
+                seen[key] = (rel, lineno)
             elif prev[0] != rel:
                 pair = (min(prev[0], rel), max(prev[0], rel))
                 if pair not in reported_pairs:
@@ -527,6 +539,7 @@ def check_code_quality(worktree: Path, changed_paths: Iterable[str]) -> list[str
     """Run deterministic AST/static quality gates on changed/added .ts, .tsx, and .py files."""
     findings: list[str] = []
     file_texts: dict[str, str] = {}
+    changed_by_file: dict[str, set[int] | None] = {}
     for rel in changed_paths:
         path = worktree / rel
         if not path.is_file():
@@ -541,6 +554,8 @@ def check_code_quality(worktree: Path, changed_paths: Iterable[str]) -> list[str
         file_texts[rel] = text
         line_count = len(text.splitlines())
         old_lines = _git_head_line_count(worktree, rel)
+        changed_lines = _git_changed_line_numbers(worktree, rel) if old_lines is not None else None
+        changed_by_file[rel] = changed_lines
         if old_lines is None:
             if line_count > MAX_NEW_FILE_LINES:
                 findings.append(
@@ -556,18 +571,16 @@ def check_code_quality(worktree: Path, changed_paths: Iterable[str]) -> list[str
             file_findings = _check_python_quality(rel, text, is_test=is_test)
         else:
             file_findings = _check_ts_quality(rel, text, is_test=is_test)
-        if old_lines is not None and file_findings:
-            changed_lines = _git_changed_line_numbers(worktree, rel)
-            if changed_lines is not None:
-                file_findings = [
-                    f for f in file_findings
-                    if (m := _FINDING_LINE_RE.match(f)) and int(m.group(1)) in changed_lines
-                ]
+        if changed_lines is not None and file_findings:
+            file_findings = [
+                f for f in file_findings
+                if (m := _FINDING_LINE_RE.match(f)) and int(m.group(1)) in changed_lines
+            ]
         findings.extend(file_findings)
 
     non_test_texts = {rel: text for rel, text in file_texts.items() if not _is_test_source(rel)}
     if len(non_test_texts) >= 2:
-        findings.extend(_check_intra_diff_duplication(non_test_texts))
+        findings.extend(_check_intra_diff_duplication(non_test_texts, changed_by_file))
     return findings
 
 
