@@ -12,6 +12,7 @@ import fcntl
 import fnmatch
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 from contextlib import contextmanager
@@ -435,6 +436,140 @@ def discard_changes(path: Path) -> None:
     """Drop uncommitted edits, for example from a verifier that must not edit code."""
     git(path, "reset", "-q", "--hard", "HEAD")
     git(path, "clean", "-q", "-fd")
+
+
+def conflicted_files(worktree: Path) -> list[str]:
+    """Return unmerged conflicted repository-relative paths in `worktree`."""
+    if not (Path(worktree) / ".git").exists():
+        return []
+    raw = git(worktree, "diff", "--name-only", "--diff-filter=U", check=False)
+    seen: list[str] = []
+    for line in raw.splitlines():
+        cleaned = _path_text(line)
+        if cleaned and cleaned not in seen:
+            seen.append(cleaned)
+    return seen
+
+
+def merge_in_progress(worktree: Path) -> bool:
+    """True when `worktree` currently holds an unfinished merge (`MERGE_HEAD` exists)."""
+    if not (Path(worktree) / ".git").exists():
+        return False
+    return bool(git(worktree, "rev-parse", "--verify", "-q", "MERGE_HEAD", check=False))
+
+
+def abort_merge(worktree: Path) -> None:
+    """Abort an in-progress merge cleanly when `MERGE_HEAD` exists."""
+    if merge_in_progress(worktree):
+        git(worktree, "merge", "--abort", check=False)
+
+
+def has_conflict_markers(worktree: Path, files: Iterable[str] | None = None) -> list[str]:
+    """Return repository-relative files in `worktree` that still contain git conflict markers."""
+    root = Path(worktree)
+    if not (root / ".git").exists():
+        return []
+    candidates: list[str] = []
+    if files is not None:
+        for raw in files:
+            cleaned = _path_text(raw)
+            if cleaned and cleaned not in candidates:
+                candidates.append(cleaned)
+    else:
+        try:
+            proc = subprocess.run(
+                ["git", *HOST_CONFIG, "-C", str(root), "grep", "-l", "-I", "-E", "^<<<<<<< "],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60, env=_host_env(),
+            )
+            for line in (proc.stdout or "").splitlines():
+                cleaned = _path_text(line)
+                if cleaned and cleaned not in candidates:
+                    candidates.append(cleaned)
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+    found: list[str] = []
+    for rel in candidates:
+        target = root / rel
+        if not target.is_file() or target.is_symlink():
+            continue
+        try:
+            text = target.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if (
+            re.search(r"^<<<<<<< ", text, re.M)
+            and re.search(r"^=======$", text, re.M)
+            and re.search(r"^>>>>>>> ", text, re.M)
+        ):
+            found.append(rel)
+    return found
+
+
+def start_merge_no_commit(worktree: Path, base_ref: str) -> tuple[bool, list[str]]:
+    """Run `git merge --no-commit --no-ff <base_ref>` on `worktree`.
+
+    Returns `(True, [])` on a clean merge (leaving `MERGE_HEAD` staged for commit, or
+    unchanged if already up to date), or `(False, conflicted_files)` when conflict markers
+    are materialized in the working tree.
+    """
+    wt_root = Path(worktree).resolve()
+    pinned = _RUNTIME_GIT.get(wt_root)
+    if pinned is not None:
+        proc = trusted_git(
+            *pinned, wt_root,
+            "merge", "--no-commit", "--no-ff", base_ref,
+            check=False, result=True,
+        )
+    else:
+        proc = subprocess.run(
+            ["git", *IDENTITY, *HOST_CONFIG, "-c", "commit.gpgSign=false",
+             "-C", str(wt_root), "merge", "--no-commit", "--no-ff", base_ref],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, env=_host_env(),
+        )
+    if proc.returncode == 0:
+        return True, []
+    return False, conflicted_files(wt_root)
+
+
+def finalize_merge_commit(worktree: Path, message: str, *, paths: Iterable[str] | None = None) -> str:
+    """Verify zero conflict markers, stage resolved files, and finalize the host merge commit."""
+    wt_root = Path(worktree).resolve()
+    path_list = [_path_text(p) for p in paths if _path_text(p)] if paths is not None else None
+    remaining_markers = has_conflict_markers(wt_root, path_list)
+    if remaining_markers:
+        raise GitError(f"unresolved conflict markers remain in: {', '.join(remaining_markers)}")
+    pinned = _RUNTIME_GIT.get(wt_root)
+    add_args = ("add", "--", *path_list) if path_list else ("add", "-A")
+    if pinned is not None:
+        add_proc = trusted_git(*pinned, wt_root, *add_args, check=False, result=True)
+    else:
+        add_proc = subprocess.run(
+            ["git", *IDENTITY, *HOST_CONFIG, "-C", str(wt_root), *add_args],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, env=_host_env(),
+        )
+    if add_proc.returncode != 0:
+        raise GitError(f"git add failed during merge finalize: {(add_proc.stderr or add_proc.stdout).strip()}")
+    unmerged = conflicted_files(wt_root)
+    if unmerged:
+        raise GitError(f"unmerged paths remain before merge commit: {', '.join(unmerged)}")
+    if pinned is not None:
+        commit_proc = trusted_git(
+            *pinned, wt_root,
+            "commit", "--no-verify", "--no-edit", "-m", message,
+            check=False, result=True,
+        )
+    else:
+        commit_proc = subprocess.run(
+            ["git", *IDENTITY, *HOST_CONFIG, "-c", "commit.gpgSign=false",
+             "-C", str(wt_root), "commit", "--no-verify", "--no-edit", "-m", message],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, env=_host_env(),
+        )
+    if commit_proc.returncode != 0:
+        raise GitError(f"git commit failed during merge finalize: {(commit_proc.stderr or commit_proc.stdout).strip()}")
+    new_head = head(wt_root, "HEAD")
+    if not new_head:
+        raise GitError("merge commit finalized without a readable HEAD")
+    return new_head
 
 
 def squash_merge_tree(repo: Path, base: str, branch: str, tmp: Path) -> str:

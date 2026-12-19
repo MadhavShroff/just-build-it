@@ -165,6 +165,13 @@ ESCALATE_AFTER = 2      # failed attempts before the implementer moves up one ti
 DECISION_AFTER = 5      # consecutive non-advancing failed attempts before asking the user
 MAX_CUMULATIVE_ATTEMPTS = 25   # hard circuit breaker across all pipeline stages
 MAX_TOTAL_DISPATCHES = 25      # hard task-level dispatch cap (even across provider_outage retries)
+FRONTIER_ESCALATION_ATTEMPTS = 2   # max frontier implement attempts on repeat non-frontier failure
+CONFLICT_RESOLVER_MAX_ATTEMPTS = 2  # max autonomous conflict-resolver runs per base SHA
+# Frontier escalation ladder (never includes banned gemini-4-carbon-* models).
+FRONTIER_ESCALATION_MODELS: tuple[tuple[str, str], ...] = (
+    ("agy", "gemini-4-neon-high"),
+    ("agy", "claude-opus-5-5-high"),
+)
 
 
 def pipeline(level: str) -> tuple[Stage, ...]:

@@ -326,6 +326,9 @@ SAFE_WIDENABLE_EXACT = frozenset({
     "tangram-backend/nest-backend/scripts/e01-census.mjs",
     "tangram-backend/nest-backend/src/mikro-orm.config.ts",
     "tangram-backend/nest-backend/docs/runbooks/a02-auth-deployment.rc.json",
+    "tangram-backend/nest-backend/src/projects/storage/project-store-paths.ts",
+    "tangram-backend/nest-backend/src/projects/storage/artifact-store-adapters.ts",
+    "scripts/lib/ci-tier2-paths",
 })
 SAFE_WIDENABLE_PREFIXES = (
     "tangram-backend/nest-backend/src/projects/storage/",
@@ -334,8 +337,21 @@ SAFE_WIDENABLE_PREFIXES = (
     "tangram-backend/nest-backend/src/bootstrap/",
     "tangram-backend/nest-backend/src/database/",
 )
+SHARED_REGISTRY_BASENAME_PATTERNS: tuple[str, ...] = (
+    "deletion-attestation*.ts",
+    "p02-*.ts",
+    "project-store-paths.ts",
+    "a02-auth-deployment.rc.json",
+    "ci-tier2-paths",
+    "t06-families.ts",
+    "artifact-store-adapters.ts",
+)
 _PATH_TOKEN_RE = re.compile(
-    r"[A-Za-z0-9_./@\[\]()-]+/[A-Za-z0-9_./@\[\]()-]+|[A-Za-z0-9_.-]+\.(?:spec|test|e2e-spec|p02-rows|expected-indexes|module)\.tsx?\b"
+    r"[A-Za-z0-9_./@\[\]()-]+/[A-Za-z0-9_./@\[\]()-]+"
+    r"|[A-Za-z0-9_.-]+\.(?:spec|test|e2e-spec|p02-rows|expected-indexes|module)\.tsx?\b"
+    r"|(?:deletion-attestation[A-Za-z0-9_.-]*\.ts|p02-[A-Za-z0-9_.-]*\.ts"
+    r"|project-store-paths\.ts|a02-auth-deployment\.rc\.json|ci-tier2-paths"
+    r"|t06-families\.ts|artifact-store-adapters\.ts)\b"
 )
 _LINE_LEASE_GAP_RE = re.compile(
     r"(?:\[BLOCKED\]\[(?:LEASE|HIGH)\]|OUT_OF_SCOPE\b|LEASE GAP:|MISSING_LEASE:|blocked on unleased|refused the write|does not own|lease excludes|outside (?:the |this |[A-Za-z0-9._-]+\s+)?(?:current )?(?:owned\s+paths?\b|owns\b|write[- ]lease\b|lease\b)|unleased\b|Read-only file system|EROFS)",
@@ -345,11 +361,37 @@ _NON_CODE_CHURN_RE = re.compile(
     r"(?:merge-conflict|conflicts\s+with\s+develop|CI\s+merge-blocked|with\s+conflict\s+markers\s+in\s+owned\s+files)",
     re.IGNORECASE,
 )
+_MERGE_CONFLICT_ERR_RE = re.compile(
+    r"(?:merge[- ]conflict|conflicts?\s+with\s+(?:origin/)?[A-Za-z0-9._/-]+"
+    r"|CONFLICT\s*\([^)]+\)|cannot\s+be\s+cleanly\s+merged"
+    r"|CI\s+merge-blocked|not\s+mergeable|mergeable_state[=:\s]+dirty"
+    r"|automatic\s+merge\s+failed)",
+    re.IGNORECASE,
+)
 
 
 def _is_non_code_merge_churn(detail: str) -> bool:
     """True when a failure is purely a develop-moved merge conflict rather than a code defect."""
     return bool(_NON_CODE_CHURN_RE.search(str(detail or "")))
+
+
+def _is_git_merge_conflict_error(detail: str) -> bool:
+    """True when a CI or git error indicates a merge conflict with the base branch."""
+    return bool(_MERGE_CONFLICT_ERR_RE.search(str(detail or "")))
+
+
+def _is_frontier_model(model: str | None) -> bool:
+    """True when `model` is already a frontier escalation model (neon-high or opus-5-5)."""
+    low = str(model or "").strip().lower()
+    if not low:
+        return False
+    if "/" in low:
+        low = low.split("/", 1)[1]
+    return low in (
+        "gemini-4-neon-high",
+        "claude-opus-5-5-high",
+        "claude-opus-5-5",
+    )
 
 
 _OUT_OF_SCOPE_HEAD_RE = re.compile(r"^OUT_OF_SCOPE(?:\s*\[([^\]]+)\])?\s*:\s*(.+)$")
@@ -448,14 +490,28 @@ def _is_protected_infra_path(rel: str) -> bool:
     return False
 
 
-def _is_safe_widenable_path(rel: str) -> bool:
-    """True when `rel` matches safe widenable test, module-wiring, or census patterns and is not protected."""
+def _is_shared_registry_path(rel: str) -> bool:
+    """True when `rel` names a shared registry, privacy, or snapshot file eligible for auto-widening."""
     try:
         clean = tracking_mod.normalize_path(rel)
     except Exception:
         return False
     if _is_protected_infra_path(clean):
         return False
+    name = clean.split("/")[-1]
+    return any(fnmatch.fnmatchcase(name, pat) for pat in SHARED_REGISTRY_BASENAME_PATTERNS)
+
+
+def _is_safe_widenable_path(rel: str) -> bool:
+    """True when `rel` matches safe widenable test, module-wiring, shared-registry, or census patterns and is not protected."""
+    try:
+        clean = tracking_mod.normalize_path(rel)
+    except Exception:
+        return False
+    if _is_protected_infra_path(clean):
+        return False
+    if _is_shared_registry_path(clean):
+        return True
     parts = clean.split("/")
     name = parts[-1]
     if any(seg in ("__tests__", "test", "e2e", "__mocks__") for seg in parts[:-1]):
@@ -628,7 +684,8 @@ def _gap_path_patterns(detail: str, current_owns: Iterable[str], worktree: Path 
     """Return the path or glob tokens that out-of-scope gap lines name and `current_owns` lacks.
 
     Unlike `_extract_widenable_paths`, a token may hold glob characters such as
-    `tangram-ui/app/(app)/**/BentoHome*`. The file system is not read here.
+    `tangram-ui/app/(app)/**/BentoHome*`, or a bare shared-registry filename such as
+    `deletion-attestation.registry.ts`.
     """
     owns_list = list(current_owns)
     found: list[str] = []
@@ -640,9 +697,15 @@ def _gap_path_patterns(detail: str, current_owns: Iterable[str], worktree: Path 
             raw_tokens = [part.strip().strip("`\"'") for part in m.group(1).split(",")]
         else:
             raw_tokens = [t.strip("`\"'.,;:") for t in re.findall(r"[A-Za-z0-9_./@\[\]()*?-]+/[A-Za-z0-9_./@\[\]()*?-]+", body)]
+            for bare in _PATH_TOKEN_RE.findall(body):
+                cleaned_bare = bare.strip("`\"'.,;:()[]")
+                if "/" not in cleaned_bare and cleaned_bare not in raw_tokens:
+                    raw_tokens.append(cleaned_bare)
         for tok in raw_tokens:
             tok = re.sub(r":\d+(?:-\d+)?$", "", tok)
-            if "/" not in tok or tok.startswith(("http://", "https://")):
+            if tok.startswith(("http://", "https://")):
+                continue
+            if "/" not in tok and not _is_safe_widenable_path(tok):
                 continue
             try:
                 norm = tracking_mod.normalize_path(tok)
@@ -674,11 +737,36 @@ def _package_roots(owns: Iterable[str]) -> list[str]:
     return sorted(roots, key=len, reverse=True)
 
 
+def _find_bare_worktree_file(root: Path, filename: str, pkg_roots: list[str]) -> str | None:
+    """Locate a bare safe-widenable filename inside `root`, preferring `pkg_roots`."""
+    skip = {".git", "node_modules", ".next", "dist", "build", "worktrees", "__pycache__", ".turbo"}
+    matches: list[str] = []
+    for base, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in skip)
+        if filename in files:
+            cand = Path(base) / filename
+            if cand.is_file() and not cand.is_symlink():
+                try:
+                    rel = cand.resolve().relative_to(root).as_posix()
+                except (OSError, ValueError):
+                    continue
+                if not _is_protected_infra_path(rel):
+                    matches.append(rel)
+    if not matches:
+        return None
+    for pkg in pkg_roots:
+        for rel in matches:
+            if rel.startswith(pkg + "/"):
+                return rel
+    return matches[0]
+
+
 def _anchor_gap_patterns(worktree: Path, patterns: Iterable[str], owns: Iterable[str]) -> list[str]:
     """Return each pattern anchored at the repo root.
 
     A pattern that already matches at the root stays as it is. Otherwise the first package
-    root of the task's owned paths under which the pattern matches is prefixed to it."""
+    root of the task's owned paths under which the pattern matches is prefixed to it.
+    A bare safe-widenable filename (no `/`) is resolved by searching the worktree."""
     root = Path(worktree).resolve()
     roots = _package_roots(owns)
     out: list[str] = []
@@ -689,10 +777,16 @@ def _anchor_gap_patterns(worktree: Path, patterns: Iterable[str], owns: Iterable
             return (root / candidate).is_file()
         chosen = pat
         if not hit(pat):
+            found_pkg = False
             for pkg in roots:
                 if hit(f"{pkg}/{pat}"):
                     chosen = f"{pkg}/{pat}"
+                    found_pkg = True
                     break
+            if not found_pkg and "/" not in pat and not any(ch in pat for ch in "*?[") and _is_safe_widenable_path(pat):
+                located = _find_bare_worktree_file(root, pat, roots)
+                if located:
+                    chosen = located
         out.append(chosen)
     return out
 
@@ -709,7 +803,7 @@ def _resolve_gap_files(worktree: Path, patterns: Iterable[str], owns: Iterable[s
     root = Path(worktree).resolve()
     files: list[str] = []
     refused: list[str] = []
-    patterns = _anchor_gap_patterns(worktree, list(patterns), owns) if owns else list(patterns)
+    patterns = _anchor_gap_patterns(worktree, list(patterns), owns)
     for pattern in patterns:
         if _is_protected_infra_path(pattern):
             refused.append(pattern)
@@ -776,7 +870,7 @@ def _extract_ownership_gap_findings(detail: str, current_owns: Iterable[str], wo
         if m_oos and m_oos.group(1):
             for part in m_oos.group(1).split(","):
                 bracket_raw = re.sub(r":\d+(?:-\d+)?$", "", part.strip().strip("`\"'"))
-                if "/" in bracket_raw:
+                if "/" in bracket_raw or _is_safe_widenable_path(bracket_raw):
                     try:
                         named_paths.append(tracking_mod.normalize_path(bracket_raw))
                     except Exception:
@@ -784,7 +878,9 @@ def _extract_ownership_gap_findings(detail: str, current_owns: Iterable[str], wo
         if not named_paths:
             for tok in _PATH_TOKEN_RE.findall(body):
                 cleaned = tok.strip("`\"'.,;:()[]")
-                if not cleaned or cleaned.startswith(("http://", "https://")) or "/" not in cleaned:
+                if not cleaned or cleaned.startswith(("http://", "https://")):
+                    continue
+                if "/" not in cleaned and not _is_safe_widenable_path(cleaned):
                     continue
                 if any(c in cleaned for c in "*?["):
                     continue
@@ -804,6 +900,25 @@ def _extract_ownership_gap_findings(detail: str, current_owns: Iterable[str], wo
             seen.add(body)
             gaps.append(body)
     return gaps
+
+
+def _extract_shared_registry_oos_paths(
+    detail: str, worktree: Path, current_owns: Iterable[str]
+) -> list[str]:
+    """Return resolved shared-registry/paired file paths named in `OUT_OF_SCOPE` findings."""
+    owns_list = list(current_owns)
+    patterns = _gap_path_patterns(detail, owns_list, worktree)
+    if not patterns:
+        return []
+    gap_files, _refused = _resolve_gap_files(worktree, patterns, owns_list)
+    if not gap_files:
+        return []
+    if not any(_is_shared_registry_path(p) for p in gap_files):
+        return []
+    return [
+        p for p in gap_files
+        if not wt.path_owned(p, owns_list) and (_is_shared_registry_path(p) or _is_safe_widenable_path(p))
+    ]
 
 
 STANDDOWN_WAIT = 20.0
@@ -1039,6 +1154,7 @@ class Supervisor:
         self._folded_methodology: dict[str, bool] = {}
         self._shared_diff_cache: dict[tuple[str, str, str], str] = {}
         self._shared_diff_lock = threading.Lock()
+        self._conflict_resolver_attempts: dict[tuple[str, str], int] = {}
 
     _summarize_findings = staticmethod(_summarize_findings)
 
@@ -2690,6 +2806,7 @@ class Supervisor:
         transient_reroutes = 0
         exhaustion_reroutes = 0
         last_synced_attempt = -1
+        last_implement_model: str | None = None
         implement_commits: set[str] = set()   # commits the implement stage made or a hit restored
         if was_awaiting_review:
             level_resume, _ = rigor.effective(task, self.store.read("/config") or {})
@@ -2790,7 +2907,8 @@ class Supervisor:
                 )
                 task = self.store.read(f"/plan/tasks/{tid}") or task
             key = self._taskkey(tid, stage, base, findings)
-            hit = taskkey.consult(self._task_cache, key, stage, repo=self.repo, worktree=worktree)
+            escalated_implement = bool(stage.role == "implement" and task.get("frontier_escalate"))
+            hit = None if escalated_implement else taskkey.consult(self._task_cache, key, stage, repo=self.repo, worktree=worktree)
             stage_t0 = time.monotonic()
             if hit is not None:
                 ok, detail, model = True, hit.detail, hit.model
@@ -2836,6 +2954,8 @@ class Supervisor:
                                                     f"A service of the task did not start: {failed}")
                         return
                 ok, detail, model = self._run_stage(task, stage, level, worktree, findings)
+            if stage.role == "implement" and model:
+                last_implement_model = model
             stage_dt = time.monotonic() - stage_t0
             if self._stopping in ("quit", "kill", "standdown"):
                 return
@@ -2878,6 +2998,21 @@ class Supervisor:
                     if gate_stages:
                         stage_name = gate_stages[-1].name
                 cur_doc = self.store.read(f"/plan/tasks/{tid}") or task
+                esc_count = int(cur_doc.get("frontier_escalation_count", 0) or 0)
+                esc_stage = cur_doc.get("frontier_escalation_stage")
+                esc_flag = bool(cur_doc.get("frontier_escalate"))
+                if esc_count > 0 or esc_flag:
+                    cur_idx = rigor.stage_index(level, stage.name)
+                    esc_idx = rigor.stage_index(level, str(esc_stage or "")) if esc_stage else -1
+                    if esc_stage is None or esc_idx < 0 or cur_idx >= esc_idx:
+                        self._task_update(
+                            tid,
+                            frontier_escalation_count=0,
+                            frontier_escalate=False,
+                            frontier_escalation_stage=None,
+                        )
+                    elif esc_flag and stage.role == "implement":
+                        self._task_update(tid, frontier_escalate=False)
                 if cur_doc.get("full_review_passed") and len(rigor.pipeline(level)) >= 2:
                     pre_merge_name = rigor.pipeline(level)[-2].name
                     if stage.name in ("acceptance", "verify"):
@@ -2997,6 +3132,49 @@ class Supervisor:
             )
             if not transient_merge_infra:
                 self._evict_failed_commits(tid, stage, worktree, implement_commits)
+            current_owns_pre = list(self.store.read(f"/plan/tasks/{tid}/owns") or [])
+            shared_oos_files = _extract_shared_registry_oos_paths(detail, worktree, current_owns_pre)
+            if not shared_oos_files:
+                pre_gap_patterns = _gap_path_patterns(detail, current_owns_pre, worktree)
+                if pre_gap_patterns and any(_is_shared_registry_path(p) for p in pre_gap_patterns):
+                    _pre_files, pre_refused = _resolve_gap_files(worktree, pre_gap_patterns, current_owns_pre)
+                    if pre_refused:
+                        synced, _sync_findings = self._sync_with_origin_base(
+                            tid, worktree, self._sync_base_branch(level)
+                        )
+                        if synced:
+                            shared_oos_files = _extract_shared_registry_oos_paths(detail, worktree, current_owns_pre)
+            if shared_oos_files and self._frontier_resolver_available():
+                res_ok, res_findings = self._run_conflict_resolver_subagent(
+                    tid,
+                    worktree,
+                    shared_oos_files,
+                    f"origin/{self._sync_base_branch(level)}",
+                    "out_of_scope_shared_registry",
+                    detail=detail,
+                )
+                if self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid):
+                    return
+                if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
+                    self._task_update(tid, resume_after=None)
+                    return
+                if res_ok:
+                    pipe_names = [s.name for s in rigor.pipeline(level)]
+                    cur_t = self.store.read(f"/plan/tasks/{tid}") or task
+                    has_acc = "acceptance" in pipe_names and bool(str(cur_t.get("acceptance") or "").strip())
+                    stage_name = "acceptance" if has_acc else "implement"
+                    findings = []
+                    self._task_update(
+                        tid,
+                        findings=[],
+                        resume_after=stage_name,
+                        frontier_escalation_count=0,
+                        frontier_escalate=False,
+                        frontier_escalation_stage=None,
+                    )
+                    continue
+                if res_findings:
+                    detail = "\n".join([*res_findings, detail])
             candidates = _extract_widenable_paths(
                 detail, worktree, (self.store.read(f"/plan/tasks/{tid}/owns") or []), repo=self.repo
             )
@@ -3139,11 +3317,73 @@ class Supervisor:
                                             "\n".join(findings[:10]))
                 self._emit_task_terminal_metrics(tid, "request")
                 return
-            if (not transient_merge_infra and failure_sig and prev_history
-                    and (prev_history[-1] or {}).get("stage") == stage.name
-                    and (prev_history[-1] or {}).get("failure_sig") == failure_sig):
-                # Repeat-signature circuit breaker: stop after 2 identical consecutive failures
-                # on the same stage instead of burning LLM tokens on the same blocker.
+            repeat_sig = bool(
+                not transient_merge_infra
+                and failure_sig
+                and prev_history
+                and (prev_history[-1] or {}).get("stage") == stage.name
+                and (prev_history[-1] or {}).get("failure_sig") == failure_sig
+            )
+            frontier_count = int(latest_task.get("frontier_escalation_count", 0) or 0)
+            frontier_stage = latest_task.get("frontier_escalation_stage")
+            in_frontier_escalation = bool(
+                not transient_merge_infra
+                and frontier_count > 0
+                and (frontier_stage is None or frontier_stage == stage.name or stage.role == "implement")
+            )
+            if repeat_sig or in_frontier_escalation:
+                impl_model = (
+                    model if stage.role == "implement"
+                    else (
+                        last_implement_model
+                        or ((latest_task.get("stages") or {}).get("implement") or {}).get("model")
+                        or model
+                    )
+                )
+                can_escalate_to_frontier = (
+                    frontier_count < rigor.FRONTIER_ESCALATION_ATTEMPTS
+                    and stage_stall_count < rigor.DECISION_AFTER
+                    and (attempts - anchor) < rigor.MAX_CUMULATIVE_ATTEMPTS
+                    and (in_frontier_escalation or not _is_frontier_model(impl_model))
+                )
+                if can_escalate_to_frontier:
+                    next_frontier = frontier_count + 1
+                    frontier_choice = self._select_frontier_choice(self.store.snapshot()[1])
+                    self._task_update(
+                        tid,
+                        frontier_escalation_count=next_frontier,
+                        frontier_escalate=True,
+                        frontier_escalation_stage=frontier_stage or stage.name,
+                    )
+                    self.store.log(
+                        "task",
+                        f"{tid}: repeat failure signature at {stage.name} on {impl_model or 'non-frontier'}; "
+                        f"escalating implement to {frontier_choice.provider}/{frontier_choice.model} "
+                        f"({next_frontier}/{rigor.FRONTIER_ESCALATION_ATTEMPTS})",
+                        task=tid,
+                    )
+                    if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
+                        self._task_update(tid, resume_after=None)
+                        return
+                    continue
+                if frontier_count > 0:
+                    self._task_update(tid, frontier_escalate=False)
+                    self.store.log(
+                        "task",
+                        f"{tid}: all {frontier_count} frontier escalation attempts failed at {stage.name}; escalating to request",
+                        task=tid,
+                    )
+                    self._open_request(
+                        tid,
+                        attempts,
+                        [
+                            f"repeat failure signature ({stage.name}) after {frontier_count} frontier escalations: {raw_sig[:200]}",
+                            *findings[:9],
+                        ],
+                    )
+                    self._emit_task_terminal_metrics(tid, "request")
+                    return
+                # Repeat-signature circuit breaker on an already-frontier implementer: stop early.
                 self.store.log("task", f"{tid}: repeat failure signature at {stage.name}; stopping early to save tokens", task=tid)
                 self._open_request(tid, attempts, [f"repeat failure signature ({stage.name}): {raw_sig[:200]}", *findings[:9]])
                 self._emit_task_terminal_metrics(tid, "request")
@@ -3332,6 +3572,9 @@ class Supervisor:
                 task=tid,
             )
             return True, "dry-run skipped: deterministic host pre-flight covers non-UI task", None
+        if stage.role == "implement" and task.get("frontier_escalate"):
+            frontier_choice = self._select_frontier_choice(self.store.snapshot()[1])
+            return self._agent_stage(task, stage, worktree, findings, forced_choice=frontier_choice)
         return self._agent_stage(task, stage, worktree, findings)
 
     @staticmethod
@@ -3581,6 +3824,83 @@ class Supervisor:
 
     _slot_poll_interval: float = 1.0
 
+    def _frontier_candidates(self) -> list[models.Choice]:
+        """Return ordered non-cooling frontier escalation choices (neon-high -> opus-5-5-high; never carbon)."""
+        cooldowns = getattr(self, "cooldowns", None)
+        healthy: list[models.Choice] = []
+        for provider, model in rigor.FRONTIER_ESCALATION_MODELS:
+            if "gemini-4-carbon" in model.casefold():
+                continue
+            if cooldowns is not None and (
+                cooldowns.cooling(f"{provider}/{model}") or cooldowns.cooling(provider)
+            ):
+                continue
+            healthy.append(models.Choice(provider, model, "XL"))
+        if healthy:
+            return healthy
+        provider, model = rigor.FRONTIER_ESCALATION_MODELS[0]
+        return [models.Choice(provider, model, "XL")]
+
+    def _select_frontier_choice(self, state: dict | None = None) -> models.Choice:
+        """Return the top healthy frontier escalation model (neon-high, fallback opus-5-5-high; never carbon)."""
+        return self._frontier_candidates()[0]
+
+    def _select_frontier_with_slot(
+        self,
+        state: dict,
+        *,
+        task: dict | None = None,
+        preferred: models.Choice | None = None,
+    ) -> tuple[models.Choice, model_slots.ModelSlotLease]:
+        """Acquire a concurrency slot on a frontier model without falling back to non-frontier implementers."""
+        tid = str((task or {}).get("id") or "")
+        while True:
+            run_id = str((state.get("run") or {}).get("id") or "")
+            candidates = self._frontier_candidates()
+            if (
+                preferred is not None
+                and _is_frontier_model(preferred.model)
+                and "gemini-4-carbon" not in preferred.model.casefold()
+            ):
+                candidates = [
+                    preferred,
+                    *[c for c in candidates if (c.provider, c.model) != (preferred.provider, preferred.model)],
+                ]
+            acquired = self.model_slots.try_acquire_priority(
+                [(c.provider, c.model) for c in candidates],
+                task_id=tid,
+                run_id=run_id,
+            )
+            if acquired is not None:
+                idx, lease = acquired
+                return candidates[idx], lease
+            last_choice = candidates[0]
+            if self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid):
+                return last_choice, model_slots.ModelSlotLease(provider=last_choice.provider, model=last_choice.model)
+            time.sleep(max(0.02, float(getattr(self, "_slot_poll_interval", 1.0))))
+            state = self.store.snapshot()[1]
+
+    def _frontier_resolver_available(self) -> bool:
+        """True when a frontier provider is enabled or the resolver/agent hook is overridden."""
+        inst_dict = getattr(self, "__dict__", {})
+        if (
+            "_run_conflict_resolver_subagent" in inst_dict
+            or "_agent_stage" in inst_dict
+            or "_agent_stage_with_choice" in inst_dict
+        ):
+            return True
+        try:
+            snap = self.store.snapshot()
+            state = snap[1] if isinstance(snap, tuple) and len(snap) >= 2 and isinstance(snap[1], dict) else {}
+        except Exception:
+            state = {}
+        accounts = state.get("accounts") or {}
+        for provider, _model in rigor.FRONTIER_ESCALATION_MODELS:
+            acct = accounts.get(provider)
+            if isinstance(acct, dict) and acct.get("enabled"):
+                return True
+        return False
+
     def _select_with_slot(self, state: dict, role: str, *, task: dict | None = None,
                           attempts: int = 0, stage: str | None = None) -> tuple[models.Choice, model_slots.ModelSlotLease]:
         """Select the first healthy cascade model with a free cross-wave concurrency slot.
@@ -3628,6 +3948,10 @@ class Supervisor:
             )
             if slot_lease is not None:
                 choice = forced_choice
+            elif stage.role == "implement" and _is_frontier_model(forced_choice.model):
+                choice, slot_lease = self._select_frontier_with_slot(
+                    state, task=task, preferred=forced_choice,
+                )
             else:
                 choice, slot_lease = self._select_with_slot(
                     state, stage.role, stage=stage.name, task=task, attempts=attempt
@@ -3703,6 +4027,19 @@ class Supervisor:
                 self.run_dir / "sessions" / f"s-{tid}-{stage.name}-{attempt + 1}", limits["agent_timeout_s"],
                 provider=choice.provider)
             job = agents.AgentJob(**{**job.__dict__, "spec_path": lite_spec})
+        merge_active = bool(stage.role == "implement" and wt.merge_in_progress(worktree))
+        pre_merge_unowned_sigs: dict[str, bytes | None] = {}
+        if merge_active:
+            owns_pre = task.get("owns") or []
+            for rel in wt.dirty_paths(worktree):
+                if not owns_pre or not wt.path_owned(rel, owns_pre):
+                    target = worktree / rel
+                    try:
+                        pre_merge_unowned_sigs[rel] = (
+                            target.read_bytes() if target.is_file() and not target.is_symlink() else None
+                        )
+                    except OSError:
+                        pre_merge_unowned_sigs[rel] = None
         limits = rigor.task_timeouts(task)
         use_watchdog = choice.provider != "simulator" or bool(state.get("config", {}).get("enforce_timeouts"))
         if use_watchdog:
@@ -3722,7 +4059,7 @@ class Supervisor:
                 dirty = [p for p in wt.dirty_paths(worktree) if wt.path_owned(p, owns)] if owns else wt.dirty_paths(worktree)
                 unsafe = [p for p in wt.dirty_paths(worktree) if owns and not wt.path_owned(p, owns)]
                 wip = None
-                if not unsafe:
+                if not unsafe and not merge_active:
                     try:
                         wip = wt.commit_all(worktree, f"{tid}: work in progress (operator pause)") or wt.head(worktree, "HEAD")
                     except wt.GitError:
@@ -3750,31 +4087,69 @@ class Supervisor:
         if stage.role == "implement":
             owns = task.get("owns") or []
             check_syntax = choice.provider != "simulator" or bool(state.get("config", {}).get("enforce_syntax_guards"))
-            if check_syntax:
-                guard_errors = guards.validate_worktree_edits(worktree, owns)
-            elif owns:
-                unowned = [p for p in wt.dirty_paths(worktree) if not wt.path_owned(p, owns)]
-                guard_errors = [f"modified unowned path {', '.join(unowned)}"] if unowned else []
-            else:
-                guard_errors = []
-            if guard_errors:
-                if any(e.startswith("modified unowned path") for e in guard_errors):
-                    wt.discard_changes(worktree)
+            if merge_active:
+                unowned_changed: list[str] = []
+                for rel in wt.dirty_paths(worktree):
+                    if owns and not wt.path_owned(rel, owns):
+                        if rel not in pre_merge_unowned_sigs:
+                            unowned_changed.append(rel)
+                        else:
+                            target = worktree / rel
+                            try:
+                                cur_bytes = (
+                                    target.read_bytes() if target.is_file() and not target.is_symlink() else None
+                                )
+                            except OSError:
+                                cur_bytes = None
+                            if cur_bytes != pre_merge_unowned_sigs[rel]:
+                                unowned_changed.append(rel)
+                guard_errors = [f"modified unowned path {', '.join(unowned_changed)}"] if unowned_changed else []
+                if not guard_errors and check_syntax:
+                    owned_dirty = [p for p in wt.dirty_paths(worktree) if not owns or wt.path_owned(p, owns)]
+                    for rel in wt.has_conflict_markers(worktree, owned_dirty):
+                        guard_errors.append(f"unresolved conflict markers in {rel}")
+                if guard_errors:
+                    self._guard_failed.add(tid)
+                    return False, "; ".join(guard_errors), choice.model
+                if wt.merge_in_progress(worktree):
+                    self._task_update(tid, receipt=str(receipt))
+                    if result is not None:
+                        ckpt_path.unlink(missing_ok=True)
                 else:
-                    draft_sha = wt.commit_all(worktree, f"{tid}: implement draft attempt {attempt + 1}") or wt.head(worktree, "HEAD")
-                    if draft_sha:
-                        self._task_update(tid, commit=draft_sha)
-                        self.tracking.record_commit(tid, draft_sha)
-                self._guard_failed.add(tid)
-                return False, "; ".join(guard_errors), choice.model
-            sha = wt.commit_all(worktree, f"{tid}: implement attempt {attempt + 1}")
-            sha = sha or wt.head(worktree, "HEAD")
-            wip_sha = sha
-            self._task_update(tid, commit=sha, receipt=str(receipt))
-            if sha:
-                self.tracking.record_commit(tid, sha)
-            if result is not None:
-                ckpt_path.unlink(missing_ok=True)
+                    sha = wt.commit_all(worktree, f"{tid}: implement attempt {attempt + 1}")
+                    sha = sha or wt.head(worktree, "HEAD")
+                    wip_sha = sha
+                    self._task_update(tid, commit=sha, receipt=str(receipt))
+                    if sha:
+                        self.tracking.record_commit(tid, sha)
+                    if result is not None:
+                        ckpt_path.unlink(missing_ok=True)
+            else:
+                if check_syntax:
+                    guard_errors = guards.validate_worktree_edits(worktree, owns)
+                elif owns:
+                    unowned = [p for p in wt.dirty_paths(worktree) if not wt.path_owned(p, owns)]
+                    guard_errors = [f"modified unowned path {', '.join(unowned)}"] if unowned else []
+                else:
+                    guard_errors = []
+                if guard_errors:
+                    if any(e.startswith("modified unowned path") for e in guard_errors):
+                        wt.discard_changes(worktree)
+                    else:
+                        draft_sha = wt.commit_all(worktree, f"{tid}: implement draft attempt {attempt + 1}") or wt.head(worktree, "HEAD")
+                        if draft_sha:
+                            self._task_update(tid, commit=draft_sha)
+                            self.tracking.record_commit(tid, draft_sha)
+                    self._guard_failed.add(tid)
+                    return False, "; ".join(guard_errors), choice.model
+                sha = wt.commit_all(worktree, f"{tid}: implement attempt {attempt + 1}")
+                sha = sha or wt.head(worktree, "HEAD")
+                wip_sha = sha
+                self._task_update(tid, commit=sha, receipt=str(receipt))
+                if sha:
+                    self.tracking.record_commit(tid, sha)
+                if result is not None:
+                    ckpt_path.unlink(missing_ok=True)
         elif discard:
             wt.discard_changes(worktree)        # verifiers and reviewers never edit code
         if result is None:
@@ -4176,6 +4551,242 @@ class Supervisor:
         except Exception:
             pass
 
+    def _run_conflict_resolver_subagent(
+        self,
+        tid: str,
+        worktree: Path,
+        conflict_files: Iterable[str],
+        base_ref: str,
+        reason: str,
+        *,
+        detail: str = "",
+    ) -> tuple[bool, list[str]]:
+        """Autonomously resolve git merge conflicts or shared-registry OUT_OF_SCOPE gaps on a frontier model.
+
+        Widens `owns` and the task lease via `tracking.widen_lease` (waiting cleanly if a
+        sibling holds a live lease), runs a focused `agy/gemini-4-neon-high` (fallback
+        `agy/claude-opus-5-5-high`, never Gemini Carbon) turn, verifies zero conflict markers
+        and the task acceptance command, and finalizes the host merge commit. Bounded to
+        `rigor.CONFLICT_RESOLVER_MAX_ATTEMPTS` (2) attempts per base SHA.
+        """
+        base_sha = wt.head(worktree, base_ref) or wt.head(worktree, "HEAD") or str(base_ref)
+        attempts_cache = getattr(self, "_conflict_resolver_attempts", None)
+        if attempts_cache is None:
+            attempts_cache = {}
+            self._conflict_resolver_attempts = attempts_cache
+        task_doc = self.store.read(f"/plan/tasks/{tid}") or {}
+        stored_map = dict(task_doc.get("conflict_resolver_attempts") or {})
+        used = max(
+            int(stored_map.get(base_sha, 0) or 0),
+            int(attempts_cache.get((tid, base_sha), 0) or 0),
+        )
+        max_runs = int(getattr(rigor, "CONFLICT_RESOLVER_MAX_ATTEMPTS", 2))
+        if used >= max_runs:
+            wt.abort_merge(worktree)
+            msg = (
+                f"conflict resolver attempt limit ({used}/{max_runs}) reached "
+                f"for {base_ref} ({base_sha[:10]})"
+            )
+            self.store.log("git", f"{tid}: {msg}", task=tid)
+            return False, [msg]
+        used += 1
+        attempts_cache[(tid, base_sha)] = used
+        stored_map[base_sha] = used
+        if self.store.read(f"/plan/tasks/{tid}") is not None:
+            self._task_update(tid, conflict_resolver_attempts=stored_map)
+
+        norm_files: list[str] = []
+        for raw in conflict_files:
+            try:
+                norm = tracking_mod.normalize_path(raw)
+            except Exception:
+                wt.abort_merge(worktree)
+                return False, [f"conflict resolver refused invalid path: {raw}"]
+            if _is_protected_infra_path(norm):
+                wt.abort_merge(worktree)
+                return False, [f"conflict resolver refused protected infrastructure path: {norm}"]
+            if norm not in norm_files:
+                norm_files.append(norm)
+        if not norm_files:
+            wt.abort_merge(worktree)
+            return False, [f"conflict resolver received no resolvable files ({reason})"]
+
+        _widened, sibling_conflicts = self._widen_unleased_or_collect_conflicts(tid, norm_files)
+        if sibling_conflicts:
+            wt.abort_merge(worktree)
+            self.store.log(
+                "lease",
+                f"{tid}: conflict resolver waiting on sibling lease ({', '.join(f'{p}:{h}' for p, h in sibling_conflicts)})",
+                task=tid,
+            )
+            if not self._wait_for_sibling_leases(tid, sibling_conflicts):
+                wait_text = ", ".join(f"{p} ({other})" for p, other in sibling_conflicts)
+                return False, [f"waiting on sibling lease before conflict resolution: {wait_text}"]
+
+        is_merge_conflict = str(reason or "").strip().lower().startswith(("merge", "git_merge", "sync"))
+        pinned = wt._RUNTIME_GIT.get(Path(worktree).resolve())
+
+        if is_merge_conflict:
+            if not wt.merge_in_progress(worktree):
+                clean, materialized = wt.start_merge_no_commit(worktree, base_ref)
+                if clean:
+                    if wt.merge_in_progress(worktree):
+                        new_head = wt.finalize_merge_commit(
+                            worktree,
+                            f"chore(jbi): sync {base_ref} ({base_sha[:10]})",
+                        )
+                        self._maybe_refresh_derived_pins(tid, worktree, pinned)
+                        wt.refresh_linked_workspace_dists(worktree, source_root=wt.deps_source_root(self.repo))
+                        wt.purge_tsbuildinfo(worktree)
+                        if self.store.read(f"/plan/tasks/{tid}") is not None:
+                            self._task_update(tid, commit=new_head)
+                        if self.tracking.get_task(tid) is not None:
+                            self.tracking.record_commit(tid, new_head)
+                    return True, []
+                if not materialized:
+                    wt.abort_merge(worktree)
+                    return False, [f"{base_ref} merge failed without conflicted files"]
+                extra_norm: list[str] = []
+                for p in materialized:
+                    try:
+                        norm = tracking_mod.normalize_path(p)
+                    except Exception:
+                        wt.abort_merge(worktree)
+                        return False, [f"conflict resolver refused invalid path: {p}"]
+                    if _is_protected_infra_path(norm):
+                        wt.abort_merge(worktree)
+                        return False, [f"conflict resolver refused protected infrastructure path: {norm}"]
+                    if norm not in norm_files:
+                        norm_files.append(norm)
+                        extra_norm.append(norm)
+                if extra_norm:
+                    _w2, sib2 = self._widen_unleased_or_collect_conflicts(tid, extra_norm)
+                    if sib2:
+                        wt.abort_merge(worktree)
+                        if not self._wait_for_sibling_leases(tid, sib2):
+                            wait_text = ", ".join(f"{p} ({other})" for p, other in sib2)
+                            return False, [f"waiting on sibling lease before conflict resolution: {wait_text}"]
+                        clean2, _mat2 = wt.start_merge_no_commit(worktree, base_ref)
+                        if clean2 and wt.merge_in_progress(worktree):
+                            new_head = wt.finalize_merge_commit(
+                                worktree,
+                                f"chore(jbi): sync {base_ref} ({base_sha[:10]})",
+                            )
+                            self._maybe_refresh_derived_pins(tid, worktree, pinned)
+                            wt.refresh_linked_workspace_dists(worktree, source_root=wt.deps_source_root(self.repo))
+                            wt.purge_tsbuildinfo(worktree)
+                            if self.store.read(f"/plan/tasks/{tid}") is not None:
+                                self._task_update(tid, commit=new_head)
+                            if self.tracking.get_task(tid) is not None:
+                                self.tracking.record_commit(tid, new_head)
+                            return True, []
+
+            self._end_task_services(tid)
+            resolver_findings = [
+                f"CONFLICT RESOLVER ({reason}, attempt {used}/{max_runs}): host started "
+                f"`git merge --no-commit --no-ff {base_ref}` ({base_sha[:10]}) with conflict markers "
+                f"materialized in: {', '.join(norm_files)}.",
+                "You have full write ownership of every conflicted file listed above.",
+                "Open each conflicted file, resolve every <<<<<<< / ======= / >>>>>>> conflict block "
+                "preserving both branches' intent, and leave ZERO conflict markers.",
+                "Do NOT run git fetch, git merge, git rebase, or git commit; the host finalizes the merge commit.",
+                "Update paired store/census/registry pins if needed and verify the task acceptance command passes.",
+            ]
+            if detail:
+                resolver_findings.extend(_summarize_findings(detail, max_lines=30))
+        else:
+            resolver_findings = [
+                f"SCOPE-GAP RESOLVER ({reason}, attempt {used}/{max_runs}): dynamically widened write "
+                f"ownership and lease to include shared registry/privacy/snapshot files: {', '.join(norm_files)}.",
+                "Complete the paired update cleanly across these files and the task's owned files, "
+                "and verify the task acceptance command passes.",
+            ]
+            if detail:
+                resolver_findings.extend(_summarize_findings(detail, max_lines=40))
+
+        frontier_choice = self._select_frontier_choice(self.store.snapshot()[1])
+        fresh_task = dict(self.store.read(f"/plan/tasks/{tid}") or task_doc or {"id": tid})
+        fresh_task.setdefault("id", tid)
+        fresh_task["owns"] = list(self.store.read(f"/plan/tasks/{tid}/owns") or fresh_task.get("owns") or norm_files)
+        resolver_stage = rigor.Stage(
+            "implement",
+            "implement",
+            "Conflict resolver" if is_merge_conflict else "Scope-gap resolver",
+        )
+        self.store.log(
+            "git" if is_merge_conflict else "lease",
+            f"{tid}: launching autonomous {reason} resolver on {frontier_choice.provider}/{frontier_choice.model} "
+            f"({used}/{max_runs}) for {', '.join(norm_files[:5])}",
+            task=tid,
+        )
+        ok, turn_detail, model_used = self._agent_stage(
+            fresh_task,
+            resolver_stage,
+            worktree,
+            resolver_findings,
+            forced_choice=frontier_choice,
+        )
+
+        if is_merge_conflict:
+            remaining_markers = wt.has_conflict_markers(worktree, norm_files) or wt.has_conflict_markers(worktree)
+            if not ok or remaining_markers:
+                wt.abort_merge(worktree)
+                err_msg = (
+                    f"conflict resolver left unresolved markers in {', '.join(remaining_markers)}"
+                    if remaining_markers
+                    else (turn_detail or "conflict resolver turn failed")
+                )
+                self.store.log("git", f"{tid}: {err_msg}", task=tid)
+                return False, _summarize_findings(err_msg)
+            commit_msg = f"chore(jbi): resolve merge conflict with {base_ref} ({', '.join(norm_files[:3])})"
+            try:
+                if wt.merge_in_progress(worktree):
+                    new_head = wt.finalize_merge_commit(worktree, commit_msg, paths=norm_files)
+                else:
+                    new_head = wt.commit_all(worktree, commit_msg) or wt.head(worktree, "HEAD")
+            except wt.GitError as error:
+                wt.abort_merge(worktree)
+                self.store.log("git", f"{tid}: merge commit finalization failed: {error}", task=tid)
+                return False, [f"merge commit finalization failed: {error}"]
+            self._maybe_refresh_derived_pins(tid, worktree, pinned)
+            wt.refresh_linked_workspace_dists(worktree, source_root=wt.deps_source_root(self.repo))
+            wt.purge_tsbuildinfo(worktree)
+            if new_head:
+                if self.store.read(f"/plan/tasks/{tid}") is not None:
+                    self._task_update(tid, commit=new_head)
+                if self.tracking.get_task(tid) is not None:
+                    self.tracking.record_commit(tid, new_head)
+            if str(fresh_task.get("acceptance") or "").strip():
+                acc_ok, acc_detail = self._run_acceptance_command(fresh_task, worktree)
+                if not acc_ok:
+                    self.store.log(
+                        "git",
+                        f"{tid}: conflict merge finalized at {(new_head or '')[:10]} but acceptance failed",
+                        task=tid,
+                    )
+                    return False, _summarize_findings(acc_detail)
+            self.store.log(
+                "git",
+                f"{tid}: conflict resolver ({model_used or frontier_choice.model}) cleanly merged "
+                f"{base_ref} ({base_sha[:10]}) at {(new_head or '')[:10]}",
+                task=tid,
+            )
+            return True, []
+
+        if not ok:
+            return False, _summarize_findings(turn_detail)
+        if str(fresh_task.get("acceptance") or "").strip():
+            acc_ok, acc_detail = self._run_acceptance_command(fresh_task, worktree)
+            if not acc_ok:
+                return False, _summarize_findings(acc_detail)
+        self.store.log(
+            "lease",
+            f"{tid}: scope-gap resolver ({model_used or frontier_choice.model}) completed paired update on "
+            f"{', '.join(norm_files[:5])}",
+            task=tid,
+        )
+        return True, []
+
     def _sync_with_origin_base(self, tid: str, worktree: Path, base_branch: str) -> tuple[bool, list[str]]:
         """Fetch `origin <base_branch>` and merge into `worktree` when `origin/<base_branch>` advanced."""
         if bool(self.store.read("/config/dry_run")) or not (worktree / ".git").exists():
@@ -4196,19 +4807,19 @@ class Supervisor:
         if wt.is_ancestor(worktree, origin_sha, head_sha):
             return True, []
         pinned = wt._RUNTIME_GIT.get(Path(worktree).resolve())
-        if pinned is not None:
-            merge_proc = wt.trusted_git(
-                *pinned, Path(worktree).resolve(),
-                "merge", "--no-edit", origin_ref,
-                check=False, result=True,
-            )
-        else:
-            merge_proc = subprocess.run(
-                ["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-c", "commit.gpgSign=false",
-                 "-C", str(worktree), "merge", "--no-edit", origin_ref],
-                capture_output=True, text=True, stdin=subprocess.DEVNULL, env=wt._host_env(),
-            )
-        if merge_proc.returncode == 0:
+        clean, conflicted = wt.start_merge_no_commit(worktree, origin_ref)
+        if clean:
+            if wt.merge_in_progress(worktree):
+                try:
+                    wt.finalize_merge_commit(
+                        worktree,
+                        f"chore(jbi): sync {origin_ref} ({origin_sha[:10]})",
+                    )
+                except wt.GitError as error:
+                    wt.abort_merge(worktree)
+                    msg = f"origin/{base_branch} clean merge commit failed: {error}"
+                    self.store.log("git", f"{tid}: {msg}", task=tid)
+                    return False, [msg]
             self._maybe_refresh_derived_pins(tid, worktree, pinned)
             wt.refresh_linked_workspace_dists(worktree, source_root=wt.deps_source_root(self.repo))
             wt.purge_tsbuildinfo(worktree)
@@ -4224,11 +4835,9 @@ class Supervisor:
                 task=tid,
             )
             return True, []
-        raw_conflicted = wt.git(worktree, "diff", "--name-only", "--diff-filter=U", check=False)
-        conflicted = [p.strip() for p in raw_conflicted.splitlines() if p.strip()]
         files_text = ", ".join(conflicted) if conflicted else "(unknown files)"
         if not conflicted:
-            wt.git(worktree, "merge", "--abort", check=False)
+            wt.abort_merge(worktree)
             msg = f"origin/{base_branch} advanced and merge failed without file conflicts."
             self.store.log("git", f"{tid}: {msg}", task=tid)
             return False, [msg]
@@ -4245,13 +4854,17 @@ class Supervisor:
                 break
             norm_conflicted.append(norm)
         if protected_hit:
-            wt.git(worktree, "merge", "--abort", check=False)
+            wt.abort_merge(worktree)
             msg = f"origin/{base_branch} conflicts on protected infrastructure paths: {files_text}."
             self.store.log("git", f"{tid}: {msg}", task=tid)
             return False, [msg]
+        if self._frontier_resolver_available():
+            return self._run_conflict_resolver_subagent(
+                tid, worktree, norm_conflicted, origin_ref, "merge_conflict"
+            )
         _widened, sibling_conflicts = self._widen_unleased_or_collect_conflicts(tid, norm_conflicted)
         if sibling_conflicts:
-            wt.git(worktree, "merge", "--abort", check=False)
+            wt.abort_merge(worktree)
             if not self._wait_for_sibling_leases(tid, sibling_conflicts):
                 wait_text = ", ".join(f"{p} ({other})" for p, other in sibling_conflicts)
                 return False, [f"waiting on sibling lease before syncing origin/{base_branch}: {wait_text}"]
@@ -4279,7 +4892,7 @@ class Supervisor:
                 capture_output=True, text=True, stdin=subprocess.DEVNULL, env=wt._host_env(),
             )
         if add_proc.returncode != 0 or commit_proc.returncode != 0:
-            wt.git(worktree, "merge", "--abort", check=False)
+            wt.abort_merge(worktree)
             msg = f"origin/{base_branch} conflict stage/commit failed on: {files_text}."
             self.store.log("git", f"{tid}: {msg}", task=tid)
             return False, [msg]
@@ -4595,11 +5208,41 @@ class Supervisor:
                         if not self._finish_verified_merge(job, handover, evidence["squash_sha"]):
                             break
                     time.sleep(self.ci_poll_interval)
+                if (
+                    not self._merge_ok.get(tid)
+                    and self._stopping not in ("quit", "kill", "standdown")
+                    and _is_git_merge_conflict_error("\n".join(self._merge_notes.get(tid) or []))
+                    and self._frontier_resolver_available()
+                ):
+                    self._handovers.pop(tid, None)
+                    synced, sync_findings = self._sync_with_origin_base(tid, worktree, merge_base)
+                    if synced:
+                        done.clear()
+                        self._merge_ok.pop(tid, None)
+                        self._merge_notes.pop(tid, None)
+                        continue
+                    self._merge_failed(job, sync_findings)
                 break
             except (ci_mod.CIAdapterError, OSError, ValueError, KeyError) as error:
                 if self.store.read(f"/plan/tasks/{tid}/status") == "merged":
                     return True
                 err_text = str(error)
+                if (
+                    _is_git_merge_conflict_error(err_text)
+                    and self._stopping not in ("quit", "kill", "standdown")
+                    and self._frontier_resolver_available()
+                ):
+                    bound = self._handovers.pop(tid, None)
+                    if bound is not None and (self.tracking.get_task(tid) or {}).get("state") != "merged":
+                        self._record_ci_failure(bound, err_text)
+                    synced, sync_findings = self._sync_with_origin_base(tid, worktree, merge_base)
+                    if synced:
+                        done.clear()
+                        self._merge_ok.pop(tid, None)
+                        self._merge_notes.pop(tid, None)
+                        continue
+                    self._merge_failed(job, sync_findings)
+                    break
                 if (
                     _is_transient_merge_infra_error(err_text)
                     and merge_attempt < len(backoffs)
@@ -5094,7 +5737,11 @@ class Supervisor:
                 )
             else:
                 # Retry: back to implement. Attempts and attempt_history stay for escalation;
-                # consecutive stage_stall_count and retry anchors reset so a user retry gets a fresh window.
+                # consecutive stage_stall_count, frontier escalation, conflict resolver, and retry anchors reset.
+                attempts_cache = getattr(self, "_conflict_resolver_attempts", None)
+                if isinstance(attempts_cache, dict):
+                    for key in [k for k in attempts_cache if k[0] == task]:
+                        attempts_cache.pop(key, None)
                 self._task_update(
                     task,
                     status="ready",
@@ -5107,6 +5754,10 @@ class Supervisor:
                     retry_attempts_anchor=cur_attempts,
                     retry_dispatches_anchor=cur_dispatches,
                     review_rounds=0,
+                    frontier_escalation_count=0,
+                    frontier_escalate=False,
+                    frontier_escalation_stage=None,
+                    conflict_resolver_attempts={},
                     paused_by=None,
                     paused_from=None,
                     hold=None,
