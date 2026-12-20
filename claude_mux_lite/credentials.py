@@ -51,6 +51,17 @@ STRIPPED = ("CLAUDE_MUX_API_KEY", "CLAUDE_MUX_HEADERS", "CLAUDE_MUX_BASE_URL", P
 # config directory path, which is not a credential.
 CLAUDE_CLI_KEEP = ("CLAUDE_CONFIG_DIR",)
 DEFAULT_BASE_URL = "http://127.0.0.1:8788"
+# Provider muse-local (brief muse-wire, 2026-12-20). Muse Glimmer 1.5 serves the OpenAI
+# wire on http://127.0.0.1:8940/v1 and has no /v1/messages route, while the lite harness
+# posts Anthropic-shaped turns to `{base}/v1/messages` (docs/STANDALONE-DESIGN.md). The
+# base for this provider is therefore the loopback Anthropic-to-OpenAI adapter on
+# 127.0.0.1:8942, which pins the model muse-glimmer-1.5 upstream and drops every
+# credential. The key below is a constant placeholder, never a credential, and it never
+# reaches Muse. The reasoning rule is the adapter's lane rule: no thinking object keeps
+# the model default (reasoning on at xhigh), and a thinking budget maps to
+# low/medium/high/xhigh without ever cutting the ask.
+MUSE_LOCAL_BASE = "http://127.0.0.1:8942"
+MUSE_LOCAL_DUMMY_KEY = "sk-muse-local-placeholder"
 ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 AGY_CLI_UPSTREAM = "agy://cli"
 _AGY_TURN_SCHEMA = json.dumps({
@@ -542,6 +553,11 @@ def take_from_environment(environ: Mapping[str, str]) -> tuple[str, dict[str, st
         if not key:
             key = environ.get("OPENAI_API_KEY") or ""
         return key, headers, upstream
+    if provider == "muse-local":
+        # The same env override path as openai-compatible; the default is the loopback
+        # adapter that fronts Muse. No real credential is read from the environment.
+        upstream = environ.get("JBI_OPENAI_BASE_URL") or environ.get("OPENAI_BASE_URL") or MUSE_LOCAL_BASE
+        return MUSE_LOCAL_DUMMY_KEY, headers, upstream
     if provider == "codex":
         raise BrokerError("provider codex has no neutral dispatch bridge; the codex CLI "
                           "is a completion lane, not an agent transport")
