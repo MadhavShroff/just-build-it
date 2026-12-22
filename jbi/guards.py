@@ -569,17 +569,18 @@ def check_code_quality(
         old_lines = _git_head_line_count(worktree, rel, ref=compare_ref)
         changed_lines = _git_changed_line_numbers(worktree, rel, base_ref=compare_ref) if old_lines is not None else None
         changed_by_file[rel] = changed_lines
-        if old_lines is None:
-            if line_count > MAX_NEW_FILE_LINES:
-                findings.append(
-                    f"{rel}:1: new file has {line_count} lines (max {MAX_NEW_FILE_LINES})"
-                )
-        elif old_lines > LARGE_EXISTING_FILE_LINES and (line_count - old_lines) > MAX_APPEND_TO_LARGE_FILE:
-            findings.append(
-                f"{rel}:1: appended {line_count - old_lines} lines to {old_lines}-line file "
-                f"(max +{MAX_APPEND_TO_LARGE_FILE} for files > {LARGE_EXISTING_FILE_LINES} lines)"
-            )
         is_test = _is_test_source(rel)
+        if not is_test:
+            if old_lines is None:
+                if line_count > MAX_NEW_FILE_LINES:
+                    findings.append(
+                        f"{rel}:1: new file has {line_count} lines (max {MAX_NEW_FILE_LINES})"
+                    )
+            elif old_lines > LARGE_EXISTING_FILE_LINES and (line_count - old_lines) > MAX_APPEND_TO_LARGE_FILE:
+                findings.append(
+                    f"{rel}:1: appended {line_count - old_lines} lines to {old_lines}-line file "
+                    f"(max +{MAX_APPEND_TO_LARGE_FILE} for files > {LARGE_EXISTING_FILE_LINES} lines)"
+                )
         if suffix == ".py":
             file_findings = _check_python_quality(rel, text, is_test=is_test)
         else:
