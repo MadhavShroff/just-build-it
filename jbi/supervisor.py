@@ -1574,7 +1574,7 @@ class Supervisor:
                 "dispatch_id": dispatch["dispatch_id"], "continuation": dispatch["continuation"],
                 "receipt": str(receipt), "checkpoint": str(base / "checkpoint.json"),
                 "timeout_sec": eff_timeout, "max_turns": max_turns,
-                "max_output_tokens": 32768 if is_local else 16384,
+                "max_output_tokens": 65536,
                 "effort": rigor.effort_for(role, task=task, attempts=attempt, model=model), "brief": brief.read_text(encoding="utf-8"),
                 "repo_context": json.dumps(self.store.read("/plan/prd") or {}, sort_keys=True),
                 "frozen_contracts": json.dumps(task.get("contracts") or [], sort_keys=True),

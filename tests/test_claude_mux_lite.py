@@ -1074,6 +1074,48 @@ class Sessions(Base):
         self.harness(t, receipt=rdir / "r2.txt").run("b")
         self.assertFalse((rdir / "r2.txt").exists())
 
+    def test_max_tokens_truncation_auto_continues_and_stepdown_negotiates(self):
+        import math
+        from claude_mux_lite.mcp_tools import McpServer
+
+        # 1. Default LiteHarness & McpServer have uncapped turns/timeouts/compactions and 65536 max_output_tokens.
+        h_def = H.LiteHarness(workdir=self.repo, model="m", task_id="t1", tracking=self.tr, owns=("src",),
+                              transport=Script(reply(text("ok"))))
+        self.addCleanup(lambda: h_def._finish(H.HarnessResult()))
+        self.assertEqual(h_def.max_turns, 0)
+        self.assertEqual(h_def.timeout_sec, 0.0)
+        self.assertEqual(h_def.bash_max_sec, 0)
+        self.assertEqual(h_def.max_output_tokens, 65536)
+        self.assertEqual(H.MAX_COMPACTIONS, 0)
+        self.assertEqual(McpServer(h_def, 0.0).deadline, math.inf)
+
+        # 2. A turn hitting stop_reason="max_tokens" without tool calls auto-continues instead of failing exit 1.
+        rdir = self.tmp / "receipts_mt"
+        rdir.mkdir()
+        t_cont = Script(
+            reply(text("partial long thought cut off at ceiling"), stop="max_tokens"),
+            reply(use("u1", "list_dir")),
+            reply(text("second cut off after tool"), stop="max_tokens"),
+            reply(text("BRIEF t1 | uncommitted | PASS\nDID: completed after continuation")),
+        )
+        h_cont = self.harness(t_cont, receipt=rdir / "mt.txt", require_receipt_line=True)
+        res_cont = h_cont.run("implement feature")
+        self.assertEqual(res_cont.exit_code, 0, res_cont.final_text)
+        self.assertEqual(res_cont.turns, 4)
+        self.assertTrue((rdir / "mt.txt").read_text().startswith("BRIEF t1 | uncommitted | PASS"))
+
+        # 3. Upstream HTTP 400 rejecting 65536 max_tokens steps down to 32768 automatically in the same turn.
+        t_step = Script(
+            HttpError(400, '{"error":{"message":"max_tokens: 65536 > 32768 maximum allowed"}}'),
+            reply(text("BRIEF t1 | uncommitted | PASS\nDID: ok")),
+        )
+        h_step = self.harness(t_step)
+        res_step = h_step.run("implement")
+        self.assertEqual(res_step.exit_code, 0, res_step.final_text)
+        self.assertEqual(t_step.payloads[0]["max_tokens"], 65536)
+        self.assertEqual(t_step.payloads[1]["max_tokens"], 32768)
+        self.assertEqual(h_step.max_output_tokens, 32768)
+
     def test_autocompact_thresholds_and_mid_session_compaction(self):
         self.assertEqual(H.context_window_for("anthropic-local-inkling-2-mini"), 262_144)
         self.assertEqual(H.compact_threshold_for("anthropic-local-inkling-2-mini"), 65_536)

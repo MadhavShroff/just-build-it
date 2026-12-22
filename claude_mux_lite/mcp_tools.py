@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import signal
 import sys
@@ -101,11 +102,12 @@ def mcp_tool_list() -> list[dict]:
 
 
 class McpServer:
-    def __init__(self, executor: ToolExecutor, timeout_sec: float = 1800.0):
+    def __init__(self, executor: ToolExecutor, timeout_sec: float = 0.0):
         self.executor = executor
         self.stop_signal = 0            # set by the signal handler; the serve loop ends after the open call
         self.in_call = False
-        self.deadline = executor.clock() + float(timeout_sec)
+        self.deadline = (math.inf if (timeout_sec is None or float(timeout_sec) <= 0)
+                         else executor.clock() + float(timeout_sec))
 
     def handle(self, message: Any) -> dict | None:
         """The reply for one request, or None for a notification."""
@@ -195,7 +197,7 @@ def main(arguments: list[str]) -> int:
     spec = json.loads(Path(arguments[0]).read_text(encoding="utf-8"))
     tracking = Tracking(Path(spec["tracking"]))
     executor = build_executor(spec, tracking, Path(arguments[1]) if len(arguments) == 2 else None)
-    server = McpServer(executor, float(spec.get("timeout_sec", 1800)))
+    server = McpServer(executor, float(spec.get("timeout_sec", 0.0)))
 
     start_parent = os.getppid()
     set_parent_death_signal(signal.SIGTERM)

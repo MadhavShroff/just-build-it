@@ -16,9 +16,9 @@ import threading
 import time
 from pathlib import Path
 
-from .harness import (RECEIPT_LINE, SYSTEM_RULES, TOOL_NAMES, BashGuard, HarnessResult, LiteHarness, Usage,
-                      add_usage, agent_text_block, authorize_lease_write, build_system, build_user_content,
-                      fence_env, redact, strip_marks, write_receipt)
+from .harness import (DEFAULT_MAX_OUTPUT_TOKENS, RECEIPT_LINE, SYSTEM_RULES, TOOL_NAMES, BashGuard, HarnessResult,
+                      LiteHarness, Usage, add_usage, agent_text_block, authorize_lease_write, build_system,
+                      build_user_content, fence_env, redact, strip_marks, write_receipt)
 from .mcp_tools import child_pids, is_child_subreaper, set_child_subreaper, set_parent_death_signal
 from jbi.store import now
 from jbi.tracking import Tracking
@@ -793,9 +793,7 @@ def main(arguments: list[str]) -> int:
                             {"role": "assistant", "content": [{"type": "text", "text": result.final_text}]}]
                            if result.final_text else [])
             else:
-                max_out = int(spec.get("max_output_tokens") or (
-                    32768 if str(spec.get("model") or "").startswith("anthropic-local-") else 16384
-                ))
+                max_out = int(spec.get("max_output_tokens") or DEFAULT_MAX_OUTPUT_TOKENS)
                 compact_at = spec.get("compact_threshold")
                 harness = LiteHarness(
                     workdir=Path(spec["workdir"]), model=spec["model"], task_id=spec["task_id"],

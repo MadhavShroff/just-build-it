@@ -345,9 +345,9 @@ class HostGuardPreflightTests(unittest.TestCase):
             )
             local_spec = json.loads(local_spec_path.read_text(encoding="utf-8"))
             cloud_spec = json.loads(cloud_spec_path.read_text(encoding="utf-8"))
-            self.assertEqual(local_spec["max_output_tokens"], 32768)
+            self.assertEqual(local_spec["max_output_tokens"], 65536)
             self.assertEqual(local_spec["effort"], "xhigh")
-            self.assertEqual(cloud_spec["max_output_tokens"], 16384)
+            self.assertEqual(cloud_spec["max_output_tokens"], 65536)
 
 
 if __name__ == "__main__":

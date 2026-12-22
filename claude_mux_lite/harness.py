@@ -40,7 +40,10 @@ READ_MAX_LINES = 400
 READ_MAX_CHARS = 24000
 BASH_OUT_MAX = 16000
 RECEIPT_MAX = 8000
-MAX_COMPACTIONS = 6
+DEFAULT_MAX_OUTPUT_TOKENS = 65536
+MAX_TOKEN_STEPDOWN_LADDER: tuple[int, ...] = (32768, 16384, 8192, 4096)
+MAX_TRUNCATION_CONTINUATIONS = 12
+MAX_COMPACTIONS = 0
 RETRYABLE_HTTP = frozenset({429, 500, 502, 503, 504, 529})
 GATEWAY_RETRYABLE_HTTP = frozenset({502, 503, 504})
 CLOUD_COMPACT_THRESHOLD = 200_000
@@ -1754,7 +1757,7 @@ class ToolExecutor:
     which the caller made and removes, so a killed executor leaves no scratch directory behind."""
 
     def __init__(self, *, workdir: Path, task_id: str, tracking: Any, owns: tuple[str, ...],
-                 receipt: Path | None = None, bash_max_sec: int = 1800, allowed_commits: bool = False,
+                 receipt: Path | None = None, bash_max_sec: int = 0, allowed_commits: bool = False,
                  clock: Callable[[], float] = time.monotonic, shell_parent: Path | None = None,
                  services_channel: Path | None = None, services_dir: Path | None = None,
                  home_allow: tuple[str, ...] = (), on_progress: Callable[[str], None] | None = None,
@@ -1867,7 +1870,10 @@ class ToolExecutor:
             raise ToolError(f"command refused by the fence: {reason}")
         wanted = inp.get("timeout_sec")
         wanted = wanted if isinstance(wanted, int) and not isinstance(wanted, bool) and wanted > 0 else 180
-        limit = max(1.0, min(float(wanted), float(self.bash_max_sec), deadline - self.clock()))
+        caps = [float(wanted), deadline - self.clock()]
+        if self.bash_max_sec and self.bash_max_sec > 0:
+            caps.append(float(self.bash_max_sec))
+        limit = max(1.0, min(caps))
         env = fence_env()
         from .sandbox import fenced_argv
         live = self.services_dir if self.services_dir and (self.services_dir / "manifest.json").is_file() else None
@@ -2016,8 +2022,8 @@ class LiteHarness(ToolExecutor):
 
     def __init__(self, *, workdir: Path, model: str, task_id: str, tracking: Any, owns: tuple[str, ...],
                  transport: Callable | None = None, session: list[dict] | None = None,
-                 max_turns: int = 200, max_output_tokens: int = 16384, effort: str = "high",
-                 timeout_sec: float = 1800.0, bash_max_sec: int = 1800, receipt: Path | None = None,
+                 max_turns: int = 0, max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS, effort: str = "high",
+                 timeout_sec: float = 0.0, bash_max_sec: int = 0, receipt: Path | None = None,
                  repo_context: str = "", frozen_contracts: str = "",
                  before_run: Callable[[], None] | None = None, before_turn: Callable[[], str] | None = None,
                  on_progress: Callable[[str], None] | None = None,
@@ -2031,7 +2037,7 @@ class LiteHarness(ToolExecutor):
                  home_allow: tuple[str, ...] = (), acceptance: str | None = None):
         # Order of 6c037ad: the transport and the checkpoint check come first, so a bad CLAUDE_MUX_HEADERS
         # or checkpoint leaks no shell temp dir.
-        http_timeout = float(timeout_sec) if (timeout_sec is not None and float(timeout_sec) > 0) else 1800.0
+        http_timeout = float(timeout_sec) if (timeout_sec is not None and float(timeout_sec) > 0) else 3600.0
         self.transport = transport or HttpTransport(timeout=http_timeout)
         checkpoint_path = Path(checkpoint) if checkpoint else None
         if checkpoint_path is not None and inside(Path(os.path.realpath(workdir)),
@@ -2075,6 +2081,7 @@ class LiteHarness(ToolExecutor):
         deadline = math.inf if (self.timeout_sec is None or self.timeout_sec <= 0) else (self.clock() + self.timeout_sec)
         last_text = ""
         non_receipt_nudges = 0
+        truncation_continuations = 0
         tracked_prompt_tokens = 0
         try:
             turn = 0
@@ -2127,6 +2134,20 @@ class LiteHarness(ToolExecutor):
                     return self._fail(result, "model refused the request", last_text)
                 if not uses:
                     if resp.get("stop_reason") == "max_tokens":
+                        if (self.max_turns <= 0 or turn < self.max_turns) and truncation_continuations < MAX_TRUNCATION_CONTINUATIONS:
+                            truncation_continuations += 1
+                            cont_msg = (
+                                "Your previous reply reached the per-turn output token limit before completing a tool call or receipt. "
+                                "Continue directly from where you stopped; split large edits into smaller write_file or edit_file calls if needed, "
+                                f"or start line 1 with BRIEF {self.task_id} | <sha-or-uncommitted> | PASS or FAIL if finished."
+                            )
+                            if self.on_progress is not None:
+                                self.on_progress(f"[jbi.lite] task={self.task_id} turn={turn} max_tokens_continue={truncation_continuations}")
+                            self._messages.append({"role": "user", "content": [{"type": "text", "text": cont_msg}]})
+                            if tracked_prompt_tokens:
+                                tracked_prompt_tokens += max(1, len(cont_msg) // 4)
+                            self._save(turn, last_text)
+                            continue
                         return self._fail(result, "output truncated at max_tokens", last_text)
                     first_line = last_text.strip().splitlines()[0] if last_text.strip() else ""
                     if (self.require_receipt_line and (self.max_turns <= 0 or turn < self.max_turns)
@@ -2149,6 +2170,7 @@ class LiteHarness(ToolExecutor):
                                          f"in={self.usage.input_tokens} out={self.usage.output_tokens} "
                                          f"cache_read={self.usage.cache_read}")
                     return result
+                truncation_continuations = 0
                 if self.on_progress is not None:
                     tool_summary = ",".join(str(b.get("name") or "?") for b in uses)
                     self.on_progress(f"[jbi.lite] task={self.task_id} turn={turn} tools={tool_summary}")
@@ -2198,7 +2220,7 @@ class LiteHarness(ToolExecutor):
 
     def _maybe_compact(self, turn: int, deadline: float, tracked_tokens: int, last_text: str) -> bool:
         """Fold older middle turns at 50 percent of the context window while keeping TOOLS for KV cache hits."""
-        if self.compact_threshold <= 0 or self.compactions >= MAX_COMPACTIONS:
+        if self.compact_threshold <= 0 or (MAX_COMPACTIONS > 0 and self.compactions >= MAX_COMPACTIONS):
             return False
         est_tokens = max(estimate_context_tokens(self.system, self._messages), tracked_tokens)
         if est_tokens < self.compact_threshold:
@@ -2293,6 +2315,15 @@ class LiteHarness(ToolExecutor):
             try:
                 resp = self.transport(payload)
             except HttpError as exc:
+                if exc.status == 400 and isinstance(payload.get("max_tokens"), int):
+                    body_lower = str(exc.body or "").lower()
+                    if any(tok in body_lower for tok in ("max_tokens", "max_output_tokens", "max_completion_tokens")):
+                        cur_mt = int(payload["max_tokens"])
+                        lower_mt = next((m for m in MAX_TOKEN_STEPDOWN_LADDER if m < cur_mt), None)
+                        if lower_mt is not None:
+                            payload = {**payload, "max_tokens": lower_mt}
+                            self.max_output_tokens = lower_mt
+                            continue
                 max_retries = 3 if exc.status in GATEWAY_RETRYABLE_HTTP else 2
                 if exc.status in RETRYABLE_HTTP and attempt < max_retries:
                     if not self._wait(exc.retry_after, attempt, deadline):
