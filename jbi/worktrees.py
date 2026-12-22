@@ -298,10 +298,49 @@ def dirty_paths(worktree: Path) -> list[str]:
     return paths
 
 
+_COMPANION_EXTS = frozenset({".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".py"})
+_COMPANION_FORBIDDEN_SUBPARTS = frozenset({
+    "controller", "module", "service", "entity", "adapter", "resolver", "gateway",
+})
+
+
+def _companion_owned(normalized: str, owns: Iterable[str]) -> bool:
+    """Allow companion helper/test modules in the same parent dir as an explicitly owned file."""
+    normalized = _path_text(normalized)
+    if not normalized or normalized.startswith("/") or ".." in normalized.split("/"):
+        return False
+    cand_parent, _, cand_name = normalized.rpartition("/")
+    for raw in owns:
+        cleaned = _path_text(raw)
+        if not cleaned or cleaned.endswith("/"):
+            continue
+        pattern = cleaned.rstrip("/")
+        if any(ch in pattern for ch in "*?[") or ".." in pattern.split("/"):
+            continue
+        own_parent, _, own_name = pattern.rpartition("/")
+        stem, ext = os.path.splitext(own_name)
+        if ext not in _COMPANION_EXTS or len(stem) < 3 or stem in {"index", "main"}:
+            continue
+        if cand_parent == own_parent:
+            cand_stem, cand_ext = os.path.splitext(cand_name)
+            if cand_ext == ext and cand_stem.startswith(stem + "."):
+                subpart = cand_stem[len(stem) + 1:]
+                parts = subpart.split(".")
+                if subpart and all(parts) and not any(part.lower() in _COMPANION_FORBIDDEN_SUBPARTS for part in parts):
+                    return True
+        test_parent = f"{own_parent}/__tests__" if own_parent else "__tests__"
+        if cand_parent == test_parent:
+            for suffix in (f".spec{ext}", f".test{ext}"):
+                if cand_name.startswith(stem) and cand_name.endswith(suffix) and len(cand_name) >= len(stem) + len(suffix):
+                    return True
+    return False
+
+
 def path_owned(path: str, owns: Iterable[str]) -> bool:
     """Return True when `path` matches at least one owned path, directory prefix, or glob."""
     normalized = _path_text(path)
-    for raw in owns:
+    owns_list = list(owns)
+    for raw in owns_list:
         pattern = _path_text(raw).rstrip("/")
         if not pattern:
             continue
@@ -313,7 +352,7 @@ def path_owned(path: str, owns: Iterable[str]) -> bool:
                 return True
         if any(ch in pattern for ch in "*?[") and fnmatch.fnmatchcase(normalized, pattern):
             return True
-    return False
+    return _companion_owned(normalized, owns_list)
 
 
 def create_worktree(repo: Path, task: str, base: str, root: Path) -> Path:

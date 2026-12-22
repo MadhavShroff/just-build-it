@@ -516,14 +516,59 @@ def count_marks(payload: dict) -> int:
 # ---- paths and the bash fence ------------------------------------------------------------
 
 
+_COMPANION_EXTS = frozenset({".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".py"})
+_COMPANION_FORBIDDEN_SUBPARTS = frozenset({
+    "controller", "module", "service", "entity", "adapter", "resolver", "gateway",
+})
+
+
+def _companion_owned(normalized: str, owns: Iterable[str]) -> bool:
+    """Allow companion helper/test modules in the same parent dir as an explicitly owned file."""
+    text = normalized.strip()
+    if len(text) > 1 and text[0] == text[-1] == '"':
+        text = text[1:-1]
+    normalized = text[2:] if text.startswith("./") else text
+    if not normalized or normalized.startswith("/") or ".." in normalized.split("/"):
+        return False
+    cand_parent, _, cand_name = normalized.rpartition("/")
+    for raw in owns:
+        raw_text = raw.strip()
+        if len(raw_text) > 1 and raw_text[0] == raw_text[-1] == '"':
+            raw_text = raw_text[1:-1]
+        cleaned = raw_text[2:] if raw_text.startswith("./") else raw_text
+        if not cleaned or cleaned.endswith("/"):
+            continue
+        pattern = cleaned.rstrip("/")
+        if any(ch in pattern for ch in "*?[") or ".." in pattern.split("/"):
+            continue
+        own_parent, _, own_name = pattern.rpartition("/")
+        stem, ext = os.path.splitext(own_name)
+        if ext not in _COMPANION_EXTS or len(stem) < 3 or stem in {"index", "main"}:
+            continue
+        if cand_parent == own_parent:
+            cand_stem, cand_ext = os.path.splitext(cand_name)
+            if cand_ext == ext and cand_stem.startswith(stem + "."):
+                subpart = cand_stem[len(stem) + 1:]
+                parts = subpart.split(".")
+                if subpart and all(parts) and not any(part.lower() in _COMPANION_FORBIDDEN_SUBPARTS for part in parts):
+                    return True
+        test_parent = f"{own_parent}/__tests__" if own_parent else "__tests__"
+        if cand_parent == test_parent:
+            for suffix in (f".spec{ext}", f".test{ext}"):
+                if cand_name.startswith(stem) and cand_name.endswith(suffix) and len(cand_name) >= len(stem) + len(suffix):
+                    return True
+    return False
+
+
 def path_matches(path: str, owns: Iterable[str]) -> bool:
-    """True when `path` equals an owns entry, sits under it, or matches its glob."""
-    for pattern in owns:
+    """True when `path` equals an owns entry, sits under it, matches its glob, or is a companion."""
+    owns_list = list(owns)
+    for pattern in owns_list:
         if path == pattern or path.startswith(pattern + "/"):
             return True
         if any(ch in pattern for ch in "*?[") and fnmatch.fnmatchcase(path, pattern):
             return True
-    return False
+    return _companion_owned(path, owns_list)
 
 
 def inside(root: Path, target: Path) -> bool:

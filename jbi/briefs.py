@@ -281,7 +281,8 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
            service_catalog: dict[str, dict] | None = None,
            shared_diff: str | None = None,
            worktree: Path | None = None,
-           fold_methodology: bool = False) -> str:
+           fold_methodology: bool = False,
+           prior_review_findings: list[str] | None = None) -> str:
     """The directive text for one step of one task, clipped to MAX_LINES.
 
     The common block is read once and the step block once, and the
@@ -324,8 +325,13 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
         middle_blocks += ["## Done Criteria", *(f"- {dc}" for dc in task["done_criteria"]), ""]
     if checkpoint_note:
         middle_blocks += ["## Checkpoint Resume", checkpoint_note, ""]
+    diff_only_stage = (role in ("review", "security") or stage in ("review-cascade", "security", "test-audit")) and stage != "dry-run"
     if findings:
         middle_blocks += ["## Findings from the last attempt", *(f"- {f}" for f in findings[:20]), ""]
+    if diff_only_stage and delta_from and prior_review_findings:
+        prior_lines = [str(f).strip() for f in prior_review_findings if str(f).strip()][:25]
+        if prior_lines:
+            middle_blocks += ["## Prior Review Findings to Verify", *(f"- {f}" for f in prior_lines), ""]
 
     owns_items = list(task.get("owns") or ["(no declared paths)"])
     services = [str(n) for n in (task.get("services") or [])]
@@ -340,7 +346,6 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
         *service_catalog_lines(services, service_catalog),
         "",
     ] if services else []
-    diff_only_stage = role in ("review", "security") and stage != "dry-run"
     # A reviewer starts no service, but must know which are granted so it never reports one missing.
     reviewer_service_blocks = [
         "## Granted services",
@@ -352,14 +357,16 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
         if delta_from:
             short = delta_from[:10]
             diff_hint = f" Delta review base: `{short}` (`git diff {short}..HEAD`)."
-            delta_line = (
-                f"Delta review mode: earlier pass already succeeded at `{short}`. "
-                f"Inspect only the fix delta (`git diff {short}..HEAD`) and touched files for regressions."
-            )
+            delta_lines = [
+                f"Delta review mode from `{short}`:",
+                f"- (a) Inspect `git diff {short}..HEAD` and read touched files in full context.",
+                "- (b) Verify every prior finding is genuinely resolved without shortcuts.",
+                "- (c) Verify the fix delta introduces zero regressions, shortcuts, or security/test defects.",
+            ]
             acceptance_blocks = [
                 "## Acceptance",
                 f"Already passed at HEAD in JBI's acceptance stage (`{task.get('acceptance') or 'none'}`).{diff_hint}",
-                delta_line,
+                *delta_lines,
                 "Do not re-run the acceptance command; inspect the diff and files only and never fail for not executing it.",
                 "",
             ]
@@ -389,7 +396,14 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
     header = _flatten(header_blocks)
     middle = _flatten(middle_blocks)
     tail = _flatten(tail_blocks)
-    owns = _flatten(["## Owns", *(f"- {p}" for p in owns_items), ""])
+    companion_rule = (
+        "Companion helper split rule: to stay under the 450 / +150 line limit, extract sibling modules named "
+        "<owned-file-without-ext>.<part>.<ext> (e.g. foo.service.helpers.ts beside foo.service.ts) in the same directory."
+    )
+    owns_bullets = [f"- {p}" for p in owns_items]
+    if role == "implement":
+        owns_bullets.append(f"- {companion_rule}")
+    owns = _flatten(["## Owns", *owns_bullets, ""])
     footer = [*owns, *tail]
 
     resolved_diff = ""
@@ -413,7 +427,11 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
         return _assemble(stable, header, middle, footer)
 
     if len(owns_items) > 16:
-        owns = _flatten(["## Owns", *owns_items[:16], f"- ... ({len(owns_items) - 16} more)", ""])
+        truncated_bullets = [f"- {p}" for p in owns_items[:16]]
+        truncated_bullets.append(f"- ... ({len(owns_items) - 16} more)")
+        if role == "implement":
+            truncated_bullets.append(f"- {companion_rule}")
+        owns = _flatten(["## Owns", *truncated_bullets, ""])
         footer = [*owns, *tail]
     essential = [*header, *footer]
     stable_budget = max(0, MAX_LINES - len(essential) - 2)
@@ -440,7 +458,8 @@ def write(run_dir: Path, *, task: dict, role: str, stage: str, attempt: int,
           service_catalog: dict[str, dict] | None = None,
           shared_diff: str | None = None,
           worktree: Path | None = None,
-          fold_methodology: bool = False) -> tuple[Path, Path]:
+          fold_methodology: bool = False,
+          prior_review_findings: list[str] | None = None) -> tuple[Path, Path]:
     """Write the brief for one stage. Returns (brief path, receipt path)."""
     path = brief_path(run_dir, task["id"], stage, attempt)
     receipt = receipt_path(run_dir, task["id"], stage, attempt)
@@ -452,7 +471,8 @@ def write(run_dir: Path, *, task: dict, role: str, stage: str, attempt: int,
                            checkpoint_note=checkpoint_note, base_branch=base_branch,
                            delta_from=delta_from, service_catalog=service_catalog,
                            shared_diff=shared_diff, worktree=worktree,
-                           fold_methodology=fold_methodology))
+                           fold_methodology=fold_methodology,
+                           prior_review_findings=prior_review_findings))
     return path, receipt
 
 

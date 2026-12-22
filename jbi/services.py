@@ -25,6 +25,7 @@ Standard library only. No product is named here; a worked example is in docs/SER
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -110,6 +111,16 @@ class ServiceSpec:
     data_dir: str = ""
     # Suite env names set from this service's endpoint: name -> template of {uri} {host} {port}.
     export: tuple[tuple[str, str], ...] = ()
+
+
+def _is_poolable(spec: ServiceSpec) -> bool:
+    """Return True when `spec` is a standalone mongo or redis container eligible for warm pooling."""
+    return (
+        spec.kind == "container"
+        and not spec.build_context
+        and not spec.depends_on
+        and spec.name in ("mongo", "redis")
+    )
 
 
 @dataclass(frozen=True)
@@ -785,6 +796,7 @@ class ServiceManager:
         self._lock = threading.RLock()
         self._task_locks: dict[str, threading.Lock] = {}
         self._jobs: dict[str, dict] = {}
+        self._warm_pool: dict[str, list[tuple[Running, float]]] = {}
         self._reaper: threading.Thread | None = None
         self._stopping = threading.Event()
 
@@ -846,9 +858,22 @@ class ServiceManager:
             snapshot: Path | None = None
             try:
                 for name in wanted:
-                    if name in lease.running:
-                        continue
                     spec = config.services[name]
+                    if name in lease.running:
+                        if _is_poolable(spec) and str(source).startswith("commit:"):
+                            existing = lease.running[name]
+                            if self._wipe_pooled_container(existing):
+                                continue
+                            lease.running.pop(name, None)
+                            self._stop_one(existing)
+                        else:
+                            continue
+                    if _is_poolable(spec):
+                        pooled = self._checkout_pooled(lease, spec)
+                        if pooled is not None:
+                            lease.running[name] = pooled
+                            self._write_manifest(lease)
+                            continue
                     if (spec.kind == "process" or spec.build_context) and snapshot is None:
                         snapshot = lease.root / f"src-{os.urandom(3).hex()}"
                         beat(f"snapshot {task} from {text}")
@@ -942,9 +967,50 @@ class ServiceManager:
                 self._prune_unused_snapshots(lease)
         return stopped
 
-    def end_task(self, task: str) -> list[str]:
+    def release_after_acceptance(self, task: str, *, config: ServicesConfig | None = None) -> list[str]:
+        """Stop code-backed services and return poolable containers to the warm pool."""
+        released = self.stop_code_backed(task, config=config)
+        with self._task_lock(task):
+            with self._lock:
+                lease = self.leases.get(task)
+                stopping = self._stopping.is_set()
+            if lease is not None:
+                if stopping:
+                    to_stop: list[Running] = []
+                    for name in list(lease.running):
+                        running = lease.running[name]
+                        spec = (config.services.get(name) if config else None) or running.spec
+                        if _is_poolable(spec):
+                            lease.running.pop(name)
+                            to_stop.append(running)
+                    for running in to_stop:
+                        self._stop_one(running)
+                    if to_stop:
+                        self._write_manifest(lease)
+                else:
+                    released.extend(self._recycle_poolables(lease, config=config))
+        return released
+
+    def end_task(self, task: str, *, recycle: bool = True) -> list[str]:
         """Stop every service of `task` and remove its lease, pinned or not."""
-        stopped = self.down(task, None)
+        stopped: list[str] = []
+        with self._task_lock(task):
+            with self._lock:
+                lease = self.leases.get(task)
+            if lease is not None:
+                # Stop non-poolable services first (dependents before dependencies) so
+                # running processes never lose a poolable backing container before shutdown.
+                order = list(lease.running)
+                non_poolable = [n for n in reversed(order) if not _is_poolable(lease.running[n].spec)]
+                for name in non_poolable:
+                    self._stop_one(lease.running.pop(name))
+                    stopped.append(name)
+                if recycle:
+                    with self._lock:
+                        can_recycle = not self._stopping.is_set()
+                    if can_recycle:
+                        stopped.extend(self._recycle_poolables(lease))
+        stopped.extend(self.down(task, None))
         with self._task_lock(task):
             with self._lock:
                 lease = self.leases.get(task)
@@ -956,9 +1022,10 @@ class ServiceManager:
         self._stopping.set()
         for task in list(self.leases):
             try:
-                self.end_task(task)
+                self.end_task(task, recycle=False)
             except Exception:
                 pass
+        self._evict_warm_pool()
 
     def _prune_unused_snapshots(self, lease: Lease) -> None:
         lease_root = getattr(lease, "root", None)
@@ -1029,6 +1096,146 @@ class ServiceManager:
         return {d: {"uri": lease.running[d].uri, "host": "127.0.0.1", "port": str(lease.running[d].spec.port),
                     "name": d} for d in spec.depends_on}
 
+    def _wipe_pooled_container(self, r: Running) -> bool:
+        """Verify container liveness, wipe all tenant data, and verify post-wipe health."""
+        if not r.container:
+            return False
+        try:
+            if not self._alive(r):
+                return False
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        if r.spec.name == "redis":
+            cmd = [self.docker, "exec", r.container, "redis-cli", "-p", str(r.spec.port), "FLUSHALL"]
+            timeout = 15
+        elif r.spec.name == "mongo":
+            cmd = [
+                self.docker, "exec", r.container, "mongosh", "--quiet", "--port", str(r.spec.port),
+                "--eval",
+                'db.adminCommand({listDatabases:1}).databases.forEach(d => { if (!["admin","config","local"].includes(d.name)) db.getSiblingDB(d.name).dropDatabase(); })',
+            ]
+            timeout = 30
+        else:
+            return False
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        if proc.returncode != 0:
+            return False
+        try:
+            return bool(self._healthy(r))
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    def _checkout_pooled(self, lease: Lease, spec: ServiceSpec) -> Running | None:
+        """Pop and wipe a warm container for `spec`, rebinding it to `lease` without GATE calls."""
+        while True:
+            with self._lock:
+                if self._stopping.is_set():
+                    raise ServiceError("the run is stopping")
+                bucket = self._warm_pool.get(spec.name)
+                if not bucket:
+                    return None
+                running, _pooled_at = bucket.pop()
+                if not bucket:
+                    self._warm_pool.pop(spec.name, None)
+            if not self._wipe_pooled_container(running):
+                self._stop_one(running)
+                continue
+            with self._lock:
+                stopping = self._stopping.is_set()
+            if stopping:
+                self._stop_one(running)
+                raise ServiceError("the run is stopping")
+            public = lease.sock_dir / f"{spec.name}.sock"
+            try:
+                running.bridges.append(
+                    Bridge(
+                        public,
+                        self._touching(lease, exec_dialer(running.container, spec.port, self.docker)),
+                        spec.name,
+                    )
+                )
+            except BaseException:
+                self._stop_one(running)
+                raise
+            with self._lock:
+                if self._stopping.is_set():
+                    stopping = True
+                else:
+                    stopping = False
+                    running.socket = public
+                    running.spec = spec
+                    own = {"host": "127.0.0.1", "port": str(spec.port), "name": spec.name, "data": ""}
+                    running.uri = substitute(spec.uri, {}, own)
+                    self._jobs[running.gate_id] = {
+                        "task": lease.task, "service": spec.name,
+                        "lease": lease.lease_id, "container": running.container,
+                    }
+                    self._publish()
+            if stopping:
+                self._stop_one(running)
+                raise ServiceError("the run is stopping")
+            return running
+
+    def _recycle_poolables(self, lease: Lease, *, config: ServicesConfig | None = None) -> list[str]:
+        """Detach running poolable containers from `lease` and store them in `self._warm_pool`."""
+        recycled: list[str] = []
+        to_stop: list[Running] = []
+        now = self.clock()
+        for name in list(lease.running):
+            running = lease.running[name]
+            spec = (config.services.get(name) if config else None) or running.spec
+            if not _is_poolable(spec):
+                continue
+            for bridge in running.bridges:
+                bridge.close()
+            running.bridges.clear()
+            lease.running.pop(name)
+            with self._lock:
+                if self._stopping.is_set():
+                    to_stop.append(running)
+                else:
+                    if running.gate_id in self._jobs:
+                        self._jobs[running.gate_id]["task"] = "_pool"
+                    self._warm_pool.setdefault(name, []).append((running, now))
+                    recycled.append(name)
+        for running in to_stop:
+            self._stop_one(running)
+        if recycled or to_stop:
+            with self._lock:
+                self._publish()
+            self._write_manifest(lease)
+        return recycled
+
+    def evict_warm_pool(self) -> int:
+        """Stop and clear all idle containers currently sitting in `self._warm_pool`."""
+        return self._evict_warm_pool()
+
+    def _evict_warm_pool(self) -> int:
+        """Stop and clear all idle containers currently sitting in `self._warm_pool`."""
+        pooled: list[Running] = []
+        with self._lock:
+            for bucket in self._warm_pool.values():
+                pooled.extend(r for r, _ in bucket)
+            self._warm_pool.clear()
+        for r in pooled:
+            try:
+                self._stop_one(r)
+            except Exception:
+                pass
+        return len(pooled)
+
+    def _gate_run(self, job: str, command: str, cap_gb: float, cpus: float) -> str:
+        """Admit a service through GATE, evicting idle pooled containers and retrying once on refusal."""
+        try:
+            return self.gate.run(job, command, cap_gb, cpus)
+        except ServiceError:
+            if not self._evict_warm_pool():
+                raise
+            return self.gate.run(job, command, cap_gb, cpus)
+
     def _start(self, lease: Lease, spec: ServiceSpec, snapshot: Path | None,
                beat: Callable[[str], None], *, source_version: str = "worktree") -> Running:
         work = lease.root / spec.name
@@ -1036,7 +1243,8 @@ class ServiceManager:
             shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True)
         log = work / "service.log"
-        log.write_text("", encoding="utf-8")
+        if not _is_poolable(spec):
+            log.write_text("", encoding="utf-8")
         deps = self._deps(lease, spec)
         own = {"host": "127.0.0.1", "port": str(spec.port), "name": spec.name, "data": str(work / "data")}
         uri = substitute(spec.uri, deps, own)
@@ -1065,7 +1273,17 @@ class ServiceManager:
             lines.append(sandbox.SVC_PRELUDE.strip())
         for step in spec.build:
             command = substitute(step, deps, own)
-            lines += [f"echo {shlex.quote('[jbi] build: ' + command)}", command]
+            h = hashlib.sha256(command.encode()).hexdigest()[:16]
+            stamp_abs = str(snapshot / f".jbi-build-stamp-{h}")
+            lines.append(
+                f"if [ ! -f {shlex.quote(stamp_abs)} ]; then\n"
+                f"  echo {shlex.quote('[jbi] build: ' + command)}\n"
+                f"  ( cd {shlex.quote(str(snapshot))} && set -e\n"
+                f"    {command}\n"
+                f"  )\n"
+                f"  touch {shlex.quote(stamp_abs)}\n"
+                f"fi"
+            )
         lines.append(f"/usr/bin/python3 -I {shlex.quote(str(SVC_LISTEN))} {spec.port} "
                      f"{shlex.quote(LISTEN_MOUNT + '/' + spec.name + '.sock')} &")
         lines.append(f"echo {shlex.quote('[jbi] start: ' + substitute(spec.start, deps, own))}")
@@ -1099,7 +1317,7 @@ class ServiceManager:
         argv += ["--chdir", str(snapshot), "--", "bash", str(script)]
         command = " ".join(shlex.quote(a) for a in argv) + f" > {shlex.quote(str(log))} 2>&1"
         beat(f"admit {spec.name}")
-        gid = self.gate.run(job, command, spec.memory_gb, spec.cpus)
+        gid = self._gate_run(job, command, spec.memory_gb, spec.cpus)
         self._register(gid, lease, spec, None)
         running = Running(spec, gid, log, public, uri, listen_dir=listen, snapshot=snapshot)
         inner = listen / f"{spec.name}.sock"
@@ -1164,6 +1382,11 @@ class ServiceManager:
                 tail = "\n".join(combined.splitlines()[-30:])
                 raise ServiceError(f"{spec.name}: docker build failed (rc={proc.returncode})\n{tail}")
         container = f"jbi-svc-{os.urandom(5).hex()}"
+        if _is_poolable(spec):
+            pool_dir = self.run_dir / "services" / "_pool"
+            pool_dir.mkdir(parents=True, exist_ok=True)
+            log = pool_dir / f"{container}.log"
+            log.write_text("", encoding="utf-8")
         mem, cpus = int(spec.memory_gb), spec.cpus
         cores = max(1, int(-(-cpus // 1)))
         argv = [self.docker, "run", "--rm", "--init", "--name", container, "--network", net_arg,
@@ -1187,7 +1410,7 @@ class ServiceManager:
         command = " ".join(shlex.quote(a) for a in argv) + f" > {shlex.quote(str(log))} 2>&1"
         beat(f"admit {spec.name}")
         try:
-            gid = self.gate.run(job, command, float(mem), cpus)
+            gid = self._gate_run(job, command, float(mem), cpus)
         except BaseException:
             if built_image:
                 subprocess.run([self.docker, "rmi", "-f", built_image], capture_output=True, timeout=60)
@@ -1230,6 +1453,8 @@ class ServiceManager:
                                    str(r.spec.port)], input=b"", capture_output=True, timeout=30)
             if proc.returncode != 0:
                 return False
+            if not r.bridges and health.kind == "tcp":
+                return True
         if health.kind == "tcp":
             return _connect(r.socket) is not None
         probe_timeout = health.timeout_s
@@ -1273,6 +1498,24 @@ class ServiceManager:
                                 self.down(task, None)
                             except Exception:
                                 pass
+                    expired: list[Running] = []
+                    with self._lock:
+                        for name, bucket in list(self._warm_pool.items()):
+                            kept: list[tuple[Running, float]] = []
+                            for running, pooled_at in bucket:
+                                if now - pooled_at >= ttl:
+                                    expired.append(running)
+                                else:
+                                    kept.append((running, pooled_at))
+                            if kept:
+                                self._warm_pool[name] = kept
+                            else:
+                                self._warm_pool.pop(name, None)
+                    for running in expired:
+                        try:
+                            self._stop_one(running)
+                        except Exception:
+                            pass
 
             self._reaper = threading.Thread(target=reap, name="jbi-svc-reaper", daemon=True)
             self._reaper.start()

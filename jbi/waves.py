@@ -15,6 +15,7 @@ from typing import Any, Iterable
 
 from . import models, rigor
 from .protocol import TASK_ID, ProtocolError
+from .worktrees import _companion_owned
 
 REQUIRED = ("id", "title", "goal", "deps", "acceptance")
 DONE = "merged"
@@ -272,7 +273,11 @@ def _paths_overlap(raw_a: str, raw_b: str) -> bool:
     if a == b or _is_universal_own(a) or _is_universal_own(b):
         return True
     if not _has_glob(a) and not _has_glob(b):
-        return a.startswith(b + "/") or b.startswith(a + "/")
+        if a.startswith(b + "/") or b.startswith(a + "/"):
+            return True
+        if raw_a.strip().endswith("/") or raw_b.strip().endswith("/"):
+            return False
+        return _companion_owned(a, (b,)) or _companion_owned(b, (a,))
 
     segs_a = [s for s in a.split("/") if s]
     segs_b = [s for s in b.split("/") if s]
@@ -363,9 +368,37 @@ def detect_wave_owns_conflicts(plan: dict[str, Any]) -> list[dict[str, Any]]:
     return conflicts
 
 
+def transitive_dependents(plan: dict[str, Any]) -> dict[str, int]:
+    """Return for every task in `plan['tasks']` the count of unique active downstream tasks."""
+    tasks = plan.get("tasks") or {}
+    if not tasks:
+        return {}
+    children: dict[str, list[str]] = {tid: [] for tid in tasks}
+    for tid, task in tasks.items():
+        for dep in (task or {}).get("deps") or ():
+            if dep in children:
+                children[dep].append(tid)
+    done_like = (DONE, "skipped")
+    counts: dict[str, int] = {}
+    for root in tasks:
+        visited: set[str] = set()
+        stack = list(children[root])
+        active = 0
+        while stack:
+            node = stack.pop()
+            if node == root or node in visited:
+                continue
+            visited.add(node)
+            if (tasks.get(node) or {}).get("status") not in done_like:
+                active += 1
+            stack.extend(children[node])
+        counts[root] = active
+    return counts
+
+
 def prioritize_ready(plan: dict[str, Any], ready_ids: Iterable[str] | None = None,
                      config: dict[str, Any] | None = None) -> list[str]:
-    """Order ready tasks by finish-first boost, critical path, downstream fan-out, then plan order.
+    """Order ready tasks by HOL blocker tier, finish-first boost, critical path, descendants, then plan order.
 
     With `wave_gate` set, a task waits until every task of every earlier wave has
     finished or was skipped: the DAG author's wave_groups become a hard barrier
@@ -385,27 +418,25 @@ def prioritize_ready(plan: dict[str, Any], ready_ids: Iterable[str] | None = Non
     if len(candidates) <= 1:
         return candidates
     cp = set(critical_path(plan, config=config).get("path") or ())
-    fanout: dict[str, int] = {tid: 0 for tid in tasks}
-    for tid, task in tasks.items():
-        if task.get("status") in (DONE, "skipped"):
-            continue
-        for dep in task.get("deps") or ():
-            if dep in fanout:
-                fanout[dep] += 1
+    desc = transitive_dependents(plan)
 
-    def sort_key(tid: str) -> tuple[int, int, int, int]:
+    def sort_key(tid: str) -> tuple[int, int, int, int, int]:
         task = tasks.get(tid) or {}
+        d = desc.get(tid, 0)
+        hol_tier = -d if d >= 3 else 0
         finish_boost = 0 if int(task.get("attempts") or 0) > 0 else 1
         on_cp = 0 if tid in cp else 1
-        return (finish_boost, on_cp, -fanout.get(tid, 0), index_map.get(tid, 0))
+        return (hol_tier, finish_boost, on_cp, -d, index_map.get(tid, 0))
 
     ranked = sorted(candidates, key=sort_key)
-    grouped: dict[str, list[str]] = {}
+    front = [tid for tid in ranked if desc.get(tid, 0) >= 3]
+    rest_grouped: dict[str, list[str]] = {}
     for tid in ranked:
-        node = str((tasks.get(tid) or {}).get("node") or tid)
-        grouped.setdefault(node, []).append(tid)
-    # A task that is ready later joins its node without displacing an earlier, independent node.
-    return [tid for group in grouped.values() for tid in group]
+        if desc.get(tid, 0) < 3:
+            node = str((tasks.get(tid) or {}).get("node") or tid)
+            rest_grouped.setdefault(node, []).append(tid)
+    # Only `< 3`-descendant tasks group by node so a sibling never jumps ahead of a `>= 3` blocker.
+    return [*front, *(tid for group in rest_grouped.values() for tid in group)]
 
 
 def wave_preflight(plan: dict[str, Any], wave_number: int, *,

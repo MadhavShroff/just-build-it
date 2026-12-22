@@ -21,7 +21,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from .worktrees import GitError, branch_rename_lock, git, pin_git_metadata, trusted_git, unpin_git_metadata
+from .worktrees import (
+    GitError, _companion_owned, branch_rename_lock, git, pin_git_metadata, trusted_git, unpin_git_metadata,
+)
 
 ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,63}$")
 SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -204,7 +206,7 @@ def is_additive_path(path: str, additive: Iterable[str] | None) -> bool:
 
 def paths_conflict(a: str, b: str, additive: Iterable[str] | None = None) -> bool:
     """Return True when two owns entries conflict for exclusive leasing."""
-    if not paths_overlap(a, b):
+    if not (paths_overlap(a, b) or _companion_owned(a, (b,)) or _companion_owned(b, (a,))):
         return False
     if additive and is_additive_path(a, additive) and is_additive_path(b, additive):
         return False
@@ -212,13 +214,14 @@ def paths_conflict(a: str, b: str, additive: Iterable[str] | None = None) -> boo
 
 
 def path_matches(path: str, owns: Iterable[str]) -> bool:
-    """Return True when `path` equals an entry, sits under it, or matches its glob."""
-    for pattern in owns:
+    """Return True when `path` equals an entry, sits under it, matches its glob, or is a companion."""
+    owns_list = list(owns)
+    for pattern in owns_list:
         if path == pattern or path.startswith(pattern + "/"):
             return True
         if any(ch in pattern for ch in GLOB_CHARS) and fnmatch.fnmatchcase(path, pattern):
             return True
-    return False
+    return _companion_owned(path, owns_list)
 
 
 # Static per-model USD prices per 1M tokens: (input, output, cache_read, cache_write).

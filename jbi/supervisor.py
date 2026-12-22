@@ -3049,11 +3049,12 @@ class Supervisor:
                 if cur_doc.get("full_review_passed") and len(rigor.pipeline(level)) >= 2:
                     pre_merge_name = rigor.pipeline(level)[-2].name
                     if stage.name in ("acceptance", "verify"):
-                        if not self._delta_touches_tier2(worktree, cur_doc.get("full_review_commit")):
+                        head_rev = wt.head(worktree, "HEAD")
+                        if head_rev and head_rev == cur_doc.get("full_review_commit"):
                             stage_name = pre_merge_name
                             self.store.log(
                                 "task",
-                                f"{tid}: post-review delta touches no tier-2 paths; advancing from {stage.name} to merge",
+                                f"{tid}: HEAD matches full_review_commit ({head_rev[:9]}); advancing from {stage.name} to merge",
                                 task=tid,
                             )
                     elif stage.name == rigor.REVIEW_CASCADE_STAGE:
@@ -3062,7 +3063,7 @@ class Supervisor:
                         stage_name = pre_merge_name
                         self.store.log(
                             "task",
-                            f"{tid}: post-review tier-2 delta passed parallel gates; advancing to merge",
+                            f"{tid}: post-review delta passed parallel gates; advancing to merge",
                             task=tid,
                         )
                 if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
@@ -3364,7 +3365,9 @@ class Supervisor:
                 and frontier_count > 0
                 and (frontier_stage is None or frontier_stage == stage.name or stage.role == "implement")
             )
-            if repeat_sig or in_frontier_escalation:
+            blocked_desc = waves.transitive_dependents(self.store.read("/plan") or {}).get(tid, 0)
+            high_fanout_blocker = not transient_merge_infra and blocked_desc >= 5 and (attempts - anchor) >= 2
+            if repeat_sig or in_frontier_escalation or high_fanout_blocker:
                 impl_model = (
                     model if stage.role == "implement"
                     else (
@@ -3388,9 +3391,14 @@ class Supervisor:
                         frontier_escalate=True,
                         frontier_escalation_stage=frontier_stage or stage.name,
                     )
+                    reason_label = (
+                        f"repeat failure signature at {stage.name}"
+                        if repeat_sig
+                        else f"high-fanout blocker ({blocked_desc} downstream) at {stage.name}"
+                    )
                     self.store.log(
                         "task",
-                        f"{tid}: repeat failure signature at {stage.name} on {impl_model or 'non-frontier'}; "
+                        f"{tid}: {reason_label} on {impl_model or 'non-frontier'}; "
                         f"escalating implement to {frontier_choice.provider}/{frontier_choice.model} "
                         f"({next_frontier}/{rigor.FRONTIER_ESCALATION_ATTEMPTS})",
                         task=tid,
@@ -3416,11 +3424,12 @@ class Supervisor:
                     )
                     self._emit_task_terminal_metrics(tid, "request")
                     return
-                # Repeat-signature circuit breaker on an already-frontier implementer: stop early.
-                self.store.log("task", f"{tid}: repeat failure signature at {stage.name}; stopping early to save tokens", task=tid)
-                self._open_request(tid, attempts, [f"repeat failure signature ({stage.name}): {raw_sig[:200]}", *findings[:9]])
-                self._emit_task_terminal_metrics(tid, "request")
-                return
+                if repeat_sig:
+                    # Repeat-signature circuit breaker on an already-frontier implementer: stop early.
+                    self.store.log("task", f"{tid}: repeat failure signature at {stage.name}; stopping early to save tokens", task=tid)
+                    self._open_request(tid, attempts, [f"repeat failure signature ({stage.name}): {raw_sig[:200]}", *findings[:9]])
+                    self._emit_task_terminal_metrics(tid, "request")
+                    return
             if stage_stall_count >= rigor.DECISION_AFTER or (attempts - anchor) >= rigor.MAX_CUMULATIVE_ATTEMPTS:
                 self._open_request(tid, attempts, findings)
                 self._emit_task_terminal_metrics(tid, "request")
@@ -3545,12 +3554,18 @@ class Supervisor:
                                                      config=self.services_config, worktree=worktree)
                         break
                     except (services_mod.ServiceError, services_mod.ServicesConfigError) as error:
-                        # Release any partial containers immediately before sleeping so waiting
-                        # tasks never hold half a stack in GATE and livelock sibling tasks or CI.
+                        # Release any partial containers and idle pooled containers immediately
+                        # before sleeping so waiting tasks never hold capacity in GATE and livelock
+                        # sibling tasks or CI.
                         try:
-                            self.services.end_task(tid)
+                            self.services.end_task(tid, recycle=False)
                         except Exception:
                             pass
+                        if hasattr(self.services, "evict_warm_pool"):
+                            try:
+                                self.services.evict_warm_pool()
+                            except Exception:
+                                pass
                         msg = str(error)
                         if not self._is_transient_gate_refusal(msg) or self._stopping:
                             return False, f"exit 1\nservices did not start: {msg}"
@@ -3571,7 +3586,12 @@ class Supervisor:
         finally:
             if self._task_services(task):
                 try:
-                    self.services.end_task(tid)
+                    if hasattr(self.services, "release_after_acceptance"):
+                        self.services.release_after_acceptance(tid, config=self.services_config)
+                    elif hasattr(self.services, "stop_code_backed"):
+                        self.services.stop_code_backed(tid, config=self.services_config)
+                    else:
+                        self.services.end_task(tid)
                 except Exception as error:
                     self.store.log("services", f"{tid}: acceptance service stop failed: {error}", task=tid)
             wt.discard_changes(worktree)
@@ -3792,22 +3812,42 @@ class Supervisor:
             else []
         )
         mech_failed = bool(mech_findings)
-        host_results: dict[str, tuple[bool, str, str | None]] = {}
-        if any(s.name == rigor.METHODOLOGY_AUDIT_STAGE for s in stages):
-            if mech_failed:
-                host_results[rigor.METHODOLOGY_AUDIT_STAGE] = (
-                    False,
-                    "methodology-audit (host): " + "; ".join(mech_findings),
-                    None,
-                )
-            elif not needs_llm_methodology:
-                host_results[rigor.METHODOLOGY_AUDIT_STAGE] = (
-                    True,
-                    "methodology-audit (host): deterministic mechanical checks passed",
-                    None,
-                )
-
         prev_passed: dict[str, str] = dict(task.get("passed_gates") or {})
+        if mech_failed:
+            mech_detail = "methodology-audit (host): " + "; ".join(mech_findings)
+            self._last_gate_results[tid] = {rigor.METHODOLOGY_AUDIT_STAGE: (False, mech_detail)}
+            preserved_passed = {
+                k: v for k, v in prev_passed.items()
+                if head_rev and v == head_rev and k != rigor.METHODOLOGY_AUDIT_STAGE
+            }
+            review_rounds = int(task.get("review_rounds", 0) or 0)
+            if self._stopping not in ("quit", "kill", "standdown"):
+                recorded = dict(self.store.read(f"/plan/tasks/{tid}/stages") or {})
+                recorded[rigor.METHODOLOGY_AUDIT_STAGE] = {
+                    "status": "failed",
+                    "detail": mech_detail[:2000],
+                    "model": None,
+                    "provider": "host",
+                }
+                ch = (
+                    Changes()
+                    .set("plan", "tasks", tid, "stages", recorded)
+                    .set("plan", "tasks", tid, "passed_gates", preserved_passed)
+                    .set("plan", "tasks", tid, "failed_gates", [rigor.METHODOLOGY_AUDIT_STAGE])
+                    .set("plan", "tasks", tid, "review_rounds", review_rounds)
+                )
+                self.store.commit("task.stage", ch, {"task": tid})
+            self.store.log("task", f"{tid}: mechanical check failed; skipping LLM gates — {mech_detail}", task=tid)
+            return False, f"{rigor.METHODOLOGY_AUDIT_STAGE}: {mech_detail}", None
+
+        host_results: dict[str, tuple[bool, str, str | None]] = {}
+        if any(s.name == rigor.METHODOLOGY_AUDIT_STAGE for s in stages) and not needs_llm_methodology:
+            host_results[rigor.METHODOLOGY_AUDIT_STAGE] = (
+                True,
+                "methodology-audit (host): deterministic mechanical checks passed",
+                None,
+            )
+
         prev_failed: set[str] = set(task.get("failed_gates") or ())
         gate_base = str(task.get("gate_base_commit") or "")
         smart_retry = bool(prev_failed or prev_passed) and self._commit_exists(worktree, gate_base)
@@ -3821,6 +3861,7 @@ class Supervisor:
 
         run_stages: list[rigor.Stage] = []
         delta_for: dict[str, str | None] = {}
+        prior_for: dict[str, list[str] | None] = {}
         reused: dict[str, str] = {}
         for stage in stages:
             if stage.name in host_results:
@@ -3830,18 +3871,50 @@ class Supervisor:
                     reused[stage.name] = f"reused from {gate_base[:9]} (same commit)"
                 elif stage.name == rigor.REVIEW_CASCADE_STAGE:
                     run_stages.append(stage)
-                    delta_for[stage.name] = gate_base
                 elif stage.name == rigor.SECURITY_STAGE and delta_touches_tier2:
                     run_stages.append(stage)
-                    delta_for[stage.name] = gate_base
                 elif stage.name == rigor.TEST_AUDIT_STAGE and delta_touches_tests:
                     run_stages.append(stage)
-                    delta_for[stage.name] = gate_base
                 else:
                     reused[stage.name] = f"reused from {gate_base[:9]} (unchanged)"
             else:
                 run_stages.append(stage)
+
+        def _is_stage_outage(detail: str, model: str | None = "ok") -> bool:
+            if not model:
+                return True
+            stripped = (detail or "").strip()
+            if (
+                stripped.startswith("no valid receipt (")
+                or stripped.startswith("stopped by ")
+                or stripped == "paused by operator"
+                or re.search(r"\(exit [^()\n]+\)\s*$", stripped) is not None
+            ):
+                return True
+            return (
+                exhaustion_mod.detect_exhaustion(detail) is not None
+                or _transient_provider_error(detail)
+                or _permanent_model_error(detail)
+            )
+
+        use_delta = bool(smart_retry and head_rev != gate_base)
+        stages_rec = task.get("stages") or {}
+        for stage in run_stages:
+            stage_rec = stages_rec.get(stage.name) or {}
+            raw_detail = str(stage_rec.get("detail") or "")
+            passed_at_base = prev_passed.get(stage.name) == gate_base
+            failed_with_real_review = (
+                stage.name in prev_failed
+                and stage_rec.get("reviewed_commit") == gate_base
+                and not _is_stage_outage(raw_detail)
+            )
+            if use_delta and (passed_at_base or failed_with_real_review):
+                delta_for[stage.name] = gate_base
+                trimmed_lines = [ln.strip() for ln in raw_detail.splitlines() if ln.strip()][:25]
+                prior_for[stage.name] = trimmed_lines or None
+            else:
                 delta_for[stage.name] = None
+                prior_for[stage.name] = None
 
         choices: dict[str, models.Choice] = {}
         for stage in run_stages:
@@ -3860,6 +3933,7 @@ class Supervisor:
                     task, stage, worktree, findings, discard=False,
                     forced_choice=choices[stage.name],
                     delta_from=delta_for.get(stage.name),
+                    prior_review_findings=prior_for.get(stage.name),
                 )
             except Exception as error:          # one gate failing never hides the others
                 got = (False, f"{type(error).__name__}: {error}", None)
@@ -3909,12 +3983,7 @@ class Supervisor:
         provider_outage = (
             not passed
             and bool(failing_details)
-            and any(
-                exhaustion_mod.detect_exhaustion(d) is not None
-                or _transient_provider_error(d)
-                or _permanent_model_error(d)
-                for d in failing_details
-            )
+            and any(_is_stage_outage(d) for d in failing_details)
         )
         if provider_outage and head_rev:
             preserved_passed = {
@@ -3945,12 +4014,17 @@ class Supervisor:
                     if s.name in host_results
                     else ("reused" if s.name in reused else self._stage_provider(tid, s.name, attempt))
                 )
-                recorded[s.name] = {
+                stage_entry: dict[str, Any] = {
                     "status": "passed" if effective_ok else "failed",
                     "detail": (f"[advisory-capped round {review_rounds}] {s_detail}" if (advisory_capped and not s_ok) else s_detail)[:2000],
                     "model": s_model,
                     "provider": provider_label,
                 }
+                stage_reported = (s.name in results) and (s.name not in host_results) and (s.name not in reused)
+                stage_outage = (not s_ok) and _is_stage_outage(s_detail, s_model)
+                if head_rev and stage_reported and not stage_outage and not self._is_task_interrupted_by_pause(tid):
+                    stage_entry["reviewed_commit"] = head_rev
+                recorded[s.name] = stage_entry
             if folded_methodology:
                 if mech_failed:
                     recorded[rigor.METHODOLOGY_AUDIT_STAGE] = {
@@ -4108,7 +4182,8 @@ class Supervisor:
     def _agent_stage(self, task: dict, stage: rigor.Stage, worktree: Path,
                      findings: list[str], *, discard: bool = True,
                      forced_choice: models.Choice | None = None,
-                     delta_from: str | None = None) -> tuple[bool, str, str | None]:
+                     delta_from: str | None = None,
+                     prior_review_findings: list[str] | None = None) -> tuple[bool, str, str | None]:
         tid, attempt = task["id"], task.get("attempts", 0)
         state = self.store.snapshot()[1]
         run_id = str(state.get("run", {}).get("id") or "")
@@ -4135,6 +4210,7 @@ class Supervisor:
             return self._agent_stage_with_choice(
                 task, stage, worktree, findings, state=state, choice=choice,
                 discard=discard, delta_from=delta_from,
+                prior_review_findings=prior_review_findings,
             )
         finally:
             slot_lease.release()
@@ -4142,7 +4218,8 @@ class Supervisor:
     def _agent_stage_with_choice(self, task: dict, stage: rigor.Stage, worktree: Path,
                                  findings: list[str], *, state: dict, choice: models.Choice,
                                  discard: bool = True,
-                                 delta_from: str | None = None) -> tuple[bool, str, str | None]:
+                                 delta_from: str | None = None,
+                                 prior_review_findings: list[str] | None = None) -> tuple[bool, str, str | None]:
         tid, attempt = task["id"], task.get("attempts", 0)
         shared = briefs.discover_shared_helpers(worktree) if stage.role == "implement" else None
         limits = rigor.task_timeouts(task)
@@ -4188,7 +4265,8 @@ class Supervisor:
                                       base_branch=base_branch, delta_from=delta_from,
                                       service_catalog=self._service_catalog(),
                                       shared_diff=shared_diff,
-                                      fold_methodology=fold_meth)
+                                      fold_methodology=fold_meth,
+                                      prior_review_findings=prior_review_findings)
         job = agents.AgentJob(choice.provider, choice.model, tid, stage.role, worktree, brief, receipt,
                               attempt, tuple(task.get("owns") or ()))
         if choice.provider != "simulator":
