@@ -1293,7 +1293,7 @@ class ServiceManager:
         lines.append('wait "$jbi_child"')
         script = work / "run.sh"
         script.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        node_heap_mb = 6144 if spec.memory_gb >= 8 else 4096
+        node_heap_mb = max(1536, min(6144, int(spec.memory_gb * 1024) - 1024))
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(sandbox._home()),
                "USER": os.environ.get("USER", "jbi"), "LANG": os.environ.get("LANG", "C.UTF-8"),
                "TMPDIR": "/tmp", "JBI_SERVICE": spec.name, "JBI_SERVICE_DATA": str(data),
