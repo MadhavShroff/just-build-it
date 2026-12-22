@@ -816,6 +816,15 @@ def test_mechanical_methodology_prefers_origin_base_over_stale_local_branch(tmp_
     assert findings == []
 
 
+def test_is_transient_gate_refusal_matches_memavailable_dip() -> None:
+    msg = (
+        "mongo: GATE refused jbi-svc--20261201-235849-D06-B4h-mongo: rejected: "
+        "MemAvailable 6G < 7G needed (cap 3G + margin 4G); ledger free 33G is not reality"
+    )
+    assert Supervisor._is_transient_gate_refusal(msg) is True
+    assert Supervisor._is_transient_gate_refusal("mongo: container crashed with code 1") is False
+
+
 def test_deterministic_dry_run_and_methodology_audit_in_supervisor(tmp_path: Path) -> None:
     _origin, repo, base = _make_repo_with_origin(tmp_path, branch="develop")
     sup, store = _make_supervisor(

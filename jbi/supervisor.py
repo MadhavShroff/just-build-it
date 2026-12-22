@@ -3699,6 +3699,9 @@ class Supervisor:
             "exceeds free",
             "committed ",
             "capacity",
+            "memavailable",
+            "ledger free",
+            "margin ",
         ))
 
     def _commit_exists(self, worktree: Path, sha: str | None) -> bool:
