@@ -3945,11 +3945,16 @@ class Supervisor:
 
         def one(stage: rigor.Stage) -> None:
             try:
+                prior_kw = (
+                    {"prior_review_findings": prior_for[stage.name]}
+                    if prior_for.get(stage.name)
+                    else {}
+                )
                 got = self._agent_stage(
                     task, stage, worktree, findings, discard=False,
                     forced_choice=choices[stage.name],
                     delta_from=delta_for.get(stage.name),
-                    prior_review_findings=prior_for.get(stage.name),
+                    **prior_kw,
                 )
             except Exception as error:          # one gate failing never hides the others
                 got = (False, f"{type(error).__name__}: {error}", None)

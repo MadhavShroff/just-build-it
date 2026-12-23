@@ -2045,6 +2045,11 @@ class ToolExecutor:
         for key in ("names", "source", "name", "tail"):
             if key in inp:
                 request[key] = inp[key]
+        if action == "logs" and "tail" in request and request["tail"] is not None:
+            try:
+                request["tail"] = max(1, min(int(request["tail"]), 400))
+            except (TypeError, ValueError):
+                request["tail"] = 200
         from .services_client import ServiceCallError, call_control
 
         def beat(message: str) -> None:
@@ -2128,10 +2133,18 @@ class LiteHarness(ToolExecutor):
         non_receipt_nudges = 0
         truncation_continuations = 0
         tracked_prompt_tokens = 0
+        turns_since_write = 0
         try:
             turn = 0
             while self.max_turns <= 0 or turn < self.max_turns:
                 turn += 1
+                if self.max_turns <= 0 and self.owns and turns_since_write >= 80:
+                    return self._fail(
+                        result,
+                        f"unproductive read-only spin ({turns_since_write} consecutive turns without editing leased files or emitting a receipt)",
+                        last_text,
+                        code=2,
+                    )
                 message = self.before_turn() if self.before_turn else ""
                 if message:
                     self._messages.append({"role": "user", "content": [{"type": "text", "text": message}]})
@@ -2139,7 +2152,23 @@ class LiteHarness(ToolExecutor):
                         tracked_prompt_tokens += max(1, len(message) // 4)
                 if self.clock() >= deadline:
                     return self._fail(result, "timeout", last_text, timed_out=True, code=124)
-                final_wrap_up = self.wrap_up_final_turn and self.max_turns >= 4 and turn == self.max_turns
+                readonly_spin_wrap = bool(self.max_turns <= 0 and not self.owns and turn >= 48)
+                final_wrap_up = readonly_spin_wrap or (
+                    self.wrap_up_final_turn and self.max_turns >= 4 and turn == self.max_turns
+                )
+                if self.max_turns <= 0 and not final_wrap_up:
+                    if not self.owns and turn == 40:
+                        nudge_ro = (
+                            "You have completed 40 read-only inspection turns. Finish any final check and emit your "
+                            f"BRIEF {self.task_id} | <sha-or-uncommitted> | PASS or FAIL receipt."
+                        )
+                        self._messages.append({"role": "user", "content": [{"type": "text", "text": nudge_ro}]})
+                    elif self.owns and turns_since_write == 60:
+                        nudge_rw = (
+                            "You have run 60 consecutive turns without editing any leased file. Apply your fix with "
+                            f"edit_file or write_file, or emit your BRIEF {self.task_id} | <sha-or-uncommitted> | PASS or FAIL receipt now."
+                        )
+                        self._messages.append({"role": "user", "content": [{"type": "text", "text": nudge_rw}]})
                 if final_wrap_up:
                     self._messages.append({"role": "user", "content": [{"type": "text", "text": (
                         "Final turn reached: do not call any more tools. Emit your complete "
@@ -2160,11 +2189,16 @@ class LiteHarness(ToolExecutor):
                 turn_usage = parse_usage(resp.get("usage"))
                 self.usage = add_usage(self.usage, turn_usage)
                 result.usage = self.usage
-                api_in = (turn_usage.input_tokens or 0) + (turn_usage.cache_read or 0) + (turn_usage.cache_write or 0)
+                raw_in = turn_usage.input_tokens or 0
+                raw_cache_read = turn_usage.cache_read or 0
+                if "gemini" in str(self.model or "").lower() and raw_in >= raw_cache_read:
+                    api_in = raw_in + (turn_usage.cache_write or 0)
+                else:
+                    api_in = raw_in + raw_cache_read + (turn_usage.cache_write or 0)
                 content = resp.get("content")
                 blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
                 if api_in > 0:
-                    tracked_prompt_tokens = api_in + (turn_usage.output_tokens or max(1, _value_chars(blocks) // 4))
+                    tracked_prompt_tokens = api_in + max(1, _value_chars(blocks) // 4)
                 texts = [str(b.get("text") or "") for b in blocks if b.get("type") == "text"]
                 if any(t.strip() for t in texts):
                     last_text = "\n".join(t for t in texts if t.strip())
@@ -2235,6 +2269,13 @@ class LiteHarness(ToolExecutor):
                         "is_error": bool(res.get("is_error")),
                     })
                 self._record_tool_spans(turn, span_entries)
+                if any(
+                    str(b.get("name") or "") in ("write_file", "edit_file") and not res.get("is_error")
+                    for b, res in zip(uses, results)
+                ):
+                    turns_since_write = 0
+                else:
+                    turns_since_write += 1
                 self._messages.append({"role": "user", "content": results})
                 if tracked_prompt_tokens:
                     tracked_prompt_tokens += max(1, _value_chars(results) // 4)
@@ -2267,7 +2308,9 @@ class LiteHarness(ToolExecutor):
         """Fold older middle turns at 50 percent of the context window while keeping TOOLS for KV cache hits."""
         if self.compact_threshold <= 0 or (MAX_COMPACTIONS > 0 and self.compactions >= MAX_COMPACTIONS):
             return False
-        est_tokens = max(estimate_context_tokens(self.system, self._messages), tracked_tokens)
+        char_est = estimate_context_tokens(self.system, self._messages)
+        capped_tracked = min(tracked_tokens, max(char_est * 2, char_est + 32_000))
+        est_tokens = max(char_est, capped_tracked)
         if est_tokens < self.compact_threshold:
             return False
         cut_idx = self._select_compact_cut()

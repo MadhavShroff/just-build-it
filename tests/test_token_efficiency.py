@@ -259,6 +259,52 @@ class Fix3CompactThresholdTests(unittest.TestCase):
         self.assertEqual(H.compact_threshold_for("claude-opus-4-6"), 200_000)
         self.assertEqual(H.compact_threshold_for("unknown-future-model"), 200_000)
 
+    def test_gemini_cache_read_and_thinking_output_do_not_trigger_phantom_autocompact(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "a.ts").write_text("export const a = 1;\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "t@t"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "t"], cwd=root, check=True)
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=root, check=True)
+
+            calls = []
+
+            def transport(payload):
+                calls.append(payload)
+                if len(calls) <= 3:
+                    return {
+                        "id": f"m{len(calls)}",
+                        "stop_reason": "tool_use",
+                        "content": [{"type": "tool_use", "id": f"u{len(calls)}", "name": "read_file", "input": {"path": "src/a.ts"}}],
+                        # Gemini proxy includes cached tokens in input_tokens AND emits discarded thinking tokens in output_tokens:
+                        "usage": {
+                            "input_tokens": 115_000,
+                            "cache_read_input_tokens": 105_000,
+                            "output_tokens": 35_000,
+                        },
+                    }
+                return {
+                    "id": "m_done",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "BRIEF T1 | uncommitted | PASS\n- clean"}],
+                    "usage": {"input_tokens": 116_000, "cache_read_input_tokens": 105_000, "output_tokens": 200},
+                }
+
+            h = H.LiteHarness(
+                workdir=root,
+                model="gemini-4-neon-high",
+                task_id="T1",
+                tracking=None,
+                owns=("src/a.ts",),
+                transport=transport,
+            )
+            res = h.run("Read src/a.ts and finish.")
+            self.assertEqual(res.exit_code, 0)
+            self.assertEqual(h.compactions, 0)
+
 
 class Fix4LeaseFenceCacheFilterAndCapTests(unittest.TestCase):
     def test_ephemeral_cache_paths_are_excluded(self) -> None:
