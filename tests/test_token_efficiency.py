@@ -171,6 +171,11 @@ class Fix2TransientErrorsAndBranchLockTests(RunFixture):
                 self.assertTrue(supervisor._is_transient_merge_infra_error(msg))
         self.assertFalse(supervisor._is_transient_merge_infra_error("AssertionError: expected 1 to equal 2"))
         self.assertFalse(supervisor._is_transient_merge_infra_error("CONFLICT (content): Merge conflict in a.ts"))
+        self.assertFalse(
+            supervisor._is_transient_merge_infra_error(
+                "verdict VOID  failed gates: none  record not complete\nFAIL sidecar-yaml-drift (1s)"
+            )
+        )
 
     def test_merge_one_retries_transient_error_up_to_3_times_and_recovers(self) -> None:
         sup = self.make([task("a")], rigor="fast")

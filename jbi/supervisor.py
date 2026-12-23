@@ -124,7 +124,10 @@ def _transient_provider_error(detail: str) -> bool:
 
 def _is_transient_merge_infra_error(detail: str) -> bool:
     """True when a merge failed on a transient host/network/git-lock/CI-infra error."""
-    lower = str(detail or "").lower()
+    text = str(detail or "")
+    if re.search(r"^\s*FAIL\s+\S", text, re.M):
+        return False
+    lower = text.lower()
     return any(token in lower for token in TRANSIENT_MERGE_INFRA_TOKENS)
 
 
