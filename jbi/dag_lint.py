@@ -50,6 +50,7 @@ Checks (each finding carries its code):
   L028 feature-split-task      A feature lists a task id outside this DAG (feature split across DAGs).
   L029 feature-orphan-task     A task in this DAG is not covered by any declared feature.
   L030 feature-external-dep    A task depends on an external task id not listed in completed_deps.
+  L031 prereq-missing          A declared founder prerequisite (key, env var, or console setup) is not ready.
   R15 (docs/DAG-WRITER-REQUIREMENTS.md): L019, L020, L022, L023, L024 are errors on v2 and warnings on v1;
   L021 and L025 are warnings on both. `jbi dag-lint --questions` turns L020 to L023 into founder questions.
 
@@ -67,6 +68,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -105,8 +107,8 @@ class Finding:
 
 ERROR, WARNING = "error", "warning"
 _V2_ERRORS = {"L001", "L003", "L004", "L005", "L006", "L016", "L017", "L018",
-              "L019", "L020", "L022", "L023", "L024", "L027", "L028", "L029", "L030"}
-_V1_ERRORS = {"L005", "L016", "L018", "L027", "L028", "L029", "L030"}
+              "L019", "L020", "L022", "L023", "L024", "L027", "L028", "L029", "L030", "L031"}
+_V1_ERRORS = {"L005", "L016", "L018", "L027", "L028", "L029", "L030", "L031"}
 _FORBIDDEN_ACCEPTANCE_ENV_RE = re.compile(
     r"(?:^|[\s;&|(])(NODE_OPTIONS|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_INSERT_LIBRARIES)\s*=",
 )
@@ -1196,6 +1198,66 @@ def _raw_feature_findings_on_invalid(source: str | Path) -> tuple[int, list[Find
     return int(raw.get("schemaVersion") or 1), feat_findings
 
 
+def lint_prereqs(source: str | Path) -> list[Finding]:
+    """Check top-level `prereqs` list (rule L031).
+
+    Each entry is a dict with:
+      - `id`: prerequisite identifier (e.g. "ZOOM_CLIENT_ID")
+      - `kind`: "env" | "manual"
+      - `env_var`: required env variable name (for kind="env")
+      - `env_file`: optional dotenv file path to check in addition to os.environ
+      - `status`: "ready" | "pending" (for kind="manual")
+      - `description`: human-readable action needed from the founder
+    """
+    from . import dag_loader
+    findings: list[Finding] = []
+    try:
+        text, is_json = dag_loader._read_source(source)
+        if not is_json:
+            return findings
+        raw = json.loads(text)
+    except Exception:
+        return findings
+    prereqs = raw.get("prereqs") if isinstance(raw, dict) else None
+    if not isinstance(prereqs, list):
+        return findings
+    for item in prereqs:
+        if not isinstance(item, dict):
+            continue
+        pid = str(item.get("id") or "prereq")
+        kind = str(item.get("kind") or "manual").lower()
+        desc = str(item.get("description") or "founder prerequisite not satisfied")
+        if kind == "env":
+            var = str(item.get("env_var") or pid).strip()
+            env_file = item.get("env_file")
+            found = bool(os.environ.get(var, "").strip())
+            if not found and isinstance(env_file, str) and env_file.strip():
+                ep = Path(env_file).expanduser()
+                if ep.is_file():
+                    for line in ep.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        s = line.strip()
+                        if s.startswith(f"{var}=") and s.split("=", 1)[1].strip():
+                            found = True
+                            break
+            if not found:
+                findings.append(Finding(
+                    "L031",
+                    pid,
+                    f"required env prerequisite {var!r} is missing ({desc}); collect before starting JBI",
+                    var,
+                ))
+        else:
+            status = str(item.get("status") or "pending").lower()
+            if status != "ready":
+                findings.append(Finding(
+                    "L031",
+                    pid,
+                    f"manual prerequisite {pid!r} is {status!r} ({desc}); complete before starting JBI",
+                    status,
+                ))
+    return findings
+
+
 def lint_document_findings(source: str | Path, *, repo: Path | None = None,
                            base: str | None = None) -> tuple[int, list[Finding]]:
     """(schema version, findings) of a DAG file. The version decides which findings are errors."""
@@ -1210,16 +1272,15 @@ def lint_document_findings(source: str | Path, *, repo: Path | None = None,
     repo = Path(repo or doc.get("repo") or ".").expanduser()
     base = base or str(doc.get("base") or "HEAD")
     features = doc["features"] if "features" in doc else OMITTED
-    return (
-        int(doc.get("schemaVersion") or 1),
-        lint_tasks(
-            doc["tasks"],
-            Tree(repo, base),
-            features=features,
-            completed_deps=doc.get("completed_deps"),
-            pending_deps=doc.get("pending_deps"),
-        ),
+    findings = lint_tasks(
+        doc["tasks"],
+        Tree(repo, base),
+        features=features,
+        completed_deps=doc.get("completed_deps"),
+        pending_deps=doc.get("pending_deps"),
     )
+    findings.extend(lint_prereqs(source))
+    return int(doc.get("schemaVersion") or 1), findings
 
 
 def lint(source: str | Path, *, repo: Path | None = None, base: str | None = None) -> list[Finding]:

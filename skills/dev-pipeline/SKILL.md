@@ -66,3 +66,13 @@ When building an execution DAG from `.planning` `PLAN.md` and `SPEC.md` document
    - List only merged upstream IDs in `completed_deps`.
    - Declare the top-level `features` list in every DAG with `id`, `title`, `tasks`, `e2e_acceptance`, and `test_surface`.
    - Add a final verification task that proves the application is stable and every declared feature works end-to-end.
+7. **Mandatory Pre-Launch Design Interrogation and 2-Round Review Gate (Founder 2026-12-22)**:
+   - Before writing a new feature DAG from a founder ask, run an interactive interrogation (`/grill-me`) to lock source-of-truth, UI surface, sync/conflict policy, external side-effect authority, and explicit non-goals.
+   - Before launching JBI, run **two independent review rounds** against the live repository:
+     - **Round 1 (Security & Authority + Completeness & Wiring in parallel):** Verify the actual ORM and storage stack, `P02` store-registry / privacy / `a02-auth-deployment.rc.json` pins, `R01-T20` scheduler lease census, `StytchAuthGuard`/`TenantGuard`/`@RequireSessionOrigin()` coverage, `E01` / idempotency for outbound side effects, caller/voice/OAuth security boundaries, and exact real file paths across backend, `tg-module-spec`, and `tangram-ui`.
+     - **Round 2 (Post-Fix Verification):** Confirm every Round 1 finding is resolved in the SPEC and DAG, every existing `owns` path and `acceptance` spec exists in the repo, Wave 1 has zero `owns` overlap, and `jbi.dag_tool unfilled`, `validate`, and `jbi.dag_lint` all pass with zero findings.
+   - Never start a JBI execution instance until both review rounds pass and `dag-lint` is clean.
+8. **Prerequisite and Credential Readiness Gate (`L031`, Founder 2026-12-22)**:
+   - Declare every external founder prerequisite (API keys, OAuth client IDs/secrets, DNS/console approvals) in a top-level `prereqs` array on the DAG (`kind: "env"` with `env_var` + `env_file`, or `kind: "manual"` with `status: "ready"|"pending"`).
+   - `python3 -m jbi.dag_lint <dag-file>` enforces rule `L031` (`ERROR`) whenever any declared prerequisite is missing or `pending`.
+   - Collect and configure all required founder keys/approvals BEFORE launching JBI (`--start`), so JBI never pauses mid-run waiting on missing credentials.
