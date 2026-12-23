@@ -159,6 +159,8 @@ class Fix2TransientErrorsAndBranchLockTests(RunFixture):
             "error: unable to move logfile .git/logs/refs/.tmp-renamed-log",
             "CI failed: grant-undecided",
             "CI error: no-such-job",
+            "CI void (job 20261223-130135-l1-gB, PR #1357, head faa5f6680518)",
+            "verdict VOID  failed gates: none  record not complete",
             "HTTP 502 Bad Gateway",
             "503 Service Unavailable",
             "504 Gateway Timeout",

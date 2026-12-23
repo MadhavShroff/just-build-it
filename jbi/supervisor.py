@@ -105,6 +105,8 @@ TRANSIENT_MERGE_INFRA_TOKENS: tuple[str, ...] = (
     "unable to move logfile",
     "grant-undecided",
     "no-such-job",
+    "ci void",
+    "verdict void",
     "502 bad gateway",
     "503 service unavailable",
     "504 gateway timeout",
@@ -6125,6 +6127,28 @@ class Supervisor:
                         self._merge_notes.pop(tid, None)
                         continue
                     self._merge_failed(job, sync_findings)
+                if (
+                    not self._merge_ok.get(tid)
+                    and merge_attempt < len(backoffs)
+                    and self._stopping not in ("quit", "kill", "standdown")
+                    and _is_transient_merge_infra_error("\n".join(self._merge_notes.get(tid) or []))
+                ):
+                    notice_err = "\n".join(self._merge_notes.get(tid) or [])
+                    self._handovers.pop(tid, None)
+                    done.clear()
+                    self._merge_ok.pop(tid, None)
+                    self._merge_notes.pop(tid, None)
+                    delay = backoffs[merge_attempt]
+                    first_line = next((ln.strip() for ln in notice_err.splitlines() if ln.strip()), notice_err)
+                    self.store.log(
+                        "lane",
+                        f"{tid}: transient merge infra error (retry {merge_attempt + 1}/{len(backoffs)} "
+                        f"in {delay:.0f}s): {first_line[:200]}",
+                        task=tid,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
                 break
             except (ci_mod.CIAdapterError, OSError, ValueError, KeyError) as error:
                 if self.store.read(f"/plan/tasks/{tid}/status") == "merged":

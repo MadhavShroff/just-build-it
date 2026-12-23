@@ -627,6 +627,43 @@ def test_autofix_absent_binaries_fail_safe_and_f6_source_root_boundary(tmp_path:
     assert not marker.exists()
 
 
+def test_autofix_skips_preexisting_tracked_files_in_git_worktree(tmp_path: Path) -> None:
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    tracked = repo / "src" / "legacy.ts"
+    tracked.parent.mkdir(parents=True, exist_ok=True)
+    tracked.write_text("export const   legacySingleLine = 1;\n", encoding="utf-8")
+    wt.commit_all(repo, "add legacy")
+
+    deps_root = tmp_path / "deps-source"
+    bin_dir = deps_root / "node_modules" / ".bin"
+    bin_dir.mkdir(parents=True)
+    prettier_bin = bin_dir / "prettier"
+    prettier_bin.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "for arg in sys.argv[2:]:\n"
+        "    p = Path(arg)\n"
+        "    p.write_text('// REFORMATTED\\n' + p.read_text())\n",
+        encoding="utf-8",
+    )
+    prettier_bin.chmod(0o755)
+
+    tracked.write_text("export const   legacySingleLine = 1;\nexport const added = 2;\n", encoding="utf-8")
+    brand_new = repo / "src" / "fresh.ts"
+    brand_new.write_text("export const fresh = 3;\n", encoding="utf-8")
+
+    modified = guards.autofix_worktree_edits(
+        repo,
+        ["src/legacy.ts", "src/fresh.ts"],
+        ["src/legacy.ts", "src/fresh.ts"],
+        source_root=deps_root,
+    )
+    assert modified == ["src/fresh.ts"]
+    assert "// REFORMATTED" not in tracked.read_text(encoding="utf-8")
+    assert "// REFORMATTED" in brand_new.read_text(encoding="utf-8")
+
+
 def test_supervisor_runs_autofix_before_validate_and_refreshes_pins_after_implement(tmp_path: Path) -> None:
     _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
     tier2_rel = "scripts/lib/ci-tier2-paths"

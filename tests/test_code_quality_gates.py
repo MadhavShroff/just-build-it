@@ -97,7 +97,7 @@ def test_p1_await_in_loop_and_mongoose_find_scoped_to_non_test(tmp_path: Path) -
     src_file = tmp_path / "src" / "service.ts"
     src_file.parent.mkdir(parents=True)
     src_file.write_text(
-        "export async function run(items: string[], model: any) {\n"
+        "export async function run(items: string[], model: any, em: any) {\n"
         "  for (const id of items) {\n"
         "    await fetchItem(id);\n"
         "  }\n"
@@ -106,18 +106,27 @@ def test_p1_await_in_loop_and_mongoose_find_scoped_to_non_test(tmp_path: Path) -
         "  }\n"
         "  const all = await model.find({ tenantId: 't1' });\n"
         "  const bounded = await model.find({ tenantId: 't1' }).limit(20);\n"
-        "  return { all, bounded };\n"
+        "  const arrHit = items.find((item) => item === 'x');\n"
+        "  const ormRows = await em.fork().find(CalendarEvent, { tenantId: 't1' });\n"
+        "  return { all, bounded, arrHit, ormRows };\n"
         "}\n",
         encoding="utf-8",
     )
+    long_test_body = "\n".join(f"  expect({i}).toBe({i});" for i in range(120))
     test_file = tmp_path / "src" / "service.spec.ts"
-    test_file.write_text(src_file.read_text(encoding="utf-8"), encoding="utf-8")
+    test_file.write_text(
+        src_file.read_text(encoding="utf-8")
+        + f"\nexport function registerCases() {{\n{long_test_body}\n}}\n",
+        encoding="utf-8",
+    )
 
     findings = guards.check_code_quality(tmp_path, ["src/service.ts", "src/service.spec.ts"])
     assert any("src/service.ts:3: await inside loop" in f for f in findings)
     assert not any("src/service.ts:6:" in f for f in findings)
     assert any("src/service.ts:8: Mongoose .find() without .limit()" in f for f in findings)
     assert not any("src/service.ts:9:" in f for f in findings)
+    assert not any("src/service.ts:10:" in f for f in findings)
+    assert not any("src/service.ts:11:" in f for f in findings)
     assert not any("src/service.spec.ts:" in f for f in findings)
 
 

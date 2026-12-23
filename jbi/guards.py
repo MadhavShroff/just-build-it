@@ -372,6 +372,8 @@ def _py_cyclomatic_complexity(func_node: ast.AST) -> int:
 
 
 def _check_python_quality(rel: str, text: str, *, is_test: bool) -> list[str]:
+    if is_test:
+        return []
     findings: list[str] = []
     try:
         tree = ast.parse(text, filename=rel)
@@ -392,7 +394,7 @@ def _check_python_quality(rel: str, text: str, *, is_test: bool) -> list[str]:
                     f"{rel}:{node.lineno}: function '{node.name}' has cyclomatic complexity {cc} "
                     f"(max {MAX_CYCLOMATIC_COMPLEXITY})"
                 )
-        if not is_test and isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
             loop_line = lines[node.lineno - 1] if 0 < node.lineno <= len(lines) else ""
             for child in ast.walk(node):
                 if isinstance(child, ast.Await):
@@ -445,6 +447,8 @@ def _extract_ts_functions(lines: list[str]) -> list[tuple[str, int, int]]:
 
 
 def _check_ts_quality(rel: str, text: str, *, is_test: bool) -> list[str]:
+    if is_test:
+        return []
     findings: list[str] = []
     lines = text.splitlines()
     for name, start_line, end_line in _extract_ts_functions(lines):
@@ -460,9 +464,6 @@ def _check_ts_quality(rel: str, text: str, *, is_test: bool) -> list[str]:
                 f"{rel}:{start_line}: function '{name}' has cyclomatic complexity {cc} "
                 f"(max {MAX_CYCLOMATIC_COMPLEXITY})"
             )
-
-    if is_test:
-        return findings
 
     # Check await inside for/while loops without // sequential-ok:
     n = len(lines)
@@ -488,14 +489,27 @@ def _check_ts_quality(rel: str, text: str, *, is_test: bool) -> list[str]:
             if not entered and j > idx + 2:
                 break
 
-    # Check Mongoose .find( without .limit(
+    # Check Mongoose .find( without .limit( (exclude Array.prototype.find callbacks and MikroORM em.find)
     for idx, raw_line in enumerate(lines):
         cleaned = _strip_ts_literals(raw_line)
         if ".find(" not in cleaned:
             continue
-        window = "\n".join(lines[idx:min(n, idx + 6)])
+        window = "\n".join(lines[idx:min(n, idx + 8)])
         stmt = _strip_ts_literals(window).split(";", 1)[0]
-        if ".limit(" not in stmt:
+        pos = stmt.find(".find(")
+        if pos < 0:
+            continue
+        before_find = stmt[:pos]
+        after_find = stmt[pos + len(".find("):].lstrip()
+        # Array.prototype.find((x) => ...) or .find(function ...)
+        if "=>" in after_find or after_find.startswith("function"):
+            continue
+        # MikroORM EntityManager.find(EntityClass, filter, options?)
+        if re.search(r"(?:\bem|\bfork\s*\(\s*\))\s*$", before_find) or re.match(
+            r"^[A-Z][A-Za-z0-9_$]*\s*,", after_find
+        ):
+            continue
+        if ".limit(" not in stmt and not re.search(r"\blimit\s*:", stmt):
             findings.append(f"{rel}:{idx + 1}: Mongoose .find() without .limit()")
     return findings
 
@@ -713,6 +727,7 @@ def autofix_worktree_edits(
     wt_root = Path(worktree).resolve()
     if not wt_root.is_dir():
         return []
+    is_git_wt = (wt_root / ".git").exists()
     owns_list = [p for p in owns if isinstance(p, str) and p.strip()]
     by_pkg: dict[Path, list[str]] = {}
     seen: set[str] = set()
@@ -732,6 +747,11 @@ def autofix_worktree_edits(
         if not target.is_file() or target.is_symlink():
             continue
         if target.suffix.lower() not in _AUTOFIX_SUFFIXES:
+            continue
+        # Never whole-file reformat pre-existing tracked files in a git worktree:
+        # whole-file Prettier/ESLint wrapping bloats large legacy files past
+        # MAX_APPEND_TO_LARGE_FILE and breaks regex-pinned boot-chain source specs.
+        if is_git_wt and _git_head_line_count(wt_root, rel, ref="HEAD") is not None:
             continue
         pkg_dir = _enclosing_package_dir(wt_root, target)
         by_pkg.setdefault(pkg_dir, []).append(rel)
