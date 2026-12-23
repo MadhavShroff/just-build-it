@@ -141,11 +141,29 @@ def _prefix(pattern: str) -> list[str]:
     return out
 
 
+def _concrete_can_match_glob(concrete: str, pattern: str) -> bool:
+    c_parts, p_parts = concrete.split("/"), pattern.split("/")
+    if len(c_parts) < len(p_parts):
+        return True
+    return any(
+        fnmatch.fnmatchcase("/".join(c_parts[:k]), pattern)
+        for k in range(len(p_parts), len(c_parts) + 1)
+    )
+
+
 def paths_overlap(a: str, b: str) -> bool:
     """Return True when two owns entries can touch one path. The test is conservative."""
     pa, pb = _prefix(a), _prefix(b)
     short = min(len(pa), len(pb))
-    return pa[:short] == pb[:short]
+    if pa[:short] != pb[:short]:
+        return False
+    ga = any(ch in a for ch in GLOB_CHARS)
+    gb = any(ch in b for ch in GLOB_CHARS)
+    if not ga and gb and "**" not in b:
+        return _concrete_can_match_glob(a, b)
+    if not gb and ga and "**" not in a:
+        return _concrete_can_match_glob(b, a)
+    return True
 
 
 def load_additive_paths(repo: Path | str | None) -> tuple[str, ...]:
@@ -204,12 +222,27 @@ def is_additive_path(path: str, additive: Iterable[str] | None) -> bool:
     return False
 
 
+def _concrete_additive_vs_sibling_glob(concrete: str, pattern: str, additive: Iterable[str]) -> bool:
+    if any(ch in concrete for ch in GLOB_CHARS) or not any(ch in pattern for ch in GLOB_CHARS):
+        return False
+    if "**" in pattern or not is_additive_path(concrete, additive):
+        return False
+    if not (posixpath.splitext(concrete)[1] or concrete.endswith("ci-tier2-paths")):
+        return False
+    c_dir = posixpath.dirname(concrete)
+    p_dir = posixpath.dirname(pattern)
+    return p_dir == c_dir or (posixpath.basename(c_dir) == "__tests__" and posixpath.dirname(c_dir) == p_dir)
+
+
 def paths_conflict(a: str, b: str, additive: Iterable[str] | None = None) -> bool:
     """Return True when two owns entries conflict for exclusive leasing."""
     if not (paths_overlap(a, b) or _companion_owned(a, (b,)) or _companion_owned(b, (a,))):
         return False
-    if additive and is_additive_path(a, additive) and is_additive_path(b, additive):
-        return False
+    if additive:
+        if is_additive_path(a, additive) and is_additive_path(b, additive):
+            return False
+        if _concrete_additive_vs_sibling_glob(a, b, additive) or _concrete_additive_vs_sibling_glob(b, a, additive):
+            return False
     return True
 
 

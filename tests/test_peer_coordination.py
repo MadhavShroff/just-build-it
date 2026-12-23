@@ -156,6 +156,39 @@ class PeerCoordinationTests(unittest.TestCase):
             self.assertEqual(tasks["MANUAL-1"]["status"], "paused")
             self.assertEqual(tasks["MANUAL-1"]["paused_by"], "user")
 
+    def test_sibling_glob_does_not_false_conflict_with_disjoint_or_additive_hub(self) -> None:
+        additive = {
+            "src/bootstrap/startup-assertions.service.ts",
+            "src/bootstrap/__tests__/startup-assertions.service.spec.ts",
+            "src/memory/privacy/pii-collections.ts",
+        }
+        peer = pc.PeerLease(
+            run_name="r-wave9",
+            task_id="I05-B1b",
+            owns=(
+                "src/bootstrap/startup-assertions.*.ts",
+                "src/memory/privacy/export-assembler.*.ts",
+            ),
+        )
+        # Disjoint sibling file in same directory does not match export-assembler.*.ts
+        self.assertIsNone(
+            pc.find_peer_lease_conflict(["src/memory/privacy/pii-collections.ts"], [peer], additive=additive)
+        )
+        # Concrete additive hub + test do not conflict with sibling glob startup-assertions.*.ts
+        self.assertIsNone(
+            pc.find_peer_lease_conflict(
+                [
+                    "src/bootstrap/startup-assertions.service.ts",
+                    "src/bootstrap/__tests__/startup-assertions.service.spec.ts",
+                ],
+                [peer],
+                additive=additive,
+            )
+        )
+        # Non-additive concrete file matching sibling glob STILL conflicts
+        hit = pc.find_peer_lease_conflict(["src/bootstrap/startup-assertions.auth.ts"], [peer], additive=additive)
+        self.assertIsNotNone(hit)
+
 
 if __name__ == "__main__":
     unittest.main()
