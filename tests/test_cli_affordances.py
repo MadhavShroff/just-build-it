@@ -316,7 +316,7 @@ class CliAffordancesTests(unittest.TestCase):
                 time.sleep(0.2)
 
                 t0 = time.monotonic()
-                paused = sup.pause_all()
+                paused = sup.pause_all(force=True)
                 dt = time.monotonic() - t0
                 # Immediate interruption: well under 30s!
                 self.assertLess(dt, 8.0)

@@ -160,20 +160,40 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     send.add_argument("--agent", help="target an agent session; use 'all' for every session")
     send.add_argument("--all", action="store_true", help="send to every session")
     send.add_argument("--text", help="message text for --agent or --all")
-    model_cmd = sub.add_parser("model", help="show or switch the live model cascade without restarting the run")
-    model_cmd.add_argument("cascade", nargs="?", help="'founder', JSON list, or comma-separated provider/model entries")
+    model_cmd = sub.add_parser(
+        "model",
+        help="show or update the live models for a DAG (or all DAGs) seamlessly without losing work",
+    )
+    model_cmd.add_argument(
+        "cascade",
+        nargs="*",
+        help="[set|only|show] and 'founder', JSON list, or comma-separated provider/model entries (e.g. glm/anthropic-glm-5-4)",
+    )
     model_cmd.add_argument("--show", action="store_true", help="print the current live cascade and active models")
     model_cmd.add_argument("--role", default=None, help="comma-separated stage roles (e.g. review,security) to set a role-specific cascade")
-    model_cmd.add_argument("--keep-cooldowns", action="store_true", help="keep existing provider cooldowns")
-    model_cmd.add_argument("--run-dir", type=Path)
+    model_cmd.add_argument("--only", action="store_true",
+                           help="use ONLY the specified model(s): pause non-listed providers/lanes and stack implement-ahead work")
+    model_cmd.add_argument("--until", dest="until", default=None,
+                           help="with --only, auto-resume non-listed providers at this time (e.g. '2026-12-24 11:00 IST')")
+    model_cmd.add_argument("--for", dest="duration", default=None,
+                           help="with --only, relative pause duration for non-listed providers (e.g. '25h')")
+    model_cmd.add_argument("--no-drain", dest="no_drain", action="store_true",
+                           help="let currently running sessions on old models finish instead of migrating them immediately")
+    model_cmd.add_argument("--keep-cooldowns", action="store_true", help="keep existing provider cooldowns on selected models")
+    model_cmd.add_argument("--run", "-r", dest="run_spec", default=None,
+                           help="target a specific live DAG by name, slug, run id, or path (e.g. calendar-zoom, wave8)")
+    model_cmd.add_argument("--run-dir", type=Path, default=None, help="target one specific run directory")
+    model_cmd.add_argument("--all", "-a", dest="all_runs", action="store_true",
+                           help="apply across all live JBI instances on this machine")
+    model_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     provider_cmd = sub.add_parser(
         "provider",
-        help="pause or resume a provider/model across live JBI runs with automatic wall-clock resume",
+        help="pause or resume a provider/model across live JBI runs with lossless session migration",
     )
     provider_cmd.add_argument("action", choices=("pause", "resume", "status"),
                               help="'pause', 'resume', or 'status'")
     provider_cmd.add_argument("target", nargs="?", default=None,
-                              help="provider or provider/model lane (e.g. 'agy', 'glm', 'agy/gemini-4-neon-high')")
+                              help="provider or provider/model lane (e.g. 'agy', 'glm', 'glm/anthropic-local-qwen4-35b-a3b')")
     provider_cmd.add_argument("--until", dest="until", default=None,
                               help="auto-resume time (e.g. '2026-12-24 11:00 IST', 'tomorrow 11am IST', '2026-12-24T11:00:00+05:30')")
     provider_cmd.add_argument("--for", dest="duration", default=None,
@@ -181,10 +201,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     provider_cmd.add_argument("--reason", default=None, help="optional reason recorded in run state")
     provider_cmd.add_argument("--no-implement-ahead", dest="no_implement_ahead", action="store_true",
                               help="do not force implement_ahead=true when pausing a provider")
+    provider_cmd.add_argument("--no-drain", dest="no_drain", action="store_true",
+                              help="let in-flight sessions on the paused model finish instead of migrating them immediately")
+    provider_cmd.add_argument("--run", "-r", dest="run_spec", default=None,
+                              help="target a specific live DAG by name, slug, run id, or path (e.g. calendar-zoom, wave8)")
     provider_cmd.add_argument("--run-dir", dest="run_dir", type=Path, default=None,
                               help="target one specific run directory (default: all live JBI instances)")
-    provider_cmd.add_argument("--all", dest="all_runs", action="store_true",
-                              help="apply across all live JBI instances on this machine (default when --run-dir is omitted)")
+    provider_cmd.add_argument("--all", "-a", dest="all_runs", action="store_true",
+                              help="apply across all live JBI instances on this machine (default when --run/--run-dir is omitted)")
     provider_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     resume = sub.add_parser("resume", help="reopen a stored run, or 'all' to resume all paused live JBI instances immediately")
     resume.add_argument("run_dir", nargs="?", default=None, help="stored run directory, or 'all' for every live JBI instance")
@@ -1263,6 +1287,212 @@ def _fleet_offline(run_dir: Path | None) -> int:
     return 0
 
 
+def _resolve_live_targets(
+    *,
+    run_spec: str | None = None,
+    run_dir: Path | None = None,
+    all_runs: bool = False,
+    default_all: bool = False,
+) -> list[tuple[Path | None, Any]]:
+    """Resolve one or all live JBI instances from `--run`, `--run-dir`, or `--all`."""
+    if run_dir is not None:
+        resolved = Path(run_dir).expanduser().resolve()
+        return [(resolved, run_client(resolved))]
+    spec = (run_spec or "").strip()
+    if spec and spec.lower() == "all":
+        all_runs = True
+        spec = ""
+    if spec:
+        as_path = Path(spec).expanduser()
+        if (as_path / "control.json").is_file():
+            resolved = as_path.resolve()
+            return [(resolved, run_client(resolved))]
+        cand_home = HOME / "runs" / spec
+        if (cand_home / "control.json").is_file():
+            resolved = cand_home.resolve()
+            return [(resolved, run_client(resolved))]
+        live = discover_live_runs()
+        needle = spec.lower()
+        exact: list[tuple[Path | None, Any]] = []
+        partial: list[tuple[Path | None, Any]] = []
+        for rdir, ctrl, c in live:
+            try:
+                st = c.state().get("state") or {}
+            except (ClientError, OSError):
+                st = {}
+            run_info = st.get("run") or {}
+            rid = str(run_info.get("id") or rdir.name).lower()
+            rname = str(run_info.get("name") or "").lower()
+            url_tail = str(getattr(ctrl, "url", "") or "").rstrip("/").rsplit("/", 1)[-1].lower()
+            keys = {rid, rname, rdir.name.lower(), url_tail}
+            if needle in keys:
+                exact.append((rdir, c))
+            elif any(needle in k for k in keys if k):
+                partial.append((rdir, c))
+        matches = exact or partial
+        if not matches:
+            raise ClientError(404, "not_found", f"No live JBI run matches {spec!r}.")
+        if len(matches) > 1 and not exact:
+            names = ", ".join(str(p.name) for p, _ in matches if p is not None)
+            raise ClientError(400, "ambiguous_run", f"Multiple live JBI runs match {spec!r}: {names}.")
+        return matches
+    if all_runs or default_all:
+        live = discover_live_runs()
+        if live:
+            return [(rdir, c) for rdir, _ctrl, c in live]
+    return [(None, run_client(None))]
+
+
+def _model_snapshot_dict(snap: dict) -> dict:
+    from . import models as models_mod
+    saved_cd = (snap.get("config") or {}).get("cooldowns") or {}
+    cd = models_mod.ProviderCooldowns()
+    cd.restore(saved_cd)
+    cs = models_mod.cascade_status(snap, cd, role="implement")
+    cs_rev = models_mod.review_family_status(snap, cd)
+    run_info = snap.get("run") or {}
+    return {
+        "run_id": run_info.get("id"),
+        "name": run_info.get("name"),
+        "provider_cascade": (snap.get("config") or {}).get("provider_cascade") or [],
+        "role_cascades": (snap.get("config") or {}).get("role_cascades") or {},
+        "implement_ahead": (snap.get("config") or {}).get("implement_ahead") is not False,
+        "enabled_accounts": sorted(
+            name for name, acc in (snap.get("accounts") or {}).items()
+            if acc.get("enabled")
+        ),
+        "active_model": (
+            {"provider": cs.active.provider, "model": cs.active.model}
+            if cs.active is not None else None
+        ),
+        "implement_active": (
+            {"provider": cs.active.provider, "model": cs.active.model}
+            if cs.active is not None else None
+        ),
+        "review_active": (
+            {"provider": cs_rev.active.provider, "model": cs_rev.active.model}
+            if cs_rev.active is not None else None
+        ),
+        "all_exhausted": cs.all_exhausted,
+        "review_exhausted": cs_rev.configured and cs_rev.all_exhausted,
+        "rungs": cs.rungs,
+        "cooldowns": cd.snapshot(),
+        "quota_pause": run_info.get("quota_pause"),
+    }
+
+
+def _model_command(args: argparse.Namespace) -> int:
+    """Inspect or live-update the active models for one DAG or all live DAGs seamlessly."""
+    tokens = [str(t).strip() for t in (getattr(args, "cascade", None) or []) if str(t).strip()]
+    show_mode = bool(getattr(args, "show", False))
+    only_mode = bool(getattr(args, "only", False))
+    if tokens and tokens[0].lower() in ("show", "status", "list") and len(tokens) == 1:
+        show_mode = True
+        tokens = []
+    elif tokens and tokens[0].lower() in ("set", "use"):
+        tokens = tokens[1:]
+    elif tokens and tokens[0].lower() == "only":
+        only_mode = True
+        tokens = tokens[1:]
+    cascade_str = ",".join(tokens).strip() if tokens else ""
+
+    run_spec = getattr(args, "run_spec", None)
+    run_dir = getattr(args, "run_dir", None)
+    all_runs = bool(getattr(args, "all_runs", False))
+
+    if show_mode or not cascade_str:
+        multi = all_runs or (isinstance(run_spec, str) and run_spec.strip().lower() == "all")
+        targets = _resolve_live_targets(
+            run_spec=run_spec,
+            run_dir=run_dir,
+            all_runs=all_runs,
+            default_all=False,
+        )
+        if not multi and len(targets) == 1:
+            _rdir, c = targets[0]
+            out = _model_snapshot_dict(c.state()["state"])
+            print(json.dumps(out, indent=2))
+            return 0
+        rows = []
+        for rdir, c in targets:
+            snap = c.state()["state"]
+            row = _model_snapshot_dict(snap)
+            if rdir is not None and not row.get("run_id"):
+                row["run_id"] = rdir.name
+            rows.append(row)
+        if getattr(args, "json", False):
+            print(json.dumps({"instances": len(rows), "runs": rows}, indent=2))
+        else:
+            for row in rows:
+                act = row["implement_active"]
+                act_s = f"{act['provider']}/{act['model']}" if act else "none (paused/exhausted)"
+                rev = row["review_active"]
+                rev_s = f"{rev['provider']}/{rev['model']}" if rev else "cooling/awaiting"
+                casc_s = ", ".join(
+                    f"{e['provider']}/{e['model']}" if e.get("model") else str(e.get("provider"))
+                    for e in row["provider_cascade"]
+                )
+                label = row.get("name") or row.get("run_id") or "run"
+                print(f"{label} ({row.get('run_id')}): cascade=[{casc_s}] | implement={act_s} | review={rev_s}")
+        return 0
+
+    targets = _resolve_live_targets(
+        run_spec=run_spec,
+        run_dir=run_dir,
+        all_runs=all_runs,
+        default_all=(run_spec is None and run_dir is None),
+    )
+    req_payload: dict[str, Any] = {
+        "cascade": cascade_str,
+        "clear_cooldowns": not bool(getattr(args, "keep_cooldowns", False)),
+        "only": only_mode,
+        "drain": not bool(getattr(args, "no_drain", False)),
+    }
+    until_arg = getattr(args, "until", None) or getattr(args, "duration", None)
+    if until_arg:
+        req_payload["until"] = str(until_arg)
+    if getattr(args, "role", None):
+        req_payload["roles"] = [r.strip() for r in str(args.role).split(",") if r.strip()]
+
+    results: list[dict] = []
+    for rdir, c in targets:
+        res = c.send("model.set", req_payload)
+        snap = c.state()["state"]
+        info = _model_snapshot_dict(snap)
+        results.append({
+            **res,
+            "run_dir": str(rdir) if rdir else None,
+            "run_id": info.get("run_id") or (rdir.name if rdir else None),
+            "name": info.get("name") or (rdir.name if rdir else None),
+            "provider_cascade": info["provider_cascade"],
+            "role_cascades": info["role_cascades"],
+            "implement_active": info["implement_active"],
+            "review_active": info["review_active"],
+            "quota_pause": info["quota_pause"],
+        })
+
+    if getattr(args, "json", False):
+        if len(results) == 1 and not all_runs and run_spec is None:
+            print(json.dumps(results[0], indent=2))
+        else:
+            print(json.dumps({"instances": len(results), "only": only_mode, "runs": results}, indent=2))
+    else:
+        for row in results:
+            act = row["implement_active"]
+            act_s = f"{act['provider']}/{act['model']}" if act else "none"
+            rev = row["review_active"]
+            rev_s = f"{rev['provider']}/{rev['model']}" if rev else "paused/awaiting"
+            casc_s = ", ".join(
+                f"{e['provider']}/{e['model']}" if e.get("model") else str(e.get("provider"))
+                for e in row["provider_cascade"]
+            )
+            mode_note = " (--only)" if only_mode else ""
+            drain_note = "no-drain" if getattr(args, "no_drain", False) else "WIP-safe live drain"
+            print(f"Updated {row['name']} ({row['run_id']}){mode_note}: cascade=[{casc_s}] | "
+                  f"implement={act_s} | review={rev_s} ({drain_note})")
+    return 0
+
+
 def _provider_command(args: argparse.Namespace) -> int:
     """Pause, resume, or inspect provider/model schedules across one or all live JBI runs."""
     from datetime import datetime, timedelta, timezone
@@ -1270,15 +1500,13 @@ def _provider_command(args: argparse.Namespace) -> int:
 
     action = args.action
     explicit_dir = getattr(args, "run_dir", None)
-    targets: list[tuple[Path | None, Any]] = []
-    if explicit_dir is not None:
-        targets.append((Path(explicit_dir), run_client(Path(explicit_dir))))
-    else:
-        live = discover_live_runs()
-        if live:
-            targets = [(rdir, c) for rdir, _ctrl, c in live]
-        else:
-            targets.append((None, run_client(None)))
+    run_spec = getattr(args, "run_spec", None)
+    targets = _resolve_live_targets(
+        run_spec=run_spec,
+        run_dir=explicit_dir,
+        all_runs=bool(getattr(args, "all_runs", False)),
+        default_all=(run_spec is None and explicit_dir is None),
+    )
 
     if action == "status":
         rows: list[dict] = []
@@ -1322,23 +1550,25 @@ def _provider_command(args: argparse.Namespace) -> int:
         return _fail("payload_invalid", str(error))
 
     if action == "pause":
-        spec = args.until or args.duration
-        if not spec:
-            return _fail("payload_invalid", "Give --until '<timestamp>' or --for '<duration>' (e.g. --until '2026-12-24 11:00 IST').")
+        spec = args.until or args.duration or "3650d"
+        indefinite = not (args.until or args.duration)
         try:
             until_ep = models_mod.parse_until_spec(spec)
         except ValueError as error:
             return _fail("payload_invalid", str(error))
         iso_utc = models_mod._iso_utc(until_ep)
         ist_tz = timezone(timedelta(hours=5, minutes=30))
-        ist_str = datetime.fromtimestamp(until_ep, tz=ist_tz).strftime("%Y-%m-%d %H:%M:%S IST")
+        ist_str = "manual resume" if indefinite else datetime.fromtimestamp(until_ep, tz=ist_tz).strftime("%Y-%m-%d %H:%M:%S IST")
         payload: dict[str, Any] = {
             "target": norm_target,
             "until": iso_utc,
             "implement_ahead": not bool(getattr(args, "no_implement_ahead", False)),
+            "drain": not bool(getattr(args, "no_drain", False)),
         }
         if args.reason:
             payload["reason"] = str(args.reason)
+        elif indefinite:
+            payload["reason"] = f"operator paused {norm_target} until manual resume"
         results: list[dict] = []
         skipped_runs: list[dict] = []
         for rdir, c in targets:
@@ -1362,9 +1592,14 @@ def _provider_command(args: argparse.Namespace) -> int:
                               "resume_at_ist": ist_str, "runs": results, "skipped": skipped_runs}, indent=2))
         else:
             note = f" ({len(skipped_runs)} non-upgraded/unreachable run(s) skipped)" if skipped_runs else ""
+            drain_msg = (
+                "in-flight sessions continue uninterrupted"
+                if getattr(args, "no_drain", False)
+                else "in-flight sessions on target migrated with WIP preserved"
+            )
             print(f"Paused {norm_target} across {len(results)} run(s) until {ist_str} ({iso_utc}); "
                   f"implement_ahead={'off' if args.no_implement_ahead else 'on'} "
-                  f"(in-flight sessions continue uninterrupted){note}.")
+                  f"({drain_msg}){note}.")
         return 0
 
     # action == "resume"
@@ -1390,9 +1625,9 @@ def _provider_command(args: argparse.Namespace) -> int:
 
 def client_command(args: argparse.Namespace) -> int:
     """Pull-based inspection and control commands; machine-readable errors on stderr."""
-    if args.command == "provider":
+    if args.command in ("provider", "model"):
         try:
-            return _provider_command(args)
+            return _provider_command(args) if args.command == "provider" else _model_command(args)
         except BrokenPipeError:
             return 0
         except ClientError as error:

@@ -294,14 +294,25 @@ class Engine:
 
     def _model_set(self, ctype: str, payload: dict) -> None:
         from . import models as models_mod
+        from . import rigor as rigor_mod
         try:
             entries = models_mod.parse_cascade(payload["cascade"])
         except ValueError as error:
             raise ProtocolError("payload_invalid", str(error), field="cascade") from error
+        only_mode = bool(payload.get("only", False))
+        drain_mode = True if payload.get("drain") is None else bool(payload.get("drain"))
+        until_spec = str(payload.get("until") or "").strip() or "3650d"
+        try:
+            only_until_epoch = models_mod.parse_until_spec(until_spec) if only_mode else None
+        except ValueError as error:
+            raise ProtocolError("payload_invalid", str(error), field="until") from error
+
         raw_roles = payload.get("roles")
         roles = [str(r).strip().lower() for r in raw_roles if str(r).strip()] if isinstance(raw_roles, list) else []
+        prev_cascade = list(self.store.read("/config/provider_cascade") or [])
+        prev_rc = dict(self.store.read("/config/role_cascades") or {})
         if roles:
-            existing_rc = dict(self.store.read("/config/role_cascades") or {})
+            existing_rc = dict(prev_rc)
             for r in roles:
                 existing_rc[r] = entries
             changes = Changes().set("config", "role_cascades", existing_rc)
@@ -314,37 +325,113 @@ class Engine:
                 if not account.get("enabled"):
                     changes.set("accounts", name, {**account, "enabled": True})
         clear_cd = bool(payload.get("clear_cooldowns", True))
+        saved_cd = dict(self.store.read("/config/cooldowns") or {})
+        cd = models_mod.ProviderCooldowns()
+        cd.restore(saved_cd)
         if clear_cd:
-            saved_cd = self.store.read("/config/cooldowns")
-            if isinstance(saved_cd, dict) and saved_cd:
-                lanes_to_clear = set()
-                for entry in entries:
-                    prov = str(entry["provider"]).strip().lower()
-                    lanes_to_clear.add(prov)
-                    if entry.get("model"):
-                        lanes_to_clear.add(f"{prov}/{entry['model']}")
-                remaining_cd = {
-                    k: v for k, v in saved_cd.items()
-                    if k not in lanes_to_clear or (isinstance(v, dict) and v.get("scheduled"))
-                }
-                if len(remaining_cd) != len(saved_cd):
-                    changes.set("config", "cooldowns", remaining_cd)
+            lanes_to_clear: list[str] = []
+            for entry in entries:
+                prov = str(entry["provider"]).strip().lower()
+                mod = str(entry.get("model") or "").strip()
+                if mod:
+                    lanes_to_clear.append(f"{prov}/{mod}")
+                    if only_mode:
+                        lanes_to_clear.append(prov)
+                else:
+                    lanes_to_clear.append(prov)
+                    if only_mode:
+                        for k in list(cd.snapshot().keys()):
+                            if k.startswith(f"{prov}/"):
+                                lanes_to_clear.append(k)
+            if lanes_to_clear:
+                cd.clear(lanes_to_clear, include_scheduled=only_mode)
+
+        if only_mode and only_until_epoch is not None:
+            allowed_whole_providers = {
+                str(e["provider"]).strip().lower()
+                for e in entries if not str(e.get("model") or "").strip()
+            }
+            allowed_providers_any = {
+                str(e["provider"]).strip().lower() for e in entries
+            }
+            allowed_lanes = {
+                f"{str(e['provider']).strip().lower()}/{str(e['model']).strip()}"
+                for e in entries if str(e.get("model") or "").strip()
+            }
+            explicit_until = bool(str(payload.get("until") or "").strip())
+            cur_snap = cd.snapshot()
+
+            def _pause_if_needed(target_key: str, scope_kind: str) -> None:
+                existing_meta = cur_snap.get(target_key)
+                if isinstance(existing_meta, dict) and existing_meta.get("scheduled") and not explicit_until:
+                    return
+                cd.schedule_pause(
+                    target_key,
+                    only_until_epoch,
+                    reason=f"excluded by 'jbi model --only' ({', '.join(sorted(allowed_lanes | allowed_whole_providers))})",
+                    scope=scope_kind,
+                )
+
+            # Pause every known provider that has zero selected models in `entries`.
+            all_provs = set((self.store.read("/accounts") or {}).keys()) - {"simulator"}
+            for prov, _mod in models_mod.reviewer_overrides().values():
+                all_provs.add(prov)
+            for prov, _mod in getattr(rigor_mod, "FRONTIER_ESCALATION_MODELS", ()):
+                all_provs.add(prov)
+            for p in sorted(all_provs):
+                if p not in allowed_providers_any:
+                    _pause_if_needed(p, "provider")
+
+            # For providers that share multiple model lanes (e.g. glm/anthropic-glm-5-4 vs
+            # glm/anthropic-local-qwen4-35b-a3b), pause every known sibling lane not in `allowed_lanes`.
+            candidate_entries: list[dict] = [*prev_cascade]
+            for rc_list in prev_rc.values():
+                if isinstance(rc_list, list):
+                    candidate_entries.extend(rc_list)
+            for prov, mod in models_mod.reviewer_overrides().values():
+                candidate_entries.append({"provider": prov, "model": mod})
+            for prov, mod in getattr(rigor_mod, "FRONTIER_ESCALATION_MODELS", ()):
+                candidate_entries.append({"provider": prov, "model": mod})
+            for sess in (self.store.read("/sessions") or {}).values():
+                if isinstance(sess, dict) and sess.get("provider") and sess.get("model"):
+                    candidate_entries.append({"provider": sess["provider"], "model": sess["model"]})
+            for cand in candidate_entries:
+                if not isinstance(cand, dict):
+                    continue
+                cp = str(cand.get("provider") or "").strip().lower()
+                cm = str(cand.get("model") or "").strip()
+                if not cp or not cm or cp in allowed_whole_providers or cp not in allowed_providers_any:
+                    continue
+                lane_key = f"{cp}/{cm}"
+                if lane_key not in allowed_lanes:
+                    _pause_if_needed(lane_key, "lane")
+            changes.set("config", "implement_ahead", True)
+
+        new_cd_snap = cd.snapshot()
+        if new_cd_snap != saved_cd:
+            changes.set("config", "cooldowns", new_cd_snap)
+
         # A provider-only entry has no model: it resolves by tier at selection time.
         order = ", ".join(f"{e['provider']}/{e['model']}" if e.get("model") else f"{e['provider']} (by tier)"
                           for e in entries)
-        self.store.log("config", f"Cascade updated: {order}", extra=changes, etype="run.config")
+        mode_tag = " [only mode]" if only_mode else ""
+        self.store.log("config", f"Cascade updated{mode_tag}: {order}", extra=changes, etype="run.config")
         if self.runtime is not None and callable(getattr(self.runtime, "on_cascade_updated", None)):
-            self.runtime.on_cascade_updated(entries, clear_cooldowns=clear_cd)
+            try:
+                self.runtime.on_cascade_updated(
+                    entries,
+                    clear_cooldowns=clear_cd,
+                    drain=drain_mode,
+                    only=only_mode,
+                    cooldowns_snapshot=new_cd_snap,
+                )
+            except TypeError:
+                self.runtime.on_cascade_updated(entries, clear_cooldowns=clear_cd)
         else:
-            if clear_cd and self.runtime is not None:
+            if self.runtime is not None:
                 cooldowns = getattr(self.runtime, "cooldowns", None)
-                if cooldowns is not None and callable(getattr(cooldowns, "clear", None)):
-                    lanes = []
-                    for entry in entries:
-                        lanes.append(entry["provider"])
-                        if entry.get("model"):
-                            lanes.append(f"{entry['provider']}/{entry['model']}")
-                    cooldowns.clear(lanes)
+                if cooldowns is not None and callable(getattr(cooldowns, "restore", None)):
+                    cooldowns.restore(new_cd_snap)
             if self.runtime and self.store.read("/run/phase") == "execute":
                 self.runtime.wake()
 
@@ -358,6 +445,7 @@ class Engine:
         reason = str(payload.get("reason") or "").strip()
         impl_ahead = payload.get("implement_ahead")
         enable_ahead = True if impl_ahead is None else bool(impl_ahead)
+        drain_mode = True if payload.get("drain") is None else bool(payload.get("drain"))
         reset_utc = models_mod._iso_utc(until_epoch)
         use_reason = reason or f"scheduled operator pause until {reset_utc}"
 
@@ -370,15 +458,19 @@ class Engine:
         changes = Changes().set("config", "cooldowns", new_snap)
         if enable_ahead:
             changes.set("config", "implement_ahead", True)
+        drain_note = "draining active sessions with WIP preserved" if drain_mode else "ongoing sessions finish uninterrupted"
         self.store.log(
             "cascade",
             f"Scheduled pause on {norm_target} until {reset_utc} "
-            f"(implement_ahead={'true' if enable_ahead else 'false'}; ongoing sessions finish uninterrupted)",
+            f"(implement_ahead={'true' if enable_ahead else 'false'}; {drain_note})",
             extra=changes,
             etype="run.config",
         )
         if self.runtime is not None and callable(getattr(self.runtime, "schedule_provider_pause", None)):
-            self.runtime.schedule_provider_pause(norm_target, until_epoch, reason=use_reason)
+            try:
+                self.runtime.schedule_provider_pause(norm_target, until_epoch, reason=use_reason, drain=drain_mode)
+            except TypeError:
+                self.runtime.schedule_provider_pause(norm_target, until_epoch, reason=use_reason)
         elif self.runtime and self.store.read("/run/phase") == "execute":
             self.runtime.wake()
 

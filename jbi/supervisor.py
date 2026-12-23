@@ -1123,6 +1123,7 @@ class Supervisor:
         saved_op_pause = store.read("/run/operator_pause")
         self._operator_paused: bool = bool(isinstance(saved_op_pause, dict) and saved_op_pause.get("paused"))
         self._paused_interrupting: set[str] = set()
+        self._model_switch_preempted: set[str] = set()
         self._suspended_targets: list[tuple[int, str, bool]] = []
         self._running: dict[str, threading.Thread] = {}
         self._waiting_for_lease: set[str] = set()
@@ -2394,10 +2395,20 @@ class Supervisor:
         self.store.log("cascade", f"{tid}: paused ({reason}); progress kept at stage {stage_name or 'start'}", task=tid)
         self._reconcile_quota_pause()
 
-    def on_cascade_updated(self, entries: list[dict], *, clear_cooldowns: bool = True) -> None:
-        """React to a runtime `model.set` cascade update: clear/persist cooldowns, re-probe failed
-        providers, clear quota pause if a non-exhausted model is now available, and wake scheduler."""
-        if clear_cooldowns:
+    def on_cascade_updated(
+        self,
+        entries: list[dict],
+        *,
+        clear_cooldowns: bool = True,
+        drain: bool = True,
+        only: bool = False,
+        cooldowns_snapshot: dict | None = None,
+    ) -> list[str]:
+        """React to a runtime `model.set` cascade update: sync cooldowns, re-probe failed
+        providers, losslessly drain sessions on deselected/paused models, and wake scheduler."""
+        if isinstance(cooldowns_snapshot, dict):
+            self.cooldowns.restore(cooldowns_snapshot)
+        elif clear_cooldowns:
             lanes: list[str] = []
             for entry in entries:
                 prov = str(entry.get("provider") or "").strip().lower()
@@ -2422,17 +2433,205 @@ class Supervisor:
                     self.store.log("account", f"cascade update re-probed {prov}: {result.status} ({result.detail})")
         self._persist_cooldowns()
         self._reconcile_quota_pause()
+        drained: list[str] = []
+        if drain and self.store.read("/run/phase") == "execute":
+            allowed_exact: set[str] | None = None
+            if only:
+                allowed_exact = set()
+                for entry in entries:
+                    prov = str(entry.get("provider") or "").strip().lower()
+                    mod = str(entry.get("model") or "").strip()
+                    if prov and mod:
+                        allowed_exact.add(f"{prov}/{mod}")
+                    elif prov:
+                        allowed_exact.add(prov)
+            drained = self.preempt_disallowed_sessions(
+                allowed_lanes=allowed_exact,
+                reason="live model update",
+            )
         if self.store.read("/run/phase") == "execute":
             self.wake()
+        return drained
 
-    def schedule_provider_pause(self, target: str, until_epoch: float, *, reason: str = "") -> dict:
-        """Apply an operator-scheduled pause on `target` until `until_epoch` without interrupting live sessions."""
+    def schedule_provider_pause(
+        self,
+        target: str,
+        until_epoch: float,
+        *,
+        reason: str = "",
+        drain: bool = True,
+    ) -> dict:
+        """Apply an operator-scheduled pause on `target` until `until_epoch`, optionally draining live sessions on `target` losslessly."""
         info = self.cooldowns.schedule_pause(target, until_epoch, reason=reason)
         self._persist_cooldowns()
         self._reconcile_quota_pause()
+        drained: list[str] = []
+        if drain and self.store.read("/run/phase") == "execute":
+            drained = self.preempt_disallowed_sessions(reason=f"provider pause ({target})")
         if self.store.read("/run/phase") == "execute":
             self.wake()
-        return info
+        return {**info, "drained_tasks": drained}
+
+    def _signal_single_session(self, session: Session, sig: int, *, groups_too: bool) -> None:
+        """Signal one live session without disturbing sibling task sessions."""
+        self._record(session)
+        with self._lock:
+            ident = dict(self.identities.get(session.sid, {}))
+        shim, pid = session.status.get("shim_pid"), session.status.get("pid")
+        if shim in ident:
+            self._verified_signal(shim, ident[shim], sig, group=False)
+        if groups_too:
+            if pid in ident:
+                self._verified_signal(pid, ident[pid], sig, group=True)
+            for kpid, kstart in ident.items():
+                self._verified_signal(kpid, kstart, sig, group=True)
+
+    def _session_model_disallowed(
+        self,
+        session: Session,
+        state: dict,
+        *,
+        allowed_lanes: set[str] | None = None,
+    ) -> bool:
+        """Return True if `session`'s provider/model is paused or excluded from the active model config."""
+        sess_doc = ((state.get("sessions") or {}).get(session.sid) or {})
+        prov = str(sess_doc.get("provider") or "").strip().lower()
+        mod = str(sess_doc.get("model") or "").strip()
+        if not prov:
+            return False
+        lane = f"{prov}/{mod}" if mod else prov
+        if self.cooldowns.cooling(prov) or (mod and self.cooldowns.cooling(lane)):
+            return True
+        if allowed_lanes is not None:
+            return prov not in allowed_lanes and lane not in allowed_lanes
+        tasks = ((state.get("plan") or {}).get("tasks") or {})
+        task_doc = tasks.get(session.task) or {}
+        pin = ((task_doc.get("override") or {}).get("pin") or {})
+        if isinstance(pin, dict) and pin.get("provider"):
+            pin_prov = str(pin.get("provider") or "").strip().lower()
+            pin_mod = str(pin.get("model") or "").strip()
+            if prov == pin_prov and (not pin_mod or mod == pin_mod):
+                return False
+        stage_name = str(session.role or "").strip().lower()
+        config = state.get("config") or {}
+        level, _ = rigor.effective(task_doc, config)
+        stage_obj = next((s for s in rigor.pipeline(level) if s.name == stage_name), None)
+        role_name = stage_obj.role if stage_obj is not None else "implement"
+        if role_name == "implement" and task_doc.get("frontier_escalate") and _is_frontier_model(mod):
+            return False
+        cascade = models.cascade_for_role(state, role_name, stage=stage_name)
+        if not cascade:
+            return False
+        for entry in cascade:
+            ep = str(entry.get("provider") or "").strip().lower()
+            em = str(entry.get("model") or "").strip()
+            if ep == prov and (not em or em == mod):
+                return False
+        return True
+
+    def preempt_disallowed_sessions(
+        self,
+        *,
+        allowed_lanes: set[str] | None = None,
+        reason: str = "live model switch",
+    ) -> list[str]:
+        """Interrupt ONLY live sessions running on paused/deselected models, save WIP commits without burning
+        attempts or dispatches, and immediately re-queue those tasks onto active models."""
+        with self._lock:
+            state = self.store.snapshot()[1]
+            victims = [
+                s for s in self._live_sessions()
+                if self._session_model_disallowed(s, state, allowed_lanes=allowed_lanes)
+            ]
+            if not victims:
+                return []
+            victim_tids = sorted({s.task for s in victims if s.task})
+            victim_threads = {
+                tid: self._running.get(tid)
+                for tid in victim_tids
+                if self._running.get(tid) is not None
+            }
+            self._paused_interrupting.update(victim_tids)
+            self._model_switch_preempted.update(victim_tids)
+
+        try:
+            for s in victims:
+                self._signal_single_session(s, signal.SIGINT, groups_too=False)
+            deadline_int = time.monotonic() + 1.2
+            while time.monotonic() < deadline_int and any(not s.done() for s in victims):
+                time.sleep(0.08)
+            still_alive = [s for s in victims if not s.done()]
+            for s in still_alive:
+                self._signal_single_session(s, signal.SIGTERM, groups_too=True)
+            deadline_term = time.monotonic() + 3.0
+            while time.monotonic() < deadline_term and any(not s.done() for s in still_alive):
+                time.sleep(0.08)
+            join_deadline = time.monotonic() + 6.0
+            for th in victim_threads.values():
+                if th is not None and th is not threading.current_thread():
+                    th.join(timeout=max(0.05, join_deadline - time.monotonic()))
+
+            with self._lock:
+                state_after = self.store.snapshot()[1]
+                cfg_after = state_after.get("config") or {}
+                frontier_ok = self._frontier_resolver_available()
+                for tid in victim_tids:
+                    td = dict(self.store.read(f"/plan/tasks/{tid}") or {})
+                    cur_status = td.get("status")
+                    if cur_status in ("merged", "skipped", "paused", "awaiting_review", "waiting-model"):
+                        continue
+                    worktree = self.run_dir / "worktrees" / tid
+                    if (worktree / ".git").exists():
+                        owns = td.get("owns") or []
+                        dirty_all = wt.dirty_paths(worktree)
+                        unsafe = [rel for rel in dirty_all if owns and not wt.path_owned(rel, owns)]
+                        if dirty_all and not unsafe:
+                            try:
+                                sha = wt.commit_all(worktree, f"{tid}: work in progress ({reason})") or wt.head(worktree, "HEAD")
+                                if sha:
+                                    self._task_update(tid, commit=sha)
+                                    try:
+                                        self.tracking.record_commit(tid, sha)
+                                    except Exception:
+                                        pass
+                            except wt.GitError:
+                                pass
+                    updates: dict[str, Any] = {"status": "ready"}
+                    if td.get("frontier_escalate") and not frontier_ok:
+                        updates["frontier_escalate"] = False
+                    level_t, _ = rigor.effective(td, cfg_after)
+                    nxt_st = rigor.next_stage(level_t, td.get("resume_after"))
+                    if (
+                        nxt_st is not None
+                        and nxt_st.role in ("review", "security", "verify")
+                        and self._implement_ahead_enabled(cfg_after)
+                        and self._review_blocked(
+                            state_after,
+                            td,
+                            cfg_after,
+                            worktree=worktree if (worktree / ".git").exists() else None,
+                        )
+                    ):
+                        self._park_awaiting_review(
+                            tid,
+                            worktree,
+                            td.get("resume_after"),
+                            nxt_st.name,
+                            f"review models paused ({reason})",
+                        )
+                    else:
+                        self._task_update(tid, **updates)
+                self.store.log(
+                    "cascade",
+                    f"Live model switch migrated {len(victim_tids)} in-flight task(s) with zero work loss: "
+                    f"{', '.join(victim_tids)} ({reason})",
+                )
+        finally:
+            with self._lock:
+                self._paused_interrupting.difference_update(victim_tids)
+                self._model_switch_preempted.difference_update(victim_tids)
+        self.wake()
+        return victim_tids
 
     def resume_provider_pause(self, target: str) -> list[str]:
         """Clear scheduled and transient cooldowns on `target` and wake parked tasks immediately."""
@@ -3003,7 +3202,13 @@ class Supervisor:
             if self._stopping in ("quit", "kill", "standdown"):
                 return
             if self._is_task_interrupted_by_pause(tid):
-                self._task_update(tid, resume_after=stage_name)
+                if tid in getattr(self, "_model_switch_preempted", ()):
+                    updates_sw: dict[str, Any] = {"status": "ready", "resume_after": stage_name}
+                    if not self._frontier_resolver_available():
+                        updates_sw["frontier_escalate"] = False
+                    self._task_update(tid, **updates_sw)
+                else:
+                    self._task_update(tid, resume_after=stage_name)
                 return
             try:
                 gate_res = self._last_gate_results.pop(tid, None) if stage.name == rigor.REVIEW_CASCADE_STAGE else None
@@ -4359,6 +4564,9 @@ class Supervisor:
         if self._stopping in ("quit", "kill", "standdown"):
             return False, f"stopped by {self._stopping}", choice.model
         if self._is_task_interrupted_by_pause(tid):
+            is_model_switch = tid in getattr(self, "_model_switch_preempted", ())
+            pause_label = "live model switch" if is_model_switch else "operator pause"
+            ckpt_reason = "live-model-switch" if is_model_switch else "operator-pause"
             if stage.role == "implement" and (worktree / ".git").exists():
                 owns = task.get("owns") or []
                 dirty = [p for p in wt.dirty_paths(worktree) if wt.path_owned(p, owns)] if owns else wt.dirty_paths(worktree)
@@ -4366,7 +4574,7 @@ class Supervisor:
                 wip = None
                 if not unsafe and not merge_active:
                     try:
-                        wip = wt.commit_all(worktree, f"{tid}: work in progress (operator pause)") or wt.head(worktree, "HEAD")
+                        wip = wt.commit_all(worktree, f"{tid}: work in progress ({pause_label})") or wt.head(worktree, "HEAD")
                     except wt.GitError:
                         wip = wt.head(worktree, "HEAD")
                     if wip:
@@ -4376,7 +4584,7 @@ class Supervisor:
                     ckpt_path.parent.mkdir(parents=True, exist_ok=True)
                     ckpt_path.write_text(json.dumps({
                         "task": tid,
-                        "reason": "operator-pause",
+                        "reason": ckpt_reason,
                         "provider": choice.provider,
                         "model": choice.model,
                         "commit": wip,
@@ -4385,7 +4593,7 @@ class Supervisor:
                     }), encoding="utf-8")
                 except OSError:
                     pass
-            return False, "paused by operator", choice.model
+            return False, f"interrupted by {pause_label}", choice.model
         reason = session.status.get("reason")
         result = briefs.parse_receipt(receipt)
         wip_sha: str | None = None
