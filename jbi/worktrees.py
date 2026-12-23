@@ -2005,6 +2005,12 @@ def preflight_worktree(
         relinked = link_ignored_deps(repo_root, wt_root)
         notes.append(f"repaired {repaired_targets} broken/missing node_modules dir(s) (relinked {len(relinked)})")
 
+    if repo_root is not None:
+        refreshed = refresh_linked_workspace_dists(wt_root, source_root=deps_source_root(repo_root))
+        if refreshed:
+            notes.append(f"refreshed linked workspace dist(s): {', '.join(refreshed)}")
+            purge_tsbuildinfo(wt_root)
+
     # 4. Verify active task service TCP ports / sockets answer cleanly.
     ports_list = list(service_ports or ())
     for ep in ports_list:
