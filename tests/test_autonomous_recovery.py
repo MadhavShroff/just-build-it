@@ -724,3 +724,105 @@ def test_merge_resolves_origin_conflict_and_proceeds_to_handover(tmp_path: Path)
     finally:
         store.close()
         sup.tracking.close()
+
+
+def test_noop_implement_pass_on_prior_ci_red_commit_is_rejected_and_preserves_findings(tmp_path: Path) -> None:
+    from jbi import briefs
+    _origin, repo, base = _make_repo_with_origin(tmp_path, branch="develop")
+    sup, store = _make_supervisor(
+        tmp_path,
+        repo,
+        [{"id": "T1", "title": "T1", "goal": "G", "deps": [], "owns": ["src/t1.ts"], "acceptance": "true"}],
+        rigor_level="vibe",
+        name="noop-ci-red",
+        base_branch="develop",
+        enable_agy=True,
+    )
+    try:
+        worktree = wt.create_worktree(repo, "T1", base, sup.run_dir / "worktrees")
+        wt.pin_git_metadata(worktree, repo)
+        (worktree / "src").mkdir(parents=True, exist_ok=True)
+        (worktree / "src/t1.ts").write_text("export const x = 1;\n", encoding="utf-8")
+        red_head = wt.commit_all(worktree, "T1 initial")
+        assert red_head is not None
+        sup._task_lease("T1", worktree)
+        sup._task_update("T1", commit=red_head)
+        sup.tracking.record_commit("T1", red_head)
+        sup.tracking.record_ci(
+            "T1",
+            pr_number=1255,
+            head_sha=red_head,
+            base_commit=base,
+            state="failed",
+            service_reply={"type": "data", "job": "20261223-l0-gA", "text": "FAIL w01-browser"},
+        )
+
+        def noop_run_session(tid, stage_name, cmd, wt_path, provider, model, attempt, **kw):
+            rec = briefs.receipt_path(sup.run_dir, tid, stage_name, attempt)
+            rec.parent.mkdir(parents=True, exist_ok=True)
+            rec.write_text(f"BRIEF {tid} | {red_head} | PASS\n- No edits were required.\n", encoding="utf-8")
+            return SimpleNamespace(status={"exit_code": 0, "reason": None, "final_text": "PASS"})
+
+        sup.run_session = noop_run_session
+        state = store.snapshot()[1]
+        task_doc = store.read("/plan/tasks/T1")
+        stage = rigor.Stage("implement", "implement", "Implement")
+        ok, detail, _m = sup._agent_stage_with_choice(
+            task_doc,
+            stage,
+            worktree,
+            ["verdict RED  failed gates: tangram-ui, w01-browser", "FAIL e2e/w01/workflows.spec.ts"],
+            state=state,
+            choice=models.Choice("glm", "glm-5-4", "L"),
+        )
+        assert ok is False
+        assert "no-op implement rejected:" in detail
+        assert "FAIL e2e/w01/workflows.spec.ts" in detail
+        assert "T1" in sup._guard_failed
+    finally:
+        store.close()
+        sup.tracking.close()
+
+
+def test_distinct_failure_messages_still_escalate_to_frontier_at_stall_3(tmp_path: Path) -> None:
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    sup, store = _make_supervisor(
+        tmp_path,
+        repo,
+        [{"id": "T1", "title": "T1", "goal": "G", "deps": [], "owns": ["src/t1.ts"], "acceptance": "true"}],
+        rigor_level="vibe",
+        name="stall3-frontier",
+        base_branch="develop",
+        enable_agy=True,
+    )
+    try:
+        dispatched: list[tuple[str, str]] = []
+        distinct_msgs = [
+            "CI red (job 20261222-235618-l0-gA, PR #1255, head fe1baa65f0bf)",
+            "job pr-1255 has no green verdict",
+            "Unhandled outbound request GET /api/library",
+        ]
+
+        def fake_agent_stage_with_choice(task, stage, worktree, findings, *, state, choice, discard=True, delta_from=None, prior_review_findings=None):
+            dispatched.append((choice.provider, choice.model))
+            if len(dispatched) <= 3:
+                return False, distinct_msgs[len(dispatched) - 1], choice.model
+            return True, "resolved on frontier escalation", choice.model
+
+        sup._agent_stage_with_choice = fake_agent_stage_with_choice
+        sup._merge = MagicMock(return_value=True)
+        sup._sync_with_origin_base = MagicMock(return_value=(True, []))
+
+        sup._run_task_body("T1")
+
+        # 3 distinct failures on glm-5-4 trigger stall>=3 frontier escalation on attempt 4.
+        assert dispatched == [
+            ("glm", "glm-5-4"),
+            ("glm", "glm-5-4"),
+            ("glm", "glm-5-4"),
+            ("agy", "gemini-4-neon-high"),
+        ]
+        sup._merge.assert_called_once()
+    finally:
+        store.close()
+        sup.tracking.close()

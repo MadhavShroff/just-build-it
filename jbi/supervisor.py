@@ -3321,7 +3321,11 @@ class Supervisor:
             if ownership_gaps:
                 entry["ownership_gaps"] = ownership_gaps[:10]
             raw_sig = (findings[0] if findings else "").strip()
-            failure_sig = re.sub(r"\b[0-9a-f]{7,40}\b", "<sha>", re.sub(r"\d+", "<n>", raw_sig))[:160] if raw_sig else ""
+            failure_sig = (
+                re.sub(r"\d+", "<n>", re.sub(r"\b[0-9a-f]{7,40}\b", "<sha>", raw_sig))[:160]
+                if raw_sig
+                else ""
+            )
             if failure_sig:
                 entry["failure_sig"] = failure_sig
             history = [*prev_history, entry]
@@ -3366,8 +3370,14 @@ class Supervisor:
                 and (frontier_stage is None or frontier_stage == stage.name or stage.role == "implement")
             )
             blocked_desc = waves.transitive_dependents(self.store.read("/plan") or {}).get(tid, 0)
-            high_fanout_blocker = not transient_merge_infra and blocked_desc >= 5 and (attempts - anchor) >= 2
-            if repeat_sig or in_frontier_escalation or high_fanout_blocker:
+            frontier_avail = self._frontier_resolver_available()
+            high_fanout_blocker = not transient_merge_infra and frontier_avail and blocked_desc >= 5 and (attempts - anchor) >= 2
+            same_stage_stall = bool(
+                not transient_merge_infra
+                and frontier_avail
+                and stage_stall_count >= 3
+            )
+            if frontier_avail and (repeat_sig or same_stage_stall or in_frontier_escalation or high_fanout_blocker):
                 impl_model = (
                     model if stage.role == "implement"
                     else (
@@ -3394,7 +3404,11 @@ class Supervisor:
                     reason_label = (
                         f"repeat failure signature at {stage.name}"
                         if repeat_sig
-                        else f"high-fanout blocker ({blocked_desc} downstream) at {stage.name}"
+                        else (
+                            f"high-fanout blocker ({blocked_desc} downstream) at {stage.name}"
+                            if high_fanout_blocker
+                            else f"consecutive stall ({stage_stall_count}) at {stage.name}"
+                        )
                     )
                     self.store.log(
                         "task",
@@ -3407,7 +3421,9 @@ class Supervisor:
                         self._task_update(tid, resume_after=None)
                         return
                     continue
-                if frontier_count > 0:
+                if frontier_count > 0 and (
+                    repeat_sig or high_fanout_blocker or stage_stall_count >= rigor.DECISION_AFTER
+                ):
                     self._task_update(tid, frontier_escalate=False)
                     self.store.log(
                         "task",
@@ -4207,10 +4223,15 @@ class Supervisor:
                 state, stage.role, stage=stage.name, task=task, attempts=attempt
             )
         try:
+            extra_kw = (
+                {"prior_review_findings": prior_review_findings}
+                if prior_review_findings is not None
+                else {}
+            )
             return self._agent_stage_with_choice(
                 task, stage, worktree, findings, state=state, choice=choice,
                 discard=discard, delta_from=delta_from,
-                prior_review_findings=prior_review_findings,
+                **extra_kw,
             )
         finally:
             slot_lease.release()
@@ -4277,6 +4298,11 @@ class Supervisor:
                 provider=choice.provider)
             job = agents.AgentJob(**{**job.__dict__, "spec_path": lite_spec})
         merge_active = bool(stage.role == "implement" and wt.merge_in_progress(worktree))
+        pre_impl_head = (
+            wt.head(worktree, "HEAD")
+            if stage.role == "implement" and (worktree / ".git").exists()
+            else None
+        )
         pre_merge_unowned_sigs: dict[str, bytes | None] = {}
         if merge_active:
             owns_pre = task.get("owns") or []
@@ -4481,6 +4507,45 @@ class Supervisor:
                 preserved = [f for f in findings if not f.startswith("Prior implement attempt ended without a receipt")]
                 detail = "\n".join([note, *preserved[:80]])
             return False, detail, choice.model
+        check_noop_ci = (
+            choice.provider != "simulator"
+            or bool(state.get("config", {}).get("enforce_noop_ci_guard"))
+        )
+        if (
+            stage.role == "implement"
+            and check_noop_ci
+            and result.passed
+            and wip_sha
+            and wip_sha == pre_impl_head
+            and not merge_active
+        ):
+            cur_base_sha = (
+                wt.head(self.repo, base_branch)
+                if self.repo and (Path(self.repo) / ".git").exists()
+                else None
+            )
+            prior_ci_red = any(
+                row.get("task_id") == tid
+                and row.get("state") == "failed"
+                and row.get("head_sha") == wip_sha
+                and (not cur_base_sha or row.get("base_commit") == cur_base_sha)
+                for row in (self.tracking.fleet().get("ci_submissions") or [])
+            )
+            if prior_ci_red:
+                self._guard_failed.add(tid)
+                header = (
+                    f"no-op implement rejected: commit {wip_sha[:9]} already failed CI RED "
+                    f"on base {(cur_base_sha or '')[:9]} and implement made zero edits. "
+                    "Commit a fix inside owned paths (including owned test/e2e fixtures) "
+                    "or emit a FAIL receipt with OUT_OF_SCOPE [<path>]: <reason>."
+                )
+                preserved_ci = [
+                    f for f in (findings or [])
+                    if f and not f.startswith("no-op implement rejected:")
+                ]
+                combined = "\n".join([header, *(result.findings or ()), *preserved_ci[:80]])
+                self.store.log("task", f"{tid}: {header}", task=tid)
+                return False, combined, choice.model
         if result.passed:
             self.cooldowns.record_success(choice.provider, choice.model)
         else:
