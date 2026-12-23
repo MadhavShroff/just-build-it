@@ -2110,6 +2110,7 @@ class Supervisor:
                 v.get("until_epoch"),
                 v.get("exhausted"),
                 v.get("retired"),
+                v.get("scheduled"),
                 v.get("reason"),
                 v.get("scope"),
                 v.get("reprobe"),
@@ -2233,6 +2234,7 @@ class Supervisor:
             self._persist_cooldowns()
             if expired:
                 self.store.log("cascade", f"Quota/cooldown refreshed for: {', '.join(expired)}")
+                self.wake()
         state = self.store.snapshot()[1]
         config = state.get("config") or {}
         implement_ahead = self._implement_ahead_enabled(config)
@@ -2423,6 +2425,24 @@ class Supervisor:
         if self.store.read("/run/phase") == "execute":
             self.wake()
 
+    def schedule_provider_pause(self, target: str, until_epoch: float, *, reason: str = "") -> dict:
+        """Apply an operator-scheduled pause on `target` until `until_epoch` without interrupting live sessions."""
+        info = self.cooldowns.schedule_pause(target, until_epoch, reason=reason)
+        self._persist_cooldowns()
+        self._reconcile_quota_pause()
+        if self.store.read("/run/phase") == "execute":
+            self.wake()
+        return info
+
+    def resume_provider_pause(self, target: str) -> list[str]:
+        """Clear scheduled and transient cooldowns on `target` and wake parked tasks immediately."""
+        cleared = self.cooldowns.resume_target(target)
+        self._persist_cooldowns()
+        self._reconcile_quota_pause()
+        if self.store.read("/run/phase") == "execute":
+            self.wake()
+        return cleared
+
     def start_execution(self) -> None:
         self.branch = self.store.read("/bootstrap/branch") or self.branch
         self.base_branch = self.store.read("/bootstrap/base_branch") or self.branch
@@ -2611,24 +2631,17 @@ class Supervisor:
                     nxt_cand = rigor.next_stage(level_cand, task_doc.get("resume_after"))
                     att_cand = int(task_doc.get("attempts") or 0)
                     if nxt_cand is not None and nxt_cand.role in ("implement", "acceptance"):
-                        cs_impl_cand = models.cascade_status(
-                            state, self.cooldowns, role="implement", task=task_doc, attempts=att_cand
+                        impl_reason = models.blocked(
+                            state, task_doc, cooldowns=self.cooldowns, role="implement", attempts=att_cand
                         )
-                        if cs_impl_cand.configured and cs_impl_cand.all_exhausted:
-                            impl_reason = models.blocked(
-                                state, task_doc, cooldowns=self.cooldowns, role="implement", attempts=att_cand
-                            )
-                            if impl_reason and (
+                        if impl_reason:
+                            if (
                                 task_doc.get("status") != "waiting-model"
                                 or task_doc.get("waiting_reason") != impl_reason
                             ):
                                 self._task_update(tid, status="waiting-model", waiting_reason=impl_reason)
                             continue
                         if task_doc["status"] == "waiting-model":
-                            if models.blocked(
-                                state, task_doc, cooldowns=self.cooldowns, role="implement", attempts=att_cand
-                            ):
-                                continue
                             if not implement_ahead and self._review_blocked(state, task_doc, config):
                                 continue
                     elif nxt_cand is not None and nxt_cand.role in ("review", "security", "verify"):
@@ -3714,7 +3727,7 @@ class Supervisor:
                     return False, detail, None
                 if pre_notes:
                     self.store.log("task", f"{tid}: worktree preflight: {'; '.join(pre_notes)}", task=tid)
-        if stage.role == "implement" and task.get("frontier_escalate"):
+        if stage.role == "implement" and task.get("frontier_escalate") and self._frontier_resolver_available():
             frontier_choice = self._select_frontier_choice(self.store.snapshot()[1])
             return self._agent_stage(task, stage, worktree, findings, forced_choice=frontier_choice)
         return self._agent_stage(task, stage, worktree, findings)
@@ -4147,7 +4160,15 @@ class Supervisor:
             state = self.store.snapshot()[1]
 
     def _frontier_resolver_available(self) -> bool:
-        """True when a frontier provider is enabled or the resolver/agent hook is overridden."""
+        """True when at least one uncooled frontier provider/model is enabled or hooked."""
+        cooldowns = getattr(self, "cooldowns", None)
+        if cooldowns is not None:
+            any_uncooled = any(
+                not (cooldowns.cooling(provider) or cooldowns.cooling(f"{provider}/{_model}"))
+                for provider, _model in rigor.FRONTIER_ESCALATION_MODELS
+            )
+            if not any_uncooled:
+                return False
         inst_dict = getattr(self, "__dict__", {})
         if (
             "_run_conflict_resolver_subagent" in inst_dict
@@ -4162,6 +4183,10 @@ class Supervisor:
             state = {}
         accounts = state.get("accounts") or {}
         for provider, _model in rigor.FRONTIER_ESCALATION_MODELS:
+            if cooldowns is not None and (
+                cooldowns.cooling(provider) or cooldowns.cooling(f"{provider}/{_model}")
+            ):
+                continue
             acct = accounts.get(provider)
             if isinstance(acct, dict) and acct.get("enabled"):
                 return True

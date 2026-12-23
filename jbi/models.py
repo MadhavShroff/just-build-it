@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Iterable
@@ -56,6 +57,170 @@ class Choice:
 
 def _iso_utc(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+_NAMED_TZ_OFFSETS_MIN: dict[str, int] = {
+    "UTC": 0,
+    "GMT": 0,
+    "Z": 0,
+    "IST": 330,
+    "EST": -300,
+    "EDT": -240,
+    "CST": -360,
+    "CDT": -300,
+    "MST": -420,
+    "MDT": -360,
+    "PST": -480,
+    "PDT": -420,
+}
+
+_REL_DURATION_RE = re.compile(
+    r"^\+?\s*(?:(?P<d>\d+(?:\.\d+)?)\s*d(?:ays?)?\s*)?"
+    r"(?:(?P<h>\d+(?:\.\d+)?)\s*h(?:(?:ou)?rs?)?\s*)?"
+    r"(?:(?P<m>\d+(?:\.\d+)?)\s*m(?:in(?:ute)?s?)?\s*)?"
+    r"(?:(?P<s>\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?\s*)?$",
+    re.I,
+)
+
+
+def parse_until_spec(spec: str, *, now_epoch: float | None = None) -> float:
+    """Parse an operator resume time spec into a future Unix epoch timestamp (seconds).
+
+    Accepts:
+    - Relative durations: '25h', '+25h', '1d2h', '90m', '3600s'
+    - ISO-8601 timestamps: '2026-12-24T11:00:00+05:30', '2026-12-24T05:30:00Z'
+    - Date/day + clock + optional timezone:
+      '2026-12-24 11:00 IST', 'tomorrow 11am IST', '11am IST tomorrow', '11:00 IST'
+    """
+    raw = str(spec or "").strip()
+    if not raw:
+        raise ValueError("missing resume time specification")
+    now_val = float(time.time() if now_epoch is None else now_epoch)
+
+    # 1. Pure relative duration (e.g. '25h', '+1h30m', '90m')
+    rel_m = _REL_DURATION_RE.match(raw)
+    if rel_m and any(rel_m.group(k) is not None for k in ("d", "h", "m", "s")):
+        total_s = (
+            float(rel_m.group("d") or 0.0) * 86400.0
+            + float(rel_m.group("h") or 0.0) * 3600.0
+            + float(rel_m.group("m") or 0.0) * 60.0
+            + float(rel_m.group("s") or 0.0)
+        )
+        if total_s <= 0:
+            raise ValueError(f"duration must be positive: {spec!r}")
+        return round(now_val + total_s, 3)
+
+    # 2. Standard ISO-8601 (with 'Z' or +/-HH:MM or naive local)
+    iso_cand = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) and " " not in raw[:-1] else raw
+    try:
+        dt = datetime.fromisoformat(iso_cand)
+        if dt.tzinfo is None:
+            local_tz = datetime.fromtimestamp(now_val).astimezone().tzinfo or timezone.utc
+            dt = dt.replace(tzinfo=local_tz)
+        ep = dt.timestamp()
+        if ep <= now_val:
+            raise ValueError(f"scheduled resume time {spec!r} is in the past")
+        return round(ep, 3)
+    except ValueError as exc:
+        if "in the past" in str(exc):
+            raise
+
+    # 3. Natural day/date + time + optional timezone (e.g. 'tomorrow 11am IST', '2026-12-24 11:00 IST')
+    work = re.sub(r"\bat\b", " ", raw, flags=re.I)
+    work = re.sub(r"\s+", " ", work).strip()
+
+    tz_obj = datetime.fromtimestamp(now_val).astimezone().tzinfo or timezone.utc
+    tz_match = re.search(r"(?:\b(UTC|GMT|IST|EST|EDT|CST|CDT|MST|MDT|PST|PDT)\b|([+-]\d{2}):?(\d{2}))\s*$", work, re.I)
+    if not tz_match:
+        # Also allow timezone token before trailing 'tomorrow'/'today' (e.g. '11am IST tomorrow')
+        tz_match = re.search(r"\b(UTC|GMT|IST|EST|EDT|CST|CDT|MST|MDT|PST|PDT)\b", work, re.I)
+    if tz_match:
+        if tz_match.group(1):
+            mins = _NAMED_TZ_OFFSETS_MIN[tz_match.group(1).upper()]
+            tz_obj = timezone(timedelta(minutes=mins))
+        else:
+            hh_off = int(tz_match.group(2))
+            mm_off = int(tz_match.group(3))
+            sign = -1 if hh_off < 0 or str(tz_match.group(2)).startswith("-") else 1
+            tz_obj = timezone(timedelta(minutes=sign * (abs(hh_off) * 60 + mm_off)))
+        work = (work[:tz_match.start()] + " " + work[tz_match.end():]).strip()
+
+    day_offset: int | None = None
+    explicit_date: tuple[int, int, int] | None = None
+    date_m = re.search(r"\b(\d{4})-(\d{2})-(\d{2})\b", work)
+    if date_m:
+        explicit_date = (int(date_m.group(1)), int(date_m.group(2)), int(date_m.group(3)))
+        work = (work[:date_m.start()] + " " + work[date_m.end():]).strip()
+    elif re.search(r"\btomorrow\b", work, re.I):
+        day_offset = 1
+        work = re.sub(r"\btomorrow\b", " ", work, flags=re.I).strip()
+    elif re.search(r"\btoday\b", work, re.I):
+        day_offset = 0
+        work = re.sub(r"\btoday\b", " ", work, flags=re.I).strip()
+
+    time_m = re.fullmatch(
+        r"\s*(\d{1,2})(?::(\d{2}))?(?::(\d{2}))?\s*(am|pm)?\s*",
+        work,
+        re.I,
+    )
+    if not time_m:
+        raise ValueError(
+            f"cannot parse resume time {spec!r}; use ISO-8601 (e.g. '2026-12-24T11:00:00+05:30'), "
+            "'2026-12-24 11:00 IST', 'tomorrow 11am IST', or a duration like '25h'"
+        )
+    hour = int(time_m.group(1))
+    minute = int(time_m.group(2) or 0)
+    second = int(time_m.group(3) or 0)
+    ampm = (time_m.group(4) or "").lower()
+    if ampm:
+        if hour < 1 or hour > 12:
+            raise ValueError(f"invalid 12-hour clock hour in {spec!r}")
+        if ampm == "am":
+            hour = 0 if hour == 12 else hour
+        else:
+            hour = 12 if hour == 12 else hour + 12
+    elif hour > 23:
+        raise ValueError(f"invalid 24-hour clock hour in {spec!r}")
+    if minute > 59 or second > 59:
+        raise ValueError(f"invalid minute/second in {spec!r}")
+
+    now_in_tz = datetime.fromtimestamp(now_val, tz=tz_obj)
+    if explicit_date is not None:
+        target_dt = datetime(explicit_date[0], explicit_date[1], explicit_date[2], hour, minute, second, tzinfo=tz_obj)
+    else:
+        base_date = now_in_tz.date() + timedelta(days=(day_offset or 0))
+        target_dt = datetime(base_date.year, base_date.month, base_date.day, hour, minute, second, tzinfo=tz_obj)
+        if day_offset is None and target_dt.timestamp() <= now_val:
+            next_date = base_date + timedelta(days=1)
+            target_dt = datetime(next_date.year, next_date.month, next_date.day, hour, minute, second, tzinfo=tz_obj)
+
+    ep = target_dt.timestamp()
+    if ep <= now_val:
+        raise ValueError(f"scheduled resume time {spec!r} is in the past")
+    return round(ep, 3)
+
+
+def normalize_pause_target(raw: str) -> tuple[str, str]:
+    """Normalize a provider or model target string into `(cooldown_key, scope)`."""
+    val = str(raw or "").strip().lower()
+    if not val:
+        raise ValueError("missing provider or model target")
+    known_providers = set(AGENT_PROVIDERS) | {"simulator"}
+    if val in known_providers:
+        return val, "provider"
+    if "/" in val:
+        prov, mod = val.split("/", 1)
+        prov, mod = prov.strip(), mod.strip()
+        if prov not in known_providers or not mod:
+            raise ValueError(f"unknown provider in target {raw!r}; expected one of {sorted(known_providers)}")
+        return f"{prov}/{mod}", "lane"
+    if val.startswith("gemini-"):
+        return f"agy/{val}", "lane"
+    if val.startswith("anthropic-"):
+        return f"glm/{val}", "lane"
+    if val.startswith("claude-"):
+        return f"claude/{val}", "lane"
+    raise ValueError(f"unknown provider or model target {raw!r}")
 
 
 @dataclass(frozen=True)
@@ -135,6 +300,9 @@ class ProviderCooldowns:
         reason: str = "",
         scope: str = "lane",
         reprobe: bool = False,
+        scheduled: bool = False,
+        overwrite: bool = False,
+        exact_until_epoch: float | None = None,
     ) -> None:
         if seconds <= 0:
             return
@@ -143,26 +311,99 @@ class ProviderCooldowns:
             now_wall = self._wall_clock()
             new_until = math.inf if math.isinf(seconds) else (now_mono + seconds)
             prev_until = self._until.get(provider, 0.0)
-            self._until[provider] = max(prev_until, new_until)
             prev_meta = self._meta.get(provider) or {}
+            if overwrite:
+                self._until[provider] = new_until
+            else:
+                self._until[provider] = max(prev_until, new_until)
             if math.isinf(seconds) or math.isinf(self._until[provider]):
                 until_epoch = None
+            elif exact_until_epoch is not None and overwrite:
+                until_epoch = float(exact_until_epoch)
             else:
-                cand_epoch = now_wall + seconds
+                cand_epoch = float(exact_until_epoch) if exact_until_epoch is not None else (now_wall + seconds)
                 prev_epoch = prev_meta.get("until_epoch")
-                until_epoch = max(prev_epoch, cand_epoch) if isinstance(prev_epoch, (int, float)) else cand_epoch
+                until_epoch = (
+                    cand_epoch
+                    if overwrite or not isinstance(prev_epoch, (int, float))
+                    else max(prev_epoch, cand_epoch)
+                )
             self._meta[provider] = {
                 "until_epoch": until_epoch,
-                "exhausted": bool(exhausted or prev_meta.get("exhausted", False)),
-                "reason": str(reason or prev_meta.get("reason") or ""),
-                "scope": str(scope or prev_meta.get("scope") or "lane"),
-                "reprobe": bool(reprobe or prev_meta.get("reprobe", False)),
+                "exhausted": bool(exhausted if overwrite else (exhausted or prev_meta.get("exhausted", False))),
+                "reason": str(reason if (overwrite and reason) else (reason or prev_meta.get("reason") or "")),
+                "scope": str(scope if overwrite else (scope or prev_meta.get("scope") or "lane")),
+                "reprobe": bool(reprobe if overwrite else (reprobe or prev_meta.get("reprobe", False))),
+                "scheduled": bool(scheduled if overwrite else (scheduled or prev_meta.get("scheduled", False))),
             }
+
+    def schedule_pause(
+        self,
+        target: str,
+        until_epoch: float,
+        *,
+        reason: str = "",
+        scope: str | None = None,
+    ) -> dict:
+        """Schedule an operator-controlled pause on `target` until exact wall-clock `until_epoch`."""
+        norm_target, inferred_scope = normalize_pause_target(target)
+        use_scope = scope or inferred_scope
+        now_wall = self._wall_clock()
+        rem_s = float(until_epoch) - now_wall
+        if rem_s <= 0:
+            raise ValueError(f"scheduled resume time {_iso_utc(until_epoch)} is in the past")
+        use_reason = reason or f"scheduled operator pause until {_iso_utc(until_epoch)}"
+        self.mark(
+            norm_target,
+            rem_s,
+            exhausted=True,
+            reason=use_reason,
+            scope=use_scope,
+            reprobe=False,
+            scheduled=True,
+            overwrite=True,
+            exact_until_epoch=float(until_epoch),
+        )
+        return self.snapshot().get(norm_target) or {
+            "until_epoch": round(float(until_epoch), 3),
+            "reset_at": _iso_utc(float(until_epoch)),
+            "scheduled": True,
+            "scope": use_scope,
+            "reason": use_reason,
+        }
+
+    def resume_target(self, target: str) -> list[str]:
+        """Clear scheduled and transient cooldowns for `target` (and `target/*` when a provider)."""
+        norm_target, scope = normalize_pause_target(target)
+        with self._lock:
+            keys = set(self._until) | set(self._meta)
+            to_clear = [
+                k for k in sorted(keys)
+                if k == norm_target or (scope == "provider" and k.startswith(f"{norm_target}/"))
+            ]
+        if to_clear:
+            self.clear(to_clear, include_scheduled=True)
+        return to_clear
+
+    def _is_expired_unlocked(self, provider: str, now_mono: float | None = None, now_wall: float | None = None) -> bool:
+        until = self._until.get(provider, 0.0)
+        mono = self._clock() if now_mono is None else now_mono
+        if until <= mono:
+            return True
+        if math.isinf(until):
+            return False
+        meta = self._meta.get(provider) or {}
+        if meta.get("scheduled"):
+            ep = meta.get("until_epoch")
+            if isinstance(ep, (int, float)) and not isinstance(ep, bool):
+                wall = self._wall_clock() if now_wall is None else now_wall
+                if wall >= float(ep):
+                    return True
+        return False
 
     def cooling(self, provider: str) -> bool:
         with self._lock:
-            until = self._until.get(provider, 0.0)
-            if until <= self._clock():
+            if self._is_expired_unlocked(provider):
                 self._until.pop(provider, None)
                 meta = self._meta.pop(provider, None)
                 if isinstance(meta, dict) and meta.get("reprobe"):
@@ -175,12 +416,17 @@ class ProviderCooldowns:
             until = self._until.get(provider, 0.0)
             if math.isinf(until):
                 return math.inf
+            if self._is_expired_unlocked(provider):
+                return 0.0
+            meta = self._meta.get(provider) or {}
+            if meta.get("scheduled") and isinstance(meta.get("until_epoch"), (int, float)):
+                return max(0.0, float(meta["until_epoch"]) - self._wall_clock())
             return max(0.0, until - self._clock())
 
     def until_epoch(self, provider: str) -> float | None:
         with self._lock:
             until = self._until.get(provider, 0.0)
-            if until <= self._clock() or math.isinf(until):
+            if math.isinf(until) or self._is_expired_unlocked(provider):
                 return None
             meta = self._meta.get(provider) or {}
             ep = meta.get("until_epoch")
@@ -191,8 +437,12 @@ class ProviderCooldowns:
     def prune(self) -> list[str]:
         """Remove expired cooldowns and return the sorted list of expired keys."""
         with self._lock:
-            now = self._clock()
-            expired = sorted(lane for lane, until in self._until.items() if until <= now)
+            now_mono = self._clock()
+            now_wall = self._wall_clock()
+            expired = sorted(
+                lane for lane in list(self._until)
+                if self._is_expired_unlocked(lane, now_mono=now_mono, now_wall=now_wall)
+            )
             for lane in expired:
                 self._until.pop(lane, None)
                 meta = self._meta.pop(lane, None)
@@ -210,11 +460,20 @@ class ProviderCooldowns:
     def lanes(self) -> dict[str, float]:
         """Every lane still cooling, with its remaining seconds. Never raises."""
         with self._lock:
-            now = self._clock()
+            now_mono = self._clock()
+            now_wall = self._wall_clock()
             out: dict[str, float] = {}
             for lane, until in self._until.items():
-                if until > now:
-                    out[lane] = math.inf if math.isinf(until) else round(max(0.0, until - now), 1)
+                if self._is_expired_unlocked(lane, now_mono=now_mono, now_wall=now_wall):
+                    continue
+                if math.isinf(until):
+                    out[lane] = math.inf
+                else:
+                    meta = self._meta.get(lane) or {}
+                    if meta.get("scheduled") and isinstance(meta.get("until_epoch"), (int, float)):
+                        out[lane] = round(max(0.0, float(meta["until_epoch"]) - now_wall), 1)
+                    else:
+                        out[lane] = round(max(0.0, until - now_mono), 1)
             return out
 
     def snapshot(self) -> dict[str, dict]:
@@ -225,9 +484,10 @@ class ProviderCooldowns:
             out: dict[str, dict] = {}
             for lane in sorted(self._until):
                 until = self._until[lane]
-                if until <= now_mono:
+                if self._is_expired_unlocked(lane, now_mono=now_mono, now_wall=now_wall):
                     continue
                 meta = self._meta.get(lane) or {}
+                is_sched = bool(meta.get("scheduled", False))
                 if math.isinf(until):
                     out[lane] = {
                         "remaining_s": None,
@@ -235,13 +495,18 @@ class ProviderCooldowns:
                         "reset_at": None,
                         "exhausted": bool(meta.get("exhausted", False)),
                         "retired": True,
+                        "scheduled": is_sched,
                         "reason": str(meta.get("reason") or ""),
                         "scope": str(meta.get("scope") or "lane"),
                         "reprobe": bool(meta.get("reprobe", False)),
                     }
                 else:
-                    rem = max(0.0, until - now_mono)
                     ep = meta.get("until_epoch")
+                    rem = (
+                        max(0.0, float(ep) - now_wall)
+                        if (is_sched and isinstance(ep, (int, float)))
+                        else max(0.0, until - now_mono)
+                    )
                     epoch = float(ep) if isinstance(ep, (int, float)) else (now_wall + rem)
                     out[lane] = {
                         "remaining_s": round(rem, 1),
@@ -249,6 +514,7 @@ class ProviderCooldowns:
                         "reset_at": _iso_utc(epoch),
                         "exhausted": bool(meta.get("exhausted", False)),
                         "retired": False,
+                        "scheduled": is_sched,
                         "reason": str(meta.get("reason") or ""),
                         "scope": str(meta.get("scope") or "lane"),
                         "reprobe": bool(meta.get("reprobe", False)),
@@ -264,6 +530,7 @@ class ProviderCooldowns:
         for lane, entry in saved.items():
             if not isinstance(lane, str) or not lane or not isinstance(entry, dict):
                 continue
+            is_sched = bool(entry.get("scheduled", False))
             if entry.get("retired"):
                 if "anthropic-local-" in lane and entry.get("reason") == "not in provider live model list":
                     continue
@@ -273,6 +540,7 @@ class ProviderCooldowns:
                     reason=str(entry.get("reason") or ""),
                     scope=str(entry.get("scope") or "lane"),
                     reprobe=bool(entry.get("reprobe", False)),
+                    scheduled=is_sched,
                 )
                 count += 1
                 continue
@@ -291,21 +559,38 @@ class ProviderCooldowns:
                 reason=str(entry.get("reason") or ""),
                 scope=str(entry.get("scope") or "lane"),
                 reprobe=bool(entry.get("reprobe", False)),
+                scheduled=is_sched,
+                overwrite=is_sched,
+                exact_until_epoch=float(ep),
             )
             count += 1
         return count
 
-    def clear(self, lanes: Iterable[str] | None = None) -> None:
-        """Clear cooldowns for the named lanes, or all lanes when lanes is None."""
+    def clear(self, lanes: Iterable[str] | None = None, *, include_scheduled: bool = False) -> None:
+        """Clear cooldowns for the named lanes, or all lanes when lanes is None.
+
+        Operator-scheduled pauses (`scheduled=True`) stay intact across cascade switches
+        and task retries unless `include_scheduled=True` is passed explicitly.
+        """
         with self._lock:
             if lanes is None:
-                self._until.clear()
-                self._meta.clear()
-                self._expired_reprobes.clear()
-                self._fail_timestamps.clear()
-                self._trip_count.clear()
-                return
-            for lane in lanes:
+                if include_scheduled:
+                    self._until.clear()
+                    self._meta.clear()
+                    self._expired_reprobes.clear()
+                    self._fail_timestamps.clear()
+                    self._trip_count.clear()
+                    return
+                targets = [
+                    k for k in list(self._until)
+                    if not (self._meta.get(k) or {}).get("scheduled")
+                ]
+            else:
+                targets = [
+                    lane for lane in lanes
+                    if include_scheduled or not (self._meta.get(lane) or {}).get("scheduled")
+                ]
+            for lane in targets:
                 self._until.pop(lane, None)
                 self._meta.pop(lane, None)
                 self._expired_reprobes.discard(lane)

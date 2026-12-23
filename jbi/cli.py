@@ -166,6 +166,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     model_cmd.add_argument("--role", default=None, help="comma-separated stage roles (e.g. review,security) to set a role-specific cascade")
     model_cmd.add_argument("--keep-cooldowns", action="store_true", help="keep existing provider cooldowns")
     model_cmd.add_argument("--run-dir", type=Path)
+    provider_cmd = sub.add_parser(
+        "provider",
+        help="pause or resume a provider/model across live JBI runs with automatic wall-clock resume",
+    )
+    provider_cmd.add_argument("action", choices=("pause", "resume", "status"),
+                              help="'pause', 'resume', or 'status'")
+    provider_cmd.add_argument("target", nargs="?", default=None,
+                              help="provider or provider/model lane (e.g. 'agy', 'glm', 'agy/gemini-4-neon-high')")
+    provider_cmd.add_argument("--until", dest="until", default=None,
+                              help="auto-resume time (e.g. '2026-12-24 11:00 IST', 'tomorrow 11am IST', '2026-12-24T11:00:00+05:30')")
+    provider_cmd.add_argument("--for", dest="duration", default=None,
+                              help="relative pause duration (e.g. '25h', '90m')")
+    provider_cmd.add_argument("--reason", default=None, help="optional reason recorded in run state")
+    provider_cmd.add_argument("--no-implement-ahead", dest="no_implement_ahead", action="store_true",
+                              help="do not force implement_ahead=true when pausing a provider")
+    provider_cmd.add_argument("--run-dir", dest="run_dir", type=Path, default=None,
+                              help="target one specific run directory (default: all live JBI instances)")
+    provider_cmd.add_argument("--all", dest="all_runs", action="store_true",
+                              help="apply across all live JBI instances on this machine (default when --run-dir is omitted)")
+    provider_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     resume = sub.add_parser("resume", help="reopen a stored run, or 'all' to resume all paused live JBI instances immediately")
     resume.add_argument("run_dir", nargs="?", default=None, help="stored run directory, or 'all' for every live JBI instance")
     resume.add_argument("--run-dir", dest="run_dir_opt", type=Path, help="target one specific live run when using 'resume all'")
@@ -1243,8 +1263,142 @@ def _fleet_offline(run_dir: Path | None) -> int:
     return 0
 
 
+def _provider_command(args: argparse.Namespace) -> int:
+    """Pause, resume, or inspect provider/model schedules across one or all live JBI runs."""
+    from datetime import datetime, timedelta, timezone
+    from . import models as models_mod
+
+    action = args.action
+    explicit_dir = getattr(args, "run_dir", None)
+    targets: list[tuple[Path | None, Any]] = []
+    if explicit_dir is not None:
+        targets.append((Path(explicit_dir), run_client(Path(explicit_dir))))
+    else:
+        live = discover_live_runs()
+        if live:
+            targets = [(rdir, c) for rdir, _ctrl, c in live]
+        else:
+            targets.append((None, run_client(None)))
+
+    if action == "status":
+        rows: list[dict] = []
+        for rdir, c in targets:
+            snap = c.state()["state"]
+            run_info = snap.get("run") or {}
+            cfg = snap.get("config") or {}
+            cd = models_mod.ProviderCooldowns()
+            cd.restore(cfg.get("cooldowns") or {})
+            tasks = ((snap.get("plan") or {}).get("tasks") or {})
+            awaiting = sum(1 for td in tasks.values() if isinstance(td, dict) and td.get("status") == "awaiting_review")
+            rows.append({
+                "run_id": run_info.get("id") or (rdir.name if rdir else "run"),
+                "name": run_info.get("name") or "",
+                "implement_ahead": cfg.get("implement_ahead") is not False,
+                "awaiting_review": awaiting,
+                "cooldowns": cd.snapshot(),
+            })
+        if getattr(args, "json", False):
+            print(json.dumps({"instances": len(rows), "runs": rows}, indent=2))
+        else:
+            for row in rows:
+                cds = row["cooldowns"]
+                if not cds:
+                    print(f"{row['name'] or row['run_id']} ({row['run_id']}): no active provider pauses "
+                          f"(awaiting_review={row['awaiting_review']})")
+                else:
+                    parts = []
+                    for k, meta in cds.items():
+                        tag = "scheduled" if meta.get("scheduled") else "cooldown"
+                        parts.append(f"{k} [{tag} until {meta.get('reset_at') or 'retired'}]")
+                    print(f"{row['name'] or row['run_id']} ({row['run_id']}): {', '.join(parts)} "
+                          f"(implement_ahead={row['implement_ahead']}, awaiting_review={row['awaiting_review']})")
+        return 0
+
+    if not args.target:
+        return _fail("payload_invalid", f"'jbi provider {action}' requires a target (e.g. 'agy' or 'agy/gemini-4-neon-high').")
+    try:
+        norm_target, _scope = models_mod.normalize_pause_target(args.target)
+    except ValueError as error:
+        return _fail("payload_invalid", str(error))
+
+    if action == "pause":
+        spec = args.until or args.duration
+        if not spec:
+            return _fail("payload_invalid", "Give --until '<timestamp>' or --for '<duration>' (e.g. --until '2026-12-24 11:00 IST').")
+        try:
+            until_ep = models_mod.parse_until_spec(spec)
+        except ValueError as error:
+            return _fail("payload_invalid", str(error))
+        iso_utc = models_mod._iso_utc(until_ep)
+        ist_tz = timezone(timedelta(hours=5, minutes=30))
+        ist_str = datetime.fromtimestamp(until_ep, tz=ist_tz).strftime("%Y-%m-%d %H:%M:%S IST")
+        payload: dict[str, Any] = {
+            "target": norm_target,
+            "until": iso_utc,
+            "implement_ahead": not bool(getattr(args, "no_implement_ahead", False)),
+        }
+        if args.reason:
+            payload["reason"] = str(args.reason)
+        results: list[dict] = []
+        skipped_runs: list[dict] = []
+        for rdir, c in targets:
+            try:
+                res = c.send("provider.pause", payload)
+                results.append({
+                    "run_dir": str(rdir) if rdir else None,
+                    "target": norm_target,
+                    "resume_at_utc": iso_utc,
+                    "resume_at_ist": ist_str,
+                    **res,
+                })
+            except (ClientError, OSError) as exc:
+                if explicit_dir is not None:
+                    raise
+                skipped_runs.append({"run_dir": str(rdir) if rdir else None, "error": str(exc)})
+        if not results and skipped_runs:
+            return _fail("unreachable", skipped_runs[0]["error"])
+        if getattr(args, "json", False):
+            print(json.dumps({"action": "pause", "target": norm_target, "resume_at_utc": iso_utc,
+                              "resume_at_ist": ist_str, "runs": results, "skipped": skipped_runs}, indent=2))
+        else:
+            note = f" ({len(skipped_runs)} non-upgraded/unreachable run(s) skipped)" if skipped_runs else ""
+            print(f"Paused {norm_target} across {len(results)} run(s) until {ist_str} ({iso_utc}); "
+                  f"implement_ahead={'off' if args.no_implement_ahead else 'on'} "
+                  f"(in-flight sessions continue uninterrupted){note}.")
+        return 0
+
+    # action == "resume"
+    results = []
+    skipped_runs = []
+    for rdir, c in targets:
+        try:
+            res = c.send("provider.resume", {"target": norm_target})
+            results.append({"run_dir": str(rdir) if rdir else None, "target": norm_target, **res})
+        except (ClientError, OSError) as exc:
+            if explicit_dir is not None:
+                raise
+            skipped_runs.append({"run_dir": str(rdir) if rdir else None, "error": str(exc)})
+    if not results and skipped_runs:
+        return _fail("unreachable", skipped_runs[0]["error"])
+    if getattr(args, "json", False):
+        print(json.dumps({"action": "resume", "target": norm_target, "runs": results, "skipped": skipped_runs}, indent=2))
+    else:
+        note = f" ({len(skipped_runs)} skipped)" if skipped_runs else ""
+        print(f"Resumed {norm_target} across {len(results)} run(s); awaiting_review and ready tasks awake{note}.")
+    return 0
+
+
 def client_command(args: argparse.Namespace) -> int:
     """Pull-based inspection and control commands; machine-readable errors on stderr."""
+    if args.command == "provider":
+        try:
+            return _provider_command(args)
+        except BrokenPipeError:
+            return 0
+        except ClientError as error:
+            return _fail(error.code, error.message)
+        except OSError:
+            return _fail("unreachable", "The dashboard does not answer. The run has stopped.")
     if args.command == "fleet" and args.offline:
         return _fleet_offline(getattr(args, "run_dir", None))
     if args.command == "watch" or (args.command == "summary" and getattr(args, "watch", False)):
@@ -1465,7 +1619,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.command in (
         "status", "summary", "watch", "blockers", "task", "pause", "unpause", "retry", "skip", "answer",
-        "links", "send", "fleet", "model",
+        "links", "send", "fleet", "model", "provider",
     ):
         return client_command(args)
     if args.command == "resume":

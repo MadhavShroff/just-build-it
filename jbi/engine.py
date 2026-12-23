@@ -38,6 +38,8 @@ class Engine:
             "stack.back": self._stack_back, "bootstrap.retry": self._bootstrap_retry,
             "run.configure": self._run_configure,
             "model.set": self._model_set,
+            "provider.pause": self._provider_pause,
+            "provider.resume": self._provider_resume,
             "run.start": self._run_start, "task.override": self._task_override, "task.amend": self._task_amend,
             "task.retry": self._task_control, "task.pause": self._task_control,
             "task.resume": self._task_control, "task.skip": self._task_control, "ci.notice": self._ci_notice,
@@ -321,7 +323,10 @@ class Engine:
                     lanes_to_clear.add(prov)
                     if entry.get("model"):
                         lanes_to_clear.add(f"{prov}/{entry['model']}")
-                remaining_cd = {k: v for k, v in saved_cd.items() if k not in lanes_to_clear}
+                remaining_cd = {
+                    k: v for k, v in saved_cd.items()
+                    if k not in lanes_to_clear or (isinstance(v, dict) and v.get("scheduled"))
+                }
                 if len(remaining_cd) != len(saved_cd):
                     changes.set("config", "cooldowns", remaining_cd)
         # A provider-only entry has no model: it resolves by tier at selection time.
@@ -342,6 +347,65 @@ class Engine:
                     cooldowns.clear(lanes)
             if self.runtime and self.store.read("/run/phase") == "execute":
                 self.runtime.wake()
+
+    def _provider_pause(self, ctype: str, payload: dict) -> None:
+        from . import models as models_mod
+        try:
+            norm_target, scope = models_mod.normalize_pause_target(payload["target"])
+            until_epoch = models_mod.parse_until_spec(payload["until"])
+        except ValueError as error:
+            raise ProtocolError("payload_invalid", str(error)) from error
+        reason = str(payload.get("reason") or "").strip()
+        impl_ahead = payload.get("implement_ahead")
+        enable_ahead = True if impl_ahead is None else bool(impl_ahead)
+        reset_utc = models_mod._iso_utc(until_epoch)
+        use_reason = reason or f"scheduled operator pause until {reset_utc}"
+
+        saved_cd = dict(self.store.read("/config/cooldowns") or {})
+        cd = models_mod.ProviderCooldowns()
+        cd.restore(saved_cd)
+        cd.schedule_pause(norm_target, until_epoch, reason=use_reason, scope=scope)
+        new_snap = cd.snapshot()
+
+        changes = Changes().set("config", "cooldowns", new_snap)
+        if enable_ahead:
+            changes.set("config", "implement_ahead", True)
+        self.store.log(
+            "cascade",
+            f"Scheduled pause on {norm_target} until {reset_utc} "
+            f"(implement_ahead={'true' if enable_ahead else 'false'}; ongoing sessions finish uninterrupted)",
+            extra=changes,
+            etype="run.config",
+        )
+        if self.runtime is not None and callable(getattr(self.runtime, "schedule_provider_pause", None)):
+            self.runtime.schedule_provider_pause(norm_target, until_epoch, reason=use_reason)
+        elif self.runtime and self.store.read("/run/phase") == "execute":
+            self.runtime.wake()
+
+    def _provider_resume(self, ctype: str, payload: dict) -> None:
+        from . import models as models_mod
+        try:
+            norm_target, scope = models_mod.normalize_pause_target(payload["target"])
+        except ValueError as error:
+            raise ProtocolError("payload_invalid", str(error)) from error
+
+        saved_cd = dict(self.store.read("/config/cooldowns") or {})
+        cd = models_mod.ProviderCooldowns()
+        cd.restore(saved_cd)
+        cleared = cd.resume_target(norm_target)
+        new_snap = cd.snapshot()
+
+        changes = Changes().set("config", "cooldowns", new_snap)
+        self.store.log(
+            "cascade",
+            f"Resumed {norm_target} ({len(cleared)} cooldown key(s) cleared); waking awaiting_review and ready work",
+            extra=changes,
+            etype="run.config",
+        )
+        if self.runtime is not None and callable(getattr(self.runtime, "resume_provider_pause", None)):
+            self.runtime.resume_provider_pause(norm_target)
+        elif self.runtime and self.store.read("/run/phase") == "execute":
+            self.runtime.wake()
 
     def _run_start(self, ctype: str, payload: dict) -> None:
         self._phase("execute", "Build started")
