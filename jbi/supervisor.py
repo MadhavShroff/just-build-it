@@ -6525,7 +6525,7 @@ class Supervisor:
         from . import tracking as tracking_mod
         normalized = tracking_mod.normalize_owns(owns)
         if self.tracking.get_task(task_id) is not None:
-            return self.tracking.update_task_owns(task_id, normalized)["owns"]
+            return self.tracking.update_task_owns(task_id, normalized, additive=self._additive_paths())["owns"]
         return normalized
 
     def send_message(self, target: str, text: str, all_sessions: bool = False) -> None:
