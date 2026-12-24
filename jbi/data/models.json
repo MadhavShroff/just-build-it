@@ -1,5 +1,5 @@
 {
-  "_comment": "Model tiers per provider. Edit this file to change the catalog. Model ids verified 2026-11-04 with each provider CLI. glm added 2026-11-28: the fleet gateway (llm-provider-proxy) serves the Z.ai GLM models; ids verified with GET /v1/models.",
+  "_comment": "Model tiers per provider. Edit this file to change the catalog. Model ids verified 2026-11-04 with each provider CLI. glm added 2026-11-28: the fleet gateway (llm-provider-proxy) serves the Z.ai GLM models; ids verified with GET /v1/models. claude XL is claude-opus-5-6 from 2026-12-24: one call through the Claude CLI answered OK. The start preflight cools a named model that this list does not hold.",
   "tiers": {
     "XL": "Largest model, strongest reasoning",
     "L": "Large model, strong reasoning",
@@ -12,7 +12,7 @@
       "cli": "claude",
       "auth": "claude auth status",
       "models": {
-        "XL": "claude-opus-5-5",
+        "XL": "claude-opus-5-6",
         "L": "claude-opus-5-5",
         "S": "claude-sonnet-5-5",
         "XS": "claude-haiku-5-5"
