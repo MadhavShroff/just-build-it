@@ -42,8 +42,9 @@ def fake_claude(tmp: Path, by_model: dict[str, dict], default: dict | None = Non
     script.write_text(
         f"#!{sys.executable}\n"
         "import json, sys\n"
-        "sys.stdin.read()\n"
         "argv = sys.argv[1:]\n"
+        # As the real CLI: with stream-json input, one line is one message and stdin stays open.
+        "sys.stdin.readline() if '--input-format' in argv else sys.stdin.read()\n"
         "model = argv[argv.index('--model') + 1]\n"
         f"open({str(log)!r}, 'a').write(model + '\\n')\n"
         f"plan = {by_model!r}.get(model, {default!r})\n"
