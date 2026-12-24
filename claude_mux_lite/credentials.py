@@ -141,8 +141,9 @@ class _AgyBridge:
     def close(self) -> None:
         shutil.rmtree(self._workdir, ignore_errors=True)
 
-    # Linux caps one argv element at MAX_ARG_STRLEN (128 KiB). A prompt travels as
-    # one `-p=` argument, so no single piece may approach that bound.
+    # The bound for ONE tool result. The brief and the system text are never cut: the old bound
+    # covered the whole joined message and removed the goal, the review step and the receipt rules
+    # from 525 large reviews (2026-12-10 to 2026-12-24). PROMPT_MAX_CHARS bounds the whole prompt.
     BLOCK_MAX_CHARS = 24_000
 
     @staticmethod
@@ -165,14 +166,14 @@ class _AgyBridge:
             elif btype == "tool_result":
                 prefix = "ERROR " if block.get("is_error") else ""
                 parts.append(f"[tool_result {prefix}for {block.get('tool_use_id')}]: "
-                             f"{_AgyBridge._flatten_content(block.get('content'))}")
+                             f"{_AgyBridge._cap(_AgyBridge._flatten_content(block.get('content')))}")
             else:
                 parts.append(json.dumps(block, sort_keys=True))
-        return _AgyBridge._cap("\n".join(p for p in parts if p))
+        return "\n".join(p for p in parts if p)
 
     @classmethod
     def _cap(cls, text: str) -> str:
-        """Truncate one flattened block past the argv bound, with a visible marker."""
+        """Truncate one tool result past its bound, with a visible marker."""
         if len(text) <= cls.BLOCK_MAX_CHARS:
             return text
         return text[:cls.BLOCK_MAX_CHARS] + "\n... [truncated by the jbi agy bridge]"

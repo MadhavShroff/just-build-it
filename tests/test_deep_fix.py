@@ -668,6 +668,16 @@ class ReviewFixes(unittest.TestCase):
         self.assertTrue(sup.cooldowns.cooling("claude/claude-opus-5-5"),
                         "a transport failure did not cool the lane")
 
+    def test_the_gemini_bridge_sends_the_whole_brief_and_every_tool_result(self):
+        flat = credentials._AgyBridge._flatten_content
+        brief = "DIFF " + "d" * 60_000 + "\n## Goal\ng\n## Step\ns\n## Acceptance\na\n## Receipt\nr"
+        for content in (brief, [{"type": "text", "text": brief}]):
+            self.assertEqual(flat(content), brief)
+        out = flat([{"type": "tool_result", "tool_use_id": f"u{i}", "content": f"<{i}>" + "x" * 15_000 + f"</{i}>"}
+                    for i in range(4)])
+        for i in range(4):
+            self.assertIn(f"</{i}>", out)
+
     def test_oversize_prompt_is_refused_before_the_argv_limit(self):
         bridge = credentials._AgyBridge([])
         self.addCleanup(bridge.close)

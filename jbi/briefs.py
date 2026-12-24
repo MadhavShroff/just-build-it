@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
+from . import guards
+
 MAX_FINDING_LINES = 30     # kept in a brief that the size limit cuts
 MAX_LINES = 100
 SHARED_DIFF_MAX_CHARS = 32_000
@@ -402,9 +404,15 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
         "Companion helper split rule: to stay under the 450 / +150 line limit, extract sibling modules named "
         "<owned-file-without-ext>.<part>.<ext> (e.g. foo.service.helpers.ts beside foo.service.ts) in the same directory."
     )
+    # The host rejects these by machine after the session, so the implementer must know them before.
+    quality_rule = (
+        f"Host code rules: a function has {guards.MAX_FUNCTION_LINES} lines or fewer and cyclomatic complexity "
+        f"{guards.MAX_CYCLOMATIC_COMPLEXITY} or less; an `await` in a loop needs a `// sequential-ok: <reason>` "
+        "comment on its line, or Promise.all; a Mongoose `.find()` needs `.limit()`."
+    )
     owns_bullets = [f"- {p}" for p in owns_items]
     if role == "implement":
-        owns_bullets.append(f"- {companion_rule}")
+        owns_bullets += [f"- {companion_rule}", f"- {quality_rule}"]
     owns = _flatten(["## Owns", *owns_bullets, ""])
     footer = [*owns, *tail]
 
@@ -432,7 +440,7 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
         truncated_bullets = [f"- {p}" for p in owns_items[:16]]
         truncated_bullets.append(f"- ... ({len(owns_items) - 16} more)")
         if role == "implement":
-            truncated_bullets.append(f"- {companion_rule}")
+            truncated_bullets += [f"- {companion_rule}", f"- {quality_rule}"]
         owns = _flatten(["## Owns", *truncated_bullets, ""])
         footer = [*owns, *tail]
     # The findings are the reason for the attempt, so the size limit cuts them last. 36 retries of

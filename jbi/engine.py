@@ -41,6 +41,7 @@ class Engine:
             "provider.pause": self._provider_pause,
             "provider.resume": self._provider_resume,
             "run.start": self._run_start, "task.override": self._task_override, "task.amend": self._task_amend,
+            "task.add": self._task_add,
             "task.retry": self._task_control, "task.pause": self._task_control,
             "task.resume": self._task_control, "task.skip": self._task_control, "ci.notice": self._ci_notice,
             "request.answer": self._request_answer,
@@ -532,6 +533,42 @@ class Engine:
         changes.set("plan", "tasks", payload["task"], "amendments", [*(task.get("amendments") or []), record])
         self.store.log("config", f"{payload['task']}: amended {', '.join(fields)}: {reason[:200]}",
                        extra=changes, etype="task.amend", task=payload["task"])
+        if self.runtime and self.store.read("/run/phase") == "execute":
+            self.runtime.wake()
+
+    def _task_add(self, ctype: str, payload: dict) -> None:
+        """Add one task to the live plan. The merged plan passes the same validation as a loaded plan."""
+        spec, reason = dict(payload["spec"]), str(payload["reason"]).strip()
+        tid = str(spec.get("id") or "")
+        plan = self.store.read("/plan") or {}
+        tasks = plan.get("tasks") or {}
+        if not reason:
+            raise ProtocolError("payload_invalid", "task.add needs a reason")
+        if tid in tasks:
+            raise ProtocolError("conflict", f"task {tid} exists", task=tid)
+        dependents = list(payload.get("dependents") or [])
+        for dep in dependents:
+            if self._task(dep)["status"] != "blocked":
+                raise ProtocolError("conflict", f"{dep} has started; only a blocked task can wait for a new task", task=dep)
+        try:
+            dag_loader.validate_strict_spec([spec])
+            merged = [{**t, "deps": [*t["deps"], tid]} if t["id"] in dependents else t for t in tasks.values()]
+            waves.validate([*merged, spec])
+            new = waves.normalize(spec)
+        except ValueError as exc:
+            raise ProtocolError("payload_invalid", str(exc)) from exc
+        wave = max((int(tasks[d].get("wave") or 1) for d in new["deps"]), default=0) + 1
+        groups = [list(g) for g in plan.get("waves") or []]
+        while len(groups) < wave:
+            groups.append([])
+        groups[wave - 1].append(tid)
+        new.update(wave=wave, status="blocked" if new["deps"] else "ready",
+                   amendments=[{"at": time.time(), "reason": reason, "before": {}, "after": {"added": True}}])
+        changes = Changes().set("plan", "tasks", tid, new)
+        changes.set("plan", "order", [*(plan.get("order") or []), tid]).set("plan", "waves", groups)
+        for dep in dependents:
+            changes.set("plan", "tasks", dep, "deps", [*tasks[dep]["deps"], tid])
+        self.store.log("config", f"{tid}: added to the plan: {reason[:200]}", extra=changes, etype="task.amend", task=tid)
         if self.runtime and self.store.read("/run/phase") == "execute":
             self.runtime.wake()
 
