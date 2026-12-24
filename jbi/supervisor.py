@@ -2842,6 +2842,8 @@ class Supervisor:
         for tid, task in ((self.store.read("/plan") or {}).get("tasks") or {}).items():
             if not isinstance(task, dict):
                 continue
+            if task.get("status") == "ready" and task.get("infra_retry_at"):
+                self._task_update(tid, infra_retry_at=None)     # a start tries at once; the fault count stays
             if task.get("status") in ("paused", "request"):
                 self._release_paused_lease(tid)   # a restart leaves no session behind a pause or a request
             elif task.get("status") == "awaiting_review" and (self.repo / ".git").exists():

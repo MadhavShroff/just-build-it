@@ -57,6 +57,13 @@ class Faults(RunFixture):
     def doc(self) -> dict:
         return self.store.read("/plan/tasks/x")
 
+    def test_a_start_of_the_run_ends_the_delay_and_keeps_the_count(self):
+        sup = self.make([task("x")])
+        sup._task_update("x", status="ready", infra_faults=3, infra_retry_at=time.time() + 900)
+        with mock.patch.object(sup, "_schedule"):
+            sup.start_execution()
+        self.assertEqual((self.doc()["infra_retry_at"], self.doc()["infra_faults"]), (None, 3))
+
     def test_a_fault_counts_no_attempt_and_waits_before_the_retry(self):
         sup = self.run_with(lambda stage: (False, QUOTA, "m"))
         with mock.patch.object(sup_mod, "_transient_provider_error", return_value=False):
