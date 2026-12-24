@@ -4852,23 +4852,12 @@ class Supervisor:
 
     def _record_lane_verdict(self, tid: str, stage: rigor.Stage, choice: models.Choice, passed: bool,
                              findings: Iterable[str]) -> None:
-        """Feed one valid receipt to the lane circuit breaker.
+        """Tell the lane circuit breaker that the model answered.
 
-        A reviewer that returns a valid receipt did its work. Its FAIL verdict is about the code,
-        never about the model, so it must not cool the review lane (2026-12-24: correct FAIL
-        verdicts paused the Opus lane for up to an hour)."""
-        if passed or stage.role in ("review", "security", "verify"):
-            self.cooldowns.record_success(choice.provider, choice.model)
-            return
-        reason = (next(iter(findings), "") or "stage failed")[:160]
-        circuit_s = self.cooldowns.record_failure(choice.provider, choice.model, reason)
-        if circuit_s is not None:
-            self._persist_cooldowns()
-            self.store.log(
-                "cascade",
-                f"{tid}: {choice.provider}/{choice.model} tripped consecutive-failure circuit breaker ({int(circuit_s)}s)",
-                task=tid,
-            )
+        A model that returns a valid receipt works. A FAIL verdict is about the code or the task, never
+        about the model (2026-12-24: correct FAIL receipts of reviewers, and later of implementers that
+        reported a missing file, paused the Opus lane). Only a session with no valid receipt counts."""
+        self.cooldowns.record_success(choice.provider, choice.model)
 
     def _maybe_cool_lane(self, tid: str, choice: models.Choice, session: Session, detail: str) -> exhaustion_mod.ExhaustionEvent | None:
         """Cool a provider/model lane when dispatch failed before productive work or hit a provider limit.
