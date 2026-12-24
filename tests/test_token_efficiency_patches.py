@@ -132,6 +132,7 @@ def test_hard_dispatch_cap_escalates_even_on_provider_outage(tmp_path: Path):
     sup._end_task_services = lambda _tid: None
     sup._unresolved_conflict_files = lambda _wt: []
     sup._sync_base_branch = lambda _lvl=None: "develop"
+    sup._stage_position = {}
     sup._taskkey = lambda *_a, **_kw: "k1"
     sup._task_cache = MagicMock()
     sup._task_cache.before.return_value = None
