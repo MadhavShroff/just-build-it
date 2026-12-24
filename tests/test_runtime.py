@@ -518,6 +518,10 @@ class PinnedTaskWaits(RunFixture):
         def run_stage(task_, stage, level, worktree, findings):
             if stage.role == "merge":
                 return real(task_, stage, level, worktree, findings)
+            if stage.role == "implement":       # a merge with no change is refused, so the stub makes one
+                (Path(worktree) / "src").mkdir(exist_ok=True)
+                (Path(worktree) / "src" / "a.txt").write_text("a\n")
+                sup.tracking.record_commit("a", wt.commit_all(worktree, "a: implement"))
             return True, "ok", "claude-opus-5-5"
 
         sup._run_stage = run_stage
@@ -897,6 +901,8 @@ class ReviewFindings(unittest.TestCase):
         sup, store, hooks = self.supervisor(repo, [t])
         worktree = wt.create_worktree(repo, "a", base_sha, sup.run_dir / "worktrees")
 
+        sup._task_lease("a", worktree)          # a real stage always holds the lease
+
         def bad_session(tid, role, cmd, cwd, provider, model, attempt):
             (cwd / "src").mkdir(exist_ok=True)
             (cwd / "src" / "owned.py").write_text("ok = True\n")
@@ -913,7 +919,8 @@ class ReviewFindings(unittest.TestCase):
         self.assertIn("modified unowned path", detail)
         self.assertIn("src/unowned.py", detail)
         self.assertEqual(wt.dirty_paths(worktree), [])
-        self.assertEqual(wt.head(worktree, "HEAD"), base_sha)
+        # The owned part of a refused attempt stays (061554d, "lose no work"). The unowned part never enters a commit.
+        self.assertEqual(wt.git(worktree, "diff", "--name-only", base_sha, "HEAD").split(), ["src/owned.py"])
         self.assertFalse((worktree / "src" / "unowned.py").exists())
 
     def lander(self, name, tid, repo_files):

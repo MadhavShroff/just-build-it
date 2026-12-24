@@ -131,7 +131,9 @@ class GeneralSelfHealTests(unittest.TestCase):
             sup = object.__new__(sup_mod.Supervisor)
             sup.store = store
             sup.services = FakeServices()
-            sup.services_config = SimpleNamespace(order=lambda names: list(names))
+            spec = {"kind": "process", "start": "true"}
+            sup.services_config = sup_mod.services_mod.parse_config({"version": 1, "services": {
+                "mongo": {**spec, "port": 27017}, "redis": {**spec, "port": 6379}}})
             sup._service_up_lock = sup_mod.threading.Lock()
 
             failed = sup._start_task_services("W02-B5", repo)

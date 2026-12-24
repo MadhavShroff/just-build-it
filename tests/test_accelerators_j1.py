@@ -425,7 +425,7 @@ class TestAccelerator6aAnd2(unittest.TestCase):
         self.addCleanup(sup.tracking.close)
         worktree = wt.create_worktree(repo, "t1", base, sup.run_dir / "worktrees")
         task = store.read("/plan/tasks/t1")
-        sup.services_config = mock.Mock(home_allow=None)
+        sup.services_config = services_mod.ServicesConfig({})
         lease = mock.Mock(sock_dir=None)
         lease.env.return_value = {}
         fake_res = mock.Mock(returncode=0, output="ok")
@@ -470,7 +470,7 @@ class TestAccelerator6aAnd2(unittest.TestCase):
         sup = Supervisor(store, _NoopHooks(), tmp / "run", repo=repo, use_tmux=False)
         self.addCleanup(sup.tracking.close)
         sup._gate_retry_interval = 0.01
-        sup.services_config = mock.Mock(home_allow=None)
+        sup.services_config = services_mod.ServicesConfig({})
         worktree = wt.create_worktree(repo, "t1", base, sup.run_dir / "worktrees")
         (worktree / "src" / "app.ts").write_text("export const v = 2;\n", encoding="utf-8")
         wt.commit_all(worktree, "impl")
