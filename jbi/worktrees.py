@@ -26,7 +26,10 @@ from typing import Iterable, Iterator
 
 MAIN = "main"
 IDENTITY = ("-c", "user.name=just-build-it", "-c", "user.email=jbi@localhost")
-HOST_CONFIG = ("--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+# `rerere` replays an old conflict solution from any branch. Git then reports a failed merge and lists no
+# conflict, so JBI had nothing to solve and the task lost an attempt (2026-12-25: S03-B1c).
+NO_RERERE = ("-c", "rerere.enabled=false", "-c", "rerere.autoupdate=false")
+HOST_CONFIG = (*NO_RERERE, "--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
                "-c", "diff.external=", "-c", "protocol.file.allow=never")
 
 
@@ -157,7 +160,7 @@ def trusted_git(git_dir: Path, common_dir: Path, workdir: Path, *args: str,
             "-c", "core.attributesFile=/dev/null", "-c", "core.untrackedCache=false",
             "--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904",
             "-c", "commit.gpgSign=false", "-c", "extensions.worktreeConfig=false",
-            "-c", "core.bare=false", *args]
+            "-c", "core.bare=false", *NO_RERERE, *args]
     env = host_git_env()
     env["GIT_CONFIG_GLOBAL"] = os.devnull
     env["GIT_ATTR_NOSYSTEM"] = "1"
@@ -666,6 +669,9 @@ def has_conflict_markers(worktree: Path, files: Iterable[str] | None = None) -> 
     return found
 
 
+MERGE_REFUSALS: dict[Path, str] = {}     # what git said when it refused a merge and no file had a conflict
+
+
 def start_merge_no_commit(worktree: Path, base_ref: str) -> tuple[bool, list[str]]:
     """Run `git merge --no-commit --no-ff <base_ref>` on `worktree`.
 
@@ -689,7 +695,9 @@ def start_merge_no_commit(worktree: Path, base_ref: str) -> tuple[bool, list[str
         )
     if proc.returncode == 0:
         return True, []
-    return False, conflicted_files(wt_root)
+    conflicted = conflicted_files(wt_root)
+    MERGE_REFUSALS[wt_root] = "" if conflicted else (proc.stderr or proc.stdout or "").strip()[:600]
+    return False, conflicted
 
 
 INSTALL_STATE = ".yarn/install-state.gz"

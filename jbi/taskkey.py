@@ -247,7 +247,15 @@ class WorkCache:
                 return None
             # A detached checkout moves no branch. A branch checkout moves branch
             # jbi/<task>, so the merge stage lands exactly this work.
-            wt.git(worktree, "reset", "-q", "--hard", str(commit))
+            newer = self._host_commits_on_top(worktree, str(commit))
+            if newer:
+                # The branch has the recorded work and a merge of the newest base. A reset removed that merge,
+                # so acceptance ran on old code (2026-12-25: 10 of 15 hits). The entry follows the branch, so
+                # a failed gate can still remove it.
+                self._move_entry(key, newer)
+                commit = newer
+            else:
+                wt.git(worktree, "reset", "-q", "--hard", str(commit))
             # 4.3: the record names the key and the run the result came from.
             detail = (f"cache hit key {str(key)[:12]} run {entry.get('run')}: "
                       f"implement reused {str(commit)[:10]}")
@@ -258,6 +266,24 @@ class WorkCache:
             detail = f"cache hit key {str(key)[:12]} run {entry.get('run')}: {entry.get('detail') or ''}"
         self._bump(key)
         return Hit(str(key), stage.name, str(entry.get("run")), commit, detail, entry.get("model"))
+
+    @staticmethod
+    def _host_commits_on_top(worktree: Path, commit: str) -> str | None:
+        """HEAD, when it is `commit` plus only commits of the host (syncs and pins). None otherwise."""
+        head = wt.head(worktree, "HEAD")
+        if not head or head == commit or not wt.is_ancestor(worktree, commit, head):
+            return None
+        line = wt.git(worktree, "log", "--first-parent", "--format=%s", f"{commit}..{head}", check=False)
+        subjects = line.splitlines()
+        return head if subjects and all(s.startswith("chore(jbi): ") for s in subjects) else None
+
+    def _move_entry(self, key: str | None, commit: str) -> None:
+        with self._lock:
+            cache = self.read()
+            entry = cache.get(key)
+            if isinstance(entry, dict):
+                entry["commit"] = commit
+                self._write(cache)
 
     def record(self, key: str | None, stage, *, task: str, worktree: Path,
                detail: str, model: str | None) -> None:

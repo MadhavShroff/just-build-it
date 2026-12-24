@@ -6114,8 +6114,9 @@ class Supervisor:
             return True, []
         files_text = ", ".join(conflicted) if conflicted else "(unknown files)"
         if not conflicted:
+            refused = wt.MERGE_REFUSALS.get(Path(worktree).resolve(), "")
             wt.abort_merge(worktree)
-            msg = f"origin/{base_branch} advanced and merge failed without file conflicts."
+            msg = f"origin/{base_branch} advanced and merge failed without file conflicts. {refused}".strip()
             self.store.log("git", f"{tid}: {msg}", task=tid)
             return False, [msg]
         norm_conflicted: list[str] = []
