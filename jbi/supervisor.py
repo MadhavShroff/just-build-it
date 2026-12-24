@@ -5998,6 +5998,8 @@ class Supervisor:
                 worktree, source_root=wt.deps_source_root(self.repo), only_packages=packages)
             if built:
                 self.store.log("git", f"{tid}: rebuilt for the resolver: {', '.join(built)}", task=tid)
+        if is_merge_conflict and self.store.read(f"/plan/tasks/{tid}") is not None:
+            self._task_update(tid, receipt=None)        # the report of an earlier stage says nothing about this merge
         ok, turn_detail, model_used = self._agent_stage(
             fresh_task,
             resolver_stage,
@@ -6014,7 +6016,11 @@ class Supervisor:
                 stored_map[base_sha] = prev_used
                 self._task_update(tid, conflict_resolver_attempts=stored_map)
                 return False, ["conflict resolver interrupted; its finished files are saved"]
-            if not ok or remaining_markers:
+            # An agent that solves the conflict and reports a red acceptance has done the merge. Keep it: the
+            # acceptance below decides (2026-12-25: S03-B1b and S01-B5b lost a solved merge).
+            solved = (not ok and not remaining_markers and tid not in self._guard_failed
+                      and briefs.parse_receipt(self._receipt_of(tid)) is not None)
+            if (not ok and not solved) or remaining_markers:
                 wt.abort_merge(worktree)
                 err_msg = (
                     f"conflict resolver left unresolved markers in {', '.join(remaining_markers)}"
@@ -6029,6 +6035,10 @@ class Supervisor:
                     new_head = wt.finalize_merge_commit(worktree, commit_msg, paths=norm_files)
                 else:
                     new_head = wt.commit_all(worktree, commit_msg) or wt.head(worktree, "HEAD")
+                # The merge commit holds the conflicted files. Acceptance discards what is not committed, so
+                # commit the paired edits and deletions of the agent too.
+                new_head = wt.commit_owned(worktree, f"{tid}: edits of the conflict resolver",
+                                           fresh_task["owns"]) or new_head
             except wt.GitError as error:
                 wt.abort_merge(worktree)
                 self.store.log("git", f"{tid}: merge commit finalization failed: {error}", task=tid)
@@ -6047,7 +6057,8 @@ class Supervisor:
                         f"{tid}: conflict merge finalized at {(new_head or '')[:10]} but acceptance failed",
                         task=tid,
                     )
-                    return False, _summarize_findings(acc_detail)
+                    said = _summarize_findings(turn_detail or "") if solved else []
+                    return False, [*said, *_summarize_findings(acc_detail)][:100]
             self.store.log(
                 "git",
                 f"{tid}: conflict resolver ({model_used or frontier_choice.model}) cleanly merged "
@@ -6069,6 +6080,10 @@ class Supervisor:
             task=tid,
         )
         return True, []
+
+    def _receipt_of(self, tid: str) -> Path:
+        """The receipt path of the last agent stage of `tid`. A missing file gives no receipt."""
+        return Path(str(self.store.read(f"/plan/tasks/{tid}/receipt") or self.run_dir / "no-receipt"))
 
     def _sync_with_origin_base(self, tid: str, worktree: Path, base_branch: str) -> tuple[bool, list[str]]:
         """Fetch `origin <base_branch>` and merge into `worktree` when `origin/<base_branch>` advanced."""

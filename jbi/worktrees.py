@@ -626,6 +626,10 @@ def abort_merge(worktree: Path, *, interrupted: bool = False) -> None:
             git(worktree, "clean", "-q", "-fd")
             return
         git(worktree, "merge", "--abort", check=False)
+        if merge_in_progress(worktree):
+            # Git refuses the abort when an agent changed or deleted a merged file. The merge stayed open, and
+            # no agent can close it (2026-12-25: S03-B1b, four sessions). `save_work` has every edit.
+            git(worktree, "reset", "-q", "--hard", "HEAD")
 
 
 def has_conflict_markers(worktree: Path, files: Iterable[str] | None = None) -> list[str]:
