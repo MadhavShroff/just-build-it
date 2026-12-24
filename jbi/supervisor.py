@@ -6832,6 +6832,11 @@ class Supervisor:
             return              # released and parked: the worktree is the detached base, not the work
         if (worktree / ".git").exists():
             task = self.tracking.get_task(tid) or {}
+            # Yarn rewrites this tracked file on each install. It is never the task's work, and it made
+            # the stand-down refuse to commit the real edits beside it (2026-12-24).
+            derived = [rel for rel in wt.dirty_paths(worktree) if rel.endswith(".yarn/install-state.gz")]
+            if derived:
+                wt.git(worktree, "checkout", "--", *derived, check=False)
             unsafe = [rel for rel in wt.dirty_paths(worktree)
                       if not wt.path_owned(rel, task.get("owns") or [])]
             if unsafe:

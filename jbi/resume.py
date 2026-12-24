@@ -14,7 +14,9 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -536,6 +538,36 @@ def _control_run_id(run_dir: Path) -> str | None:
     return str(rid) if isinstance(rid, str) and rid.strip() else None
 
 
+def _unfinished_run(run_dir: Path) -> bool:
+    """True when a stopped run still holds unmerged tasks, or when its store cannot be read.
+
+    A stopped run is not a dead run. On 2026-12-24 five runs restarted together; each start read the
+    others as dead and deleted their worktrees, uncommitted edits and branches."""
+    store = Path(run_dir) / "fleet.db"
+    if not store.is_file():
+        return False
+    try:
+        db = sqlite3.connect(f"file:{store}?mode=ro", uri=True, timeout=5)
+        try:
+            return db.execute("select 1 from tasks where state is not 'merged' limit 1").fetchone() is not None
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return True
+
+
+def _park_unmerged_branch(repo: Path, branch: str) -> str | None:
+    """Rename a `jbi/<task>` branch that alone holds its commits to `jbi-parked/`; None when none are at risk."""
+    ref = f"refs/heads/{branch}"
+    others = [r for r in wt.git(repo, "for-each-ref", "--format=%(refname)", "--contains", ref).splitlines()
+              if r.strip() and r.strip() != ref]
+    if others:
+        return None
+    parked = f"jbi-parked/{branch.removeprefix('jbi/')}-{uuid.uuid4().hex}"
+    wt.git(repo, "branch", "-m", branch, parked)
+    return parked
+
+
 def reclaim_start_orphans(repo: Path | None, *, current_run_dir: Path | None = None,
                           runs_root: Path | None = None) -> OrphanReport:
     """Reclaim dead jbi worktrees, stale registrations, and orphan jbi/* branches at START.
@@ -592,6 +624,11 @@ def reclaim_start_orphans(repo: Path | None, *, current_run_dir: Path | None = N
                 if branch_short:
                     live_branches.add(branch_short)
                 continue
+            if _unfinished_run(owner_run_dir):
+                report.worktrees_kept.append({"path": str(wt_path), "reason": "stopped run with unmerged tasks"})
+                if branch_short:
+                    live_branches.add(branch_short)
+                continue
             dead_run_id = _control_run_id(owner_run_dir)
             if dead_run_id:
                 try:
@@ -632,6 +669,10 @@ def reclaim_start_orphans(repo: Path | None, *, current_run_dir: Path | None = N
             report.branches_kept.append({"branch": branch, "reason": "held by live worktree"})
             continue
         try:
+            parked = _park_unmerged_branch(repo, branch)
+            if parked:
+                report.branches_kept.append({"branch": branch, "reason": f"unmerged commits parked at {parked}"})
+                continue
             wt.git(repo, "branch", "-D", branch, check=False)
             if wt.head(repo, f"refs/heads/{branch}") is None:
                 report.branches_removed.append(branch)

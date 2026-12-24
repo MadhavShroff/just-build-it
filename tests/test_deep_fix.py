@@ -583,6 +583,40 @@ class Defect5StartReclaimOrphans(unittest.TestCase):
         self.assertTrue(user_wt.is_dir())
         self.assertIsNotNone(wt.head(self.repo, "jbi-parked/keep-me"))
 
+    def _stopped_run(self, state):
+        import sqlite3
+        run = self.tmp / "runs" / "r-stopped"
+        run.mkdir(parents=True)
+        (run / "control.json").write_text(json.dumps({"run_id": "r-stopped", "pid": 2 ** 22 + 1}))
+        db = sqlite3.connect(run / "fleet.db")
+        db.execute("create table tasks (id text, state text)")
+        db.execute("insert into tasks values ('S1', ?)", (state,))
+        db.commit()
+        db.close()
+        return run, wt.create_worktree(self.repo, "S1", self.base, run / "worktrees")
+
+    def _start_next(self):
+        nxt = self.tmp / "runs" / "r-next"
+        nxt.mkdir(parents=True)
+        return resume.reclaim_start_orphans(self.repo, current_run_dir=nxt, runs_root=self.tmp / "runs")
+
+    def test_a_stopped_run_with_unmerged_tasks_keeps_its_edits_and_branch(self):
+        _run, tree = self._stopped_run("paused")
+        (tree / "edit.txt").write_text("not committed\n")
+        report = self._start_next()
+        self.assertEqual((report.worktrees_removed, report.branches_removed), ([], []))
+        self.assertEqual((tree / "edit.txt").read_text(), "not committed\n")
+        self.assertIsNotNone(wt.head(self.repo, "jbi/S1"))
+
+    def test_a_dead_branch_with_its_own_commit_is_parked_not_deleted(self):
+        _run, tree = self._stopped_run("merged")
+        (tree / "work.txt").write_text("x\n")
+        sha = wt.commit_all(tree, "work")
+        report = self._start_next()
+        self.assertEqual(report.branches_removed, [])
+        refs = wt.git(self.repo, "for-each-ref", "--format=%(objectname)", "refs/heads/jbi-parked/").split()
+        self.assertEqual(refs, [sha])
+
     def test_live_run_worktree_and_branch_are_not_reclaimed(self):
         live_run = self.tmp / "runs" / "r-live"
         live_run.mkdir(parents=True)
