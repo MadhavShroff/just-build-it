@@ -561,7 +561,9 @@ def restore_interrupted_merge(worktree: Path) -> list[str]:
     for rel in [p for p in git(worktree, "diff", "--name-only", "-z", saved, check=False).split("\0") if p]:
         if blob("HEAD", rel) != blob(f"{saved}^1", rel) or blob("MERGE_HEAD", rel) != blob(f"{saved}^2", rel):
             continue
-        if not blob(saved, rel) or re.search(r"^(?:<{7}|>{7}) ", git(worktree, "show", f"{saved}:{rel}", check=False), re.M):
+        # `-I` skips a binary file: the text of a gzip file cannot be decoded (2026-12-24: two tasks failed).
+        if rel.endswith(INSTALL_STATE) or not blob(saved, rel) or git(
+                worktree, "grep", "-l", "-I", "-E", "^(<<<<<<<|>>>>>>>) ", saved, "--", f":(literal){rel}", check=False):
             continue
         git(worktree, "checkout", saved, "--", rel)
         restored.append(rel)

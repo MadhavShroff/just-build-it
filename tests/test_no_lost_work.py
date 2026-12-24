@@ -73,6 +73,15 @@ class SavedWork(unittest.TestCase):
         self.assertEqual((self.tree / "a.txt").read_text(), "task and develop\n")
         self.assertIn("<<<<<<<", (self.tree / "b.txt").read_text())
 
+    def test_a_binary_file_in_the_interrupted_merge_does_not_stop_the_task(self):
+        self.conflict()
+        (self.tree / "a.txt").write_text("task and develop\n")
+        (self.tree / "state.gz").write_bytes(b"\x1f\x8b\x08\x00binary")
+        wt.abort_merge(self.tree, interrupted=True)
+        wt.start_merge_no_commit(self.tree, self.develop)
+        self.assertEqual(sorted(wt.restore_interrupted_merge(self.tree)), ["a.txt", "state.gz"])
+        self.assertIn("<<<<<<<", (self.tree / "b.txt").read_text())
+
     def test_a_file_that_moved_on_develop_is_not_taken_back(self):
         self.conflict()
         (self.tree / "a.txt").write_text("old resolution\n")
