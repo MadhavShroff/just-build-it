@@ -73,6 +73,15 @@ class RegistryTests(RunFixture):
         self.assertIn("red at base", str(log.call_args_list))
         self.assertNotIn("jbi-registry-base", wt.git(self.repo, "worktree", "list"))
 
+    def test_a_second_run_that_passes_does_not_block(self):
+        # The first run names no test, so every test counts as red; the base explains one of them (S03-B1c).
+        sup, tree = self.start()
+        runs = [(1, "no name"), (0, "all passed")]
+        with mock.patch.object(registry_tests, "run_fenced", side_effect=lambda *a, **k: runs.pop(0)), \
+                mock.patch.object(registry_tests, "_red_at_base", return_value=["src/reg.spec.ts"]):
+            self.assertEqual(registry_tests.check(self.repo, tree, "main", [BACKEND + "/src/x.ts"]), (True, ""))
+        self.assertEqual(runs, [])
+
     def test_a_stale_pin_is_committed_and_acceptance_runs_again(self):
         sup, tree = self.start()
         (tree / BACKEND / "src/projects/storage/project-store-paths.ts").write_text("stale\n")

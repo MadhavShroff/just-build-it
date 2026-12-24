@@ -572,6 +572,18 @@ def critical_path(plan: dict[str, Any], durations: dict[str, int] | None = None,
             topo.append(tid)
             seen.add(tid)
 
+    # A task that task.add put in a late wave can come before an old task of an early wave
+    # (2026-12-24: the wrong order stopped the scheduler of four runs). Sort by the dependencies.
+    pending, topo = topo, []
+    placed: set[str] = set()
+    while pending:
+        free = [t for t in pending if all(d in placed or d not in seen for d in tasks[t].get("deps") or ())]
+        if not free:
+            free = pending[:]           # a cycle: the loader refuses one, so keep the given order
+        topo.extend(free)
+        placed.update(free)
+        pending = [t for t in pending if t not in placed]
+
     earliest_start: dict[str, int] = {}
     earliest_finish: dict[str, int] = {}
     predecessor: dict[str, str | None] = {}

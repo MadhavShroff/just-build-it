@@ -119,5 +119,8 @@ def check(repo: Path, worktree: Path, base_sha: str, changed: Iterable[str], *,
         if new:
             if old:
                 code, output = run_fenced(worktree, group, new, **kw)
+                if not code:            # only the tests that are red at the base were red (or no result: CI decides)
+                    log(f"registry tests: a second run without the red tests of the base gave exit {code}")
+                    continue
             return False, f"registry tests failed (exit {code}): {', '.join(new)}\n{output[-12000:]}"
     return True, ""
