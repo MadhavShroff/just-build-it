@@ -6338,6 +6338,10 @@ class Supervisor:
                 if self.tracking.get_task(tid) is not None:
                     self.tracking.record_commit(tid, new_head)
             self.store.log("ci", f"{tid}: refreshed deterministic census pins on host ({', '.join(dirty_pins)})", task=tid)
+            # The host made this change, so the task owns it. The deployment hash comes from the same registry
+            # (2026-12-24: #1362 was red because only the registry was new).
+            self._widen_host_additive_owns(tid, dirty_pins)
+            self._maybe_refresh_derived_pins(tid, worktree, pinned)
         return bool(dirty_pins)
 
     def _run_registry_tests(self, tid: str, worktree: Path, merge_base: str) -> tuple[bool, list[str]]:

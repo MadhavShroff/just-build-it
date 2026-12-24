@@ -527,6 +527,20 @@ def _top_package(rel: str) -> str:
     return rel.split("/", 1)[0] if "/" in rel else ""
 
 
+_IMPORT_START_RE = re.compile(r"^\s*(?:import\b(?!\s*\()|export\s+(?:type\s+)?\{|from\s+\S+\s+import\b)")
+
+
+def _import_lines(text: str) -> set[int]:
+    """The line numbers of import and re-export statements, with each name in a list of several lines."""
+    found: set[int] = set()
+    depth = 0
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if depth > 0 or _IMPORT_START_RE.match(line):
+            found.add(lineno)
+            depth = max(0, depth + line.count("{") + line.count("(") - line.count("}") - line.count(")"))
+    return found
+
+
 def _check_intra_diff_duplication(
     file_texts: dict[str, str],
     changed_by_file: dict[str, set[int] | None] | None = None,
@@ -539,8 +553,9 @@ def _check_intra_diff_duplication(
         pkg = _top_package(rel)
         changed_set = (changed_by_file or {}).get(rel)
         norm_lines: list[tuple[int, str]] = []
+        imports = _import_lines(file_texts[rel])     # two files may import the same names (2026-12-24: CAL-B1)
         for lineno, raw in enumerate(file_texts[rel].splitlines(), start=1):
-            if changed_set is not None and lineno not in changed_set:
+            if lineno in imports or (changed_set is not None and lineno not in changed_set):
                 continue
             stripped = re.sub(r"\s+", " ", raw.strip())
             if not stripped or len(stripped) < 12 or _TRIVIAL_LINE_RE.match(stripped):
