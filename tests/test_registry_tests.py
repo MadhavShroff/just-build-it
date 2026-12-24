@@ -55,6 +55,15 @@ class RegistryTests(RunFixture):
         self.assertIn("registry tests failed (exit 1): src/projects/storage/__tests__/p02-source-census.spec.ts", detail)
         self.assertIn("census mismatch", detail)
 
+    def test_a_fail_line_after_an_open_log_line_names_only_its_test(self):
+        noise = "\x1b[32m[Nest] 15  - LOG [IndexAssertions] ok\n" * 400
+        output = "[Nest] 15 - (effect_wFAIL unit src/b.spec.ts\n  ● the reason\n" + noise + "Tests: 1 failed, 9 passed\n"
+        self.assertEqual(registry_tests._failed(["src/a.spec.ts", "src/b.spec.ts"], output), ["src/b.spec.ts"])
+        shown = registry_tests._evidence(output)
+        self.assertIn("● the reason", shown)
+        self.assertIn("1 failed, 9 passed", shown)
+        self.assertNotIn("IndexAssertions", shown)
+
     def test_the_same_tests_run_at_merge(self):
         sup, tree = self.start(census="red")
         ok, notes = sup._run_host_pre_merge_checks("a", tree, "main")

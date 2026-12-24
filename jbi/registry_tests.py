@@ -27,7 +27,10 @@ REPO_FILE = Path(".jbi") / "registry-tests.json"
 # One run at a time on this host: the source census needs up to 4.4 GiB, and the fence hides its own lock.
 LOCK_FILE = Path(tempfile.gettempdir()) / f"jbi-registry-tests-{os.getuid()}.lock"
 _BASE_RED: dict[tuple[str, str], bool] = {}     # (base commit, test) -> red there
-_FAIL_RE = re.compile(r"^\s*FAIL\s+(.+)$", re.M)
+# A log line of the code under test can end without a newline, directly before FAIL (2026-12-25: C01-FX1
+# got 12 red names for one red test).
+_FAIL_RE = re.compile(r"FAIL\s+(\S.*)$", re.M)
+_LOG_RE = re.compile(r"^(?:\x1b\[[0-9;]*m)*\[Nest\] ")
 
 
 @dataclass(frozen=True)
@@ -72,6 +75,18 @@ def _failed(tests: list[str], output: str) -> list[str]:
     """The tests that the runner names on a FAIL line, or all when it names none."""
     lines = _FAIL_RE.findall(output)
     return [t for t in tests if any(t in line for line in lines)] or tests
+
+
+def _evidence(output: str, limit: int = 12000) -> str:
+    """The FAIL blocks without application log lines, then the end of the output."""
+    lines = output.splitlines()
+    blocks: list[str] = []
+    for n, line in enumerate(lines):
+        hit = _FAIL_RE.search(line)
+        if hit:
+            blocks += [hit.group(0), *(x for x in lines[n + 1:n + 60] if not _LOG_RE.match(x) and "FAIL " not in x)]
+    tail = "\n".join(x for x in lines[-40:] if not _LOG_RE.match(x))
+    return f"{chr(10).join(blocks)[:limit]}\n{tail}" if blocks else output[-limit:]
 
 
 def _red_at_base(repo: Path, base_sha: str, group: Group, tests: list[str], **kw) -> list[str]:
@@ -122,5 +137,5 @@ def check(repo: Path, worktree: Path, base_sha: str, changed: Iterable[str], *,
                 if not code:            # only the tests that are red at the base were red (or no result: CI decides)
                     log(f"registry tests: a second run without the red tests of the base gave exit {code}")
                     continue
-            return False, f"registry tests failed (exit {code}): {', '.join(new)}\n{output[-12000:]}"
+            return False, f"registry tests failed (exit {code}): {', '.join(new)}\n{_evidence(output)}"
     return True, ""
