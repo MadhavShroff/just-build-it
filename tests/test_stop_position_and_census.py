@@ -15,7 +15,7 @@ FILE = site_census.BACKEND + "modules/a.service.ts"
 TIMER = "  start() {\n    setInterval(() => this.tick(), 5);\n  }\n"
 
 
-@pytest.mark.parametrize("stop_in, resume", [("implement", None), ("review-cascade", "implement"), ("merge", "implement")])
+@pytest.mark.parametrize("stop_in, resume", [("implement", None), ("review-1", "implement"), ("merge", "implement")])
 def test_a_stop_keeps_the_stage_position(tmp_path: Path, stop_in: str, resume: str | None) -> None:
     _origin, repo, base = _make_repo_with_origin(tmp_path, branch="develop")
     sup, store = _make_supervisor(tmp_path, repo, [TASK], rigor_level="fast", name="position")

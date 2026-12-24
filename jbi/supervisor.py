@@ -3681,6 +3681,9 @@ class Supervisor:
                 self._task_update(tid, infra_faults=0, infra_retry_at=None)     # a verdict ends the row of faults
             if not transient_merge_infra:
                 self._evict_failed_commits(tid, stage, worktree, implement_commits)
+                # Store the verdict before any wait for a sibling lease. A stop in that wait lost the review
+                # findings, and the next implementer changed nothing (2026-12-25: W04-FX1).
+                self._task_update(tid, findings=_summarize_findings(detail))
             current_owns_pre = list(self.store.read(f"/plan/tasks/{tid}/owns") or [])
             shared_oos_files = _extract_shared_registry_oos_paths(detail, worktree, current_owns_pre)
             if not shared_oos_files:
