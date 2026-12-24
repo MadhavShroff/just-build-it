@@ -207,6 +207,14 @@ class _AgyBridge:
         return "\n\n".join(parts)
 
     @staticmethod
+    def _lost_sections(messages: list, prompt: str) -> list[str]:
+        """Brief sections that the payload holds and the rendered prompt lost."""
+        from .harness import message_text, missing_sections
+        raw = "\n".join(message_text(m) for m in messages if isinstance(m, dict))
+        had = set(missing_sections(raw))
+        return [name for name in missing_sections(prompt) if name not in had]
+
+    @staticmethod
     def _render_delta_prompt(messages: list[dict], start_index: int) -> str:
         parts = [
             "Continue in JSON API bridge mode. Do NOT invoke built-in tools; return ONLY JSON "
@@ -250,6 +258,10 @@ class _AgyBridge:
         use_conv = bool(self._conversation_id and self._sent_count > 0 and len(messages) > self._sent_count)
         prompt = (self._render_delta_prompt(messages, self._sent_count) if use_conv
                   else self._render_full_prompt(payload))
+        lost = [] if use_conv else self._lost_sections(messages, prompt)
+        if lost:
+            from .harness import section_refusal
+            return 400, section_refusal(lost).encode("utf-8"), {}
         if len(prompt) > self.PROMPT_MAX_CHARS:
             return 400, (f"prompt too large for the agy bridge: {len(prompt)} chars "
                          f"(max {self.PROMPT_MAX_CHARS})").encode("utf-8"), {}

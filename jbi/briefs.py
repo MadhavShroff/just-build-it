@@ -285,7 +285,8 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
            shared_diff: str | None = None,
            worktree: Path | None = None,
            fold_methodology: bool = False,
-           prior_review_findings: list[str] | None = None) -> str:
+           prior_review_findings: list[str] | None = None,
+           reviewed_commit: str | None = None) -> str:
     """The directive text for one step of one task, clipped to MAX_LINES.
 
     The common block is read once and the step block once, and the
@@ -392,7 +393,11 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
         *acceptance_blocks,
         "## Receipt",
         f"Your final reply is the receipt. The runtime writes it to {receipt}; do not write that file yourself.",
-        f"First line: `BRIEF {task['id']} | <commit sha or uncommitted> | PASS` or `... | FAIL`.",
+        *([f"This stage is read-only and has no write lease. Review commit {reviewed_commit}, the HEAD of this worktree. "
+           "A PASS that names a different commit, or that reports your own edits, is refused and run again."]
+          if reviewed_commit else []),
+        f"First line: `BRIEF {task['id']} | {(reviewed_commit or '')[:12] or '<commit sha or uncommitted>'} | PASS` "
+        "or `... | FAIL`.",
         "Then one finding per line.",
     ]
     stable = _flatten(stable_blocks)
@@ -476,7 +481,8 @@ def write(run_dir: Path, *, task: dict, role: str, stage: str, attempt: int,
           shared_diff: str | None = None,
           worktree: Path | None = None,
           fold_methodology: bool = False,
-          prior_review_findings: list[str] | None = None) -> tuple[Path, Path]:
+          prior_review_findings: list[str] | None = None,
+          reviewed_commit: str | None = None) -> tuple[Path, Path]:
     """Write the brief for one stage. Returns (brief path, receipt path)."""
     path = brief_path(run_dir, task["id"], stage, attempt)
     receipt = receipt_path(run_dir, task["id"], stage, attempt)
@@ -489,8 +495,33 @@ def write(run_dir: Path, *, task: dict, role: str, stage: str, attempt: int,
                            delta_from=delta_from, service_catalog=service_catalog,
                            shared_diff=shared_diff, worktree=worktree,
                            fold_methodology=fold_methodology,
-                           prior_review_findings=prior_review_findings))
+                           prior_review_findings=prior_review_findings,
+                           reviewed_commit=reviewed_commit))
     return path, receipt
+
+
+# Taken from real PASS receipts of reviewers that edited the files instead of the review (2026-12-02 to 12-24).
+_OWN_EDITS = re.compile(
+    r"\b(files?|chang(es|ed)|modified|summary)\b[^.;]{0,60}\(uncommitted\b(?!\s*[=:]\s*(none|no|0))"
+    r"|\b(left|kept|keep)\b[^.;]{0,40}\buncommitted\b(?!-)"
+    r"|\buncommitted,? (as (required|instructed)|for (the )?runtime|per (the )?(brief|task|runtime))\b"
+    r"|\bI(?:'ve| have)? (edited|modified|fixed|implemented|rewrote|refactored)\b(?! (no|nothing|none|zero|only the scratch)\b)",
+    re.I)
+_SHA = re.compile(r"^[0-9a-f]{7,64}$", re.I)
+
+
+def review_not_done(receipt: Receipt, head: str | None) -> str | None:
+    """Why a review PASS is no evidence of a review of `head`, or None.
+
+    A bare `uncommitted` in the first line is legal: the receipt format allowed it to all stages."""
+    if head and _SHA.match(receipt.sha):
+        short = min(len(head), len(receipt.sha))
+        if head[:short].lower() != receipt.sha[:short].lower():
+            return f"the receipt names commit {receipt.sha[:12]}, not {head[:12]}"
+    for line in receipt.findings:
+        if _OWN_EDITS.search(line):
+            return f"the receipt reports its own edits: {line[:160]}"
+    return None
 
 
 def parse_receipt(path: Path) -> Receipt | None:

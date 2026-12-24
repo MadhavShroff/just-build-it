@@ -415,6 +415,31 @@ SYSTEM_RULES = (
 STABLE_BRIEF_CONTEXT = "The brief follows in the next block. Treat it as the only task."
 
 
+# A brief with a lost section gave 54 empty Gemini receipts (audit R1). Each transport checks the text it sends.
+BRIEF_SECTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("Goal", re.compile(r"^## Goal\s*$", re.M)),
+    ("Step", re.compile(r"^Step \d+\. \S", re.M)),
+    ("Acceptance", re.compile(r"^## Acceptance\s*$", re.M)),
+    ("Receipt", re.compile(r"^## Receipt\s*$", re.M)),
+)
+
+
+def missing_sections(text: str) -> list[str]:
+    """The names of the brief sections that `text` does not hold."""
+    return [name for name, pattern in BRIEF_SECTIONS if not pattern.search(text)]
+
+
+def section_refusal(missing: list[str]) -> str:
+    return f"brief refused: the prompt to the model has no {', '.join(missing)} section"
+
+
+def message_text(message: dict) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    return "\n".join(str(b.get("text") or "") for b in content or () if isinstance(b, dict))
+
+
 def build_system(repo_context: str = "", frozen_contracts: str = "") -> list[dict]:
     """One system block: invariant rules, then repo context, then frozen contracts. No volatile text."""
     parts = [SYSTEM_RULES] + [p for p in (repo_context, frozen_contracts) if p and p.strip()]
@@ -1884,6 +1909,8 @@ class ToolExecutor:
         return target
 
     def _write_target(self, raw: Any) -> tuple[Path, str]:
+        if not self.owns:
+            raise ToolError("write refused: this stage is read-only and has no write lease")
         target = self._resolve(raw)
         rel = target.relative_to(self.root).as_posix()
         if rel == "." or rel == ".git" or rel.startswith(".git/"):
@@ -2084,7 +2111,8 @@ class LiteHarness(ToolExecutor):
                  allowed_commits: bool = False, sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic,
                  services_channel: Path | None = None, services_dir: Path | None = None,
-                 home_allow: tuple[str, ...] = (), acceptance: str | None = None):
+                 home_allow: tuple[str, ...] = (), acceptance: str | None = None,
+                 check_sections: bool = False):
         # Order of 6c037ad: the transport and the checkpoint check come first, so a bad CLAUDE_MUX_HEADERS
         # or checkpoint leaks no shell temp dir.
         http_timeout = float(timeout_sec) if (timeout_sec is not None and float(timeout_sec) > 0) else 3600.0
@@ -2101,6 +2129,7 @@ class LiteHarness(ToolExecutor):
         self.max_turns, self.max_output_tokens, self.effort = max_turns, max_output_tokens, effort
         self.wrap_up_final_turn = wrap_up_final_turn
         self.require_receipt_line = require_receipt_line
+        self.check_sections = check_sections
         self.compact_threshold = compact_threshold_for(model) if compact_threshold is None else int(compact_threshold)
         self.compactions = 0
         self.timeout_sec = timeout_sec
@@ -2184,6 +2213,11 @@ class LiteHarness(ToolExecutor):
                 payload = build_payload(model=self.model, max_tokens=self.max_output_tokens,
                                         effort=self.effort, system=self.system, messages=self._messages,
                                         tools=[] if final_wrap_up else None)
+                if self.check_sections and turn == 1:
+                    sent = [t for t in map(message_text, payload["messages"]) if "Brief:\n" in t]
+                    missing = missing_sections(sent[-1] if sent else "")
+                    if missing:
+                        return self._fail(result, section_refusal(missing), last_text)
                 resp, err = self._call(payload, deadline)
                 if err:
                     return self._fail(result, err[1], last_text, timed_out=err[0] == "timeout",

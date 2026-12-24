@@ -18,7 +18,8 @@ from pathlib import Path
 
 from .harness import (DEFAULT_MAX_OUTPUT_TOKENS, RECEIPT_LINE, SYSTEM_RULES, TOOL_NAMES, BashGuard, HarnessResult,
                       LiteHarness, Usage, add_usage, agent_text_block, authorize_lease_write, build_system,
-                      build_user_content, fence_env, redact, strip_marks, write_receipt)
+                      build_user_content, fence_env, missing_sections, redact, section_refusal, strip_marks,
+                      write_receipt)
 from .mcp_tools import child_pids, is_child_subreaper, set_child_subreaper, set_parent_death_signal
 from jbi.store import now
 from jbi.tracking import Tracking
@@ -539,9 +540,14 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
         before_kids = child_pids()
         reaper_set = set_child_subreaper(True)
         start_text, start_ids = inbox.take() if inbox else ("", [])
+        prompt = brief + (("\n\n" + start_text) if start_text else "")
+        missing = missing_sections(prompt) if spec.get("check_sections") else []
+        if missing:
+            result.exit_code, result.final_text = 1, f"ERROR: {section_refusal(missing)}"
+            return result
         try:
             stream = _CliStream(cli_argv(spec, spec_path, system_text, system_file, shell_parent=shell_root),
-                                str(spec["workdir"]), brief + (("\n\n" + start_text) if start_text else ""))
+                                str(spec["workdir"]), prompt)
         except OSError as exc:
             result.exit_code, result.final_text = 127, f"ERROR: cannot start the claude CLI: {_one_line(exc)}"
             return result
@@ -808,7 +814,7 @@ def main(arguments: list[str]) -> int:
                     services_channel=Path(spec["services_channel"]) if spec.get("services_channel") else None,
                     services_dir=Path(spec["services_dir"]) if spec.get("services_dir") else None,
                     home_allow=tuple(str(x) for x in spec.get("home_allow") or ()),
-                    acceptance=spec.get("acceptance"),
+                    acceptance=spec.get("acceptance"), check_sections=bool(spec.get("check_sections")),
                 )
                 result = harness.run(correction_note + spec["brief"])
                 history = harness.take_messages()

@@ -114,6 +114,8 @@ TRANSIENT_MERGE_INFRA_TOKENS: tuple[str, ...] = (
 )
 
 MERGE_TRANSIENT_BACKOFFS: tuple[float, ...] = (5.0, 15.0, 30.0)
+REVIEW_NOT_DONE = "review not done: "    # a PASS that is no evidence of a review
+REVIEW_RERUNS = 2
 
 
 def _transient_provider_error(detail: str) -> bool:
@@ -1585,12 +1587,14 @@ class Supervisor:
                                         attempt=attempt, provider=provider)
         task = self.store.read(f"/plan/tasks/{task_id}") or {}
         lease = self._task_lease(task_id, cwd)
+        writes = role in ("implement", "bootstrap")    # a reviewer reads; four of them share one worktree
         raw_max_turns = int(rigor.task_timeouts(task)["max_turns"])
         max_turns = (raw_max_turns if role == "implement" else min(raw_max_turns, 16)) if raw_max_turns > 0 else 0
         is_local = str(model or "").startswith("anthropic-local-")
         eff_timeout = float(timeout_sec) if (timeout_sec is not None and float(timeout_sec) > 0) else 0.0
         spec = {"tracking": str(self.tracking.path), "workdir": str(cwd), "model": model,
-                "task_id": task_id, "role": role, "owns": lease["owns"], "session_id": dispatch["session_id"],
+                "task_id": task_id, "role": role, "owns": lease["owns"] if writes else [],
+                "check_sections": role != "bootstrap", "session_id": dispatch["session_id"],
                 "history_session_id": dispatch["history_session_id"],
                 "dispatch_id": dispatch["dispatch_id"], "continuation": dispatch["continuation"],
                 "receipt": str(receipt), "checkpoint": str(base / "checkpoint.json"),
@@ -4154,7 +4158,7 @@ class Supervisor:
                 return True
             stripped = (detail or "").strip()
             if (
-                stripped.startswith("no valid receipt (")
+                stripped.startswith(("no valid receipt (", REVIEW_NOT_DONE))
                 or stripped.startswith("stopped by ")
                 or stripped == "paused by operator"
                 or re.search(r"\(exit [^()\n]+\)\s*$", stripped) is not None
@@ -4501,11 +4505,16 @@ class Supervisor:
                 if prior_review_findings is not None
                 else {}
             )
-            return self._agent_stage_with_choice(
-                task, stage, worktree, findings, state=state, choice=choice,
-                discard=discard, delta_from=delta_from,
-                **extra_kw,
-            )
+            for _ in range(1 + REVIEW_RERUNS):
+                ok, detail, model = self._agent_stage_with_choice(
+                    task, stage, worktree, findings, state=state, choice=choice,
+                    discard=discard, delta_from=delta_from,
+                    **extra_kw,
+                )
+                if not detail.startswith(REVIEW_NOT_DONE):
+                    break
+                self.store.log("task", f"{tid}: {stage.name} {detail[:300]}; no attempt counted", task=tid)
+            return ok, detail, model
         finally:
             slot_lease.release()
 
@@ -4552,6 +4561,7 @@ class Supervisor:
                 with self._shared_diff_lock:
                     self._shared_diff_cache[cache_key] = cached_diff
             shared_diff = cached_diff
+        review_head = wt.head(worktree, "HEAD") if stage.role != "implement" and (worktree / ".git").exists() else None
         fold_meth = bool(stage.name == rigor.REVIEW_CASCADE_STAGE and self._folded_methodology.get(tid, False))
         brief, receipt = briefs.write(self.run_dir, task=task, role=stage.role, stage=stage.name,
                                       attempt=attempt, findings=findings if stage.role == "implement" else None,
@@ -4560,7 +4570,8 @@ class Supervisor:
                                       service_catalog=self._service_catalog(),
                                       shared_diff=shared_diff,
                                       fold_methodology=fold_meth,
-                                      prior_review_findings=prior_review_findings)
+                                      prior_review_findings=prior_review_findings,
+                                      reviewed_commit=review_head)
         job = agents.AgentJob(choice.provider, choice.model, tid, stage.role, worktree, brief, receipt,
                               attempt, tuple(task.get("owns") or ()))
         if choice.provider != "simulator":
@@ -4822,6 +4833,10 @@ class Supervisor:
                 combined = "\n".join([header, *(result.findings or ()), *preserved_ci[:80]])
                 self.store.log("task", f"{tid}: {header}", task=tid)
                 return False, combined, choice.model
+        if stage.role != "implement" and result.passed:
+            not_done = briefs.review_not_done(result, review_head)
+            if not_done:
+                return False, f"{REVIEW_NOT_DONE}{not_done}", choice.model
         self._record_lane_verdict(tid, stage, choice, result.passed, result.findings)
         return result.passed, "\n".join(result.findings), choice.model
 
