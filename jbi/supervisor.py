@@ -3372,6 +3372,11 @@ class Supervisor:
                 synced, sync_findings = self._sync_with_origin_base(
                     tid, worktree, self._sync_base_branch(level)
                 )
+                # A pause can come during the sync. Without this check the next stage started an agent for
+                # the paused task, and that agent held the paths of a waiting task (2026-12-25: S03-B1b).
+                if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
+                    self._task_update(tid, resume_after=stage_name)
+                    return
                 if not synced:
                     findings = [*sync_findings, *[f for f in findings if f not in sync_findings]][:100]
                     stage_name = None
@@ -5916,6 +5921,14 @@ class Supervisor:
             f"({used}/{max_runs}) for {', '.join(norm_files[:5])}",
             task=tid,
         )
+        if is_merge_conflict:
+            # The merge brought new package sources. The agent runs type checks before the merge commit, so
+            # build them now. A package with a conflict cannot build yet.
+            packages = set(wt.WORKSPACE_LIB_PACKAGES) - {f.split("/", 1)[0] for f in norm_files}
+            built = wt.refresh_linked_workspace_dists(
+                worktree, source_root=wt.deps_source_root(self.repo), only_packages=packages)
+            if built:
+                self.store.log("git", f"{tid}: rebuilt for the resolver: {', '.join(built)}", task=tid)
         ok, turn_detail, model_used = self._agent_stage(
             fresh_task,
             resolver_stage,
