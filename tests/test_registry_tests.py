@@ -81,6 +81,12 @@ class RegistryTests(RunFixture):
         self.assertNotEqual(wt.head(tree, "HEAD"), before)
         self.assertEqual(sup._run_acceptance_command.call_count, 2)
 
+    def test_a_file_that_was_dirty_before_the_run_stays(self):
+        sup, tree = self.start()
+        (tree / "keep.tmp").write_text("work")
+        self.assertTrue(sup._run_registry_tests("a", tree, "main")[0])
+        self.assertEqual((tree / "keep.tmp").read_text(), "work")
+
     def test_a_task_outside_the_prefix_runs_no_registry_test(self):
         sup, tree = self.start()
         with mock.patch.object(registry_tests, "run_fenced", side_effect=AssertionError("ran")):

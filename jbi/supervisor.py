@@ -6080,6 +6080,7 @@ class Supervisor:
         changed = wt.git(worktree, "diff", "--name-only", f"{base_ref}...HEAD", check=False).split("\n")
         if not base_sha or not any(changed):
             return True, []
+        was_clean = not wt.dirty_paths(worktree)
         try:
             in_src = any(p.startswith("tangram-backend/nest-backend/src/") for p in changed)
             proven = (P02_CENSUS,) if in_src and self._refresh_p02_snapshot(tid, worktree) else ()
@@ -6091,7 +6092,8 @@ class Supervisor:
             self.store.log("ci", f"{tid}: registry tests did not run: {type(error).__name__}: {error}"[:400], task=tid)
             return True, []
         finally:
-            wt.discard_changes(worktree)
+            if was_clean:                       # drop what a test wrote, never a file that was here before
+                wt.discard_changes(worktree)
         if not ok:
             self.store.log("ci", f"{tid}: {detail.splitlines()[0][:400]}", task=tid)
         return ok, _summarize_findings(detail) if not ok else []
