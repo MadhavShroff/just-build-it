@@ -17,8 +17,8 @@ import time
 from pathlib import Path
 
 from .harness import (DEFAULT_MAX_OUTPUT_TOKENS, RECEIPT_LINE, SYSTEM_RULES, TOOL_NAMES, BashGuard, HarnessResult,
-                      LiteHarness, Usage, add_usage, agent_text_block, authorize_lease_write, build_system,
-                      build_user_content, fence_env, missing_sections, redact, section_refusal, strip_marks,
+                      LiteHarness, QUALITY_ROUNDS, Usage, add_usage, agent_text_block, authorize_lease_write, build_system,
+                      build_user_content, fence_env, missing_sections, quality_message, redact, section_refusal, strip_marks,
                       write_receipt)
 from .mcp_tools import child_pids, is_child_subreaper, set_child_subreaper, set_parent_death_signal
 from jbi.store import now
@@ -111,6 +111,26 @@ def nudge_text(task_id: str) -> str:
             f"When finished, start line 1 with: BRIEF {task_id} | <sha-or-uncommitted> | PASS or FAIL.")
 
 
+def quality_findings(spec: dict) -> list[str]:
+    """The host rules on the files that this implementer changed since `quality_base`. No model is needed."""
+    from jbi import guards, worktrees as wt
+    worktree, base = Path(spec["workdir"]), spec["quality_base"]
+    try:
+        fork = wt.git(worktree, "merge-base", base, "HEAD", check=False).strip() or base
+        changed = [*wt.git(worktree, "diff", "--name-only", fork, check=False).splitlines(), *wt.dirty_paths(worktree)]
+        owned = [p for p in dict.fromkeys(changed) if p and wt.path_owned(p, spec["owns"])]
+        syntax = [error for p in owned if (error := guards.check_syntax(worktree / p))]
+        return [*syntax, *guards.check_code_quality(worktree, owned, base_ref=fork)]
+    except (wt.GitError, OSError) as error:         # the host runs the same rules again after the session
+        print(f"[jbi.lite] task={spec['task_id']} the receipt check did not run: {error}", flush=True)
+        return []
+
+
+def user_event(text: str) -> str:
+    """One user message in the stream-json input form of the CLI."""
+    return json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n"
+
+
 def cli_binary() -> str:
     """The `claude` binary. JBI_CLAUDE_BIN overrides the PATH search."""
     return os.environ.get("JBI_CLAUDE_BIN") or shutil.which("claude") or "claude"
@@ -149,6 +169,8 @@ def cli_argv(spec: dict, spec_path: Path | None, system_text: str, system_file: 
     """The CLI argv. With `tools` false the call names no MCP server and allows no tool."""
     argv = [cli_binary(), "-p", "--model", spec["model"], "--output-format", "stream-json", "--verbose",
             "--tools", "", "--strict-mcp-config"]
+    if tools and spec.get("quality_base"):
+        argv += ["--input-format", "stream-json"]       # stdin stays open for the findings of the host rules
     if tools:
         allowed = ",".join(f"mcp__{MCP_SERVER_NAME}__{name}" for name in TOOL_NAMES)
         argv += ["--mcp-config", mcp_config(spec_path, shell_parent), "--allowedTools", allowed]
@@ -367,7 +389,7 @@ class _CliStream:
 
     `delivered` is True when the whole prompt reached the CLI's stdin."""
 
-    def __init__(self, argv: list[str], cwd: str, prompt: str):
+    def __init__(self, argv: list[str], cwd: str, prompt: str, *, keep_open: bool = False):
         self.proc = subprocess.Popen(argv, cwd=cwd, env=cli_env(), stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
                                      preexec_fn=_cli_preexec, text=True, encoding="utf-8", errors="replace")
@@ -376,12 +398,18 @@ class _CliStream:
         self.delivered = False
         threading.Thread(target=self._pump_out, daemon=True).start()
         threading.Thread(target=self._pump_err, daemon=True).start()
+        self.delivered = self.send(prompt, last=not keep_open)
+
+    def send(self, text: str, *, last: bool) -> bool:
+        """Write to the CLI's stdin. `last` closes it, which ends the session. True when the CLI took the text."""
+        if self.proc.stdin.closed:
+            return False
         try:
-            self.proc.stdin.write(prompt)
-            self.proc.stdin.close()
-            self.delivered = True
+            self.proc.stdin.write(text)
+            self.proc.stdin.close() if last else self.proc.stdin.flush()
+            return True
         except OSError:
-            pass
+            return False
 
     def _pump_out(self) -> None:
         for line in self.proc.stdout:
@@ -546,8 +574,10 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
             result.exit_code, result.final_text = 1, f"ERROR: {section_refusal(missing)}"
             return result
         try:
+            check_receipt = bool(spec.get("quality_base"))
             stream = _CliStream(cli_argv(spec, spec_path, system_text, system_file, shell_parent=shell_root),
-                                str(spec["workdir"]), prompt)
+                                str(spec["workdir"]), user_event(prompt) if check_receipt else prompt,
+                                keep_open=check_receipt)
         except OSError as exc:
             result.exit_code, result.final_text = 127, f"ERROR: cannot start the claude CLI: {_one_line(exc)}"
             return result
@@ -563,6 +593,8 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
         windows: dict[str, dict] = {}
         transcript: list[str] = []
         killed = ""
+        quality_rounds = earlier_turns = 0
+        earlier_usage = Usage()
         next_reap = time.monotonic() + 2.0
         while True:
             if stop_sig:
@@ -614,6 +646,18 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
                     windows[rate["rateLimitType"]] = rate
             elif kind == "result":
                 final_event = event
+                if not check_receipt:
+                    continue
+                order = ""
+                if quality_rounds < QUALITY_ROUNDS and not event.get("is_error"):
+                    order = quality_message(quality_findings(spec), str(event.get("result") or last_text),
+                                            spec["task_id"])
+                if stream.send(user_event(order) if order else "", last=not order) and order:
+                    # The CLI reports each answer apart, so the totals of this run add them up.
+                    quality_rounds += 1
+                    earlier_usage = add_usage(earlier_usage, _cli_usage(event.get("usage")))
+                    earlier_turns += int(event.get("num_turns") or 0)
+                    final_event = None
         settle(stop=bool(killed))
         if stop_sig and not killed:
             killed = "signal"
@@ -625,10 +669,12 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
         except (OSError, ValueError):
             pass
         if final_event is not None:
-            result.usage = _cli_usage(final_event.get("usage"))
+            result.usage = add_usage(earlier_usage, _cli_usage(final_event.get("usage")))
             num_turns = final_event.get("num_turns")
-            if isinstance(num_turns, int) and not isinstance(num_turns, bool) and num_turns > result.turns:
-                result.turns = num_turns
+            if isinstance(num_turns, int) and not isinstance(num_turns, bool):
+                result.turns = max(result.turns, earlier_turns + num_turns)
+        else:
+            result.usage = earlier_usage
 
         def receipt_followups(first_instruction: str) -> str:
             """Up to FOLLOWUP_MAX calls with no tools. Returns the first reply with a valid header, else ''."""
@@ -815,6 +861,7 @@ def main(arguments: list[str]) -> int:
                     services_dir=Path(spec["services_dir"]) if spec.get("services_dir") else None,
                     home_allow=tuple(str(x) for x in spec.get("home_allow") or ()),
                     acceptance=spec.get("acceptance"), check_sections=bool(spec.get("check_sections")),
+                    receipt_check=(lambda: quality_findings(spec)) if spec.get("quality_base") else None,
                 )
                 result = harness.run(correction_note + spec["brief"])
                 history = harness.take_messages()

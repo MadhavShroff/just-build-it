@@ -62,6 +62,8 @@ EPHEMERAL_CACHE_FILES: tuple[str, ...] = (
 FENCE_DETAIL_MAX_CHARS = 1000
 FENCE_DETAIL_MAX_PATHS = 10
 RECEIPT_LINE = re.compile(r"^BRIEF\s+\S+\s*\|\s*(?:[0-9a-f]{7,64}|uncommitted)\s*\|\s*(?:PASS|FAIL)\s*$")
+PASS_LINE = re.compile(r"^BRIEF\s+\S+\s*\|[^|]*\|\s*PASS\s*$")
+QUALITY_ROUNDS = 2          # times that the host rules send an implementer back to work in one session
 COMPACT_PROMPT = (
     "Create a factual technical checkpoint of the work completed in the turns above so execution can continue "
     "cleanly after context compaction without re-reading unchanged files.\n"
@@ -2094,6 +2096,16 @@ class ToolExecutor:
         write_receipt(self.tracking, self.task_id, self.receipt, final_text, self._secrets)
 
 
+def quality_message(findings: list[str], reply: str, task_id: str) -> str:
+    """The next user turn for a PASS that breaks the host rules, or '' when the reply claims no PASS."""
+    lines = reply.strip().splitlines()
+    if not findings or not lines or not PASS_LINE.match(lines[0]):
+        return ""
+    return ("Your receipt says PASS, but the host rules refuse this code. Fix each finding now with your tools. "
+            "Run the acceptance command again. Then send the complete receipt again; line 1 is "
+            f"BRIEF {task_id} | <sha-or-uncommitted> | PASS or FAIL.\n" + "\n".join(findings[:40]))
+
+
 class LiteHarness(ToolExecutor):
     """One agent loop over the raw messages endpoint with six fenced tools and a services tool."""
 
@@ -2112,7 +2124,8 @@ class LiteHarness(ToolExecutor):
                  clock: Callable[[], float] = time.monotonic,
                  services_channel: Path | None = None, services_dir: Path | None = None,
                  home_allow: tuple[str, ...] = (), acceptance: str | None = None,
-                 check_sections: bool = False):
+                 check_sections: bool = False,
+                 receipt_check: Callable[[], list[str]] | None = None):
         # Order of 6c037ad: the transport and the checkpoint check come first, so a bad CLAUDE_MUX_HEADERS
         # or checkpoint leaks no shell temp dir.
         http_timeout = float(timeout_sec) if (timeout_sec is not None and float(timeout_sec) > 0) else 3600.0
@@ -2130,6 +2143,7 @@ class LiteHarness(ToolExecutor):
         self.wrap_up_final_turn = wrap_up_final_turn
         self.require_receipt_line = require_receipt_line
         self.check_sections = check_sections
+        self.receipt_check = receipt_check
         self.compact_threshold = compact_threshold_for(model) if compact_threshold is None else int(compact_threshold)
         self.compactions = 0
         self.timeout_sec = timeout_sec
@@ -2161,6 +2175,7 @@ class LiteHarness(ToolExecutor):
         last_text = ""
         non_receipt_nudges = 0
         truncation_continuations = 0
+        quality_rounds = 0
         tracked_prompt_tokens = 0
         # A review stage inherits the task's file list, so `owns` alone does not mark a writer
         # (2026-12-24: three reviewers passed 190 turns because only `not owns` bounded them).
@@ -2279,6 +2294,16 @@ class LiteHarness(ToolExecutor):
                             tracked_prompt_tokens += max(1, len(nudge) // 4)
                         self._save(turn, last_text)
                         continue
+                    if (self.receipt_check is not None and quality_rounds < QUALITY_ROUNDS
+                            and (self.max_turns <= 0 or turn < self.max_turns)):
+                        order = quality_message(self.receipt_check(), last_text, self.task_id)
+                        if order:
+                            quality_rounds += 1
+                            self._messages.append({"role": "user", "content": [{"type": "text", "text": order}]})
+                            if tracked_prompt_tokens:
+                                tracked_prompt_tokens += max(1, len(order) // 4)
+                            self._save(turn, last_text)
+                            continue
                     result.final_text = last_text
                     self._write_receipt(last_text)
                     if self.on_progress is not None:

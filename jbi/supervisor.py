@@ -1721,6 +1721,10 @@ class Supervisor:
                 "usage_path": str(base / "usage.json")}
         if provider:
             spec["provider"] = provider
+        if role == "implement" and (cwd / ".git").exists():
+            branch = self._sync_base_branch(rigor.effective(task, self.store.read("/config") or {})[0])
+            # The implementer's own session runs the host rules on its receipt, against this commit.
+            spec["quality_base"] = wt.head(cwd, f"origin/{branch}") or wt.head(cwd, branch)
         if str(task.get("acceptance") or "").strip():
             # The agent fence lets this exact command run its interpreter script files (row G).
             spec["acceptance"] = str(task["acceptance"])
