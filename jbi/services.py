@@ -674,6 +674,18 @@ class Gate:
             raise ServiceError(f"GATE refused {name}: {reason}"[:800])
         return str(jid)
 
+    def memory_killed(self, jobs: Iterable[str]) -> set[str]:
+        """The jobs that the kernel stopped at their memory limit. Empty when GATE does not answer."""
+        try:
+            proc = subprocess.run([self.binary, "status", "--json"], capture_output=True, text=True,
+                                  stdin=subprocess.DEVNULL, timeout=30)
+            finished = json.loads(proc.stdout or "{}").get("finished") or []
+        except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
+            return set()
+        wanted = {str(j) for j in jobs}
+        return {str(row.get("id")) for row in finished if isinstance(row, dict)
+                and str(row.get("id")) in wanted and "oom-kill" in str(row.get("verdict") or "")}
+
     def stop(self, job: str) -> tuple[bool, str]:
         try:
             proc = subprocess.run([self.binary, "stop", str(job)], capture_output=True, text=True,
@@ -1073,6 +1085,13 @@ class ServiceManager:
                 self.leases.pop(lease.task)
         rmtree_force(lease.root)
         rmtree_force(lease.sock_dir)
+
+    def memory_killed(self, task: str) -> list[str]:
+        """The services of `task` that ended at their memory limit since they started."""
+        with self._lock:
+            lease = self.leases.get(task)
+            jobs = {r.gate_id: name for name, r in lease.running.items()} if lease else {}
+        return sorted(jobs[j] for j in self.gate.memory_killed(jobs)) if jobs else []
 
     def running(self) -> dict[str, list[str]]:
         """Each task that holds a running service, with the names that run, in start order."""

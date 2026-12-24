@@ -167,6 +167,9 @@ _SESSION_FAULT_RE = re.compile(r"\A\s*(?:ERROR: |HTTP [45]\d\d\b|no valid receip
 _AGENT_AT_FAULT_RE = re.compile(r"unproductive read-only spin|max_turns \d+ reached")
 
 
+SERVICE_MEMORY_KILL = "a service ended at its memory limit during acceptance"
+
+
 def _infra_fault(role: str, detail: str, gates: dict[str, tuple[bool, str]] | None = None) -> str | None:
     """The infrastructure class of a failed stage, or None when the work itself failed (audit R5).
 
@@ -181,7 +184,9 @@ def _infra_fault(role: str, detail: str, gates: dict[str, tuple[bool, str]] | No
     if services_mod.environment_reason(text) == "services did not start":
         return "service did not start"
     if role == "acceptance":
-        return None
+        # Only the host writes line 2. The same words in test output do not count.
+        second = (text.splitlines() + ["", ""])[1]
+        return "service memory limit" if second.startswith(SERVICE_MEMORY_KILL) else None
     failed = [d for ok, d in (gates or {}).values() if not ok] or [text]
     if any(_AGENT_AT_FAULT_RE.search(d) for d in failed):
         return None
@@ -4131,6 +4136,13 @@ class Supervisor:
                     return False, "exit 1\nthe run stopped before acceptance started"
                 result = run_command(acc_argv, cwd=worktree, env=agents.child_env(None, extra=extra),
                                      timeout=acc_timeout, parent_pid=self.parent_pid, groups=self.groups)
+            if names and result.returncode != 0:
+                # A test cannot pass when its server is gone. This is not a failed attempt of the task
+                # (2026-12-25: the UI server of W03-B7b, killed after five of six cases passed).
+                killed = self.services.memory_killed(tid)
+                if killed:
+                    return False, (f"exit {result.returncode}\n{SERVICE_MEMORY_KILL}: {', '.join(killed)}\n"
+                                   f"{result.output[-12000:]}")
         finally:
             if self._task_services(task):
                 try:
