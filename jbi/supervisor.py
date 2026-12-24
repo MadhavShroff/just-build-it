@@ -6362,7 +6362,9 @@ class Supervisor:
         if self.repo is None or bool(self.store.read("/config/dry_run")) or not (worktree / ".git").exists():
             return True, []
         base_ref = f"origin/{merge_base}" if wt.head(worktree, f"origin/{merge_base}") else merge_base
-        base_sha = wt.head(worktree, base_ref)
+        # Compare with the commit that the branch has from the base, not with the newest base. A fix that landed
+        # on develop later made each older branch look guilty (2026-12-25: four tasks after #1367).
+        base_sha = wt.git(worktree, "merge-base", "HEAD", base_ref, check=False)
         changed = wt.git(worktree, "diff", "--name-only", f"{base_ref}...HEAD", check=False).split("\n")
         if not base_sha or not any(changed):
             return True, []
