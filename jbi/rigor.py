@@ -198,10 +198,13 @@ PROFILES: dict[str, dict] = {
 }
 
 ESCALATE_AFTER = 2      # failed attempts before the implementer moves up one tier
-DECISION_AFTER = 5      # consecutive non-advancing failed attempts before asking the user
-MAX_CUMULATIVE_ATTEMPTS = 25   # hard circuit breaker across all pipeline stages
+# Founder order 2026-12-24: a repeated failure must cost fewer tokens. Until that day the numbers
+# were DECISION_AFTER 5, MAX_CUMULATIVE_ATTEMPTS 25 counted from the last operator retry, and
+# FRONTIER_ESCALATION_ATTEMPTS 2. Two operator retries gave task CAL-B2 15 attempts on one rule.
+DECISION_AFTER = 3      # consecutive non-advancing failed attempts before asking the user
+MAX_CUMULATIVE_ATTEMPTS = 8    # hard circuit breaker: failed attempts of one task in total
 MAX_TOTAL_DISPATCHES = 25      # hard task-level dispatch cap (even across provider_outage retries)
-FRONTIER_ESCALATION_ATTEMPTS = 2   # max frontier implement attempts on repeat non-frontier failure
+FRONTIER_ESCALATION_ATTEMPTS = 1   # frontier implement attempts on a repeat non-frontier failure
 CONFLICT_RESOLVER_MAX_ATTEMPTS = 2  # max autonomous conflict-resolver runs per base SHA
 # Frontier escalation ladder (never includes banned gemini-4-carbon-* models).
 FRONTIER_ESCALATION_MODELS: tuple[tuple[str, str], ...] = (

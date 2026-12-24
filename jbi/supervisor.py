@@ -2817,7 +2817,12 @@ class Supervisor:
                     continue
                 if not merge_only and peer_snap.active_leases:
                     peer_hit = peer_coordination.find_peer_lease_conflict(
-                        task_doc.get("owns") or [], peer_snap.active_leases, additive=additive,
+                        task_doc.get("owns") or [],
+                        peer_coordination.blocking_leases(
+                            peer_snap.active_leases, run_name=self.run_dir.name, task_id=tid,
+                            awaiting_review=is_awaiting_review,
+                        ),
+                        additive=additive,
                     )
                     if peer_hit is not None:
                         lease, want, held = peer_hit
@@ -3595,10 +3600,12 @@ class Supervisor:
             blocked_desc = waves.transitive_dependents(self.store.read("/plan") or {}).get(tid, 0)
             frontier_avail = self._frontier_resolver_available()
             high_fanout_blocker = not transient_merge_infra and frontier_avail and blocked_desc >= 5 and (attempts - anchor) >= 2
+            # One stall before DECISION_AFTER, so that a stalled task gets its one frontier attempt
+            # and then stops (2026-12-24: the stop moved from 5 to 3, and the trigger moved with it).
             same_stage_stall = bool(
                 not transient_merge_infra
                 and frontier_avail
-                and stage_stall_count >= 3
+                and stage_stall_count >= max(1, rigor.DECISION_AFTER - 1)
             )
             if frontier_avail and (repeat_sig or same_stage_stall or in_frontier_escalation or high_fanout_blocker):
                 impl_model = (
@@ -3612,7 +3619,8 @@ class Supervisor:
                 can_escalate_to_frontier = (
                     frontier_count < rigor.FRONTIER_ESCALATION_ATTEMPTS
                     and stage_stall_count < rigor.DECISION_AFTER
-                    and (attempts - anchor) < rigor.MAX_CUMULATIVE_ATTEMPTS
+                    # Total failed attempts: an operator retry does not open a new window (2026-12-24).
+                    and attempts < rigor.MAX_CUMULATIVE_ATTEMPTS
                     and (in_frontier_escalation or not _is_frontier_model(impl_model))
                 )
                 if can_escalate_to_frontier:
@@ -3669,7 +3677,12 @@ class Supervisor:
                     self._open_request(tid, attempts, [f"repeat failure signature ({stage.name}): {raw_sig[:200]}", *findings[:9]])
                     self._emit_task_terminal_metrics(tid, "request")
                     return
-            if stage_stall_count >= rigor.DECISION_AFTER or (attempts - anchor) >= rigor.MAX_CUMULATIVE_ATTEMPTS:
+            # The hard breaker counts every failed attempt of the task. An operator retry opens no
+            # new window (founder order 2026-12-24), so a retry past the cap gives one attempt.
+            # A mechanical merge conflict is not a failed attempt, so it never trips the breaker.
+            if not preserve_budget and (
+                stage_stall_count >= rigor.DECISION_AFTER or attempts >= rigor.MAX_CUMULATIVE_ATTEMPTS
+            ):
                 self._open_request(tid, attempts, findings)
                 self._emit_task_terminal_metrics(tid, "request")
                 return
@@ -4789,20 +4802,28 @@ class Supervisor:
                 combined = "\n".join([header, *(result.findings or ()), *preserved_ci[:80]])
                 self.store.log("task", f"{tid}: {header}", task=tid)
                 return False, combined, choice.model
-        if result.passed:
-            self.cooldowns.record_success(choice.provider, choice.model)
-        else:
-            fail_reason = (result.findings[0] if result.findings else "stage failed")[:160]
-            circuit_s = self.cooldowns.record_failure(choice.provider, choice.model, fail_reason)
-            if circuit_s is not None:
-                if hasattr(self, "_persist_cooldowns"):
-                    self._persist_cooldowns()
-                self.store.log(
-                    "cascade",
-                    f"{tid}: {choice.provider}/{choice.model} tripped consecutive-failure circuit breaker ({int(circuit_s)}s)",
-                    task=tid,
-                )
+        self._record_lane_verdict(tid, stage, choice, result.passed, result.findings)
         return result.passed, "\n".join(result.findings), choice.model
+
+    def _record_lane_verdict(self, tid: str, stage: rigor.Stage, choice: models.Choice, passed: bool,
+                             findings: Iterable[str]) -> None:
+        """Feed one valid receipt to the lane circuit breaker.
+
+        A reviewer that returns a valid receipt did its work. Its FAIL verdict is about the code,
+        never about the model, so it must not cool the review lane (2026-12-24: correct FAIL
+        verdicts paused the Opus lane for up to an hour)."""
+        if passed or stage.role in ("review", "security", "verify"):
+            self.cooldowns.record_success(choice.provider, choice.model)
+            return
+        reason = (next(iter(findings), "") or "stage failed")[:160]
+        circuit_s = self.cooldowns.record_failure(choice.provider, choice.model, reason)
+        if circuit_s is not None:
+            self._persist_cooldowns()
+            self.store.log(
+                "cascade",
+                f"{tid}: {choice.provider}/{choice.model} tripped consecutive-failure circuit breaker ({int(circuit_s)}s)",
+                task=tid,
+            )
 
     def _maybe_cool_lane(self, tid: str, choice: models.Choice, session: Session, detail: str) -> exhaustion_mod.ExhaustionEvent | None:
         """Cool a provider/model lane when dispatch failed before productive work or hit a provider limit.

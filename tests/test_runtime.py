@@ -535,11 +535,11 @@ class Failures(RunFixture):
         sup = self.make([task("x")], rigor="vibe")
         sup.start_execution()
         self.assertTrue(wait_for(lambda: self.status("x") == "request", 90))
-        models = [self.store.read(f"/sessions/s-x-implement-{n}/model") for n in range(1, 6)]
-        self.assertEqual(models, ["sim-s", "sim-s", "sim-l", "sim-l", "sim-xl"], "tier escalates after 2 FAILs")
-        request = self.store.read("/requests/r-x-5")
+        models = [self.store.read(f"/sessions/s-x-implement-{n}/model") for n in range(1, 4)]
+        self.assertEqual(models, ["sim-s", "sim-s", "sim-l"], "tier escalates after 2 FAILs")
+        request = self.store.read("/requests/r-x-3")
         self.assertEqual((request["owner"], request["options"]), ("runtime", ["retry", "skip", "pause"]))
-        self.assertEqual(self.store.read("/plan/tasks/x/attempts"), 5)
+        self.assertEqual(self.store.read("/plan/tasks/x/attempts"), 3)
 
 
 class RunChecksNeverMerge(unittest.TestCase):

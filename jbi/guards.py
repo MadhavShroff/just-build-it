@@ -272,8 +272,7 @@ def safe_edit_hint(content: str, old_text: str, filename: str = "file") -> str:
 
 
 # Founder order 2026-12-24: "Lets raise that limit to 200 lines, that 100 is an arbitrary number."
-# The limit was 100 until that day. Task CAL-B2 failed 13 of its 15 attempts on functions of
-# 109 to 137 lines, with no other defect in the code.
+# The limit was 100 until that day.
 MAX_FUNCTION_LINES = 200
 MAX_CYCLOMATIC_COMPLEXITY = 15
 MAX_NEW_FILE_LINES = 450

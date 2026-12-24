@@ -209,10 +209,10 @@ class EnvironmentStopRule(CapabilityBase):
         self.outcome = lambda stage: ((False, "exit 1\nexpected 2, received 3", None)
                                       if stage.name == "acceptance" else (True, "ok", "sim"))
         sup._run_task("T1")
-        self.assertEqual(int(store.read("/plan/tasks/T1/attempts")), 5)
+        self.assertEqual(int(store.read("/plan/tasks/T1/attempts")), 3)
         reqs = self.requests(store)
         self.assertEqual(len(reqs), 1)
-        self.assertEqual(reqs[0]["title"], "T1 failed 5 times")
+        self.assertEqual(reqs[0]["title"], "T1 failed 3 times")
 
 
 if __name__ == "__main__":

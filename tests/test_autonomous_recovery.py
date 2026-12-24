@@ -127,8 +127,9 @@ def _make_supervisor(
 # ---- 1. Automatic Frontier Escalation on Repeat implement Failure ---------------
 
 
-def test_repeat_signature_on_glm_escalates_to_neon_high_up_to_two_times(tmp_path: Path) -> None:
-    assert rigor.FRONTIER_ESCALATION_ATTEMPTS == 2
+def test_repeat_signature_on_glm_escalates_to_neon_high_one_time(tmp_path: Path) -> None:
+    # Founder order 2026-12-24: one frontier attempt on a repeat failure (was 2).
+    assert rigor.FRONTIER_ESCALATION_ATTEMPTS == 1
     _origin, repo, base = _make_repo_with_origin(tmp_path)
     sup, store = _make_supervisor(
         tmp_path,
@@ -153,7 +154,7 @@ def test_repeat_signature_on_glm_escalates_to_neon_high_up_to_two_times(tmp_path
         def fake_agent_stage_with_choice(task, stage, worktree, findings, *, state, choice, discard=True, delta_from=None):
             dispatched.append((choice.provider, choice.model))
             counts_seen.append(int(task.get("frontier_escalation_count", 0) or 0))
-            if len(dispatched) <= 3:
+            if len(dispatched) <= 2:
                 return False, "TypeError: Cannot read properties of undefined (reading 'foo')", choice.model
             return True, "fixed cleanly", choice.model
 
@@ -164,14 +165,13 @@ def test_repeat_signature_on_glm_escalates_to_neon_high_up_to_two_times(tmp_path
 
         sup._run_task_body("T1")
 
-        # Attempts 1 & 2 ran on glm-5-4; attempts 3 & 4 escalated to agy/gemini-4-neon-high.
+        # Attempts 1 & 2 ran on glm-5-4; attempt 3 escalated to agy/gemini-4-neon-high.
         assert dispatched == [
             ("glm", "glm-5-4"),
             ("glm", "glm-5-4"),
             ("agy", "gemini-4-neon-high"),
-            ("agy", "gemini-4-neon-high"),
         ]
-        assert counts_seen == [0, 0, 1, 2]
+        assert counts_seen == [0, 0, 1]
         # Stage advance reset frontier_escalation_count to 0 and never opened a human request.
         assert store.read("/plan/tasks/T1/frontier_escalation_count") == 0
         assert store.read("/plan/tasks/T1/frontier_escalate") is False
@@ -182,7 +182,7 @@ def test_repeat_signature_on_glm_escalates_to_neon_high_up_to_two_times(tmp_path
         sup.tracking.close()
 
 
-def test_repeat_signature_opens_request_after_two_failed_frontier_escalations(tmp_path: Path) -> None:
+def test_repeat_signature_opens_request_after_one_failed_frontier_escalation(tmp_path: Path) -> None:
     _origin, repo, _base = _make_repo_with_origin(tmp_path)
     sup, store = _make_supervisor(
         tmp_path,
@@ -203,20 +203,19 @@ def test_repeat_signature_opens_request_after_two_failed_frontier_escalations(tm
 
         sup._run_task_body("T1")
 
-        # Exactly 2 non-frontier + 2 frontier escalations, then stops (no infinite loop).
+        # Exactly 2 non-frontier + 1 frontier escalation, then stops (no infinite loop).
         assert dispatched == [
             ("glm", "glm-5-4"),
             ("glm", "glm-5-4"),
             ("agy", "gemini-4-neon-high"),
-            ("agy", "gemini-4-neon-high"),
         ]
         assert store.read("/plan/tasks/T1/status") == "request"
-        assert store.read("/plan/tasks/T1/frontier_escalation_count") == 2
+        assert store.read("/plan/tasks/T1/frontier_escalation_count") == 1
         assert store.read("/plan/tasks/T1/frontier_escalate") is False
         requests = store.read("/requests") or {}
         assert len(requests) == 1
         req_body = next(iter(requests.values()))["body"]
-        assert "2 frontier escalations" in req_body
+        assert "1 frontier escalations" in req_body
 
         # Operator retry resets frontier_escalation_count back to 0.
         sup.control("T1", "retry")
@@ -784,14 +783,15 @@ def test_noop_implement_pass_on_prior_ci_red_commit_is_rejected_and_preserves_fi
         sup.tracking.close()
 
 
-def test_distinct_failure_messages_still_escalate_to_frontier_at_stall_3(tmp_path: Path) -> None:
+def test_distinct_failure_messages_still_escalate_to_frontier_at_stall_2(tmp_path: Path) -> None:
+    # Founder order 2026-12-24: the stop is 3 stalls, so the one frontier attempt comes at stall 2.
     _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
     sup, store = _make_supervisor(
         tmp_path,
         repo,
         [{"id": "T1", "title": "T1", "goal": "G", "deps": [], "owns": ["src/t1.ts"], "acceptance": "true"}],
         rigor_level="vibe",
-        name="stall3-frontier",
+        name="stall2-frontier",
         base_branch="develop",
         enable_agy=True,
     )
@@ -805,7 +805,7 @@ def test_distinct_failure_messages_still_escalate_to_frontier_at_stall_3(tmp_pat
 
         def fake_agent_stage_with_choice(task, stage, worktree, findings, *, state, choice, discard=True, delta_from=None, prior_review_findings=None):
             dispatched.append((choice.provider, choice.model))
-            if len(dispatched) <= 3:
+            if len(dispatched) <= 2:
                 return False, distinct_msgs[len(dispatched) - 1], choice.model
             return True, "resolved on frontier escalation", choice.model
 
@@ -815,9 +815,8 @@ def test_distinct_failure_messages_still_escalate_to_frontier_at_stall_3(tmp_pat
 
         sup._run_task_body("T1")
 
-        # 3 distinct failures on glm-5-4 trigger stall>=3 frontier escalation on attempt 4.
+        # 2 distinct failures on glm-5-4 trigger the stall frontier escalation on attempt 3.
         assert dispatched == [
-            ("glm", "glm-5-4"),
             ("glm", "glm-5-4"),
             ("glm", "glm-5-4"),
             ("agy", "gemini-4-neon-high"),

@@ -85,15 +85,15 @@ class StageStallCounterTests(unittest.TestCase):
         _origin, self.repo, self.base = _make_repo_with_origin(self.tmp)
 
     def test_constants_and_stage_index(self) -> None:
-        self.assertEqual(rigor.DECISION_AFTER, 5)
-        self.assertEqual(rigor.MAX_CUMULATIVE_ATTEMPTS, 25)
+        self.assertEqual(rigor.DECISION_AFTER, 3)
+        self.assertEqual(rigor.MAX_CUMULATIVE_ATTEMPTS, 8)
         self.assertLess(rigor.stage_index("high", "implement"), rigor.stage_index("high", "acceptance"))
         self.assertLess(rigor.stage_index("high", "acceptance"), rigor.stage_index("high", "review-cascade"))
         self.assertLess(rigor.stage_index("high", "review-cascade"), rigor.stage_index("high", "dry-run"))
         self.assertLess(rigor.stage_index("high", "dry-run"), rigor.stage_index("high", "merge"))
         self.assertEqual(rigor.stage_index("high", "nonexistent"), -1)
 
-    def test_forward_progress_across_stages_resets_stall_and_completes_past_5_attempts(self) -> None:
+    def test_forward_progress_across_stages_resets_stall_and_completes_past_3_attempts(self) -> None:
         sup, store = _make_supervisor(
             self.tmp,
             self.repo,
@@ -104,13 +104,13 @@ class StageStallCounterTests(unittest.TestCase):
         self.addCleanup(store.close)
         self.addCleanup(sup.tracking.close)
 
-        # Fail twice at each advancing stage (10 total failures > DECISION_AFTER=5), then succeed.
+        # Fail twice at each of 3 advancing stages and once at a 4th (7 failures: more than
+        # DECISION_AFTER=3, fewer than MAX_CUMULATIVE_ATTEMPTS=8), then succeed.
         fail_plan = [
             "implement", "implement",
             "acceptance", "acceptance",
             "review-cascade", "review-cascade",
-            "dry-run", "dry-run",
-            "merge", "merge",
+            "dry-run",
         ]
         attempt_idx = {"n": 0}
 
@@ -131,23 +131,23 @@ class StageStallCounterTests(unittest.TestCase):
 
         task_doc = store.read("/plan/tasks/T1")
         self.assertEqual(task_doc["status"], "merged")
-        self.assertEqual(task_doc["attempts"], 10)
+        self.assertEqual(task_doc["attempts"], 7)
         self.assertLessEqual(task_doc.get("stage_stall_count", 0), 2)
         self.assertEqual(store.read("/requests") or {}, {})
 
-    def test_five_consecutive_non_advancing_failures_open_request(self) -> None:
+    def test_three_consecutive_non_advancing_failures_open_request(self) -> None:
         sup, store = _make_supervisor(
             self.tmp,
             self.repo,
             [{"id": "T1", "title": "T1", "goal": "G", "deps": [], "owns": ["src/t1.ts"], "acceptance": "true"}],
             rigor_level="high",
-            name="stall5",
+            name="stall3",
         )
         self.addCleanup(store.close)
         self.addCleanup(sup.tracking.close)
 
-        # Fail at review-cascade, then regress to acceptance, then implement x3 => 5 non-advancing failures.
-        fail_stages = ["review-cascade", "acceptance", "implement", "implement", "implement"]
+        # Fail at review-cascade, then regress to acceptance, then implement => 3 non-advancing failures.
+        fail_stages = ["review-cascade", "acceptance", "implement"]
         idx = {"n": 0}
 
         def fake_run_stage(task, stage, level, worktree, findings):
@@ -162,27 +162,25 @@ class StageStallCounterTests(unittest.TestCase):
 
         task_doc = store.read("/plan/tasks/T1")
         self.assertEqual(task_doc["status"], "request")
-        self.assertEqual(task_doc["attempts"], 5)
-        self.assertEqual(task_doc["stage_stall_count"], 5)
-        self.assertIsNotNone(store.read("/requests/r-T1-5"))
-        self.assertIsNone(store.read("/requests/r-T1-4"))
+        self.assertEqual(task_doc["attempts"], 3)
+        self.assertEqual(task_doc["stage_stall_count"], 3)
+        self.assertIsNotNone(store.read("/requests/r-T1-3"))
+        self.assertIsNone(store.read("/requests/r-T1-2"))
 
-    def test_hard_circuit_breaker_at_25_cumulative_attempts(self) -> None:
+    def test_hard_circuit_breaker_at_8_total_attempts(self) -> None:
         sup, store = _make_supervisor(
             self.tmp,
             self.repo,
             [{"id": "T1", "title": "T1", "goal": "G", "deps": [], "owns": ["src/t1.ts"], "acceptance": "true"}],
             rigor_level="high",
-            name="circuit25",
+            name="circuit8",
         )
         self.addCleanup(store.close)
         self.addCleanup(sup.tracking.close)
 
         # With high-water stall tracking, oscillating implement <-> review-cascade
-        # halts early at 6 attempts (implement=1, review-cascade=1, then 4 more
-        # non-advancing attempts -> stall=5) instead of burning 25 attempts.
-        # To exercise the 25-attempt cumulative circuit breaker independently,
-        # advance across distinct stages with DECISION_AFTER raised above 25.
+        # halts early at 4 attempts. To exercise the total-attempt circuit breaker
+        # independently, raise DECISION_AFTER above the breaker.
         count = {"n": 0}
         orig_decision_after = rigor.DECISION_AFTER
         rigor.DECISION_AFTER = 100
@@ -200,9 +198,40 @@ class StageStallCounterTests(unittest.TestCase):
 
         task_doc = store.read("/plan/tasks/T1")
         self.assertEqual(task_doc["status"], "request")
-        self.assertEqual(task_doc["attempts"], 25)
+        self.assertEqual(task_doc["attempts"], 8)
         self.assertLess(task_doc["stage_stall_count"], rigor.DECISION_AFTER)
-        self.assertIsNotNone(store.read("/requests/r-T1-25"))
+        self.assertIsNotNone(store.read("/requests/r-T1-8"))
+
+    def test_operator_retry_after_the_hard_breaker_gives_one_attempt(self) -> None:
+        # Founder order 2026-12-24: a retry past the hard breaker is one attempt, never a new
+        # window. Until that day the count started again at each operator retry.
+        sup, store = _make_supervisor(
+            self.tmp,
+            self.repo,
+            [{"id": "T1", "title": "T1", "goal": "G", "deps": [], "owns": ["src/t1.ts"], "acceptance": "true"}],
+            rigor_level="high",
+            name="retry-once",
+        )
+        self.addCleanup(store.close)
+        self.addCleanup(sup.tracking.close)
+
+        orig_decision_after = rigor.DECISION_AFTER
+        rigor.DECISION_AFTER = 100
+        self.addCleanup(setattr, rigor, "DECISION_AFTER", orig_decision_after)
+
+        def fake_run_stage(task, stage, level, worktree, findings):
+            return False, "exit 1\nexpected 2, received 3", "sim-s"
+
+        sup._run_stage = fake_run_stage
+        sup._run_task_body("T1")
+        self.assertEqual(store.read("/plan/tasks/T1/status"), "request")
+        self.assertEqual(store.read("/plan/tasks/T1/attempts"), 8)
+
+        sup.control("T1", "retry")
+        self.assertEqual(store.read("/plan/tasks/T1/status"), "ready")
+        sup._run_task_body("T1")
+        self.assertEqual(store.read("/plan/tasks/T1/status"), "request")
+        self.assertEqual(store.read("/plan/tasks/T1/attempts"), 9)
 
 
 class RichFailureExtractionTests(unittest.TestCase):
@@ -696,7 +725,10 @@ class LeaseAutoWidenAndSiblingWaitTests(unittest.TestCase):
         self.assertEqual(store.read("/plan/tasks/T2/status"), "merged")
         self.assertNotEqual(store.read("/plan/tasks/T2/status"), "failed")
 
-    def test_retry_after_25_attempts_anchors_fresh_circuit_breaker_window(self) -> None:
+    def test_retry_after_the_hard_breaker_grants_one_attempt_that_can_succeed(self) -> None:
+        # Founder order 2026-12-24: an operator retry past the hard breaker opens no new window.
+        # The task gets one attempt, and that attempt can still succeed. Until that day a retry
+        # started the count again, and task CAL-B2 ran 15 attempts on one rule.
         sup, store = _make_supervisor(
             self.tmp,
             self.repo,
@@ -706,24 +738,24 @@ class LeaseAutoWidenAndSiblingWaitTests(unittest.TestCase):
         )
         self.addCleanup(store.close)
         self.addCleanup(sup.tracking.close)
-        sup._task_update("T1", status="request", attempts=25, stage_stall_count=5)
+        sup._task_update("T1", status="request", attempts=rigor.MAX_CUMULATIVE_ATTEMPTS, stage_stall_count=3)
         sup.control("T1", "retry")
         t_after = store.read("/plan/tasks/T1")
-        self.assertEqual(t_after["retry_attempts_anchor"], 25)
+        self.assertEqual(t_after["retry_attempts_anchor"], rigor.MAX_CUMULATIVE_ATTEMPTS)
         self.assertEqual(t_after["stage_stall_count"], 0)
-        n = {"i": 0}
+        self.assertEqual(t_after["status"], "ready")
 
         def fake_stage(task_doc, stage, level, worktree, findings):
-            if stage.role == "implement" and n["i"] == 0:
-                n["i"] += 1
-                return False, "one transient implement error", "sim-s"
+            if stage.role == "merge":
+                store.commit("task.merged", Changes().set("plan", "tasks", "T1", "status", "merged"), {"task": "T1"})
+                return True, "merged", None
             return True, "ok", "sim-s"
 
         sup._run_stage = fake_stage
         sup._run_task_body("T1")
         t_final = store.read("/plan/tasks/T1")
-        self.assertEqual(t_final["attempts"], 26)
-        self.assertNotEqual(t_final["status"], "request")
+        self.assertEqual(t_final["status"], "merged")
+        self.assertEqual(t_final["attempts"], rigor.MAX_CUMULATIVE_ATTEMPTS)
 
     def test_restore_worktree_reattaches_when_task_branch_matches_expected_head_on_detached_tree(self) -> None:
         wt_root = self.tmp / "wts-restore"

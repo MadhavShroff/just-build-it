@@ -167,10 +167,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     model_cmd.add_argument(
         "cascade",
         nargs="*",
-        help="[set|only|show] and 'founder', JSON list, or comma-separated provider/model entries (e.g. glm/anthropic-glm-5-4)",
+        help="[set|only|show] and 'founder', JSON list, or comma-separated provider/model entries (e.g. glm/anthropic-glm-5-4). "
+             "Add @N to cap a lane at N sessions across all runs (e.g. claude/claude-opus-5-6@2)",
     )
     model_cmd.add_argument("--show", action="store_true", help="print the current live cascade and active models")
-    model_cmd.add_argument("--role", default=None, help="comma-separated stage roles (e.g. review,security) to set a role-specific cascade")
+    model_cmd.add_argument("--role", default=None, help="comma-separated stage roles (e.g. review,security) to set a role-specific cascade; 'reviews' names every review role")
     model_cmd.add_argument("--only", action="store_true",
                            help="use ONLY the specified model(s): pause non-listed providers/lanes and stack implement-ahead work")
     model_cmd.add_argument("--until", dest="until", default=None,
@@ -1381,6 +1382,9 @@ def _model_snapshot_dict(snap: dict) -> dict:
     }
 
 
+REVIEW_ROLES = ("review", "security", "test-audit", "methodology-audit", "dry-run")
+
+
 def _model_command(args: argparse.Namespace) -> int:
     """Inspect or live-update the active models for one DAG or all live DAGs seamlessly."""
     tokens = [str(t).strip() for t in (getattr(args, "cascade", None) or []) if str(t).strip()]
@@ -1395,6 +1399,13 @@ def _model_command(args: argparse.Namespace) -> int:
         only_mode = True
         tokens = tokens[1:]
     cascade_str = ",".join(tokens).strip() if tokens else ""
+    caps: dict[str, int] = {}
+    if "@" in cascade_str and not cascade_str.startswith("["):
+        from . import model_slots
+        try:
+            cascade_str, caps = model_slots.split_caps(cascade_str)
+        except ValueError as error:
+            return _fail("payload_invalid", str(error))
 
     run_spec = getattr(args, "run_spec", None)
     run_dir = getattr(args, "run_dir", None)
@@ -1452,7 +1463,11 @@ def _model_command(args: argparse.Namespace) -> int:
     if until_arg:
         req_payload["until"] = str(until_arg)
     if getattr(args, "role", None):
-        req_payload["roles"] = [r.strip() for r in str(args.role).split(",") if r.strip()]
+        named = [r.strip() for r in str(args.role).split(",") if r.strip()]
+        req_payload["roles"] = [r for n in named for r in (REVIEW_ROLES if n.lower() == "reviews" else (n,))]
+    if caps:
+        from . import model_slots
+        model_slots.save_model_caps(caps)      # first, so no new session starts above its cap
 
     results: list[dict] = []
     for rdir, c in targets:

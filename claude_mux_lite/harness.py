@@ -2133,12 +2133,15 @@ class LiteHarness(ToolExecutor):
         non_receipt_nudges = 0
         truncation_continuations = 0
         tracked_prompt_tokens = 0
+        # A review stage inherits the task's file list, so `owns` alone does not mark a writer
+        # (2026-12-24: three reviewers passed 190 turns because only `not owns` bounded them).
+        read_only = bool(self.wrap_up_final_turn or not self.owns)
         turns_since_write = 0
         try:
             turn = 0
             while self.max_turns <= 0 or turn < self.max_turns:
                 turn += 1
-                if self.max_turns <= 0 and self.owns and turns_since_write >= 80:
+                if self.max_turns <= 0 and not read_only and turns_since_write >= 80:
                     return self._fail(
                         result,
                         f"unproductive read-only spin ({turns_since_write} consecutive turns without editing leased files or emitting a receipt)",
@@ -2152,18 +2155,18 @@ class LiteHarness(ToolExecutor):
                         tracked_prompt_tokens += max(1, len(message) // 4)
                 if self.clock() >= deadline:
                     return self._fail(result, "timeout", last_text, timed_out=True, code=124)
-                readonly_spin_wrap = bool(self.max_turns <= 0 and not self.owns and turn >= 48)
+                readonly_spin_wrap = bool(self.max_turns <= 0 and read_only and turn >= 48)
                 final_wrap_up = readonly_spin_wrap or (
                     self.wrap_up_final_turn and self.max_turns >= 4 and turn == self.max_turns
                 )
                 if self.max_turns <= 0 and not final_wrap_up:
-                    if not self.owns and turn == 40:
+                    if read_only and turn == 40:
                         nudge_ro = (
                             "You have completed 40 read-only inspection turns. Finish any final check and emit your "
                             f"BRIEF {self.task_id} | <sha-or-uncommitted> | PASS or FAIL receipt."
                         )
                         self._messages.append({"role": "user", "content": [{"type": "text", "text": nudge_ro}]})
-                    elif self.owns and turns_since_write == 60:
+                    elif not read_only and turns_since_write == 60:
                         nudge_rw = (
                             "You have run 60 consecutive turns without editing any leased file. Apply your fix with "
                             f"edit_file or write_file, or emit your BRIEF {self.task_id} | <sha-or-uncommitted> | PASS or FAIL receipt now."

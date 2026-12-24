@@ -65,6 +65,33 @@ def load_model_caps(caps_file: Path | None = None) -> dict[str, int]:
     return caps
 
 
+def split_caps(spec: str) -> tuple[str, dict[str, int]]:
+    """Split `provider/model@N` entries into the plain cascade and a `{provider/model: N}` map."""
+    entries, caps = [], {}
+    for part in (p.strip() for p in str(spec or "").split(",") if p.strip()):
+        lane, mark, count = part.rpartition("@")
+        if mark:
+            if not count.isdigit() or int(count) < 1 or "/" not in lane:
+                raise ValueError(f"entry {part!r} must read provider/model@N with N of 1 or more")
+            caps[lane.strip().lower()] = int(count)
+            part = lane.strip()
+        entries.append(part)
+    return ",".join(entries), caps
+
+
+def save_model_caps(caps: dict[str, int], caps_file: Path | None = None) -> Path:
+    """Merge `caps` into the caps file with one atomic rename. Every run reads it at each dispatch."""
+    path = caps_file or Path(os.environ.get("JBI_MODEL_CAPS_FILE") or DEFAULT_CAPS_FILE)
+    current = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    if not isinstance(current, dict):
+        raise ValueError(f"{path} does not hold a JSON object")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
+    tmp.write_text(json.dumps({**current, **caps}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
 @dataclass
 class ModelSlotLease:
     """Active concurrency slot lease. Call `release()` (or use `with lease:`) when the stage ends."""
