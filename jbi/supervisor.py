@@ -7270,7 +7270,11 @@ class Supervisor:
                 # Verifier S1: the task thread's finally can release a paused lease at any time. Hold
                 # the lock from the lease check to the release, so the two never interleave.
                 with self._lock:
-                    self._stand_down_task(tid)
+                    try:
+                        self._stand_down_task(tid)
+                    except Exception as error:      # one task must not end the stop of the others
+                        self.store.log("task", f"{tid}: stand-down failed; its work stays in the worktree: "
+                                       f"{type(error).__name__}: {error}", task=tid)
         if mode == "kill":
             self._kill_now()
         else:

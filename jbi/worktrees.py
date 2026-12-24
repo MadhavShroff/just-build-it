@@ -129,6 +129,23 @@ def trusted_git_metadata(workdir: Path, repository: Path | None = None) -> tuple
     raise GitError("trusted Git storage requires the repository path")
 
 
+GIT_LOCK_WAIT_S = 10.0       # a git command in a worktree holds its index for less than this
+
+
+def _run_git(argv: list[str], env: dict) -> subprocess.CompletedProcess:
+    """Run git, and wait for another git command that holds the index of the same worktree.
+
+    Git does nothing when it cannot take `index.lock`, so a second run is safe. Two host threads met here on
+    2026-12-25: one error cancelled a pause, and one ended the stop thread, so systemd killed the run."""
+    deadline = time.monotonic() + GIT_LOCK_WAIT_S
+    while True:
+        proc = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env)
+        if (proc.returncode == 0 or "index.lock': File exists" not in (proc.stderr or "")
+                or time.monotonic() >= deadline):
+            return proc
+        time.sleep(0.2)
+
+
 def trusted_git(git_dir: Path, common_dir: Path, workdir: Path, *args: str,
                 check: bool = True, result: bool = False) -> str | subprocess.CompletedProcess:
     """Run fixed host Git operations on pinned metadata and an empty attribute source."""
@@ -147,7 +164,7 @@ def trusted_git(git_dir: Path, common_dir: Path, workdir: Path, *args: str,
     env["GIT_COMMON_DIR"] = str(Path(common_dir).resolve())
     env["GIT_DIR"] = str(Path(git_dir).resolve())
     env["GIT_WORK_TREE"] = str(Path(workdir).resolve())
-    proc = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env)
+    proc = _run_git(argv, env)
     if result:
         return proc
     if check and proc.returncode != 0:
@@ -161,8 +178,7 @@ def git(repo: Path | str, *args: str, check: bool = True) -> str:
     pinned = _RUNTIME_GIT.get(Path(repo).resolve())
     if pinned is not None:
         return trusted_git(*pinned, Path(repo).resolve(), *args, check=check)
-    result = subprocess.run(["git", *IDENTITY, *HOST_CONFIG, "-C", str(repo), *args],
-                            capture_output=True, text=True, stdin=subprocess.DEVNULL, env=_host_env())
+    result = _run_git(["git", *IDENTITY, *HOST_CONFIG, "-C", str(repo), *args], _host_env())
     if check and result.returncode != 0:
         raise GitError(f"git {' '.join(args)}: {(result.stderr or result.stdout).strip()}")
     if "-z" in args:
