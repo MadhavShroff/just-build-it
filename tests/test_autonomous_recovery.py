@@ -169,7 +169,7 @@ def test_repeat_signature_on_glm_escalates_to_neon_high_one_time(tmp_path: Path)
         assert dispatched == [
             ("glm", "glm-5-4"),
             ("glm", "glm-5-4"),
-            ("agy", "gemini-4-neon-high"),
+            ("claude", "claude-opus-5-6"),
         ]
         assert counts_seen == [0, 0, 1]
         # Stage advance reset frontier_escalation_count to 0 and never opened a human request.
@@ -207,7 +207,7 @@ def test_repeat_signature_opens_request_after_one_failed_frontier_escalation(tmp
         assert dispatched == [
             ("glm", "glm-5-4"),
             ("glm", "glm-5-4"),
-            ("agy", "gemini-4-neon-high"),
+            ("claude", "claude-opus-5-6"),
         ]
         assert store.read("/plan/tasks/T1/status") == "request"
         assert store.read("/plan/tasks/T1/frontier_escalation_count") == 1
@@ -240,6 +240,7 @@ def test_frontier_escalation_falls_back_to_opus_when_neon_high_cooling_never_car
         # Ensure Gemini Carbon is never in the frontier escalation ladder.
         assert all("gemini-4-carbon" not in m.casefold() for _p, m in rigor.FRONTIER_ESCALATION_MODELS)
 
+        sup.cooldowns.mark("claude/claude-opus-5-6", 300.0, reason="429")
         sup.cooldowns.mark("agy/gemini-4-neon-high", 300.0, reason="429")
         choice = sup._select_frontier_choice(store.snapshot()[1])
         assert (choice.provider, choice.model) == ("agy", "claude-opus-5-5-high")
@@ -320,7 +321,7 @@ def test_merge_conflict_materializes_widens_invokes_resolver_and_completes_merge
 
         def fake_agent_stage(task, stage, wt_path, findings, *, discard=True, forced_choice=None, delta_from=None):
             assert forced_choice is not None
-            assert (forced_choice.provider, forced_choice.model) == ("agy", "gemini-4-neon-high")
+            assert (forced_choice.provider, forced_choice.model) == ("claude", "claude-opus-5-6")
             # Merge must be in progress with conflict markers materialized on disk.
             assert wt.merge_in_progress(wt_path)
             assert rc_rel in wt.has_conflict_markers(wt_path, [rc_rel, p02_rel])
@@ -548,8 +549,8 @@ def test_shared_registry_out_of_scope_gap_auto_widens_and_resolves_without_parki
                     "new store requires paired deletion-attestation registry and v33 spec update",
                     "glm-5-4",
                 )
-            # Scope-gap resolver runs on agy/gemini-4-neon-high with both files already widened into owns + lease.
-            assert (forced_choice.provider, forced_choice.model) == ("agy", "gemini-4-neon-high")
+            # Scope-gap resolver runs on claude/claude-opus-5-6 with both files already widened into owns + lease.
+            assert (forced_choice.provider, forced_choice.model) == ("claude", "claude-opus-5-6")
             assert reg_rel in task["owns"]
             assert spec_rel in task["owns"]
             live = [l for l in sup.tracking.fleet()["leases"] if l["task_id"] == "T1" and l["released_at"] is None][0]
@@ -569,7 +570,7 @@ def test_shared_registry_out_of_scope_gap_auto_widens_and_resolves_without_parki
 
         assert len(calls) == 2
         assert calls[0][:2] == ("glm", "glm-5-4")
-        assert calls[1][:2] == ("agy", "gemini-4-neon-high")
+        assert calls[1][:2] == ("claude", "claude-opus-5-6")
         assert reg_rel in store.read("/plan/tasks/T1/owns")
         assert spec_rel in store.read("/plan/tasks/T1/owns")
         sup._open_request.assert_not_called()
@@ -624,7 +625,7 @@ def test_shared_registry_out_of_scope_waits_for_sibling_lease_without_parking(tm
 
         def fake_agent_stage(task, stage, wt_path, findings, *, discard=True, forced_choice=None, delta_from=None):
             assert forced_choice is not None
-            assert (forced_choice.provider, forced_choice.model) == ("agy", "gemini-4-neon-high")
+            assert (forced_choice.provider, forced_choice.model) == ("claude", "claude-opus-5-6")
             assert reg_rel in task["owns"]
             return True, "updated shared registry after sibling release", forced_choice.model
 
@@ -685,7 +686,7 @@ def test_merge_resolves_origin_conflict_and_proceeds_to_handover(tmp_path: Path)
         origin_tip = _advance_origin(tmp_path, origin, p02_rel, "export const snap = 'origin';\n", branch="develop")
 
         def resolving_agent(task, stage, wt_path, findings, *, discard=True, forced_choice=None, delta_from=None):
-            assert (forced_choice.provider, forced_choice.model) == ("agy", "gemini-4-neon-high")
+            assert (forced_choice.provider, forced_choice.model) == ("claude", "claude-opus-5-6")
             assert wt.merge_in_progress(wt_path)
             (wt_path / p02_rel).write_text("export const snap = 'merged';\n", encoding="utf-8")
             return True, "resolved p02 conflict", forced_choice.model
@@ -819,7 +820,7 @@ def test_distinct_failure_messages_still_escalate_to_frontier_at_stall_2(tmp_pat
         assert dispatched == [
             ("glm", "glm-5-4"),
             ("glm", "glm-5-4"),
-            ("agy", "gemini-4-neon-high"),
+            ("claude", "claude-opus-5-6"),
         ]
         sup._merge.assert_called_once()
     finally:

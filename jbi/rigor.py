@@ -208,6 +208,7 @@ FRONTIER_ESCALATION_ATTEMPTS = 1   # frontier implement attempts on a repeat non
 CONFLICT_RESOLVER_MAX_ATTEMPTS = 2  # max autonomous conflict-resolver runs per base SHA
 # Frontier escalation ladder (never includes banned gemini-4-carbon-* models).
 FRONTIER_ESCALATION_MODELS: tuple[tuple[str, str], ...] = (
+    ("claude", "claude-opus-5-6"),
     ("agy", "gemini-4-neon-high"),
     ("agy", "claude-opus-5-5-high"),
 )
@@ -293,6 +294,8 @@ def effort_for(role: str, task: dict | None = None, attempts: int = 0, model: st
     if str(model or "").startswith("anthropic-local-"):
         return "xhigh"
     base = EFFORT_BY_ROLE.get(role, "medium")
+    if role == "implement" and model == "claude-opus-5-6":
+        return "medium"                        # founder order 2026-12-24, also on a retry
     if role == "implement" and attempts >= ESCALATE_AFTER and base in ("low", "medium"):
         return "high"
     return base

@@ -309,12 +309,26 @@ _BLOCKING_SEVERITY_RE = re.compile(
 )
 
 
+_NEGATED_SEVERITY_RE = re.compile(
+    r"\b(?:non|not|no|zero|0|without(?: any)?)[ -]+(?:(?:critical|high|blockers?|blocking)(?:\s*(?:/|,|or|and)\s*)?)+",
+    re.IGNORECASE,
+)
+_BLOCKING_WORD_RE = re.compile(
+    r"\b(?:CRITICAL|HIGH|BLOCKERS?|BLOCKING)\b|(?i:\bblocking\b|\(high\)|\bblockers?\b)"
+)
+
+
 def _has_blocking_severity(detail: str) -> bool:
     """True when gate failure text reports CRITICAL/HIGH/BLOCKER findings or an execution error."""
     text = str(detail or "").strip()
     if not text:
         return True
     if _BLOCKING_SEVERITY_RE.search(text):
+        return True
+    # Reviewers also write "HIGH, correctness", "HIGH | spec", "**Blocking**" and "FINDING [blocking]".
+    # Until 2026-12-24 those passed as advisory notes. Only a negated mention is not a finding.
+    claims = _NEGATED_SEVERITY_RE.sub(" ", text)
+    if _BLOCKING_WORD_RE.search(claims):
         return True
     # Only downgrade to advisory when the gate explicitly tagged MEDIUM/LOW/NIT/INFO
     # findings without any CRITICAL/HIGH/BLOCKER marker.
@@ -396,6 +410,7 @@ def _is_frontier_model(model: str | None) -> bool:
         "gemini-4-neon-high",
         "claude-opus-5-5-high",
         "claude-opus-5-5",
+        "claude-opus-5-6",
     )
 
 
@@ -4372,6 +4387,7 @@ class Supervisor:
                 [(c.provider, c.model) for c in candidates],
                 task_id=tid,
                 run_id=run_id,
+                role="implement",
             )
             if acquired is not None:
                 idx, lease = acquired
@@ -4435,6 +4451,7 @@ class Supervisor:
                 [(c.provider, c.model) for c in candidates],
                 task_id=tid,
                 run_id=run_id,
+                role=role,
             )
             if acquired is not None:
                 idx, lease = acquired
@@ -4460,6 +4477,7 @@ class Supervisor:
         if forced_choice is not None:
             slot_lease = self.model_slots.try_acquire(
                 forced_choice.provider, forced_choice.model, task_id=tid, run_id=run_id,
+                role=stage.role,
             )
             if slot_lease is not None:
                 choice = forced_choice

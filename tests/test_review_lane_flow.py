@@ -87,8 +87,9 @@ def test_one_model_command_sets_the_review_models_and_their_caps(tmp_path, monke
     assert payload["cascade"] == "claude/claude-opus-5-6,agy/gemini-4-neon-xhigh"
     assert payload["roles"] == list(cli.REVIEW_ROLES)
     pool = model_slots.ModelSlotPool()
-    assert pool.cap_for("claude", "claude-opus-5-6") == ("claude/claude-opus-5-6", 2)
-    assert pool.cap_for("agy", "gemini-4-neon-xhigh") == ("agy/gemini-4-neon-xhigh", 4)
+    assert pool.cap_for("claude", "claude-opus-5-6", "security") == ("reviews:claude/claude-opus-5-6", 2)
+    assert pool.cap_for("agy", "gemini-4-neon-xhigh", "review") == ("reviews:agy/gemini-4-neon-xhigh", 4)
+    assert pool.cap_for("claude", "claude-opus-5-6", "implement") is None
     assert pool.cap_for("agy", "gemini-4-neon-high") == ("agy", 4)
 
 
@@ -109,3 +110,64 @@ def test_a_retry_brief_keeps_its_findings_when_the_size_limit_cuts_it() -> None:
     assert "complexity 23 (max 15)" in text and "await inside loop" in text
     assert "contract line 0" in text and "## Receipt" in text
     assert len(text.splitlines()) <= briefs.MAX_LINES
+
+
+def test_real_reviewer_spellings_of_a_blocker_never_pass_as_advice() -> None:
+    for text in ("1. HIGH, correctness: x. 3. MEDIUM: y", "HIGH | correctness | UNRESOLVED. LOW | z",
+                 "**Blocking**\n- HIGH, goal not met. LOW nit", "BLOCKING [a.tsx] T14. MEDIUM b",
+                 "FINDING [blocking] W03. low", "FINDING 1 (high) scope. (low) nit"):
+        assert supervisor._has_blocking_severity(text), text
+    for text in ("No HIGH findings. 1. MEDIUM: rename", "Non-blocking: LOW nit",
+                 "no CRITICAL/HIGH findings, MEDIUM only", "MEDIUM: a high-contrast colour"):
+        assert not supervisor._has_blocking_severity(text), text
+
+
+def _resumed(tmp_path, task: dict, sessions: dict) -> dict:
+    from jbi import cli
+    from jbi.store import Store
+    base = {"id": "T", "status": "paused", "deps": [], "commit": "abc", "attempts": 1, "rigor": "high"}
+    store = Store(tmp_path / "run.db", {
+        "run": {}, "config": {"rigor": "high", "profile": "balanced"}, "accounts": {}, "requests": {},
+        "log": [], "timeline": [], "sessions": sessions, "plan": {"order": ["T"], "tasks": {"T": {**base, **task}}}})
+    try:
+        cli.prepare_resume(store, offline=True)
+        return store.read("/plan/tasks/T")
+    finally:
+        store.close()
+
+
+PASSED = {"implement": {"status": "passed"}, "acceptance": {"status": "passed"}}
+
+
+def test_a_restart_during_a_fix_runs_the_fix_again(tmp_path) -> None:
+    cut = {"s": {"task": "T", "role": "implement", "status": "failed", "started": "2"}}
+    for n, stage in enumerate(("implement", "review-cascade")):
+        (tmp_path / str(n)).mkdir()
+        got = _resumed(tmp_path / str(n), {"stage": stage, "stages": PASSED, "resume_after": "acceptance" if n else None}, cut)
+        assert (got["status"], got["resume_after"]) == ("ready", None)
+
+
+def test_a_restart_after_a_rejected_review_runs_the_fix(tmp_path) -> None:
+    bad = {**PASSED, "review-cascade": {"status": "failed", "reviewed_commit": "abc"}}
+    assert _resumed(tmp_path, {"stage": "review-cascade", "stages": bad}, {})["resume_after"] is None
+
+
+def test_a_restart_during_a_review_keeps_the_finished_fix(tmp_path) -> None:
+    old = {**PASSED, "review-cascade": {"status": "failed", "reviewed_commit": "old"}}
+    assert _resumed(tmp_path, {"stage": "review-cascade", "stages": old}, {})["resume_after"] == "acceptance"
+
+
+def test_reviews_and_implementation_of_one_model_have_separate_slots(tmp_path) -> None:
+    from jbi import model_slots
+    lane = "claude/claude-opus-5-6"
+    pool = model_slots.ModelSlotPool(tmp_path, caps_override={f"reviews:{lane}": 1, f"implement:{lane}": 1})
+    a = pool.try_acquire(*LANE, role="review")
+    assert a and pool.try_acquire(*LANE, role="security") is None
+    b = pool.try_acquire(*LANE, role="implement")
+    assert b and pool.try_acquire(*LANE, role="implement") is None
+    a.release(), b.release()
+
+
+def test_opus_implements_at_medium_effort_on_each_attempt() -> None:
+    assert {rigor.effort_for("implement", attempts=n, model=LANE[1]) for n in (0, 2, 7)} == {"medium"}
+    assert rigor.effort_for("review", model=LANE[1]) == "high"

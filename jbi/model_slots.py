@@ -65,6 +65,12 @@ def load_model_caps(caps_file: Path | None = None) -> dict[str, int]:
     return caps
 
 
+def role_group(role: str) -> str:
+    """The cap group of a stage role: `implement`, `reviews` for each other role, or "" for none."""
+    text = str(role or "").strip().lower()
+    return text if text in ("", "implement") else "reviews"
+
+
 def split_caps(spec: str) -> tuple[str, dict[str, int]]:
     """Split `provider/model@N` entries into the plain cascade and a `{provider/model: N}` map."""
     entries, caps = [], {}
@@ -137,19 +143,25 @@ class ModelSlotPool:
             return dict(self.caps_override)
         return load_model_caps(self.caps_file)
 
-    def cap_for(self, provider: str, model: str) -> tuple[str, int] | None:
-        """Return (canonical_key, cap) when `provider`/`model` is capped, else None."""
+    def cap_for(self, provider: str, model: str, role: str = "") -> tuple[str, int] | None:
+        """Return (canonical_key, cap) when `provider`/`model` is capped, else None.
+
+        A cap with a role prefix (`implement:claude/x` or `reviews:claude/x`) has its own slots and
+        wins over the plain cap, so reviews and implementation of one model never share slots."""
         caps = self.caps()
         p = str(provider or "").strip().lower()
         m = str(model or "").strip().lower()
-        for key in (f"{p}/{m}", m, p):
+        group = role_group(role)
+        named = (f"{group}:{p}/{m}",) if group else ()
+        for key in (*named, f"{p}/{m}", m, p):
             if key and key in caps and caps[key] > 0:
                 return key, int(caps[key])
         return None
 
-    def try_acquire(self, provider: str, model: str, *, task_id: str = "", run_id: str = "") -> ModelSlotLease | None:
+    def try_acquire(self, provider: str, model: str, *, task_id: str = "", run_id: str = "",
+                    role: str = "") -> ModelSlotLease | None:
         """Acquire one non-blocking slot for `provider`/`model`, or return None when all slots are held."""
-        entry = self.cap_for(provider, model)
+        entry = self.cap_for(provider, model, role)
         if entry is None:
             return ModelSlotLease(provider=provider, model=model, slot=None, fd=None, path=None)
         canon_key, cap = entry
@@ -203,6 +215,7 @@ class ModelSlotPool:
         *,
         task_id: str = "",
         run_id: str = "",
+        role: str = "",
     ) -> tuple[int, ModelSlotLease] | None:
         """Atomically acquire a slot on the first available `(provider, model)` in priority order.
 
@@ -211,7 +224,7 @@ class ModelSlotPool:
         with a free slot (or no cap), or `None` when every candidate is currently at cap.
         """
         for idx, (provider, model) in enumerate(candidates):
-            lease = self.try_acquire(provider, model, task_id=task_id, run_id=run_id)
+            lease = self.try_acquire(provider, model, task_id=task_id, run_id=run_id, role=role)
             if lease is not None:
                 return idx, lease
         return None

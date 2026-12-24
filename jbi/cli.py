@@ -392,6 +392,24 @@ def latest_run_dir() -> Path:
     return runs[-1]
 
 
+def _implement_is_due(store: Store, tid: str, task: dict) -> bool:
+    """True when the interrupted task owes an implement session.
+
+    The recorded stage results are those of the last attempt. Without this test a restart during a
+    fix read "implement passed", skipped the fix and reviewed the rejected commit again (2026-12-24)."""
+    if task.get("stage") == "implement":
+        return True
+    own = [s for s in (store.read("/sessions") or {}).values()
+           if isinstance(s, dict) and s.get("task") == tid and s.get("started")]
+    last = max(own, key=lambda s: str(s["started"]), default=None)
+    if last and last.get("role") == "implement" and last.get("status") != "ended":
+        return True
+    commit = task.get("commit")
+    return bool(commit) and task.get("resume_after") is None and any(
+        s.get("status") == "failed" and s.get("reviewed_commit") == commit
+        for s in (task.get("stages") or {}).values() if isinstance(s, dict))
+
+
 def prepare_resume(store: Store, *, offline: bool = False) -> list[str]:
     """Reconcile stored task states so an interrupted run continues cleanly on reopen."""
     from . import resume as resume_mod
@@ -474,13 +492,15 @@ def prepare_resume(store: Store, *, offline: bool = False) -> list[str]:
             continue                          # a pending_deps hold waits for its outside task, also across a restart
         if status in ("running", "verifying", "queued", "merging", "paused"):
             resume_after = task.get("resume_after")
-            if resume_after is None:
+            if _implement_is_due(store, tid, task):
+                resume_after = None
+            elif resume_after is None:
                 level, _ = rigor.effective(task, config)
                 stages = task.get("stages") or {}
                 last_passed: str | None = None
                 for stage in rigor.pipeline(level):
-                    if stage.role == "merge":
-                        break
+                    if stage.role == "merge" or stage.name == task.get("stage"):
+                        break                 # the stage in flight did not finish
                     if (stages.get(stage.name) or {}).get("status") == "passed":
                         last_passed = stage.name
                     else:
@@ -1467,6 +1487,9 @@ def _model_command(args: argparse.Namespace) -> int:
         req_payload["roles"] = [r for n in named for r in (REVIEW_ROLES if n.lower() == "reviews" else (n,))]
     if caps:
         from . import model_slots
+        groups = {model_slots.role_group(r) for r in req_payload.get("roles") or ()}
+        if groups:                             # a role cascade caps only the sessions of that role
+            caps = {f"{g}:{lane}": n for g in groups for lane, n in caps.items()}
         model_slots.save_model_caps(caps)      # first, so no new session starts above its cap
 
     results: list[dict] = []
