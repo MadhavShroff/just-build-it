@@ -14,7 +14,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Callable
 
-from . import architecture, ci_adapter, dag_loader, planner, providers, protocol, stack, waves
+from . import architecture, ci_adapter, dag_lint, dag_loader, planner, providers, protocol, stack, waves
 from .contracts import Runtime
 from .llm import Completer, CompletionError
 from .protocol import ProtocolError
@@ -560,6 +560,9 @@ class Engine:
                 raise ProtocolError("conflict", f"{dep} has started; only a blocked task can wait for a new task", task=dep)
         try:
             dag_loader.validate_strict_spec([spec])
+            size = dag_lint.task_size([spec])
+            if any(f.code == "L033" for f in size):
+                raise ValueError(dag_lint.describe(size))
             merged = [{**t, "deps": [*t["deps"], tid]} if t["id"] in dependents else t for t in tasks.values()]
             waves.validate([*merged, spec])
             new = waves.normalize(spec)
@@ -576,7 +579,8 @@ class Engine:
         changes.set("plan", "order", [*(plan.get("order") or []), tid]).set("plan", "waves", groups)
         for dep in dependents:
             changes.set("plan", "tasks", dep, "deps", [*tasks[dep]["deps"], tid])
-        self.store.log("config", f"{tid}: added to the plan: {reason[:200]}", extra=changes, etype="task.amend", task=tid)
+        self.store.log("config", f"{tid}: added to the plan: {reason[:200]}"
+                       + "".join(f" ({f.line()})" for f in size), extra=changes, etype="task.amend", task=tid)
         if self.runtime and self.store.read("/run/phase") == "execute":
             self.runtime.wake()
 

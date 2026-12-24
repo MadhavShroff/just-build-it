@@ -563,6 +563,8 @@ def refuse_lint_errors(doc: dict[str, Any], **kwargs: Any) -> list:
     """Raise `Invalid` naming each lint ERROR (rule id and path); return the warnings."""
     from . import dag_lint
     errors, warnings = lint_document(doc, **kwargs)
+    for finding in dag_lint.task_size(doc["tasks"]):
+        (errors if dag_lint.severity(finding, 1) == dag_lint.ERROR else warnings).append(finding)
     if errors:
         raise Invalid(dag_lint.describe(errors), lint=[f.line() for f in errors])
     return warnings

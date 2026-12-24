@@ -51,6 +51,9 @@ Checks (each finding carries its code):
   L029 feature-orphan-task     A task in this DAG is not covered by any declared feature.
   L030 feature-external-dep    A task depends on an external task id not listed in completed_deps.
   L031 prereq-missing          A declared founder prerequisite (key, env var, or console setup) is not ready.
+  L033 task-too-large          A NEW task owns more than 12 paths and gives no `size_reason`.
+  L034 task-large              (warning) A NEW task owns more than 8 paths. L033 and L034 never run on a
+                         stored plan (`task_size`), so a plan that already runs still resumes.
   R15 (docs/DAG-WRITER-REQUIREMENTS.md): L019, L020, L022, L023, L024 are errors on v2 and warnings on v1;
   L021 and L025 are warnings on both. `jbi dag-lint --questions` turns L020 to L023 into founder questions.
 
@@ -107,8 +110,9 @@ class Finding:
 
 ERROR, WARNING = "error", "warning"
 _V2_ERRORS = {"L001", "L003", "L004", "L005", "L006", "L016", "L017", "L018",
-              "L019", "L020", "L022", "L023", "L024", "L027", "L028", "L029", "L030", "L031"}
-_V1_ERRORS = {"L005", "L016", "L018", "L027", "L028", "L029", "L030", "L031"}
+              "L019", "L020", "L022", "L023", "L024", "L027", "L028", "L029", "L030", "L031", "L033"}
+_V1_ERRORS = {"L005", "L016", "L018", "L027", "L028", "L029", "L030", "L031", "L033"}
+OWNS_WARN, OWNS_MAX = 8, 12
 _FORBIDDEN_ACCEPTANCE_ENV_RE = re.compile(
     r"(?:^|[\s;&|(])(NODE_OPTIONS|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_INSERT_LIBRARIES)\s*=",
 )
@@ -1009,6 +1013,21 @@ def god_file_warnings(task: dict[str, Any]) -> list[Finding]:
     return findings
 
 
+def task_size(tasks: Iterable[dict[str, Any]]) -> list[Finding]:
+    """L033 and L034: the number of owned paths of each NEW task. A large task fails more often (audit Q6)."""
+    findings: list[Finding] = []
+    for task in tasks:
+        count = len(task.get("owns") or ())
+        why = str(task.get("size_reason") or "").strip()
+        if count > OWNS_MAX and not why:
+            findings.append(Finding("L033", str(task["id"]), f"the task owns {count} paths (limit {OWNS_MAX}); "
+                                    "split it, or write why it cannot be split in `size_reason`"))
+        elif count > OWNS_WARN:
+            findings.append(Finding("L034", str(task["id"]), f"the task owns {count} paths (advice: {OWNS_WARN} or fewer)"
+                                    + (f"; reason: {why}" if why else "")))
+    return findings
+
+
 def lint_tasks(
     tasks_list: list[dict[str, Any]],
     tree: Tree,
@@ -1280,6 +1299,7 @@ def lint_document_findings(source: str | Path, *, repo: Path | None = None,
         pending_deps=doc.get("pending_deps"),
     )
     findings.extend(lint_prereqs(source))
+    findings.extend(task_size(doc["tasks"]))
     return int(doc.get("schemaVersion") or 1), findings
 
 
@@ -1289,7 +1309,7 @@ def lint(source: str | Path, *, repo: Path | None = None, base: str | None = Non
 
 def add_parser(subparsers: Any) -> Any:
     """Register `jbi dag-lint` on the main CLI."""
-    p = subparsers.add_parser("dag-lint", help="check a DAG against its base commit (rules L001 to L030)")
+    p = subparsers.add_parser("dag-lint", help="check a DAG against its base commit (rules L001 to L034)")
     _arguments(p)
     return p
 

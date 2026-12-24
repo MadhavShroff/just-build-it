@@ -55,6 +55,7 @@ The loader validates file syntax, schema fields, identifier syntax, owned paths,
 | `contracts` | JSON | `list[str]` | Optional | Exact interfaces, ports, collections, indexes, and HTTP routes implemented in this batch. |
 | `invariants` | JSON | `list[str]` | Optional | Security, transaction, authority, and failure-handling invariants enforced in this batch. |
 | `test_cases` | JSON | `list[str]` | Optional | EARS test case IDs and required assertions covered by this batch. |
+| `size_reason` | JSON | `str` | Optional | Why a task with more than 12 owned paths cannot be split. A new task without it is refused (L033). |
 | `done_criteria` | JSON | `list[str]` | Optional | Explicit completion checklist and forbidden shortcuts for this batch. |
 | `subtasks` / `batches` | JSON | `list[object]` | Optional | Ordered child batch tasks inside a parent node. |
 

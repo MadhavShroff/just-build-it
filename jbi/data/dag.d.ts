@@ -182,6 +182,7 @@ export interface Task {
   notes?: Text;
   needs_env?: Array<Text>;
   ci_machinery?: boolean;
+  size_reason?: Text;
 }
 
 export interface Dag {

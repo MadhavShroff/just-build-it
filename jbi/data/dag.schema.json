@@ -277,7 +277,9 @@
         "needs_env": {"type": "array", "items": {"$ref": "#/$defs/text"},
                       "description": "Names of environment variables that hold real credentials. The run parks the task until each is set (L023)."},
         "ci_machinery": {"type": "boolean",
-                         "description": "True when the task owns CI gate machinery: scripts/ci, scripts/lib/ci-*, .github/** or jest projects (L024)."}
+                         "description": "True when the task owns CI gate machinery: scripts/ci, scripts/lib/ci-*, .github/** or jest projects (L024)."},
+        "size_reason": {"$ref": "#/$defs/text",
+                        "description": "Why a task with more than 12 owned paths cannot be split (L033)."}
       }
     }
   }

@@ -46,7 +46,7 @@ OPTIONAL_TASK_META = (
     # not edit, and the just-in-time steps file. The brief and the verifier read them.
     "owns_spec", "creates", "distinct_from", "behaviours", "read_only", "steps", "tier2",
     "tier", "size", "epic", "kind",
-    "hold", "needs_env", "notes", "ci_machinery",
+    "hold", "needs_env", "notes", "ci_machinery", "size_reason",
 )
 
 

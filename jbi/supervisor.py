@@ -1018,6 +1018,7 @@ def _extract_shared_registry_oos_paths(
 
 STANDDOWN_WAIT = 20.0
 TICK = 1.0
+MODEL_WAIT_LEASE_S = 3600.0        # a task that waits longer for a model releases its paths
 CLOSE_WAIT = 10.0                 # a window close is verified within this time, not assumed
 STAGE_STATUS = {"implement": "running", "merge": "queued"}
 WINDOW_NAME = re.compile(r"^[a-z0-9-]+-wave\d+-task\d+-[a-z-]+$")    # REQUIREMENT 1.2
@@ -1163,6 +1164,8 @@ class Session:
 
 
 class Supervisor:
+    _model_wait_from: dict[str, float] = {}     # task -> when this process first saw it wait for a model
+
     def __init__(self, store: Store, hooks: Hooks, run_dir: Path, repo: Path | None = None, *,
                  parent_pid: int | None = None, use_tmux: bool = True,
                  ci_service: str = "ci-conductor", ci_adapter: ci_mod.CIAdapter | None = None,
@@ -2928,8 +2931,11 @@ class Supervisor:
                 max_load_per_cpu=float(config.get("max_load_per_cpu") or 0.0),
                 min_free_mem_mb=int(config.get("min_free_mem_mb") or 0),
             )
+            self._release_long_model_waits(plan)
             if admit_err:
+                self._record_not_started(plan, dict.fromkeys(waves.ready_tasks(plan), "the host has no free capacity"))
                 return
+            waits: dict[str, str] = {}      # task -> why this pass does not start it
             running = [t for t, th in self._running.items() if th.is_alive()]
             active_running = [
                 t for t in running
@@ -2961,15 +2967,23 @@ class Supervisor:
             )
             ready_candidates = waves.prioritize_ready(plan, config=config)
             candidates = list(dict.fromkeys([*awaiting_candidates, *ready_candidates]))
+            for tid in waves.ready_tasks(plan):
+                if tid not in candidates:
+                    waits[tid] = "an earlier wave is not finished"
             for tid in candidates:
+                if tid in running:
+                    continue
                 task_doc = plan["tasks"][tid]
                 if time.time() < float(task_doc.get("infra_retry_at") or 0):
+                    waits[tid] = "an infrastructure fault: a retry is scheduled"
                     continue
                 is_awaiting_review = task_doc.get("status") == "awaiting_review"
                 merge_only = self._is_merge_only(tid, task_doc, config)
                 if not merge_only and len(active_running) >= config["max_sessions"]:
+                    waits[tid] = f"all {config['max_sessions']} session places are in use"
                     continue
                 if quota_paused and not merge_only:
+                    waits[tid] = "no model has quota"
                     continue
                 if not merge_only and is_awaiting_review:
                     wt_cand = self.run_dir / "worktrees" / tid
@@ -2979,13 +2993,16 @@ class Supervisor:
                         config,
                         worktree=wt_cand if (wt_cand / ".git").exists() else None,
                     ):
+                        waits[tid] = "no review model is free"
                         continue
                 others = [h for h in active_holders if h != tid]
-                if (
-                    tid in running
-                    or waves.owns_conflict(plan, tid, others, additive=additive)
-                    or self._initial_lease_conflicts(tid, task_doc.get("owns") or [])
-                ):
+                holder = waves.owns_conflict(plan, tid, others, additive=additive)
+                if holder:
+                    waits[tid] = f"{holder} holds a path that this task owns"
+                    continue
+                leased = self._initial_lease_conflicts(tid, task_doc.get("owns") or [])
+                if leased:
+                    waits[tid] = f"{leased[0][1]} holds {leased[0][0]}"
                     continue
                 if not merge_only and peer_snap.active_leases:
                     peer_hit = peer_coordination.find_peer_lease_conflict(
@@ -3006,6 +3023,7 @@ class Supervisor:
                                 f"{tid}: deferred — peer {lease.run_name}:{lease.task_id} holds {held!r} (overlaps {want!r})",
                                 task=tid,
                             )
+                        waits[tid] = f"{lease.run_name}:{lease.task_id} holds {held}"
                         continue
                 if not merge_only and not is_awaiting_review:
                     level_cand, _ = rigor.effective(task_doc, config)
@@ -3021,12 +3039,15 @@ class Supervisor:
                                 or task_doc.get("waiting_reason") != impl_reason
                             ):
                                 self._task_update(tid, status="waiting-model", waiting_reason=impl_reason)
+                            waits[tid] = "no implement model is free"
                             continue
                         if task_doc["status"] == "waiting-model":
                             if not implement_ahead and self._review_blocked(state, task_doc, config):
+                                waits[tid] = "no review model is free"
                                 continue
                     elif nxt_cand is not None and nxt_cand.role in ("review", "security", "verify"):
                         if task_doc["status"] == "waiting-model" and self._review_blocked(state, task_doc, config):
+                            waits[tid] = "no review model is free"
                             continue
                 thread = threading.Thread(target=self._run_task, args=(tid,), name=f"jbi-{tid}", daemon=True)
                 self._running[tid] = thread
@@ -3036,6 +3057,35 @@ class Supervisor:
                 if tid not in active_holders:
                     active_holders.append(tid)
                 thread.start()
+            self._record_not_started(plan, waits)
+
+    def _record_not_started(self, plan: dict, waits: dict[str, str]) -> None:
+        """Write why each ready task did not start (audit R9 d). A write wakes the scheduler, so only a
+        changed reason is written, and a reason holds no number that changes by itself."""
+        changes, new = Changes(), {}
+        for tid, task in (plan.get("tasks") or {}).items():
+            before = (task.get("not_started") or {}).get("reason")
+            if waits.get(tid) != before:
+                new[tid] = waits.get(tid)
+                changes.set("plan", "tasks", tid, "not_started",
+                            {"reason": waits[tid], "since": now()} if tid in waits else None)
+        if new:
+            self.store.commit("task.not_started", changes, {"reasons": new})
+
+    def _release_long_model_waits(self, plan: dict) -> None:
+        """Release the paths of a task that waits for a model for more than one hour.
+
+        `Tracking.release` refuses a dirty worktree and a branch that is not at the recorded commit, and it
+        parks the branch; `restore_worktree` attaches that commit again when the task continues. A refusal
+        keeps the lease, and the next try comes one hour later. A task that waits for a human has released
+        its lease already. A task in `awaiting_review` keeps its lease: the scheduler takes it back."""
+        tasks = plan.get("tasks") or {}
+        waiting = {tid for tid, t in tasks.items() if t.get("status") == "waiting-model"}
+        self._model_wait_from = {tid: self._model_wait_from.get(tid, time.monotonic()) for tid in waiting}
+        for tid, start in list(self._model_wait_from.items()):
+            if time.monotonic() - start > MODEL_WAIT_LEASE_S:
+                self._model_wait_from[tid] = time.monotonic()
+                self._release_paused_lease(tid, model_wait=True)
 
     # ---- one task --------------------------------------------------------------------
 
@@ -6996,7 +7046,7 @@ class Supervisor:
             return
         self._end_task_services(tid)
 
-    def _release_paused_lease(self, tid: str, *, include_skipped: bool = False) -> bool:
+    def _release_paused_lease(self, tid: str, *, include_skipped: bool = False, model_wait: bool = False) -> bool:
         """Release the live lease of a paused task, or a task that waits on a request, that has no running session.
 
         A paused lease blocks every sibling that needs one of its paths, and nothing
@@ -7008,6 +7058,8 @@ class Supervisor:
         with self._lock:
             task = self.store.read(f"/plan/tasks/{tid}") or {}
             allowed = ("paused", "request", "skipped") if include_skipped else ("paused", "request")
+            if model_wait:
+                allowed = ("waiting-model",)
             if task.get("status") not in allowed or task.get("paused_from") == "merging":
                 return False
             thread = self._running.get(tid)

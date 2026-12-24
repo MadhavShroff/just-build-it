@@ -145,6 +145,8 @@ def build_summary(envelope: dict) -> dict:
                 item["paused_by"] = t["paused_by"]
             if t.get("waiting_reason"):
                 item["waiting_reason"] = t["waiting_reason"]
+            if t.get("not_started"):
+                item["not_started"] = t["not_started"]
             if t.get("awaiting_review_commit"):
                 item["awaiting_review_commit"] = t["awaiting_review_commit"]
             if t.get("awaiting_review_since"):
@@ -215,6 +217,8 @@ def format_summary(data: dict) -> str:
                 s += f" [{item['open_requests']} open req]"
             if item.get("waiting_reason") and st != "awaiting_review":
                 s += f" [{item['waiting_reason']}]"
+            elif item.get("not_started") and st != "awaiting_review":
+                s += f" [not started: {item['not_started']['reason']}]"
             parts.append(s)
         lines.append(f"{labels.get(st, st)} ({len(items)}): {', '.join(parts)}")
 
