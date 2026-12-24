@@ -271,7 +271,10 @@ def safe_edit_hint(content: str, old_text: str, filename: str = "file") -> str:
     return f"ERROR: old_text not found verbatim in {filename}. Closest region (lines {s0 + 1}-{s1}):\n{ctx}"
 
 
-MAX_FUNCTION_LINES = 100
+# Founder order 2026-12-24: "Lets raise that limit to 200 lines, that 100 is an arbitrary number."
+# The limit was 100 until that day. Task CAL-B2 failed 13 of its 15 attempts on functions of
+# 109 to 137 lines, with no other defect in the code.
+MAX_FUNCTION_LINES = 200
 MAX_CYCLOMATIC_COMPLEXITY = 15
 MAX_NEW_FILE_LINES = 450
 LARGE_EXISTING_FILE_LINES = 800

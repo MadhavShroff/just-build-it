@@ -25,8 +25,8 @@ def _init_git_repo(repo: Path) -> None:
 
 
 def test_p1_function_length_and_complexity_py_and_ts(tmp_path: Path) -> None:
-    # Python function > 100 lines and high complexity
-    py_body = "\n".join(f"    x += {i}" for i in range(105))
+    # Python function > 200 lines and high complexity
+    py_body = "\n".join(f"    x += {i}" for i in range(205))
     py_complex = "\n".join(f"    if x == {i}:\n        return {i}" for i in range(17))
     py_file = tmp_path / "src" / "long_mod.py"
     py_file.parent.mkdir(parents=True)
@@ -36,8 +36,8 @@ def test_p1_function_length_and_complexity_py_and_ts(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    # TypeScript function > 100 lines and high complexity
-    ts_body = "\n".join(f"  total += {i};" for i in range(105))
+    # TypeScript function > 200 lines and high complexity
+    ts_body = "\n".join(f"  total += {i};" for i in range(205))
     ts_complex = "\n".join(f"  if (x === {i}) return {i};" for i in range(17))
     ts_file = tmp_path / "src" / "long_mod.ts"
     ts_file.write_text(
@@ -51,6 +51,23 @@ def test_p1_function_length_and_complexity_py_and_ts(tmp_path: Path) -> None:
     assert any("src/long_mod.py:" in f and "cyclomatic complexity" in f for f in findings)
     assert any("src/long_mod.ts:1: function 'tooLong' is" in f for f in findings)
     assert any("src/long_mod.ts:" in f and "cyclomatic complexity" in f for f in findings)
+
+
+def test_p1_function_length_limit_is_200_lines(tmp_path: Path) -> None:
+    # Founder order 2026-12-24: the limit is 200 lines. A function of 150 lines broke the old
+    # limit of 100. It passes now. A function of 201 lines still fails, and the finding names 200.
+    src = tmp_path / "src" / "sized.ts"
+    src.parent.mkdir(parents=True)
+
+    within = "\n".join(f"  total += {i};" for i in range(150))
+    src.write_text(f"export function withinLimit(total: number) {{\n{within}\n  return total;\n}}\n", encoding="utf-8")
+    findings = guards.check_code_quality(tmp_path, ["src/sized.ts"])
+    assert not any("function 'withinLimit' is" in f for f in findings), findings
+
+    over = "\n".join(f"  total += {i};" for i in range(200))
+    src.write_text(f"export function overLimit(total: number) {{\n{over}\n  return total;\n}}\n", encoding="utf-8")
+    findings = guards.check_code_quality(tmp_path, ["src/sized.ts"])
+    assert any("src/sized.ts:1: function 'overLimit' is" in f and "(max 200)" in f for f in findings), findings
 
 
 def test_p1_new_file_and_large_append_limits(tmp_path: Path) -> None:
@@ -112,7 +129,7 @@ def test_p1_await_in_loop_and_mongoose_find_scoped_to_non_test(tmp_path: Path) -
         "}\n",
         encoding="utf-8",
     )
-    long_test_body = "\n".join(f"  expect({i}).toBe({i});" for i in range(120))
+    long_test_body = "\n".join(f"  expect({i}).toBe({i});" for i in range(220))
     test_file = tmp_path / "src" / "service.spec.ts"
     test_file.write_text(
         src_file.read_text(encoding="utf-8")
