@@ -1,4 +1,4 @@
-"""R5: infrastructure faults have their own counter, delay and limit."""
+"""R5 and R6: infrastructure faults have their own counter, delay and limit, and code answers their requests."""
 from __future__ import annotations
 
 import time
@@ -7,6 +7,8 @@ from unittest import mock
 import pytest
 
 from jbi import rigor, supervisor as sup_mod
+from jbi.engine import Engine
+from jbi.protocol import ProtocolError
 from tests.test_runtime import RunFixture, task
 
 QUOTA = "ERROR: HTTP 502: glm-proxy could not reach the local backend (exit 1)"
@@ -71,7 +73,7 @@ class Faults(RunFixture):
             sup._admit()
             self.assertTrue(start.called)
 
-    def test_the_limit_opens_a_request(self):
+    def test_the_limit_opens_a_request_that_code_answers(self):
         sup = self.run_with(lambda stage: (False, QUOTA, "m"))
         sup._task_update("x", infra_faults=rigor.INFRA_FAULT_LIMIT - 1, attempts=2)
         with mock.patch.object(sup_mod, "_transient_provider_error", return_value=False):
@@ -79,6 +81,45 @@ class Faults(RunFixture):
         (rid, request), = self.store.read("/requests").items()
         self.assertEqual((request["kind"], request["reason"]), ("infrastructure", "provider error or no receipt"))
         self.assertEqual((self.status("x"), self.doc()["attempts"]), ("request", 2))
+        sup._retry_due_infra_requests()
+        self.assertEqual(self.status("x"), "request", "the delay has not passed")
+        with mock.patch.object(sup_mod.time, "time", return_value=time.time() + rigor.INFRA_RETRY_MAX_S + 1):
+            sup._retry_due_infra_requests()
+        self.assertEqual(self.status("x"), "ready")
+        self.assertNotEqual(self.store.read(f"/requests/{rid}/status"), "open")
+        self.assertEqual(self.doc()["infra_faults"], rigor.INFRA_FAULT_LIMIT, "code is no operator: the row goes on")
+
+    def test_a_defect_request_shows_the_repeating_finding_and_the_choices(self):
+        sup = self.run_with(lambda stage: (False, "exit 1\nexpected 409, received 200", "m")
+                            if stage.name == "implement" else (True, "ok", "m"))
+        sup._run_task("x")
+        (rid, request), = self.store.read("/requests").items()
+        self.assertEqual(request["kind"], "defect")
+        self.assertEqual(request["options"], ["split", "change spec", "guidance", "skip", "pause"])
+        self.assertIn("Repeating finding (3 times at implement): expected 409, received 200", request["body"])
+        self.assertTrue(request["reason"])
+        self.assertIn(f"Reason: {request['reason']}", request["body"])
+
+    def test_split_and_change_spec_pause_the_task(self):
+        sup = self.run_with(lambda stage: (True, "ok", "m"))
+        for answer in ("split", "change spec"):
+            sup._open_request("x", 3, ["f"])
+            rid = list(self.store.read("/requests"))[-1]
+            sup.answer(rid, answer)
+            self.assertEqual((self.status("x"), self.doc()["waits_for"]), ("paused", answer))
+        sup.store.commit("run.phase", [{"op": "replace", "path": "/run/phase", "value": "execute"}], {})
+        engine = Engine(self.store, completer=None, runtime=sup)
+        engine._task_amend("task.amend", {"task": "x", "goal": "New goal", "reason": "the spec was wrong"})
+        self.assertEqual((self.status("x"), self.doc()["waits_for"]), ("ready", None))
+
+    def test_the_bare_word_guidance_is_refused(self):
+        sup = self.run_with(lambda stage: (True, "ok", "m"))
+        sup._open_request("x", 3, ["f"])
+        engine = Engine(self.store, completer=None, runtime=sup)
+        with self.assertRaises(ProtocolError):
+            engine._request_answer("request.answer", {"request": "r-x-3", "answer": "guidance"})
+        engine._request_answer("request.answer", {"request": "r-x-3", "answer": "Use the codec."})
+        self.assertEqual(self.doc()["findings"][0], "Operator guidance: Use the codec.")
 
 
 del RunFixture

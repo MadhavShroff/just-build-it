@@ -23,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -116,6 +117,12 @@ TRANSIENT_MERGE_INFRA_TOKENS: tuple[str, ...] = (
 
 MERGE_TRANSIENT_BACKOFFS: tuple[float, ...] = (5.0, 15.0, 30.0)
 P02_CENSUS = "src/projects/storage/__tests__/p02-source-census.spec.ts"
+# The answers to a defect request. "split" and "change spec" pause the task until the plan has changed.
+DEFECT_CHOICES = {
+    "split": "split: the task pauses. Add the smaller tasks with task.add, then skip this task.",
+    "change spec": "change spec: the task pauses. It starts again when task.amend changes it.",
+    "guidance": "guidance: write the guidance as the answer. The next attempt gets it as its first finding.",
+}
 REVIEW_NOT_DONE = "review not done: "    # a PASS that is no evidence of a review
 REVIEW_RERUNS = 2
 
@@ -1458,7 +1465,7 @@ class Supervisor:
         """Retry a stage later, because the infrastructure failed and not the work (audit R5).
 
         The attempt count, the findings and the stage position stay. The delay doubles with each fault in a
-        row. From INFRA_FAULT_LIMIT on, a request shows the fault."""
+        row. From INFRA_FAULT_LIMIT on, a request shows the fault; code answers it at the same time."""
         task = self.store.read(f"/plan/tasks/{tid}") or {}
         faults = int(task.get("infra_faults") or 0) + 1
         delay = rigor.infra_retry_delay(faults)
@@ -1478,6 +1485,19 @@ class Supervisor:
                                _clip_middle(detail), kind="infrastructure", reason=fault,
                                options=["retry", "skip", "pause"])
             self._release_paused_lease(tid)
+
+    def _retry_due_infra_requests(self) -> None:
+        """Answer each infrastructure request whose delay has passed. No human is needed (audit R6).
+
+        This is no operator retry: the counters stay, so the attempt and dispatch limits still hold."""
+        tasks = self.store.read("/plan/tasks") or {}
+        for rid, request in (self.store.read("/requests") or {}).items():
+            tid = request.get("task")
+            task = tasks.get(tid) or {}
+            if (request.get("status") == "open" and request.get("kind") == "infrastructure"
+                    and task.get("status") == "request" and time.time() >= float(request.get("auto_retry_at") or 0)):
+                self.store.log("request", f"{rid}: the delay has passed; code retries {tid}", task=tid)
+                self._task_update(tid, status="ready")
 
     def _post_request(self, tid: str, rid: str, title: str, body: str, *, kind: str, reason: str,
                       options: list[str]) -> None:
@@ -2866,6 +2886,7 @@ class Supervisor:
             plan, config = self.store.read("/plan"), self.store.read("/config")
             peer_snap = self._reconcile_peer_holds(plan)
             self._reconcile_needs_env(plan)
+            self._retry_due_infra_requests()
             plan = self.store.read("/plan")
             state = self.store.snapshot()[1]
             admit_err = wt.host_admission_check(
@@ -6586,9 +6607,20 @@ class Supervisor:
     # ---- user requests and control ---------------------------------------------------
 
     def _open_request(self, tid: str, attempts: int, findings: list[str], reason: str = "") -> None:
-        self._post_request(tid, f"r-{tid}-{attempts}", f"{tid} failed {attempts} times", "\n".join(findings[:10]),
-                           kind="defect", reason=reason or f"{attempts} failed attempts",
-                           options=["retry", "skip", "pause"])
+        """Ask the operator about a task whose work fails again and again (audit R6).
+
+        The body names the finding that repeats. A bare retry is no option: it gave a new request in 74%
+        of the cases, so the choices change something."""
+        history = (self.store.read(f"/plan/tasks/{tid}") or {}).get("attempt_history") or []
+        signatures = Counter((h.get("stage"), h["failure_sig"]) for h in history if h.get("failure_sig"))
+        (stage, signature), count = signatures.most_common(1)[0] if signatures else ((None, ""), 0)
+        last = next((h.get("findings") or [] for h in reversed(history) if h.get("failure_sig") == signature), [])
+        shown = next((line for line in last if not re.fullmatch(r"\s*(?:exit -?\d+)?\s*", line)), signature)
+        repeated = f"Repeating finding ({count} times at {stage}): {shown}" if count > 1 else "No finding repeats."
+        reason = reason or f"{attempts} failed attempts"
+        body = [f"Reason: {reason}", repeated, *findings[:10], *DEFECT_CHOICES.values()]
+        self._post_request(tid, f"r-{tid}-{attempts}", f"{tid} failed {attempts} times", "\n".join(body),
+                           kind="defect", reason=reason, options=[*DEFECT_CHOICES, "skip", "pause"])
         self._release_paused_lease(tid)
 
     def _open_ownership_gap_request(
@@ -6623,6 +6655,11 @@ class Supervisor:
                     self._task_update(tid, services=merged)
                     self.store.log("services", f"{tid}: operator granted services: {', '.join(valid)}", task=tid)
                 self.control(tid, "retry")
+                return
+            if raw in ("split", "change spec"):
+                self._task_update(tid, waits_for=raw)
+                self.store.log("request", DEFECT_CHOICES[raw], task=tid)
+                self.control(tid, "pause")
                 return
             action = {"skip": "skip", "pause": "pause", "resume": "resume", "retry": "retry"}.get(answer)
             if action is None and raw:
@@ -6849,6 +6886,7 @@ class Supervisor:
                     review_rounds=0,
                     infra_faults=0,
                     infra_retry_at=None,
+                    waits_for=None,
                     waiting_reason=None,
                     paused_by=None,
                     paused_from=None,
@@ -6875,6 +6913,7 @@ class Supervisor:
                     review_rounds=0,
                     infra_faults=0,
                     infra_retry_at=None,
+                    waits_for=None,
                     frontier_escalation_count=0,
                     frontier_escalate=False,
                     frontier_escalation_stage=None,

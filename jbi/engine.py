@@ -534,6 +534,8 @@ class Engine:
         self.store.log("config", f"{payload['task']}: amended {', '.join(fields)}: {reason[:200]}",
                        extra=changes, etype="task.amend", task=payload["task"])
         if self.runtime and self.store.read("/run/phase") == "execute":
+            if task.get("waits_for") == "change spec" and task.get("status") == "paused":
+                self.runtime.control(payload["task"], "retry")
             self.runtime.wake()
 
     def _task_add(self, ctype: str, payload: dict) -> None:
@@ -640,6 +642,8 @@ class Engine:
         request = self.store.read(f"/requests/{payload['request']}")
         if request is None or request.get("status") != "open":
             raise ProtocolError("conflict", "That request is not open.", request=payload["request"])
+        if str(payload["answer"]).strip() == "guidance":
+            raise ProtocolError("payload_invalid", "Write the guidance as the answer.", request=payload["request"])
         changes = (Changes().replace("requests", payload["request"], "status", "answered")
                    .set("requests", payload["request"], "answer", payload["answer"]))
         self.store.log("request", f"Answered: {request['title']}", extra=changes,
