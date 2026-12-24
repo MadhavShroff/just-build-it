@@ -203,6 +203,8 @@ ESCALATE_AFTER = 2      # failed attempts before the implementer moves up one ti
 # FRONTIER_ESCALATION_ATTEMPTS 2. Two operator retries gave task CAL-B2 15 attempts on one rule.
 DECISION_AFTER = 3      # consecutive non-advancing failed attempts before asking the user
 MAX_CUMULATIVE_ATTEMPTS = 8    # hard circuit breaker: failed attempts of one task in total
+INFRA_FAULT_LIMIT = 6          # infrastructure faults in a row before a request; they are no failed attempts
+INFRA_RETRY_BASE_S, INFRA_RETRY_MAX_S = 60.0, 4 * 3600.0
 MAX_TOTAL_DISPATCHES = 25      # hard task-level dispatch cap (even across provider_outage retries)
 FRONTIER_ESCALATION_ATTEMPTS = 1   # frontier implement attempts on a repeat non-frontier failure
 CONFLICT_RESOLVER_MAX_ATTEMPTS = 2  # max autonomous conflict-resolver runs per base SHA
@@ -212,6 +214,11 @@ FRONTIER_ESCALATION_MODELS: tuple[tuple[str, str], ...] = (
     ("agy", "gemini-4-neon-high"),
     ("agy", "claude-opus-5-5-high"),
 )
+
+
+def infra_retry_delay(fault: int) -> float:
+    """Seconds before the retry that follows infrastructure fault number `fault` in a row."""
+    return min(INFRA_RETRY_BASE_S * 2 ** max(0, fault - 1), INFRA_RETRY_MAX_S)
 
 
 def pipeline(level: str) -> tuple[Stage, ...]:

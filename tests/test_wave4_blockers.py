@@ -599,9 +599,11 @@ class RetiredModelTest(unittest.TestCase):
         with mock.patch.object(sup, "_run_stage", fake_run_stage):
             sup._run_task_body("T1")
         task = store.read("/plan/tasks/T1")
-        self.assertEqual(task.get("status"), "request",
-                         "every lane retired must escalate to a request")
-        self.assertEqual(task.get("attempts", 0), rigor.DECISION_AFTER)
+        # Changed 2026-12-24 (audit R5): no model answered, so no attempt counts and the task waits.
+        # INFRA_FAULT_LIMIT such faults in a row open the request.
+        self.assertEqual((task.get("status"), task.get("attempts", 0)), ("ready", 0))
+        self.assertEqual(task.get("infra_faults"), 1)
+        self.assertGreater(task.get("infra_retry_at"), time.time())
         self.assertLess(len(calls), 40, "the reroute bound did not stop the spin")
 
     def test_preflight_disables_a_dead_provider_and_cools_retired_models(self):

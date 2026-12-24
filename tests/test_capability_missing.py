@@ -131,12 +131,19 @@ class CapabilityMissing(CapabilityBase):
         self.assertEqual(int(store.read("/plan/tasks/T1/attempts") or 0), 0)
 
     @unittest.skipUnless(HAS_BWRAP, "bwrap is required")
-    def test_a_gate_refusal_at_start_pauses_with_the_first_error_line(self):
+    def test_a_gate_refusal_at_start_waits_and_asks_after_the_fault_limit(self):
+        # Changed 2026-12-24 (audit R5, R6): a service that does not start is an infrastructure fault.
+        # Code retries it after a delay. Until then the first refusal opened a request for a human.
         sup, store = self.build(stub_services(free_port()), ["api"], refuse="no memory\nsecond line")
         sup._run_task("T1")
-        req = self.assert_one_request(store, "capability missing: api: GATE refused")
-        self.assertIn("no memory", req["title"])
-        self.assertNotIn("second line", req["title"])
+        self.assertEqual(self.requests(store), [])
+        self.assertEqual(store.read("/plan/tasks/T1/status"), "ready")
+        self.assertIn("no memory", store.read("/plan/tasks/T1/infra_history")[0]["detail"])
+        store.commit("t", [{"op": "add", "path": "/plan/tasks/T1/infra_faults", "value": 5}], {})
+        sup._run_task("T1")
+        req = self.assert_one_request(store, "T1: service did not start 6 times in a row")
+        self.assertIn("no memory", req["body"])
+        self.assertEqual(req["kind"], "infrastructure")
         self.assertEqual(self.calls, [])
         self.assertEqual(int(store.read("/plan/tasks/T1/attempts") or 0), 0)
 
@@ -177,14 +184,17 @@ class EnvironmentStopRule(CapabilityBase):
         doc["services"]["api"]["export"] = {"A01_MONGO_URI": "{uri}"}
         return doc
 
-    def test_two_failures_with_the_same_environment_reason_pause_the_task(self):
+    def test_a_service_that_did_not_start_counts_no_attempt(self):
         sup, store = self.build(self.doc(), None)
         self.outcome = lambda stage: ((False, "exit 1\nservices did not start: health timeout", None)
                                       if stage.name == "acceptance" else (True, "ok", "sim"))
         sup._run_task("T1")
-        self.assert_one_request(store, "environment failure repeated: services did not start")
-        self.assertEqual(int(store.read("/plan/tasks/T1/attempts")), 2)
-        self.assertEqual(self.calls.count("acceptance"), 2)
+        # Changed 2026-12-24 (audit R5): this text is an infrastructure fault, so no attempt counts
+        # and the first fault already waits. The refused port below still covers the repeat rule.
+        self.assertEqual(self.requests(store), [])
+        self.assertEqual(int(store.read("/plan/tasks/T1/attempts") or 0), 0)
+        self.assertEqual(store.read("/plan/tasks/T1/infra_faults"), 1)
+        self.assertEqual(self.calls.count("acceptance"), 1)
 
     def test_a_refused_loopback_port_twice_pauses_the_task(self):
         sup, store = self.build(self.doc(), None)
@@ -196,7 +206,7 @@ class EnvironmentStopRule(CapabilityBase):
 
     def test_two_different_environment_reasons_do_not_pause(self):
         sup, store = self.build(self.doc(), None)
-        outputs = iter(["exit 1\nservices did not start: x", "exit 1\nconnect ECONNREFUSED 127.0.0.1:1",
+        outputs = iter(["exit 1\nconnect ECONNREFUSED 127.0.0.1:2", "exit 1\nconnect ECONNREFUSED 127.0.0.1:1",
                         "exit 0\nok"])
         self.outcome = lambda stage: ((lambda o: (o.startswith("exit 0"), o, None))(next(outputs))
                                       if stage.name == "acceptance" else (True, "ok", "sim"))

@@ -337,8 +337,14 @@ class Fix3PermanentAndLaneTests(unittest.TestCase):
         with mock.patch.object(sup, "_run_stage", fake_run_stage), \
                 mock.patch.object(sup, "_merge", lambda *a, **k: True):
             sup._run_task_body("T1")
-        self.assertEqual(store.read("/plan/tasks/T1").get("attempts", 0), 1,
-                         "agent text made a free permanent reroute")
+        task = store.read("/plan/tasks/T1")
+        if guard:
+            self.assertEqual(task.get("attempts", 0), 1, "agent text made a free permanent reroute")
+        else:
+            # Changed 2026-12-24 (audit R5): a session that ends with no receipt is an infrastructure
+            # fault. It counts there, waits, and still gets no free reroute.
+            self.assertEqual((task.get("attempts", 0), task.get("infra_faults"), len(calls)), (0, 1, 1),
+                             "agent text made a free permanent reroute")
 
     def test_f3_a_provider_only_entry_skips_its_cooled_tier_lane(self):
         state = {"config": {"profile": "balanced",

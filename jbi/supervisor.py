@@ -126,6 +126,64 @@ def _transient_provider_error(detail: str) -> bool:
     return any(token in lower for token in TRANSIENT_PROVIDER_TOKENS)
 
 
+def _is_session_outage(detail: str) -> bool:
+    """True when an agent session gave no verdict: provider error, no receipt, stop, or a review not done."""
+    stripped = (detail or "").strip()
+    return (
+        stripped.startswith(("no valid receipt (", "stopped by ", REVIEW_NOT_DONE))
+        or stripped == "paused by operator"
+        or re.search(r"\(exit [^()\n]+\)\s*$", stripped) is not None
+        or exhaustion_mod.detect_exhaustion(detail) is not None
+        or _transient_provider_error(detail)
+        or _permanent_model_error(detail)
+    )
+
+
+# The host's own texts for a push, a CI service or a CI record that did not work. None of them is about the code.
+_MERGE_FAULTS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("push refused", re.compile(r"failed to push some refs|unable to access|remote rejected|could not read from remote", re.I)),
+    ("CI did not take the pull request", re.compile(r"ci ready refused: (?:not-open|head-mismatch)|Text file busy"
+                                                    r"|ci job returned no JSON|No bound CI handover", re.I)),
+    ("CI gave no verdict", re.compile(r"^CI void|verdict VOID|has no green verdict|has no merge record"
+                                      r"|does not name PR", re.I | re.M)),
+)
+# The form that JBI gives to a session with no verdict. Free prose of an agent never has this form.
+_SESSION_FAULT_RE = re.compile(r"\A\s*(?:ERROR: |HTTP [45]\d\d\b|no valid receipt \(|" + re.escape(REVIEW_NOT_DONE)
+                               + r"|Prior implement attempt ended without a receipt)|\(exit [^()\n]+\)\s*\Z")
+# A session that ran and achieved nothing is a failed attempt, also when its shim reports an exit code.
+_AGENT_AT_FAULT_RE = re.compile(r"unproductive read-only spin|max_turns \d+ reached")
+
+
+def _infra_fault(role: str, detail: str, gates: dict[str, tuple[bool, str]] | None = None) -> str | None:
+    """The infrastructure class of a failed stage, or None when the work itself failed (audit R5).
+
+    `gates` holds the result of each parallel review. One real finding makes the round a defect."""
+    text = str(detail or "")
+    if role == "merge":
+        void = re.search(r"^CI void|^verdict VOID", text, re.M)     # CI itself says that its result does not count
+        if not void and re.search(r"^\s*FAIL\s+\S|^verdict RED", text, re.M):
+            return None
+        named = next((name for name, pattern in _MERGE_FAULTS if pattern.search(text)), None)
+        return named or ("host or network error" if _is_transient_merge_infra_error(text) else None)
+    if services_mod.environment_reason(text) == "services did not start":
+        return "service did not start"
+    if role == "acceptance":
+        return None
+    failed = [d for ok, d in (gates or {}).values() if not ok] or [text]
+    if any(_AGENT_AT_FAULT_RE.search(d) for d in failed):
+        return None
+    if not all(_SESSION_FAULT_RE.search(d) for d in failed):
+        return None
+    return "provider error or no receipt" if role == "implement" else "review outage"
+
+
+def _clip_middle(text: str) -> str:
+    """Keep the first line and the last 3500 characters of a long request body."""
+    if len(text) <= 4000:
+        return text
+    return f"{text.splitlines()[0][:400]}\n... (middle truncated) ...\n{text[-3500:]}"
+
+
 def _is_transient_merge_infra_error(detail: str) -> bool:
     """True when a merge failed on a transient host/network/git-lock/CI-infra error."""
     text = str(detail or "")
@@ -1396,24 +1454,59 @@ class Supervisor:
             self.store.log("services", f"{tid}: services up: {', '.join(started)}", task=tid)
         return failed
 
-    def _pause_for_environment(self, tid: str, title: str, body: str) -> None:
-        """Pause `tid` with ONE request whose title names the environment problem (row H).
-        No attempt is counted: a retry cannot fix a missing capability."""
-        attempts = int((self.store.read(f"/plan/tasks/{tid}") or {}).get("attempts", 0) or 0)
-        requests = self.store.read("/requests") or {}
-        rid, n = f"r-{tid}-env-{attempts}", 1
+    def _defer_infra_fault(self, tid: str, resume_after: str | None, stage: str, fault: str, detail: str) -> None:
+        """Retry a stage later, because the infrastructure failed and not the work (audit R5).
+
+        The attempt count, the findings and the stage position stay. The delay doubles with each fault in a
+        row. From INFRA_FAULT_LIMIT on, a request shows the fault."""
+        task = self.store.read(f"/plan/tasks/{tid}") or {}
+        faults = int(task.get("infra_faults") or 0) + 1
+        delay = rigor.infra_retry_delay(faults)
+        first = next((line.strip() for line in detail.splitlines() if line.strip()), "no detail")
+        entry = {"at": now(), "stage": stage, "fault": fault, "detail": first[:300]}
+        values = dict(infra_faults=faults, infra_retry_at=time.time() + delay, resume_after=resume_after,
+                      infra_history=[*(task.get("infra_history") or []), entry][-20:])
+        self.store.log("task", f"{tid}: infrastructure fault {faults} at {stage}: {fault}; retry in {delay:.0f}s; "
+                       f"no attempt counted: {first[:200]}", task=tid)
+        if task.get("status") == "paused":
+            self._task_update(tid, **values)
+        elif faults < rigor.INFRA_FAULT_LIMIT:
+            self._task_update(tid, status="ready", **values)
+        else:
+            self._task_update(tid, **values)
+            self._post_request(tid, f"r-{tid}-infra-{faults}", f"{tid}: {fault} {faults} times in a row at {stage}",
+                               _clip_middle(detail), kind="infrastructure", reason=fault,
+                               options=["retry", "skip", "pause"])
+            self._release_paused_lease(tid)
+
+    def _post_request(self, tid: str, rid: str, title: str, body: str, *, kind: str, reason: str,
+                      options: list[str]) -> None:
+        """Open one request and set the task to wait on it. `kind` and `reason` tell why it exists."""
+        requests, base, n = self.store.read("/requests") or {}, rid, 1
         while rid in requests:
             n += 1
-            rid = f"r-{tid}-env-{attempts}-{n}"
-        if len(body) > 4000:
-            head = (body.splitlines() or [body])[:1][0][:400]
-            clipped = f"{head}\n... (middle truncated) ...\n{body[-3500:]}"
-        else:
-            clipped = body
-        self.store.commit("request.opened", Changes().set("requests", rid, {
-            "title": title[:300], "body": clipped, "options": ["retry", "skip", "pause"],
-            "status": "open", "owner": "runtime", "task": tid}), {"request": rid, "task": tid})
-        self._task_update(tid, status="request", resume_after=None)
+            rid = f"{base}-{n}"
+        doc = {"title": title[:300], "body": body, "options": options, "status": "open", "owner": "runtime",
+               "task": tid, "kind": kind, "reason": reason[:300]}
+        if kind == "infrastructure":
+            doc["auto_retry_at"] = self.store.read(f"/plan/tasks/{tid}/infra_retry_at")
+        self.store.commit("request.opened", Changes().set("requests", rid, doc), {"request": rid, "task": tid})
+        self._task_update(tid, status="request")
+
+    def _pause_for_environment(self, tid: str, title: str, body: str, *, retry: bool = False) -> None:
+        """Pause `tid` with ONE request whose title names the environment problem (row H).
+        No attempt is counted. A missing capability waits for a human, because a retry cannot add it.
+        With `retry`, the environment can recover, so code retries after a delay."""
+        task = self.store.read(f"/plan/tasks/{tid}") or {}
+        attempts = int(task.get("attempts", 0) or 0)
+        values: dict[str, Any] = {"resume_after": None}
+        if retry:
+            faults = max(int(task.get("infra_faults") or 0) + 1, rigor.INFRA_FAULT_LIMIT)
+            values.update(infra_faults=faults, infra_retry_at=time.time() + rigor.infra_retry_delay(faults))
+        self._task_update(tid, **values)
+        self._post_request(tid, f"r-{tid}-env-{attempts}", title, _clip_middle(body),
+                           kind="infrastructure" if retry else "environment", reason=title,
+                           options=["retry", "skip", "pause"])
         self.store.log("task", f"{tid} paused: {title[:300]}", task=tid)
 
     @staticmethod
@@ -2814,6 +2907,8 @@ class Supervisor:
             candidates = list(dict.fromkeys([*awaiting_candidates, *ready_candidates]))
             for tid in candidates:
                 task_doc = plan["tasks"][tid]
+                if time.time() < float(task_doc.get("infra_retry_at") or 0):
+                    continue
                 is_awaiting_review = task_doc.get("status") == "awaiting_review"
                 merge_only = self._is_merge_only(tid, task_doc, config)
                 if not merge_only and len(active_running) >= config["max_sessions"]:
@@ -3224,9 +3319,7 @@ class Supervisor:
                     if failed and self._stopping:
                         return      # the stop refused the service, not the host; the next start runs the stage again
                     if failed:
-                        headline = (failed.splitlines() or [failed])[0]
-                        self._pause_for_environment(tid, f"capability missing: {headline}",
-                                                    f"A service of the task did not start: {failed}")
+                        self._defer_infra_fault(tid, stage_name, stage.name, "service did not start", failed)
                         return
                 ok, detail, model = self._run_stage(task, stage, level, worktree, findings)
             if stage.role == "implement" and model:
@@ -3243,8 +3336,8 @@ class Supervisor:
                 else:
                     self._task_update(tid, resume_after=stage_name)
                 return
+            gate_res = self._last_gate_results.pop(tid, None) if stage.name == rigor.REVIEW_CASCADE_STAGE else None
             try:
-                gate_res = self._last_gate_results.pop(tid, None) if stage.name == rigor.REVIEW_CASCADE_STAGE else None
                 self.metrics.record_stage(
                     tid, stage.name, role=stage.role, attempt=int(task.get("attempts", 0) or 0),
                     ok=ok, duration_s=stage_dt, detail=detail, model=model,
@@ -3262,6 +3355,8 @@ class Supervisor:
                                                         tid, stage.name, task.get("attempts", 0))}}),
                                   {"task": tid})
             if ok:
+                if task.get("infra_faults"):
+                    self._task_update(tid, infra_faults=0, infra_retry_at=None)
                 if stage.role == "merge":
                     self._reclaim_worktree(tid, worktree)
                     self._progress()
@@ -3338,6 +3433,7 @@ class Supervisor:
                     tid,
                     cap_attempts,
                     [f"hard dispatch cap exceeded ({total_dispatches} > {max_dispatches})", *cap_findings[:9]],
+                    reason=f"{total_dispatches} model sessions (limit {max_dispatches})",
                 )
                 self._emit_task_terminal_metrics(tid, "request")
                 return
@@ -3403,6 +3499,10 @@ class Supervisor:
                     # burning the task's attempt budget or halting on a request.
                     transient_reroutes += 1
                     continue
+            fault = None if guard_failed else _infra_fault(stage.role, detail, gate_res)
+            if fault:
+                self._defer_infra_fault(tid, stage_name, stage.name, fault, detail)
+                return
             _cur_task_snap = self.store.read(f"/plan/tasks/{tid}") or task
             _prior_w01_flake = any(
                 (h or {}).get("w01_flake_retry") for h in (_cur_task_snap.get("attempt_history") or [])
@@ -3415,6 +3515,8 @@ class Supervisor:
             transient_merge_infra = stage.role == "merge" and (
                 _is_transient_merge_infra_error(detail) or w01_flake_retry
             )
+            if task.get("infra_faults"):
+                self._task_update(tid, infra_faults=0, infra_retry_at=None)     # a verdict ends the row of faults
             if not transient_merge_infra:
                 self._evict_failed_commits(tid, stage, worktree, implement_commits)
             current_owns_pre = list(self.store.read(f"/plan/tasks/{tid}/owns") or [])
@@ -3603,7 +3705,7 @@ class Supervisor:
                 # Two failed attempts in a row with the same environment reason: a third
                 # attempt meets the same environment, so ask instead of retrying (row H).
                 self._pause_for_environment(tid, f"environment failure repeated: {env_reason}",
-                                            "\n".join(findings[:10]))
+                                            "\n".join(findings[:10]), retry=attempts < rigor.MAX_CUMULATIVE_ATTEMPTS)
                 self._emit_task_terminal_metrics(tid, "request")
                 return
             repeat_sig = bool(
@@ -3691,13 +3793,15 @@ class Supervisor:
                             f"repeat failure signature ({stage.name}) after {frontier_count} frontier escalations: {raw_sig[:200]}",
                             *findings[:9],
                         ],
+                        reason=f"the frontier model failed too at {stage.name}",
                     )
                     self._emit_task_terminal_metrics(tid, "request")
                     return
                 if repeat_sig:
                     # Repeat-signature circuit breaker on an already-frontier implementer: stop early.
                     self.store.log("task", f"{tid}: repeat failure signature at {stage.name}; stopping early to save tokens", task=tid)
-                    self._open_request(tid, attempts, [f"repeat failure signature ({stage.name}): {raw_sig[:200]}", *findings[:9]])
+                    self._open_request(tid, attempts, [f"repeat failure signature ({stage.name}): {raw_sig[:200]}", *findings[:9]],
+                                       reason=f"the same finding two times in a row at {stage.name}")
                     self._emit_task_terminal_metrics(tid, "request")
                     return
             # The hard breaker counts every failed attempt of the task. An operator retry opens no
@@ -3706,7 +3810,9 @@ class Supervisor:
             if not preserve_budget and (
                 stage_stall_count >= rigor.DECISION_AFTER or attempts >= rigor.MAX_CUMULATIVE_ATTEMPTS
             ):
-                self._open_request(tid, attempts, findings)
+                self._open_request(tid, attempts, findings, reason=(
+                    f"{attempts} failed attempts in total" if attempts >= rigor.MAX_CUMULATIVE_ATTEMPTS
+                    else f"{stage_stall_count} failed attempts in a row with no new stage passed"))
                 self._emit_task_terminal_metrics(tid, "request")
                 return
             if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
@@ -4163,21 +4269,7 @@ class Supervisor:
                 run_stages.append(stage)
 
         def _is_stage_outage(detail: str, model: str | None = "ok") -> bool:
-            if not model:
-                return True
-            stripped = (detail or "").strip()
-            if (
-                stripped.startswith(("no valid receipt (", REVIEW_NOT_DONE))
-                or stripped.startswith("stopped by ")
-                or stripped == "paused by operator"
-                or re.search(r"\(exit [^()\n]+\)\s*$", stripped) is not None
-            ):
-                return True
-            return (
-                exhaustion_mod.detect_exhaustion(detail) is not None
-                or _transient_provider_error(detail)
-                or _permanent_model_error(detail)
-            )
+            return not model or _is_session_outage(detail)
 
         use_delta = bool(smart_retry and head_rev != gate_base)
         stages_rec = task.get("stages") or {}
@@ -6493,13 +6585,10 @@ class Supervisor:
 
     # ---- user requests and control ---------------------------------------------------
 
-    def _open_request(self, tid: str, attempts: int, findings: list[str]) -> None:
-        rid = f"r-{tid}-{attempts}"
-        self.store.commit("request.opened", Changes().set("requests", rid, {
-            "title": f"{tid} failed {attempts} times", "body": "\n".join(findings[:10]),
-            "options": ["retry", "skip", "pause"], "status": "open", "owner": "runtime", "task": tid}),
-            {"request": rid, "task": tid})
-        self._task_update(tid, status="request")
+    def _open_request(self, tid: str, attempts: int, findings: list[str], reason: str = "") -> None:
+        self._post_request(tid, f"r-{tid}-{attempts}", f"{tid} failed {attempts} times", "\n".join(findings[:10]),
+                           kind="defect", reason=reason or f"{attempts} failed attempts",
+                           options=["retry", "skip", "pause"])
         self._release_paused_lease(tid)
 
     def _open_ownership_gap_request(
@@ -6514,6 +6603,7 @@ class Supervisor:
             "owner": "runtime",
             "task": tid,
             "kind": "ownership_gap",
+            "reason": gap_lines[0][:300],
         }), {"request": rid, "task": tid})
         self.store.log("ownership_gap", f"{tid}: {gap_lines[0][:240]}", task=tid)
         self._task_update(tid, status="request", hold="ownership_gap", findings=findings, resume_after=None)
@@ -6757,6 +6847,8 @@ class Supervisor:
                     retry_attempts_anchor=cur_attempts,
                     retry_dispatches_anchor=cur_dispatches,
                     review_rounds=0,
+                    infra_faults=0,
+                    infra_retry_at=None,
                     waiting_reason=None,
                     paused_by=None,
                     paused_from=None,
@@ -6781,6 +6873,8 @@ class Supervisor:
                     retry_attempts_anchor=cur_attempts,
                     retry_dispatches_anchor=cur_dispatches,
                     review_rounds=0,
+                    infra_faults=0,
+                    infra_retry_at=None,
                     frontier_escalation_count=0,
                     frontier_escalate=False,
                     frontier_escalation_stage=None,
