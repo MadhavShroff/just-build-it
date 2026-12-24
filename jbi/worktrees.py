@@ -18,6 +18,8 @@ import re
 import shutil
 import socket
 import subprocess
+import time
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable, Iterator
@@ -267,6 +269,16 @@ def commit_all(path: Path, message: str) -> str | None:
     return git(path, "rev-parse", "HEAD")
 
 
+def commit_owned(path: Path, message: str, owns: Iterable[str]) -> str | None:
+    """Commit only the dirty paths that the task owns. The other edits stay in the worktree."""
+    owned = [rel for rel in dirty_paths(path) if path_owned(rel, list(owns))]
+    if not owned or merge_in_progress(path):
+        return None
+    git(path, "add", "-A", "--", *owned)
+    git(path, "commit", "-q", "--no-verify", "--only", "-m", message, "--", *owned)
+    return git(path, "rev-parse", "HEAD")
+
+
 def _path_text(value: str) -> str:
     """Remove only the explicit repository-relative prefix and one offered quote."""
     text = value.strip()
@@ -474,8 +486,91 @@ def current_branch_or_none(repo: Path) -> str | None:
     return git(repo, "symbolic-ref", "-q", "--short", "HEAD", check=False) or None
 
 
+SAVED_REFS = "refs/jbi-saved"
+SAVED_KEEP = 20
+INTERRUPTED_MERGE = "interrupted merge"
+
+
+def _index_git(path: Path, index: Path, *args: str) -> str:
+    """Run git on `path` with a scratch index, so the real index never changes."""
+    pinned = _RUNTIME_GIT.get(Path(path).resolve())
+    git_dir, common = pinned or (Path(git(path, "rev-parse", "--absolute-git-dir")),
+                                 Path(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")))
+    env = {**_host_env(), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_DIR": str(git_dir), "GIT_COMMON_DIR": str(common),
+           "GIT_WORK_TREE": str(Path(path).resolve()), "GIT_INDEX_FILE": str(index)}
+    proc = subprocess.run(["git", *IDENTITY, *HOST_CONFIG, "-c", "core.bare=false", "-c", "commit.gpgSign=false", *args],
+                          capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env, cwd=str(path))
+    if proc.returncode != 0:
+        raise GitError(f"git {' '.join(args[:2])}: {(proc.stderr or proc.stdout).strip()}")
+    return proc.stdout.strip()
+
+
+def saved_refs(path: Path) -> list[str]:
+    """The saved-work refs of the task in `path`, newest first."""
+    return git(path, "for-each-ref", "--sort=-refname", "--format=%(refname)",
+               f"{SAVED_REFS}/{Path(path).name}/", check=False).splitlines()
+
+
+def save_work(path: Path, reason: str) -> str | None:
+    """Keep the uncommitted work of a worktree as a commit under `refs/jbi-saved/<task>/`.
+
+    Every step that resets, aborts or removes a worktree calls this first, so no caller can lose an
+    edit by a wrong decision (2026-12-24: a restart of five waves deleted the work of five tasks).
+    The commit has the edits and the untracked files; an open merge adds MERGE_HEAD as a second
+    parent. The worktree and its index do not change. It raises when the work cannot be kept."""
+    path = Path(path)
+    if not (path / ".git").exists():
+        return None
+    head_sha = git(path, "rev-parse", "-q", "--verify", "HEAD", check=False)
+    if not head_sha:
+        return None
+    merge = git(path, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False)
+    dirty = [p for p in dirty_paths(path) if not p.endswith(".yarn/install-state.gz")]
+    if not dirty and not merge:
+        return None
+    with tempfile.TemporaryDirectory(prefix="jbi-save-") as tmp:
+        index = Path(tmp) / "index"
+        _index_git(path, index, "read-tree", "HEAD")
+        _index_git(path, index, "add", "-A")
+        tree = _index_git(path, index, "write-tree")
+    refs = saved_refs(path)
+    if refs and git(path, "rev-parse", f"{refs[0]}^{{tree}}", check=False) == tree \
+            and git(path, "log", "-1", "--format=%P", refs[0], check=False).split() == [head_sha, *([merge] if merge else [])]:
+        return refs[0]
+    sha = git(path, "commit-tree", tree, "-p", head_sha, *(["-p", merge] if merge else []), "-m", reason)
+    ref = f"{SAVED_REFS}/{path.name}/{time.time_ns()}"
+    git(path, "update-ref", ref, sha)
+    for stale in refs[SAVED_KEEP - 1:]:
+        git(path, "update-ref", "-d", stale, check=False)
+    return ref
+
+
+def restore_interrupted_merge(worktree: Path) -> list[str]:
+    """Put back the finished files of a merge that a stop interrupted. Call it after the merge starts again.
+
+    A saved file is valid only when neither side of that file changed since the save, and when it
+    has no conflict marker. Returns the restored paths."""
+    saved = next((r for r in saved_refs(worktree)
+                  if git(worktree, "log", "-1", "--format=%s", r, check=False).startswith(INTERRUPTED_MERGE)), None)
+    if not saved or not merge_in_progress(worktree):
+        return []
+
+    def blob(rev: str, rel: str) -> str:
+        return git(worktree, "rev-parse", "-q", "--verify", f"{rev}:{rel}", check=False)
+    restored: list[str] = []
+    for rel in [p for p in git(worktree, "diff", "--name-only", "-z", saved, check=False).split("\0") if p]:
+        if blob("HEAD", rel) != blob(f"{saved}^1", rel) or blob("MERGE_HEAD", rel) != blob(f"{saved}^2", rel):
+            continue
+        if not blob(saved, rel) or re.search(r"^(?:<{7}|>{7}) ", git(worktree, "show", f"{saved}:{rel}", check=False), re.M):
+            continue
+        git(worktree, "checkout", saved, "--", rel)
+        restored.append(rel)
+    return restored
+
+
 def discard_changes(path: Path) -> None:
-    """Drop uncommitted edits, for example from a verifier that must not edit code."""
+    """Drop uncommitted edits, for example from a verifier that must not edit code. A copy stays saved."""
+    save_work(path, "discarded edits")
     git(path, "reset", "-q", "--hard", "HEAD")
     git(path, "clean", "-q", "-fd")
 
@@ -500,9 +595,15 @@ def merge_in_progress(worktree: Path) -> bool:
     return bool(git(worktree, "rev-parse", "--verify", "-q", "MERGE_HEAD", check=False))
 
 
-def abort_merge(worktree: Path) -> None:
-    """Abort an in-progress merge cleanly when `MERGE_HEAD` exists."""
+def abort_merge(worktree: Path, *, interrupted: bool = False) -> None:
+    """Abort an in-progress merge cleanly when `MERGE_HEAD` exists. The merge state stays saved, and
+    `interrupted` marks it for `restore_interrupted_merge`."""
     if merge_in_progress(worktree):
+        save_work(worktree, INTERRUPTED_MERGE if interrupted else "aborted merge")
+        if interrupted:                 # `merge --abort` keeps edits of files outside the merge
+            git(worktree, "reset", "-q", "--hard", "HEAD")
+            git(worktree, "clean", "-q", "-fd")
+            return
         git(worktree, "merge", "--abort", check=False)
 
 
@@ -1354,6 +1455,7 @@ def fast_forward_main(repo: Path, sha: str, expected: str, branch: str = MAIN) -
 
 
 def remove_worktree(repo: Path, path: Path) -> None:
+    save_work(path, "removed worktree")
     unpin_git_metadata(path)
     if path.exists():
         git(repo, "worktree", "remove", "--force", str(path), check=False)

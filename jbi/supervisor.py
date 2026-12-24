@@ -1314,6 +1314,17 @@ class Supervisor:
     def _task_services(self, task: dict) -> list[str]:
         return [str(n) for n in (task.get("services") or [])]
 
+    def _services_for(self, tid: str) -> services_mod.ServicesConfig | None:
+        """The services config of one task: the shared file, then the run's changes, then the task's."""
+        if self.services_config is None or getattr(self, "store", None) is None:
+            return self.services_config
+        task = self.store.read(f"/plan/tasks/{tid}") or {}
+        # The run's defaults apply only to the services that this repository declares.
+        shared = {name: change for name, change in (self.store.read("/config/service_overrides") or {}).items()
+                  if name in self.services_config.services}
+        return services_mod.with_overrides(self.services_config, shared, task.get("service_overrides"),
+                                           node=str(task.get("node") or ""))
+
     def _open_service_channel(self, tid: str, worktree: Path, names: list[str]) -> tuple[str, str] | None:
         """One control socket per task. It grants only the services that the task lists."""
         if not names or self.services_config is None:
@@ -1322,12 +1333,13 @@ class Supervisor:
             channel = self._service_channels.get(tid)
             if channel is None:
                 sock = Path(tempfile.mkdtemp(prefix="jbictl-", dir=str(self.services.socket_root))) / "ctl.sock"
-                channel = services_mod.ControlServer(self.services, tid, sock, config=self.services_config,
-                                                     worktree=worktree, allowed=self.services_config.order(names))
+                channel = services_mod.ControlServer(self.services, tid, sock, config=self._services_for(tid),
+                                                     worktree=worktree, allowed=self._services_for(tid).order(names))
                 self._service_channels[tid] = channel
             else:
                 # A task.override of `services` takes effect here, at the next session.
-                channel.allowed = set(self.services_config.order(names))
+                channel.config = self._services_for(tid)
+                channel.allowed = set(channel.config.order(names))
         # The lease directory exists before the agent starts, so the path in its spec is fixed.
         return str(channel.path), str(self.services.pin(tid))
 
@@ -1371,11 +1383,11 @@ class Supervisor:
         failed: str | None = None
         lock = getattr(self, "_service_up_lock", None)
         with lock if lock is not None else contextlib.nullcontext():
-            for name in self.services_config.order(names):
+            for name in self._services_for(tid).order(names):
                 try:
                     if not head:
                         raise services_mod.ServiceError("the task worktree has no commit to build services from")
-                    self.services.up(tid, [name], f"commit:{head}", config=self.services_config, worktree=worktree)
+                    self.services.up(tid, [name], f"commit:{head}", config=self._services_for(tid), worktree=worktree)
                 except (services_mod.ServiceError, services_mod.ServicesConfigError) as error:
                     full = str(error).strip() or type(error).__name__
                     failed = f"{name}: {full}"
@@ -1632,7 +1644,8 @@ class Supervisor:
         base.parent.mkdir(parents=True, exist_ok=True)
         spec = {"cmd": cmd, "cwd": str(cwd), "provider": provider, "env": agents.extra_env(provider),
                 "parent_pid": self.parent_pid, "parent_start": process_start(self.parent_pid),
-                "status": f"{base}.status.json", "log": f"{base}.log"}
+                # The name has this process: after a kill, the shim of the old process still writes its own end.
+                "status": f"{base}.{os.getpid()}.status.json", "log": f"{base}.log"}
         lite_usage_path = base / "usage.json"
         if provider != "simulator":
             if cmd[:3] != [sys.executable, "-m", "claude_mux_lite"] or len(cmd) != 4:
@@ -1918,7 +1931,7 @@ class Supervisor:
     @staticmethod
     def _remove_session_files(base: Path) -> None:
         """Drop the step's scratch files (REQUIREMENT 1.6). The receipt is not here: it lives in `receipts/`."""
-        for suffix in (".spec.json", ".status.json", ".log"):
+        for suffix in (".spec.json", f".{os.getpid()}.status.json", ".log"):
             Path(f"{base}{suffix}").unlink(missing_ok=True)
         for file_name in ("spec.json", "checkpoint.json"):
             (base / file_name).unlink(missing_ok=True)
@@ -3060,6 +3073,7 @@ class Supervisor:
         worktree = wt.restore_worktree(self.repo, tid, base, self.run_dir / "worktrees",
                                        expected_head=expected_restore_head)
         wt.pin_git_metadata(worktree, self.repo)
+        wt.abort_merge(worktree, interrupted=True)          # a killed run leaves its merge open
         setup_cmds = self.store.read("/config/worktree_setup_commands") or ()
         wt.prepare_worktree(worktree, repo=self.repo, setup_commands=setup_cmds, cache_key=base)
         if not self._acquire_task_lease_or_wait(tid, worktree):
@@ -3820,7 +3834,7 @@ class Supervisor:
                             else:
                                 self.services.end_task(tid)
                             lease = self.services.up(tid, names, f"commit:{head}",
-                                                     config=self.services_config, worktree=worktree)
+                                                     config=self._services_for(tid), worktree=worktree)
                         break
                     except (services_mod.ServiceError, services_mod.ServicesConfigError) as error:
                         # Release any partial containers and idle pooled containers immediately
@@ -4698,6 +4712,10 @@ class Supervisor:
                     guard_errors = []
                 if guard_errors:
                     if any(e.startswith("modified unowned path") for e in guard_errors):
+                        kept = wt.commit_owned(worktree, f"{tid}: implement draft attempt {attempt + 1}", owns)
+                        if kept:
+                            self._task_update(tid, commit=kept)
+                            self.tracking.record_commit(tid, kept)
                         wt.discard_changes(worktree)
                     else:
                         draft_sha = wt.commit_all(worktree, f"{tid}: implement draft attempt {attempt + 1}") or wt.head(worktree, "HEAD")
@@ -5595,6 +5613,9 @@ class Supervisor:
                 if auto_resolved and remaining_files:
                     norm_files = remaining_files
 
+            taken_back = wt.restore_interrupted_merge(worktree)
+            if taken_back:
+                self.store.log("git", f"{tid}: {len(taken_back)} file(s) restored from the interrupted merge", task=tid)
             self._end_task_services(tid)
             resolver_findings = [
                 f"CONFLICT RESOLVER ({reason}, attempt {used}/{max_runs}): host started "
@@ -5643,6 +5664,12 @@ class Supervisor:
 
         if is_merge_conflict:
             remaining_markers = wt.has_conflict_markers(worktree, norm_files) or wt.has_conflict_markers(worktree)
+            if not ok and (self._stopping or self._is_task_interrupted_by_pause(tid)):
+                wt.abort_merge(worktree, interrupted=True)
+                attempts_cache[(tid, base_sha)] = prev_used     # a stop is not a failed attempt
+                stored_map[base_sha] = prev_used
+                self._task_update(tid, conflict_resolver_attempts=stored_map)
+                return False, ["conflict resolver interrupted; its finished files are saved"]
             if not ok or remaining_markers:
                 wt.abort_merge(worktree)
                 err_msg = (
@@ -6836,12 +6863,20 @@ class Supervisor:
             task = self.tracking.get_task(tid) or {}
             # Yarn rewrites this tracked file on each install. It is never the task's work, and it made
             # the stand-down refuse to commit the real edits beside it (2026-12-24).
+            wt.abort_merge(worktree, interrupted=True)      # the resolver takes its finished files back
             derived = [rel for rel in wt.dirty_paths(worktree) if rel.endswith(".yarn/install-state.gz")]
             if derived:
                 wt.git(worktree, "checkout", "--", *derived, check=False)
             unsafe = [rel for rel in wt.dirty_paths(worktree)
                       if not wt.path_owned(rel, task.get("owns") or [])]
             if unsafe:
+                try:
+                    sha = wt.commit_owned(worktree, f"{tid}: work in progress (stand down)", task.get("owns") or [])
+                    if sha:
+                        self.tracking.record_commit(tid, sha)
+                    wt.save_work(worktree, "stand down with unowned edits")
+                except wt.GitError as error:
+                    self.store.log("task", f"{tid}: uncommitted work preserved: {error}", task=tid)
                 self.store.log("task", f"{tid}: unowned work preserved; stand-down commit refused: "
                                f"{', '.join(unsafe)}", task=tid)
                 return

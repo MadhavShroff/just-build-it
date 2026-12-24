@@ -135,12 +135,12 @@ POST /api/v1/commands
 | `stack.accept` | stack | `target`: string, optional `name`: string |
 | `stack.back` | stack, bootstrap | — From `stack`: back to `intake`. From `bootstrap`: only when `/bootstrap/status` is `failed`; back to `stack`. |
 | `bootstrap.retry` | bootstrap | — Only when `/bootstrap/status` is `failed`. Runs bootstrap again at the same target. |
-| `run.configure` | configure, execute | optional `rigor`: level, optional `profile`: profile, optional `branch`: string, optional `max_sessions`: int, optional `implement_ahead`: bool |
+| `run.configure` | configure, execute | optional `rigor`: level, optional `profile`: profile, optional `branch`: string, optional `max_sessions`: int, optional `implement_ahead`: bool, optional `service_overrides` (service name to `env` and `depends_on`) |
 | `model.set` | any | `cascade`: string, optional `clear_cooldowns`: bool, optional `roles`: list |
 | `provider.pause` | any | `target`: string, `until`: string, optional `reason`: string, optional `implement_ahead`: bool |
 | `provider.resume` | any | `target`: string |
 | `run.start` | configure, execute | — |
-| `task.override` | configure, execute | `task`: id, optional `rigor`, optional `profile`, optional `model` |
+| `task.override` | configure, execute | `task`: id, optional `rigor`, optional `profile`, optional `model`, optional `service_overrides` (service name to `env` and `depends_on`) |
 | `task.amend` | configure, execute | `task`: id, `reason`: string, optional `goal`, optional `done_criteria` (list), optional `invariants` (list), optional `spec_details` (list), optional `acceptance` |
 | `task.add` | configure, execute | `spec`: object (one DAG task), `reason`: string, optional `dependents`: list of blocked task ids |
 | `task.retry` | execute | `task`: id |
