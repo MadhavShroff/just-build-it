@@ -538,7 +538,9 @@ class Failures(RunFixture):
         models = [self.store.read(f"/sessions/s-x-implement-{n}/model") for n in range(1, 4)]
         self.assertEqual(models, ["sim-s", "sim-s", "sim-l"], "tier escalates after 2 FAILs")
         request = self.store.read("/requests/r-x-3")
-        self.assertEqual((request["owner"], request["options"]), ("runtime", ["retry", "skip", "pause"]))
+        # Changed 2026-12-24 (audit R6): a defect request offers choices that change something.
+        self.assertEqual((request["owner"], request["options"]),
+                         ("runtime", ["split", "change spec", "guidance", "skip", "pause"]))
         self.assertEqual(self.store.read("/plan/tasks/x/attempts"), 3)
 
 
