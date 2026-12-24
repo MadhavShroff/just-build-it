@@ -41,6 +41,7 @@ from . import (
     peer_coordination,
     providers,
     registry_tests,
+    site_census,
     rigor,
     services as services_mod,
     taskkey,
@@ -1235,6 +1236,7 @@ class Supervisor:
         saved_op_pause = store.read("/run/operator_pause")
         self._operator_paused: bool = bool(isinstance(saved_op_pause, dict) and saved_op_pause.get("paused"))
         self._paused_interrupting: set[str] = set()
+        self._stage_position: dict[str, tuple[str, str | None]] = {}   # the last stage that each task passed
         self._model_switch_preempted: set[str] = set()
         self._suspended_targets: list[tuple[int, str, bool]] = []
         self._running: dict[str, threading.Thread] = {}
@@ -3216,6 +3218,7 @@ class Supervisor:
         return self.store.read(f"/sessions/s-{tid}-{stage}-{attempt + 1}/provider")
 
     def _run_task_body(self, tid: str) -> None:
+        self._stage_position.pop(tid, None)
         task = self.store.read(f"/plan/tasks/{tid}")
         # A PINNED task waits for its model. FOUNDER ORDER 2026-11-17: a pin is a
         # hard rule, so a task that pins a model runs on that model or waits. It
@@ -3378,6 +3381,7 @@ class Supervisor:
                 self._task_update(tid, resume_after=stage_name)
                 return
             level, profile = rigor.effective(task, self.store.read("/config"))
+            self._stage_position[tid] = (level, stage_name)
             cur_attempts = int(task.get("attempts", 0) or 0)
             if cur_attempts != last_synced_attempt:
                 last_synced_attempt = cur_attempts
@@ -3395,6 +3399,7 @@ class Supervisor:
                 else:
                     task = self.store.read(f"/plan/tasks/{tid}") or task
             stage = rigor.next_stage(level, stage_name)
+            self._stage_position[tid] = (level, stage_name)
             if stage is None and tid in self._handovers:
                 if self._merge(tid, level, worktree):
                     self._reclaim_worktree(tid, worktree)
@@ -3482,6 +3487,8 @@ class Supervisor:
             stage_dt = time.monotonic() - stage_t0
             if self._stopping in ("quit", "kill", "standdown"):
                 return
+            if not ok:
+                self._stage_position[tid] = (level, None)      # a failed stage can need a new implement attempt
             if self._is_task_interrupted_by_pause(tid):
                 if tid in getattr(self, "_model_switch_preempted", ()):
                     updates_sw: dict[str, Any] = {"status": "ready", "resume_after": stage_name}
@@ -5628,12 +5635,52 @@ class Supervisor:
         )
         return [tier2_rel]
 
+    def _refresh_scheduled_sites(self, tid: str, worktree: Path, pinned: tuple | None) -> bool:
+        """Correct the line numbers of the timer list after an edit moved the timers. True on a commit.
+
+        Two tests compare the list with the source, so each edit above a timer made them red (2026-12-25:
+        four tasks). A new, removed or changed timer needs a decision, so the host leaves that file alone."""
+        census = Path(worktree) / site_census.CENSUS
+        if not census.is_file():
+            return False
+        base = self._sync_base_branch((self.store.read("/config") or {}).get("rigor"))
+        ref = f"origin/{base}" if wt.head(worktree, f"origin/{base}") else base
+        base_sha = wt.git(worktree, "merge-base", "HEAD", ref, check=False)
+        if not base_sha or wt.merge_in_progress(worktree) or site_census.CENSUS in wt.dirty_paths(worktree):
+            return False
+
+        def before(rel: str) -> str:
+            return wt.git(worktree, "show", f"{base_sha}:{rel}", check=False)
+
+        old = census.read_text(encoding="utf-8")
+        new = site_census.refresh(old, Path(worktree), before)
+        if new == old:
+            return False
+        census.write_text(new, encoding="utf-8")
+        head = self._host_commit_paths(worktree, pinned, [site_census.CENSUS],
+                                       "chore(jbi): refresh the line numbers of the scheduled site census")
+        if not head:
+            self._revert_uncommitted_paths(worktree, [site_census.CENSUS])
+            return False
+        if self.store.read(f"/plan/tasks/{tid}") is not None:
+            self._task_update(tid, commit=head)
+        if self.tracking.get_task(tid) is not None:
+            self.tracking.record_commit(tid, head)
+        self._widen_host_additive_owns(tid, [site_census.CENSUS])
+        self.store.log("git", f"{tid}: refreshed the line numbers in {site_census.CENSUS}", task=tid)
+        return True
+
     def _maybe_refresh_derived_pins(self, tid: str, worktree: Path, pinned: tuple | None = None) -> list[str]:
         """Run repo deterministic pin scripts (`scripts/lib/ops/refresh-*-pin.mjs`) and sync `ci-tier2-paths`."""
         wt_root = Path(worktree)
         if not wt_root.is_dir() or not (wt_root / ".git").exists():
             return []
         refreshed_paths: list[str] = []
+        try:
+            if self._refresh_scheduled_sites(tid, wt_root, pinned):
+                refreshed_paths.append(site_census.CENSUS)
+        except (OSError, UnicodeDecodeError, wt.GitError) as error:
+            self.store.log("git", f"{tid}: the scheduled site census was not refreshed: {error}"[:400], task=tid)
         ops_dir = wt_root / "scripts" / "lib" / "ops"
         node_bin = shutil.which("node") or "node"
         if ops_dir.is_dir():
@@ -7269,7 +7316,14 @@ class Supervisor:
         except Exception as error:
             self.store.log("lease", f"{tid}: uncommitted work and lease preserved: {error}", task=tid)
         if cur_status != "request":
-            self._task_update(tid, status="paused")
+            values: dict[str, Any] = {"status": "paused"}
+            if tid in self._stage_position:
+                # Without this a stop in the merge step sent an approved task to a new implementer
+                # (2026-12-25: W02-FX1). Start again at acceptance: the restart merges the newest base.
+                level, passed = self._stage_position[tid]
+                past = passed is not None and rigor.stage_index(level, passed) >= rigor.stage_index(level, "implement")
+                values["resume_after"] = "implement" if past else passed
+            self._task_update(tid, **values)
 
     def _stop(self, mode: str) -> None:
         if mode == "finish":

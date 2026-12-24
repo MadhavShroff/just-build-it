@@ -1,0 +1,76 @@
+"""A stop keeps the position of an approved task, and moved timers need no agent (2026-12-25)."""
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+from jbi import rigor, site_census, worktrees as wt
+from tests.test_autonomous_recovery import _git, _make_repo_with_origin, _make_supervisor
+
+TASK = {"id": "T1", "title": "T1", "goal": "G", "deps": [], "owns": ["tangram-backend/**"], "acceptance": "true"}
+FILE = site_census.BACKEND + "modules/a.service.ts"
+TIMER = "  start() {\n    setInterval(() => this.tick(), 5);\n  }\n"
+
+
+@pytest.mark.parametrize("stop_in, resume", [("implement", None), ("review-cascade", "implement"), ("merge", "implement")])
+def test_a_stop_keeps_the_stage_position(tmp_path: Path, stop_in: str, resume: str | None) -> None:
+    _origin, repo, base = _make_repo_with_origin(tmp_path, branch="develop")
+    sup, store = _make_supervisor(tmp_path, repo, [TASK], rigor_level="fast", name="position")
+    try:
+        names = [s.name for s in rigor.pipeline("fast")]
+        if stop_in not in names:
+            pytest.skip(f"{stop_in} is not in {names}")
+
+        def run_stage(task, stage, *a):
+            if stage.name == stop_in:
+                sup._stopping = "standdown"
+                return False, "stopped", None
+            return True, "ok", None
+
+        sup._run_stage = run_stage
+        sup._sync_with_origin_base = mock.Mock(return_value=(True, []))
+        sup._review_blocked = mock.Mock(return_value=None)
+        sup._run_task_body("T1")
+        assert sup._stopping == "standdown"
+        sup._stand_down_task("T1")
+        assert store.read("/plan/tasks/T1/status") == "paused"
+        assert store.read("/plan/tasks/T1/resume_after") == resume
+    finally:
+        store.close()
+        sup.tracking.close()
+
+
+def _census_tree(tmp_path: Path, change: str):
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    (repo / FILE).parent.mkdir(parents=True, exist_ok=True)
+    (repo / FILE).write_text("class A {\n" + TIMER + "}\n")
+    (repo / site_census.CENSUS).parent.mkdir(parents=True, exist_ok=True)
+    (repo / site_census.CENSUS).write_text("export const C = [\n  { site: 'modules/a.service.ts:3', kind: 'setInterval' },\n];\n")
+    base = wt.commit_all(repo, "seed")
+    _git(repo, "push", "-q", "origin", "develop:develop")
+    sup, store = _make_supervisor(tmp_path, repo, [TASK], name="census")
+    tree = wt.create_worktree(repo, "T1", base, sup.run_dir / "worktrees")
+    wt.pin_git_metadata(tree, repo)
+    (tree / FILE).write_text(change)
+    sup._task_lease("T1", tree)
+    sup.tracking.record_commit("T1", wt.commit_all(tree, "task"))
+    return sup, store, tree
+
+
+@pytest.mark.parametrize("change, line", [
+    ("class A {\n  // new\n  // lines\n" + TIMER + "}\n", 5),                       # moved: the host corrects it
+    ("class A {\n  // new\n" + TIMER + TIMER + "}\n", 3),                           # a new timer: a person decides
+    ("class A {\n  // new\n" + TIMER.replace("tick", "other") + "}\n", 3),          # a changed timer: also
+])
+def test_only_moved_timers_are_refreshed(tmp_path: Path, change: str, line: int) -> None:
+    sup, store, tree = _census_tree(tmp_path, change)
+    try:
+        sup._maybe_refresh_derived_pins("T1", tree)
+        assert f"a.service.ts:{line}'" in (tree / site_census.CENSUS).read_text()
+        assert wt.dirty_paths(tree) == []
+    finally:
+        store.close()
+        sup.tracking.close()
