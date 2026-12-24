@@ -1364,6 +1364,30 @@ def _resolve_additive_text(text: str, suffix: str) -> str | None:
     return "".join(out_parts)
 
 
+# Files with values that a repository script (`scripts/lib/ops/refresh-*-pin.mjs`) computes after each merge.
+DERIVED_PIN_KEYS: dict[str, frozenset[str]] = {
+    "tangram-backend/nest-backend/docs/runbooks/a02-auth-deployment.rc.json":
+        frozenset({"storeRegistryHash", "manifestDigest"}),
+}
+_CONFLICT_BLOCK_RE = re.compile(
+    r"^<<<<<<< [^\n]*\n(?P<ours>.*?)(?:^\|\|\|\|\|\|\|[^\n]*\n(?P<base>.*?))?^=======\n(?P<theirs>.*?)^>>>>>>> [^\n]*\n?",
+    re.M | re.S,
+)
+_PIN_LINE_RE = re.compile(r'\s*"(\w+)": "[0-9a-f]{64}",?')
+
+
+def _resolve_derived_pin_text(text: str, keys: frozenset[str]) -> str | None:
+    """Take the incoming side when each conflict holds only computed hash lines. The refresh script then
+    writes the correct values. Any other conflict returns None: an agent must read it."""
+    blocks = list(_CONFLICT_BLOCK_RE.finditer(text))
+    for block in blocks:
+        sides = [_PIN_LINE_RE.fullmatch(line) for side in ("ours", "theirs")
+                 for line in block[side].splitlines()]
+        if not all(m and m[1] in keys for m in sides) or not block["ours"] or not block["theirs"]:
+            return None
+    return _CONFLICT_BLOCK_RE.sub(lambda m: m["theirs"], text) if blocks else None
+
+
 def resolve_additive_conflicts(
     worktree: Path,
     conflict_files: Iterable[str],
@@ -1391,7 +1415,8 @@ def resolve_additive_conflicts(
         if not rel or rel in seen:
             continue
         seen.add(rel)
-        if not additive_list or not _matches_additive_path(rel, additive_list):
+        pin_keys = DERIVED_PIN_KEYS.get(rel)
+        if not pin_keys and (not additive_list or not _matches_additive_path(rel, additive_list)):
             unresolved.append(rel)
             continue
         target = wt_root / rel
@@ -1405,7 +1430,7 @@ def resolve_additive_conflicts(
             unresolved.append(rel)
             continue
 
-        candidate = _resolve_additive_text(orig_text, target.suffix.lower())
+        candidate = _resolve_derived_pin_text(orig_text, pin_keys) if pin_keys else _resolve_additive_text(orig_text, target.suffix.lower())
         if candidate is None:
             unresolved.append(rel)
             continue
