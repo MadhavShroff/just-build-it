@@ -4709,7 +4709,7 @@ class Supervisor:
                                  delta_from: str | None = None,
                                  prior_review_findings: list[str] | None = None) -> tuple[bool, str, str | None]:
         tid, attempt = task["id"], task.get("attempts", 0)
-        shared = briefs.discover_shared_helpers(worktree) if stage.role == "implement" else None
+        shared = briefs.discover_shared_helpers(worktree, task.get("owns")) if stage.role == "implement" else None
         limits = rigor.task_timeouts(task)
         ckpt_path = self.run_dir / "checkpoints" / f"{tid}.json"
         ckpt_note: str | None = None

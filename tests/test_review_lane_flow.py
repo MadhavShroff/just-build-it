@@ -108,8 +108,8 @@ def test_a_retry_brief_keeps_its_findings_when_the_size_limit_cuts_it() -> None:
     text = briefs.render(task=task, role="implement", stage="implement", attempt=3, receipt=Path("/r.txt"),
                          findings=["complexity 23 (max 15)", "await inside loop"])
     assert "complexity 23 (max 15)" in text and "await inside loop" in text
-    assert "contract line 0" in text and "## Receipt" in text
-    assert len(text.splitlines()) <= briefs.MAX_LINES
+    # Changed 2026-12-24 (audit R12): the limit drops no contract line.
+    assert all(f"contract line {i}\n" in text for i in range(140)) and "## Receipt" in text
 
 
 def test_real_reviewer_spellings_of_a_blocker_never_pass_as_advice() -> None:

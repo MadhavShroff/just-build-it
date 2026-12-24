@@ -23,7 +23,7 @@ from typing import Iterable
 from . import guards
 
 MAX_FINDING_LINES = 30     # kept in a brief that the size limit cuts
-MAX_LINES = 100
+MAX_LINES = 100     # a longer brief loses its repository map and old findings, never a specification line
 THREAT_MODEL_PATH = "docs/THREAT-MODEL.md"     # default of the run config value `threat_model`
 MAX_THREAT_LINES = 120
 SHARED_DIFF_MAX_CHARS = 32_000
@@ -308,7 +308,7 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
            prior_review_findings: list[str] | None = None,
            reviewed_commit: str | None = None,
            threat_model: str | None = None) -> str:
-    """The directive text for one step of one task, clipped to MAX_LINES.
+    """The directive text for one step of one task, at most MAX_LINES when the task specification allows it.
 
     The common block is read once and the step block once, and the
     two are joined. Nothing is copied into the step block.
@@ -466,34 +466,17 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
     if len(stable) + len(header) + len(middle) + len(footer) <= MAX_LINES:
         return _assemble(stable, header, middle, footer)
 
-    if len(owns_items) > 16:
-        truncated_bullets = [f"- {p}" for p in owns_items[:16]]
-        truncated_bullets.append(f"- ... ({len(owns_items) - 16} more)")
-        if role == "implement":
-            truncated_bullets += [f"- {companion_rule}", f"- {quality_rule}"]
-        owns = _flatten(["## Owns", *truncated_bullets, ""])
-        footer = [*owns, *tail]
-    # The findings are the reason for the attempt, so the size limit cuts them last. 36 retries of
-    # one run (2026-12-23 and 12-24) got a brief with no findings and spent their tokens blind.
+    # Too long. A brief with a missing contract costs more than a long one, so every line of the task
+    # specification stays (audit R12). The size limit cuts only the repository map and old findings.
+    if shared_helpers:
+        stable = stable[stable.index("## Rules (common, declared once)"):]
     if finding_lines:
         del middle[findings_at:findings_at + len(finding_lines)]
         if len(finding_lines) > MAX_FINDING_LINES:
-            finding_lines = [*finding_lines[:MAX_FINDING_LINES - 2], "... (truncated)", ""]
+            left_out = len(finding_lines) - MAX_FINDING_LINES + 2
+            finding_lines = [*finding_lines[:MAX_FINDING_LINES - 2], f"... ({left_out} more finding lines left out)", ""]
         header = [*header, *finding_lines]
-    essential = [*header, *footer]
-    stable_budget = max(0, MAX_LINES - len(essential) - 2)
-    if len(stable) > stable_budget:
-        stable = [*stable[:stable_budget], "... (truncated)", ""]
-        middle = []
-
-    budget = max(0, MAX_LINES - len(stable) - len(header) - len(footer))
-    if budget >= 2:
-        kept_middle = [*middle[:budget - 2], "... (truncated)", ""]
-    elif budget == 1:
-        kept_middle = ["... (truncated)"]
-    else:
-        kept_middle = []
-    return _assemble(stable, header, kept_middle, footer)
+    return _assemble(stable, header, middle, footer)
 
 
 def write(run_dir: Path, *, task: dict, role: str, stage: str, attempt: int,

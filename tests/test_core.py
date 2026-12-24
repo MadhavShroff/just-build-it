@@ -1165,7 +1165,7 @@ class DagSubtasksAndToolTest(unittest.TestCase):
         ):
             self.assertIn(heading, rendered)
 
-    def test_brief_truncates_middle_and_keeps_header_and_footer_intact(self):
+    def test_a_long_brief_keeps_the_whole_specification_and_header_and_footer(self):
         from jbi import briefs
         huge_task = waves.normalize({
             "id": "D03-B9",
@@ -1192,12 +1192,15 @@ class DagSubtasksAndToolTest(unittest.TestCase):
             findings=[f"Prior failure {i}" for i in range(15)],
         )
         lines = rendered.splitlines()
-        self.assertEqual(len(lines), briefs.MAX_LINES)
+        # Changed 2026-12-24 (audit R12): the size limit no longer drops specification lines.
+        for key in ("spec_details", "contracts", "invariants", "test_cases", "done_criteria"):
+            for item in huge_task[key]:
+                self.assertIn(f"- {item}\n", rendered)
         self.assertIn("# Brief D03-B9 — implement (attempt 2)", rendered)
         self.assertIn("Task: D03 B9: Large specification task", rendered)
         self.assertIn("## Goal", rendered)
         self.assertIn("Step 8.", rendered)
-        self.assertIn("... (truncated)", rendered)
+        self.assertNotIn("... (truncated)", rendered)
         self.assertIn("## Owns\n- src/d03/b9.ts\n- tests/d03/b9.spec.ts", rendered)
         self.assertIn("## Acceptance\n`npx vitest run tests/d03/b9.spec.ts` must exit 0.", rendered)
         self.assertIn("## Rules (common, declared once)", rendered)

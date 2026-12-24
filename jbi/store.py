@@ -19,6 +19,7 @@ from typing import Any, Iterator
 
 from . import jsonpatch as jp
 
+SNAPSHOTS_KEPT = 3
 SNAPSHOT_EVERY = 200
 TIMELINE_LIMIT = 200
 
@@ -78,6 +79,8 @@ class Store:
         self._db.executescript(SCHEMA)
         self._closed = False
         self.state, self.seq = self._load()
+        # Snapshots up to here are from earlier processes. This one never deletes them.
+        self._snapshot_floor = self._db.execute("SELECT COALESCE(MAX(seq), 0) FROM snapshots").fetchone()[0]
         if self.seq == 0:
             if initial is None:
                 raise ValueError(f"{self.path} holds no run and no initial state was given")
@@ -160,11 +163,18 @@ class Store:
                 (event["seq"], event["ts"], etype, json.dumps(ops), json.dumps(meta))))
             self.state, self.seq = candidate, event["seq"]
             if self.seq % SNAPSHOT_EVERY == 0:
-                self._retry_db(lambda: self._db.execute(
-                    "INSERT OR REPLACE INTO snapshots VALUES (?, ?)",
-                    (self.seq, json.dumps(self.state))))
+                self._write_snapshot()
             self._changed.notify_all()
             return event
+
+    def _write_snapshot(self) -> None:
+        """Save the state, and keep only the newest snapshots of this process. The events stay, so the
+        state at any sequence number can still be computed."""
+        self._retry_db(lambda: self._db.execute(
+            "INSERT OR REPLACE INTO snapshots VALUES (?, ?)", (self.seq, json.dumps(self.state))))
+        self._retry_db(lambda: self._db.execute(
+            "DELETE FROM snapshots WHERE seq > ? AND seq NOT IN "
+            "(SELECT seq FROM snapshots ORDER BY seq DESC LIMIT ?)", (self._snapshot_floor, SNAPSHOTS_KEPT)))
 
     def log(self, kind: str, text: str, *, extra: Changes | None = None,
             etype: str = "log.line", **meta: Any) -> dict:
@@ -201,8 +211,7 @@ class Store:
             self._closed = True
             self._changed.notify_all()
         with self._lock:
-            self._retry_db(lambda: self._db.execute(
-                "INSERT OR REPLACE INTO snapshots VALUES (?, ?)", (self.seq, json.dumps(self.state))))
+            self._write_snapshot()
             self._db.close()
 
 
