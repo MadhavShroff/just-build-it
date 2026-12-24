@@ -7222,7 +7222,9 @@ class Supervisor:
             return
         self.tracking.mark_task_state(tid, "paused")
         try:
-            head = wt.head(worktree, "HEAD")
+            # A stop can come while the worktree is still detached at the base, before its parked branch is
+            # back. That commit is not the work: recording it lost the parked branch (2026-12-24: S03-B1c).
+            head = wt.head(worktree, "HEAD") if wt.current_branch_or_none(worktree) == f"jbi/{tid}" else None
             if head:
                 self.tracking.record_commit(tid, head)
             self.tracking.release(tid, reason="abandon", abandon=True, repository=self.repo)

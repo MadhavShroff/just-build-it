@@ -111,6 +111,16 @@ class StandDown(NeutralDispatch):
         self.assertEqual((self.worktree / "other.txt").read_text(), "unowned\n")
         self.assertEqual(self.sup.tracking.get_task("t1")["head_commit"], wt.head(self.worktree, "HEAD"))
 
+    def test_a_stop_before_the_branch_is_back_keeps_the_recorded_work(self):
+        self.sup._task_lease("t1", self.worktree)
+        (self.worktree / "src").mkdir(exist_ok=True)
+        (self.worktree / "src" / "t1.txt").write_text("work\n")
+        work = wt.commit_all(self.worktree, "work")
+        self.sup.tracking.record_commit("t1", work)
+        wt.git(self.worktree, "checkout", "-q", "--detach", f"{work}^")      # where a release leaves it
+        self.sup._stand_down_task("t1")
+        self.assertEqual(self.sup.tracking.get_task("t1")["head_commit"], work)
+
 
 for _name in [n for n in dir(NeutralDispatch) if n.startswith("test_")]:
     setattr(StandDown, _name, None)         # the inherited arms run in their own module
