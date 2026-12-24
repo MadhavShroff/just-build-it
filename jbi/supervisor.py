@@ -4113,8 +4113,12 @@ class Supervisor:
             acc_argv = acceptance_argv(task["acceptance"], worktree, services_dir=services_dir,
                                        home_allow=(self.services_config.home_allow
                                                    if self.services_config else None))
-            result = run_command(acc_argv, cwd=worktree, env=agents.child_env(None, extra=extra),
-                                 timeout=acc_timeout, parent_pid=self.parent_pid, groups=self.groups)
+            from claude_mux_lite import heavy
+            with heavy.slot(task["acceptance"], stopped=lambda: bool(self._stopping)) as ready:
+                if not ready:
+                    return False, "exit 1\nthe run stopped before acceptance started"
+                result = run_command(acc_argv, cwd=worktree, env=agents.child_env(None, extra=extra),
+                                     timeout=acc_timeout, parent_pid=self.parent_pid, groups=self.groups)
         finally:
             if self._task_services(task):
                 try:

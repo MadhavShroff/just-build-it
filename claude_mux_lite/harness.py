@@ -1935,6 +1935,14 @@ class ToolExecutor:
         cmd = inp.get("command")
         if not isinstance(cmd, str) or not cmd.strip():
             raise ToolError("empty command")
+        from . import heavy
+        with heavy.slot(cmd, wait=min(heavy.AGENT_WAIT_SEC, deadline - self.clock())) as ready:
+            if not ready:
+                raise ToolError("the command did not run: other tasks use all type-check and build slots of this "
+                                "machine. This is no fault in your code. Continue with other work, then run it again")
+            return self._bash(cmd, inp, deadline)
+
+    def _bash(self, cmd: str, inp: dict, deadline: float) -> str:
         try:
             self.tracking.authorize_write(self.task_id, self.owns[0] if self.owns else "source", tool_write=False)
         except Exception as exc:
