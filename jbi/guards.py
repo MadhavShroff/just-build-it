@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Iterable
 
@@ -843,6 +844,63 @@ def autofix_worktree_edits(
             modified.append(rel)
 
     return sorted(modified)
+
+
+def _format_text(prettier: str, pkg_dir: Path, name: Path, text: str) -> str | None:
+    try:
+        proc = subprocess.run([prettier, "--stdin-filepath", str(name)], cwd=str(pkg_dir), input=text,
+                              capture_output=True, text=True, timeout=60, env=wt._host_env(), check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return proc.stdout if proc.returncode == 0 and proc.stdout else None
+
+
+def undo_reformatting(worktree: Path, base_ref: str, owns: Iterable[str] = (), *,
+                      source_root: Path | None = None) -> list[str]:
+    """Remove whole-file reformatting of old files and keep every real edit. Return the changed paths.
+
+    Most old files do not follow the formatter. An agent that formats one adds hundreds of lines, and
+    the size rule then rejects a small edit (2026-12-24: four tasks, 5 to 23 attempts). A file is
+    rewritten only when the formatter gives the same text for the old and the new content, which
+    proves that only the layout differs."""
+    root = Path(worktree).resolve()
+    base = wt.git(root, "merge-base", base_ref, "HEAD", check=False).strip()
+    if not base:
+        return []
+    owns_list = [p for p in owns if isinstance(p, str) and p.strip()]
+    done: list[str] = []
+    for line in wt.git(root, "diff", "--numstat", "--no-renames", base, check=False).splitlines():
+        added, rel = line.split("\t")[0], line.split("\t")[-1]
+        path = root / rel
+        if (not added.isdigit() or int(added) <= 40 or path.suffix.lower() not in {".ts", ".tsx"}
+                or is_protected(rel) or path.is_symlink() or not path.is_file()
+                or (owns_list and not wt.path_owned(rel, owns_list))):
+            continue
+        pkg = _enclosing_package_dir(root, path)
+        prettier = _find_autofix_bin(root, pkg, "prettier", source_root=source_root)
+        show = subprocess.run(["git", *wt.HOST_CONFIG, "-C", str(root), "show", f"{base}:{rel}"],
+                              capture_output=True, stdin=subprocess.DEVNULL, env=wt._host_env(), check=False)
+        if not prettier or show.returncode:
+            continue
+        try:
+            old, new = show.stdout.decode("utf-8"), path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        old_fmt, new_fmt = _format_text(prettier, pkg, path, old), _format_text(prettier, pkg, path, new)
+        if old_fmt is None or new_fmt is None or old_fmt == old:
+            continue
+        with tempfile.TemporaryDirectory(prefix="jbi-fmt-") as tmp:
+            names = [Path(tmp) / n for n in ("old", "base", "new")]
+            for name, text in zip(names, (old, old_fmt, new_fmt)):
+                name.write_text(text, encoding="utf-8")
+            merged = subprocess.run(["git", "merge-file", "-p", "-q", "--theirs", *map(str, names)],
+                                    capture_output=True, text=True, check=False).stdout
+        before = len(new.splitlines()) - len(old.splitlines())
+        if (merged and merged != new and len(merged.splitlines()) - len(old.splitlines()) < before
+                and _format_text(prettier, pkg, path, merged) == new_fmt):
+            path.write_text(merged, encoding="utf-8")
+            done.append(rel)
+    return done
 
 
 def _resolve_methodology_base(

@@ -3078,6 +3078,7 @@ class Supervisor:
         wt.prepare_worktree(worktree, repo=self.repo, setup_commands=setup_cmds, cache_key=base)
         if not self._acquire_task_lease_or_wait(tid, worktree):
             return
+        self._recover_lost_commit(tid, worktree, base, str(task.get("commit") or ""))
         head_now = wt.head(worktree, "HEAD")
         if head_now:
             self.tracking.record_commit(tid, head_now)
@@ -3229,7 +3230,7 @@ class Supervisor:
                             self._task_update(tid, resume_after=stage_name)
                             return
                         failed = self._start_task_services(tid, worktree)
-                    if failed and self._stopping:
+                    if failed and (self._stopping or "the run is stopping" in failed):
                         return      # the stop refused the service, not the host; the next start runs the stage again
                     if failed:
                         headline = (failed.splitlines() or [failed])[0]
@@ -4704,6 +4705,12 @@ class Supervisor:
                             f"{tid}: host autofix formatted {len(fixed_files)} owned file(s): {', '.join(fixed_files[:5])}",
                             task=tid,
                         )
+                    plain = guards.undo_reformatting(
+                        worktree, self._sync_base_branch(rigor.effective(task, state.get("config") or {})[0]), owns,
+                        source_root=wt.deps_source_root(self.repo))
+                    if plain:
+                        self.store.log("task", f"{tid}: removed whole-file reformatting from {len(plain)} old "
+                                       f"file(s): {', '.join(plain[:5])}", task=tid)
                     guard_errors = guards.validate_worktree_edits(worktree, owns)
                 elif owns:
                     unowned = [p for p in wt.dirty_paths(worktree) if not wt.path_owned(p, owns)]
@@ -5964,6 +5971,18 @@ class Supervisor:
                     return True
         return False
 
+    def _recover_lost_commit(self, tid: str, worktree: Path, base: str, recorded: str) -> bool:
+        """Put the branch back on the recorded commit when a lost branch was made again from the base."""
+        head, start = wt.head(worktree, "HEAD"), wt.head(worktree, base)
+        if (not recorded or not head or head != start or recorded == head
+                or not self._commit_exists(worktree, recorded) or wt.dirty_paths(worktree)
+                or wt.git(worktree, "merge-base", recorded, head, check=False).strip() == wt.head(worktree, recorded)):
+            return False
+        wt.git(worktree, "reset", "-q", "--hard", recorded)
+        self.store.log("task", f"{tid}: the branch was at its base; restored the recorded commit {recorded[:10]}",
+                       task=tid)
+        return True
+
     def _run_host_pre_merge_checks(self, tid: str, worktree: Path, merge_base: str) -> tuple[bool, list[str]]:
         """Run fast deterministic host census checks, pin updates, and guard preflight before CI handover."""
         if bool(self.store.read("/config/dry_run")) or not (worktree / ".git").exists():
@@ -5973,7 +5992,9 @@ class Supervisor:
         changed_raw = wt.git(worktree, "diff", "--name-only", f"{base_ref}...HEAD", check=False)
         changed = [p.strip() for p in changed_raw.splitlines() if p.strip()]
         if not changed:
-            return True, []
+            # 2026-12-23: S03-B1a and W05-B3b lost their branch, merged with no change and counted as done.
+            return False, [f"the branch has no change against {base_ref}: an empty merge would mark {tid} "
+                           "as done with no code on the base. Do the work of the task again."]
         backend_dir = worktree / "tangram-backend" / "nest-backend"
         node_bin = shutil.which("node")
         if backend_dir.is_dir() and node_bin and any(

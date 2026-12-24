@@ -540,15 +540,18 @@ class NeutralDispatch(unittest.TestCase):
         self.assertEqual(wt.git(other, "symbolic-ref", "-q", "--short", "HEAD"), "jbi/other")
 
     def test_merge_does_not_reuse_another_tasks_green_commit(self):
+        (self.worktree / "src").mkdir(exist_ok=True)
+        (self.worktree / "src/t2.txt").write_text("other\n")     # a branch with no change never reaches CI
+        head = wt.commit_all(self.worktree, "shared head")
         self.store.commit("fixture", Changes().set("plan", "tasks", "t2", {
             "id": "t2", "title": "Other", "goal": "other", "deps": [], "owns": ["src/t2.txt"],
-            "acceptance": "true", "model": "sim-l", "status": "ready", "commit": self.base}))
+            "acceptance": "true", "model": "sim-l", "status": "ready", "commit": head}))
         self.sup._task_lease("t1", self.worktree)
-        self.sup.tracking.record_ci("t1", pr_number=901, head_sha=self.base, base_commit=self.base,
+        self.sup.tracking.record_ci("t1", pr_number=901, head_sha=head, base_commit=self.base,
                                     service_reply={"job": "job1"})
         self.sup.ci_adapter = type("CI", (), {
             "handover": lambda repo, task, *args, **kw: ci_adapter.HandoverResult(
-                "t2", "jbi/t2", 902, self.base, {"job": "job2"}, self.base),
+                "t2", "jbi/t2", 902, head, {"job": "job2"}, self.base),
             "pending": lambda *_: False,
             "confirm_merge": lambda repo, result, *args, **kw: (_ for _ in ()).throw(
                 AssertionError("old evidence reused; new direct proof required"))})()
