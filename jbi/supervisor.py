@@ -3215,6 +3215,8 @@ class Supervisor:
                             self._task_update(tid, resume_after=stage_name)
                             return
                         failed = self._start_task_services(tid, worktree)
+                    if failed and self._stopping:
+                        return      # the stop refused the service, not the host; the next start runs the stage again
                     if failed:
                         headline = (failed.splitlines() or [failed])[0]
                         self._pause_for_environment(tid, f"capability missing: {headline}",
