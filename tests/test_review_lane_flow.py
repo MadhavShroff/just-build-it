@@ -98,3 +98,14 @@ def test_a_bad_cap_is_refused() -> None:
     for bad in ("claude/x@0", "claude/x@two", "x@2"):
         with pytest.raises(ValueError):
             model_slots.split_caps(bad)
+
+
+def test_a_retry_brief_keeps_its_findings_when_the_size_limit_cuts_it() -> None:
+    from jbi import briefs
+    task = {"id": "T1", "title": "T", "goal": "G", "owns": ["src/a.ts"], "acceptance": "true",
+            "contracts": [f"contract line {i}" for i in range(140)], "done_criteria": ["dc"] * 5}
+    text = briefs.render(task=task, role="implement", stage="implement", attempt=3, receipt=Path("/r.txt"),
+                         findings=["complexity 23 (max 15)", "await inside loop"])
+    assert "complexity 23 (max 15)" in text and "await inside loop" in text
+    assert "contract line 0" in text and "## Receipt" in text
+    assert len(text.splitlines()) <= briefs.MAX_LINES

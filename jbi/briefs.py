@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
+MAX_FINDING_LINES = 30     # kept in a brief that the size limit cuts
 MAX_LINES = 100
 SHARED_DIFF_MAX_CHARS = 32_000
 SHARED_PREFIX_END_MARKER = "<!-- JBI-SHARED-PREFIX-END -->"
@@ -326,8 +327,8 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
     if checkpoint_note:
         middle_blocks += ["## Checkpoint Resume", checkpoint_note, ""]
     diff_only_stage = (role in ("review", "security") or stage in ("review-cascade", "security", "test-audit")) and stage != "dry-run"
-    if findings:
-        middle_blocks += ["## Findings from the last attempt", *(f"- {f}" for f in findings[:20]), ""]
+    finding_lines = _flatten(["## Findings from the last attempt", *(f"- {f}" for f in findings[:20]), ""]) if findings else []
+    findings_at = len(_flatten(middle_blocks))
     if diff_only_stage and delta_from and prior_review_findings:
         prior_lines = [str(f).strip() for f in prior_review_findings if str(f).strip()][:25]
         if prior_lines:
@@ -395,6 +396,7 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
     stable = _flatten(stable_blocks)
     header = _flatten(header_blocks)
     middle = _flatten(middle_blocks)
+    middle[findings_at:findings_at] = finding_lines
     tail = _flatten(tail_blocks)
     companion_rule = (
         "Companion helper split rule: to stay under the 450 / +150 line limit, extract sibling modules named "
@@ -433,6 +435,13 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
             truncated_bullets.append(f"- {companion_rule}")
         owns = _flatten(["## Owns", *truncated_bullets, ""])
         footer = [*owns, *tail]
+    # The findings are the reason for the attempt, so the size limit cuts them last. 36 retries of
+    # one run (2026-12-23 and 12-24) got a brief with no findings and spent their tokens blind.
+    if finding_lines:
+        del middle[findings_at:findings_at + len(finding_lines)]
+        if len(finding_lines) > MAX_FINDING_LINES:
+            finding_lines = [*finding_lines[:MAX_FINDING_LINES - 2], "... (truncated)", ""]
+        header = [*header, *finding_lines]
     essential = [*header, *footer]
     stable_budget = max(0, MAX_LINES - len(essential) - 2)
     if len(stable) > stable_budget:
