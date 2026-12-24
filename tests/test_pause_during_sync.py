@@ -63,3 +63,30 @@ def test_packages_are_built_before_the_resolver_starts(tmp_path: Path) -> None:
     finally:
         store.close()
         sup.tracking.close()
+
+
+def _fail_with_git_error(tmp_path: Path, name: str, status: str) -> dict:
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    sup, store = _make_supervisor(tmp_path, repo, [TASK], name=name)
+    try:
+        def body(tid):
+            sup._task_update(tid, status=status, findings=["a review finding"])
+            raise wt.GitError("index.lock: File exists")
+
+        sup._run_task_body = body
+        sup._run_task("T1")
+        return store.read("/plan/tasks/T1")
+    finally:
+        store.close()
+        sup.tracking.close()
+
+
+def test_a_git_error_does_not_cancel_a_pause(tmp_path: Path) -> None:
+    task = _fail_with_git_error(tmp_path, "pause-git-error", "paused")
+    assert (task["status"], task["findings"]) == ("paused", ["a review finding"])
+
+
+def test_a_git_error_keeps_the_review_findings(tmp_path: Path) -> None:
+    task = _fail_with_git_error(tmp_path, "git-error", "running")
+    assert task["status"] == "ready"
+    assert task["findings"][1:] == ["a review finding"]

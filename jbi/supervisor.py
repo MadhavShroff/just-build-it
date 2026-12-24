@@ -3173,8 +3173,15 @@ class Supervisor:
             retries = self._infra_retries.get(tid, 0) + 1
             self._infra_retries[tid] = retries
             try:
-                if retries <= 3:
-                    self._task_update(tid, status="ready", findings=[f"self-heal infra retry {retries}/3: {note[:1800]}"])
+                now_task = self.store.read(f"/plan/tasks/{tid}") or {}
+                # Keep the review findings: the next attempt still needs them.
+                kept = [f for f in now_task.get("findings") or [] if not str(f).startswith("self-heal infra retry")]
+                if now_task.get("status") == "paused":      # a git error must not cancel a pause (2026-12-25: S03-F1a)
+                    self._infra_retries.pop(tid, None)
+                    self.store.log("task", f"{tid} stays paused after an infra error: {note[:300]}", task=tid)
+                elif retries <= 3:
+                    self._task_update(tid, status="ready",
+                                      findings=[f"self-heal infra retry {retries}/3: {note[:1800]}", *kept][:100])
                     self.store.log("task", f"{tid} infra error (retry {retries}/3): {note[:300]}", task=tid)
                 else:
                     self._task_update(tid, status="failed", findings=[note[:2000]])
