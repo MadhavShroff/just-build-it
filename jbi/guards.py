@@ -516,7 +516,9 @@ def _check_ts_quality(rel: str, text: str, *, is_test: bool) -> list[str]:
         # (2026-12-24: five false findings used one attempt of S04-B3b).
         if re.search(r"\bthis\s*$", before_find) or re.match(r"[^;]*,\s*options\b", after_find):
             continue
-        if ".limit(" not in stmt and not re.search(r"\blimit\s*:", stmt):
+        # A long filter puts `.limit()` past the first 8 lines, so read the whole statement here.
+        whole = _strip_ts_literals("\n".join(lines[idx:min(n, idx + 40)])).split(";", 1)[0]
+        if ".limit(" not in whole and not re.search(r"\blimit\s*:", whole):
             findings.append(f"{rel}:{idx + 1}: Mongoose .find() without .limit()")
     return findings
 
@@ -872,7 +874,7 @@ def undo_reformatting(worktree: Path, base_ref: str, owns: Iterable[str] = (), *
     if not base:
         return []
     owns_list = [p for p in owns if isinstance(p, str) and p.strip()]
-    done: list[str] = []
+    done: list[str] = wt.drop_install_state(root, base, owns_list)
     for line in wt.git(root, "diff", "--numstat", "--no-renames", base, check=False).splitlines():
         added, rel = line.split("\t")[0], line.split("\t")[-1]
         path = root / rel

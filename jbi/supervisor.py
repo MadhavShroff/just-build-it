@@ -886,6 +886,9 @@ def _extract_ownership_gap_findings(detail: str, current_owns: Iterable[str], wo
         m_blk = _BLOCKED_OWNERSHIP_HEAD_RE.match(body)
         if not m_oos and not (m_blk and _OWNERSHIP_PHRASE_RE.search(body)):
             continue
+        # "OUT_OF_SCOPE: none." says that there is no gap (2026-12-24: it stopped I05-B1b).
+        if m_oos and not m_oos.group(1) and re.fullmatch(r"(?:none|n/a|nothing|no\b[^/]*)\W*", m_oos.group(2), re.I):
+            continue
         named_paths: list[str] = []
         if m_oos and m_oos.group(1):
             for part in m_oos.group(1).split(","):

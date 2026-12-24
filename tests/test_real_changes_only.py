@@ -60,6 +60,56 @@ class RealChangesOnly(unittest.TestCase):
         found = [f for f in guards._check_ts_quality("src/a.ts", text, is_test=False) if ".find()" in f]
         self.assertEqual(found, ["src/a.ts:4: Mongoose .find() without .limit()"])
 
+    def test_the_find_rule_reads_the_whole_statement(self):
+        filt = "".join(f"      f{i}: {i},\n" for i in range(12))
+        text = f"async function f() {{\n  const a = await c\n    .find({{\n{filt}    }})\n    .limit(5)\n    .toArray();\n}}\n"
+        found = [f for f in guards._check_ts_quality("src/a.ts", text, is_test=False) if ".find()" in f]
+        self.assertEqual(found, [])
+        found = [f for f in guards._check_ts_quality("src/a.ts", text.replace("    .limit(5)\n", ""), is_test=False)
+                 if ".find()" in f]
+        self.assertEqual(len(found), 1)
+
+    def test_a_receipt_with_no_gap_is_not_an_ownership_gap(self):
+        gaps = supervisor._extract_ownership_gap_findings
+        for line in ("OUT_OF_SCOPE: none.", "test-audit: - OUT_OF_SCOPE: none", "- OUT_OF_SCOPE: None"):
+            self.assertEqual(gaps(line, ["src/a.ts"]), [], line)
+        self.assertEqual(len(gaps("OUT_OF_SCOPE [src/b.ts]: none of the owned files can fix it", ["src/a.ts"])), 1)
+        self.assertEqual(len(gaps("OUT_OF_SCOPE: the fix needs src/b.ts", ["src/a.ts"])), 1)
+
+    def _with_yarn_state(self):
+        state = self.repo / "pkg" / ".yarn" / "install-state.gz"
+        state.parent.mkdir(parents=True)
+        git(self.repo, "checkout", "-q", "develop")
+        state.write_bytes(b"base")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-qm", "state")
+        git(self.repo, "checkout", "-q", "-B", "jbi/T1")
+        return state
+
+    def test_a_sync_commits_no_yarn_install_state(self):
+        state = self._with_yarn_state()
+        (self.repo / "mine.ts").write_text("let mine = 1;\n")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-qm", "mine")
+        git(self.repo, "checkout", "-q", "develop")
+        (self.repo / "theirs.ts").write_text("let theirs = 1;\n")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-qm", "theirs")
+        git(self.repo, "checkout", "-q", "jbi/T1")
+        state.write_bytes(b"written by an install")
+        self.assertEqual(wt.start_merge_no_commit(self.repo, "develop"), (True, []))
+        wt.finalize_merge_commit(self.repo, "sync")
+        self.assertEqual(git(self.repo, "diff", "--name-only", "develop", "HEAD"), "mine.ts")
+
+    def test_a_branch_that_already_holds_the_yarn_state_is_healed(self):
+        state = self._with_yarn_state()
+        state.write_bytes(b"committed by an old sync")
+        git(self.repo, "commit", "-qam", "sync")
+        (self.repo / "old.ts").write_text(self.old + "let added = 1;\n")
+        self.assertEqual(self.undo(), ["pkg/.yarn/install-state.gz"])
+        self.assertEqual(git(self.repo, "diff", "--name-only", "develop", "HEAD"), "")
+        self.assertIn("let added", (self.repo / "old.ts").read_text())
+
     def supervisor(self):
         logs = []
         sup = object.__new__(supervisor.Supervisor)

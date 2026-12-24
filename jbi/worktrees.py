@@ -674,6 +674,24 @@ def start_merge_no_commit(worktree: Path, base_ref: str) -> tuple[bool, list[str
     return False, conflicted_files(wt_root)
 
 
+INSTALL_STATE = ".yarn/install-state.gz"
+
+
+def drop_install_state(worktree: Path, base: str, owns: Iterable[str] = ()) -> list[str]:
+    """Give each committed yarn install-state file its `base` content again. Return the paths.
+
+    Yarn rewrites this tracked file on each install. It is never the work of a task."""
+    changed = [rel for rel in git(worktree, "diff", "--name-only", base, "HEAD", check=False).splitlines()
+               if (rel == INSTALL_STATE or rel.endswith("/" + INSTALL_STATE)) and not path_owned(rel, list(owns))
+               and git(worktree, "ls-tree", base, "--", rel, check=False)]
+    if changed and not merge_in_progress(worktree):
+        git(worktree, "checkout", base, "--", *changed)
+        git(worktree, "commit", "-q", "--no-verify", "--only", "-m", "chore(jbi): restore yarn install state",
+            "--", *changed)
+        return changed
+    return []
+
+
 def finalize_merge_commit(worktree: Path, message: str, *, paths: Iterable[str] | None = None) -> str:
     """Verify zero conflict markers, stage resolved files, and finalize the host merge commit."""
     wt_root = Path(worktree).resolve()
@@ -682,6 +700,12 @@ def finalize_merge_commit(worktree: Path, message: str, *, paths: Iterable[str] 
     if remaining_markers:
         raise GitError(f"unresolved conflict markers remain in: {', '.join(remaining_markers)}")
     pinned = _RUNTIME_GIT.get(wt_root)
+    # `add -A` below must not commit what a yarn install wrote: the index holds the merged file.
+    unmerged_now = set(conflicted_files(wt_root))
+    stale = [rel for rel in git(wt_root, "diff", "--name-only", check=False).splitlines()
+             if (rel == INSTALL_STATE or rel.endswith("/" + INSTALL_STATE)) and rel not in unmerged_now]
+    if stale:
+        git(wt_root, "checkout", "--", *stale)
     add_args = ("add", "--", *path_list) if path_list else ("add", "-A")
     if pinned is not None:
         add_proc = trusted_git(*pinned, wt_root, *add_args, check=False, result=True)
