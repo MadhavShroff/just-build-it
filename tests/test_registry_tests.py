@@ -1,0 +1,96 @@
+"""R4: repository-wide tests run after acceptance, before the LLM reviews, and again at merge."""
+from __future__ import annotations
+
+import json
+import subprocess
+from unittest import mock
+
+from jbi import registry_tests, rigor, worktrees as wt
+from tests.test_fast_parallel_gates import RunFixture, task
+
+BACKEND = "tangram-backend/nest-backend"
+CENSUS = f"{BACKEND}/src/projects/storage/__tests__/p02-source-census.spec.ts"
+# A stand-in for jest: `red` in a test file fails it. The census writes its pin only with the variable.
+JEST = """#!/bin/sh
+rc=0
+for t in "$@"; do case "$t" in --*) continue;; esac
+  if [ "$P02_WRITE_PATH_SNAPSHOT" = 1 ]; then echo fresh > src/projects/storage/project-store-paths.ts; fi
+  if grep -q red "$t"; then echo "FAIL $t"; echo "census mismatch"; rc=1; fi
+done
+exit $rc
+"""
+
+
+class RegistryTests(RunFixture):
+    def start(self, *, census: str = "green", other: str = "green", base_other: str = "green"):
+        sup = self.make([task("a")], rigor="high")
+        repo, back = self.repo, self.repo / BACKEND
+        (back / "node_modules/.bin").mkdir(parents=True)
+        (back / "node_modules/.bin/jest").write_text(JEST)
+        (back / "node_modules/.bin/jest").chmod(0o755)
+        (repo / CENSUS).parent.mkdir(parents=True)
+        (repo / CENSUS).write_text("green\n")
+        (back / "src/projects/storage/project-store-paths.ts").write_text("fresh\n")
+        (back / "src/reg.spec.ts").write_text(base_other + "\n")
+        (repo / ".jbi").mkdir(exist_ok=True)
+        (repo / ".jbi/registry-tests.json").write_text(json.dumps({"groups": [
+            {"cwd": BACKEND, "runner": "node_modules/.bin/jest", "when": [BACKEND + "/"],
+             "tests": ["src/reg.spec.ts", CENSUS.removeprefix(BACKEND + "/")]}]}))
+        subprocess.run(["git", "-C", str(repo), "add", "-f", "-A"], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "seed"], check=True)
+        tree = wt.create_worktree(repo, "a", "main", sup.run_dir / "worktrees")
+        (tree / BACKEND / "src/x.ts").write_text("export const x = 1;\n")
+        (tree / CENSUS).write_text(census + "\n")
+        (tree / BACKEND / "src/reg.spec.ts").write_text(other + "\n")
+        wt.commit_all(tree, "work")
+        sup._run_acceptance_command = mock.Mock(return_value=(True, "exit 0"))
+        return sup, tree
+
+    def accept(self, sup, tree):
+        return sup._run_stage(self.store.read("/plan/tasks/a"), rigor.stage("high", "acceptance"), "high", tree, [])
+
+    def test_a_red_census_fails_acceptance_before_any_review(self):
+        ok, detail, _ = self.accept(*self.start(census="red"))
+        self.assertFalse(ok)
+        self.assertIn("registry tests failed (exit 1): src/projects/storage/__tests__/p02-source-census.spec.ts", detail)
+        self.assertIn("census mismatch", detail)
+
+    def test_the_same_tests_run_at_merge(self):
+        sup, tree = self.start(census="red")
+        ok, notes = sup._run_host_pre_merge_checks("a", tree, "main")
+        self.assertFalse(ok)
+        self.assertIn("p02-source-census", notes[0])
+
+    def test_a_test_from_the_data_file_that_is_red_only_here_blocks(self):
+        ok, detail, _ = self.accept(*self.start(other="red"))
+        self.assertFalse(ok)
+        self.assertIn("src/reg.spec.ts", detail)
+
+    def test_a_test_that_is_red_at_the_base_does_not_block_the_task(self):
+        sup, tree = self.start(other="red", base_other="red")
+        with mock.patch.object(self.store, "log", wraps=self.store.log) as log:
+            self.assertTrue(self.accept(sup, tree)[0])
+        self.assertIn("red at base", str(log.call_args_list))
+        self.assertNotIn("jbi-registry-base", wt.git(self.repo, "worktree", "list"))
+
+    def test_a_stale_pin_is_committed_and_acceptance_runs_again(self):
+        sup, tree = self.start()
+        (tree / BACKEND / "src/projects/storage/project-store-paths.ts").write_text("stale\n")
+        before = wt.commit_all(tree, "stale pin")
+        self.assertTrue(self.accept(sup, tree)[0])
+        self.assertNotEqual(wt.head(tree, "HEAD"), before)
+        self.assertEqual(sup._run_acceptance_command.call_count, 2)
+
+    def test_a_task_outside_the_prefix_runs_no_registry_test(self):
+        sup, tree = self.start()
+        with mock.patch.object(registry_tests, "run_fenced", side_effect=AssertionError("ran")):
+            self.assertEqual(registry_tests.check(self.repo, tree, "main", ["docs/a.md"]), (True, ""))
+
+
+def test_the_shipped_list_is_valid_and_names_the_most_frequent_red_test() -> None:
+    names = [t for g in registry_tests.load(None) for t in g.tests]
+    assert any(t.endswith("r01-t20-scheduler-lease.integration.spec.ts") for t in names)
+    assert any(t.endswith("p02-source-census.spec.ts") for t in names)
+
+
+del RunFixture

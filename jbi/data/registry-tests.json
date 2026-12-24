@@ -1,0 +1,34 @@
+{
+  "about": "Repository-wide tests that the host runs after acceptance and at merge. Add a test when it turns CI red for two tasks. `<repo>/.jbi/registry-tests.json` replaces this file.",
+  "groups": [
+    {
+      "cwd": "tangram-backend/nest-backend",
+      "runner": "node",
+      "when": ["tangram-backend/nest-backend/src/"],
+      "tests": ["scripts/e01-census.mjs"],
+      "timeout_sec": 90
+    },
+    {
+      "cwd": "tangram-backend/nest-backend",
+      "runner": "node_modules/.bin/jest --runInBand --forceExit",
+      "when": ["tangram-backend/nest-backend/"],
+      "timeout_sec": 600,
+      "tests": [
+        "src/modules/framework/gateways/__tests__/r01-t20-scheduler-lease.integration.spec.ts",
+        "src/modules/framework/gateways/__tests__/r01-t20-lease-hardening.integration.spec.ts",
+        "src/__tests__/unit-lane-purity.spec.ts",
+        "src/modules/library/__tests__/library-l01-b4.content-view.spec.ts",
+        "src/modules/execution-policy/__tests__/launch-w05.entities.spec.ts",
+        "src/__tests__/redis-endpoint-lint.spec.ts",
+        "src/projects/storage/__tests__/p02-source-census.spec.ts",
+        "src/projects/storage/__tests__/p02-snapshot-policy.integration.spec.ts",
+        "src/projects/storage/__tests__/p02-snapshot-promotion.spec.ts",
+        "src/projects/storage/__tests__/p02-store-discovery.spec.ts",
+        "src/database/__tests__/background-context-coverage.audit.spec.ts",
+        "src/bootstrap/__tests__/startup-assertions.service.spec.ts",
+        "src/memory/privacy/__tests__/s3-prefix-completeness.spec.ts",
+        "src/shared/object-store/__tests__/writer-classification.audit.spec.ts"
+      ]
+    }
+  ]
+}

@@ -39,6 +39,7 @@ from . import (
     models,
     peer_coordination,
     providers,
+    registry_tests,
     rigor,
     services as services_mod,
     taskkey,
@@ -114,6 +115,7 @@ TRANSIENT_MERGE_INFRA_TOKENS: tuple[str, ...] = (
 )
 
 MERGE_TRANSIENT_BACKOFFS: tuple[float, ...] = (5.0, 15.0, 30.0)
+P02_CENSUS = "src/projects/storage/__tests__/p02-source-census.spec.ts"
 REVIEW_NOT_DONE = "review not done: "    # a PASS that is no evidence of a review
 REVIEW_RERUNS = 2
 
@@ -3884,6 +3886,13 @@ class Supervisor:
             self._task_update(tid, "task.stage", stage=stage.name)
         if stage.role == "acceptance":
             ok, detail = self._run_acceptance_command(task, worktree)
+            if ok:
+                tested = wt.head(worktree, "HEAD")
+                ok, notes = self._run_registry_tests(tid, worktree, self._sync_base_branch(level))
+                if not ok:
+                    return False, "\n".join(notes), None
+                if wt.head(worktree, "HEAD") != tested:      # a refreshed pin moved the head
+                    ok, detail = self._run_acceptance_command(self.store.read(f"/plan/tasks/{tid}") or task, worktree)
             return ok, detail, None
         if stage.role == "merge":
             ok = self._merge(tid, level, worktree)
@@ -5994,45 +6003,7 @@ class Supervisor:
                     )
                 except subprocess.TimeoutExpired:
                     self.store.log("ci", f"{tid}: pre-merge census-repin timed out after 120s; continuing", task=tid)
-            p02_spec = backend_dir / "src" / "projects" / "storage" / "__tests__" / "p02-source-census.spec.ts"
-            jest_bin = backend_dir / "node_modules" / ".bin" / "jest"
-            if p02_spec.is_file() and jest_bin.is_file():
-                env = {**os.environ, "P02_WRITE_PATH_SNAPSHOT": "1"}
-                try:
-                    subprocess.run(
-                        [str(jest_bin), "src/projects/storage/__tests__/p02-source-census.spec.ts", "--runInBand"],
-                        cwd=str(backend_dir), capture_output=True, text=True,
-                        stdin=subprocess.DEVNULL, env=env, timeout=240,
-                    )
-                except subprocess.TimeoutExpired:
-                    self.store.log("ci", f"{tid}: pre-merge p02-source-census timed out after 240s; continuing", task=tid)
-            dirty_pins = [
-                p for p in wt.dirty_paths(worktree)
-                if p in (
-                    "tangram-backend/nest-backend/src/projects/storage/project-store-paths.ts",
-                    "tangram-backend/nest-backend/src/platform-direct/native/__tests__/header-census.ts",
-                    "tangram-backend/nest-backend/src/platform-direct/native/__tests__/header-census-registration.body.ts",
-                    "tangram-backend/nest-backend/src/platform-direct/native/__tests__/header-census.spec.ts",
-                )
-            ]
-            if dirty_pins:
-                pinned = wt._RUNTIME_GIT.get(Path(worktree).resolve())
-                commit_msg = f"chore(jbi): refresh deterministic census pins for {tid}"
-                if pinned is not None:
-                    wt.trusted_git(*pinned, Path(worktree).resolve(), "add", "--", *dirty_pins, check=False)
-                    wt.trusted_git(*pinned, Path(worktree).resolve(), "commit", "--no-verify", "-m", commit_msg, check=False)
-                else:
-                    subprocess.run(["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-C", str(worktree), "add", "--", *dirty_pins],
-                                   capture_output=True, stdin=subprocess.DEVNULL, env=wt._host_env())
-                    subprocess.run(["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-c", "commit.gpgSign=false", "-C", str(worktree),
-                                    "commit", "--no-verify", "-m", commit_msg],
-                                   capture_output=True, stdin=subprocess.DEVNULL, env=wt._host_env())
-                new_head = wt.head(worktree, "HEAD")
-                if new_head:
-                    self._task_update(tid, commit=new_head)
-                    if self.tracking.get_task(tid) is not None:
-                        self.tracking.record_commit(tid, new_head)
-                self.store.log("ci", f"{tid}: refreshed deterministic census pins on host ({', '.join(dirty_pins)})", task=tid)
+                self._commit_census_pins(tid, worktree)
         preflight = worktree / "scripts" / "lib" / "ci-guard-preflight.sh"
         bash_bin = shutil.which("bash")
         if preflight.is_file() and bash_bin:
@@ -6055,7 +6026,75 @@ class Supervisor:
                     return False, ["pre-merge guard-preflight failed (rc=1)", *_summarize_findings(out, max_lines=60)]
                 if proc is not None and proc.returncode not in (0, 1):
                     self.store.log("ci", f"{tid}: pre-merge guard-preflight returned rc={proc.returncode}; continuing", task=tid)
-        return True, []
+        return self._run_registry_tests(tid, worktree, merge_base)
+
+    def _refresh_p02_snapshot(self, tid: str, worktree: Path) -> bool:
+        """Write the derived P02 path snapshot in the fence. True when the census passed and wrote no change."""
+        group = registry_tests.Group("tangram-backend/nest-backend", "node_modules/.bin/jest --runInBand", (), (), 300.0)
+        if not (worktree / group.cwd / P02_CENSUS).is_file() or not (worktree / group.cwd / "node_modules/.bin/jest").is_file():
+            return False
+        code, _out = registry_tests.run_fenced(worktree, group, [P02_CENSUS], prefix="P02_WRITE_PATH_SNAPSHOT=1 ",
+                                               parent_pid=self.parent_pid, groups=self.groups)
+        if code is None:
+            self.store.log("ci", f"{tid}: p02 snapshot refresh passed {group.timeout_sec:.0f}s; continuing", task=tid)
+        changed = self._commit_census_pins(tid, worktree)       # also after a red run: the pins are written first
+        return code == 0 and not changed
+
+    def _commit_census_pins(self, tid: str, worktree: Path) -> bool:
+        """Commit the pins that a census tool wrote. True when a pin changed."""
+        dirty_pins = [
+            p for p in wt.dirty_paths(worktree)
+            if p in (
+                "tangram-backend/nest-backend/src/projects/storage/project-store-paths.ts",
+                "tangram-backend/nest-backend/src/platform-direct/native/__tests__/header-census.ts",
+                "tangram-backend/nest-backend/src/platform-direct/native/__tests__/header-census-registration.body.ts",
+                "tangram-backend/nest-backend/src/platform-direct/native/__tests__/header-census.spec.ts",
+            )
+        ]
+        if dirty_pins:
+            pinned = wt._RUNTIME_GIT.get(Path(worktree).resolve())
+            commit_msg = f"chore(jbi): refresh deterministic census pins for {tid}"
+            if pinned is not None:
+                wt.trusted_git(*pinned, Path(worktree).resolve(), "add", "--", *dirty_pins, check=False)
+                wt.trusted_git(*pinned, Path(worktree).resolve(), "commit", "--no-verify", "-m", commit_msg, check=False)
+            else:
+                subprocess.run(["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-C", str(worktree), "add", "--", *dirty_pins],
+                               capture_output=True, stdin=subprocess.DEVNULL, env=wt._host_env())
+                subprocess.run(["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-c", "commit.gpgSign=false", "-C", str(worktree),
+                                "commit", "--no-verify", "-m", commit_msg],
+                               capture_output=True, stdin=subprocess.DEVNULL, env=wt._host_env())
+            new_head = wt.head(worktree, "HEAD")
+            if new_head:
+                self._task_update(tid, commit=new_head)
+                if self.tracking.get_task(tid) is not None:
+                    self.tracking.record_commit(tid, new_head)
+            self.store.log("ci", f"{tid}: refreshed deterministic census pins on host ({', '.join(dirty_pins)})", task=tid)
+        return bool(dirty_pins)
+
+    def _run_registry_tests(self, tid: str, worktree: Path, merge_base: str) -> tuple[bool, list[str]]:
+        """Run the repository-wide tests of the list file (audit R4). CI runs them again."""
+        if self.repo is None or bool(self.store.read("/config/dry_run")) or not (worktree / ".git").exists():
+            return True, []
+        base_ref = f"origin/{merge_base}" if wt.head(worktree, f"origin/{merge_base}") else merge_base
+        base_sha = wt.head(worktree, base_ref)
+        changed = wt.git(worktree, "diff", "--name-only", f"{base_ref}...HEAD", check=False).split("\n")
+        if not base_sha or not any(changed):
+            return True, []
+        try:
+            in_src = any(p.startswith("tangram-backend/nest-backend/src/") for p in changed)
+            proven = (P02_CENSUS,) if in_src and self._refresh_p02_snapshot(tid, worktree) else ()
+            ok, detail = registry_tests.check(
+                Path(self.repo), worktree, base_sha, changed, proven=proven,
+                log=lambda m: self.store.log("ci", f"{tid}: {m}", task=tid),
+                parent_pid=self.parent_pid, groups=self.groups)
+        except (OSError, ValueError, KeyError, RuntimeError) as error:
+            self.store.log("ci", f"{tid}: registry tests did not run: {type(error).__name__}: {error}"[:400], task=tid)
+            return True, []
+        finally:
+            wt.discard_changes(worktree)
+        if not ok:
+            self.store.log("ci", f"{tid}: {detail.splitlines()[0][:400]}", task=tid)
+        return ok, _summarize_findings(detail) if not ok else []
 
     # ---- merging ---------------------------------------------------------------------
 

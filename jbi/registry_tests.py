@@ -1,0 +1,123 @@
+"""Repository-wide registry and census tests, run by the host before a review and before a merge.
+
+55% of the CI reds came from tests that check a list against the whole repository (audit R4).
+The list is data: `<repo>/.jbi/registry-tests.json`, else `jbi/data/registry-tests.json`.
+Add a test there when it turns CI red for two tasks. The tests run in the acceptance fence,
+because the code under test has had no review.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import os
+import re
+import shutil
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Iterable
+
+from . import agents, worktrees as wt
+from .shim import run_command
+
+DEFAULT_FILE = Path(__file__).resolve().parent / "data" / "registry-tests.json"
+REPO_FILE = Path(".jbi") / "registry-tests.json"
+# One run at a time on this host: the source census needs up to 4.4 GiB, and the fence hides its own lock.
+LOCK_FILE = Path(tempfile.gettempdir()) / f"jbi-registry-tests-{os.getuid()}.lock"
+_BASE_RED: dict[tuple[str, str], bool] = {}     # (base commit, test) -> red there
+_FAIL_RE = re.compile(r"^\s*FAIL\s+(.+)$", re.M)
+
+
+@dataclass(frozen=True)
+class Group:
+    """Tests that one runner call covers. `when` holds the changed-path prefixes that need them."""
+    cwd: str
+    runner: str
+    when: tuple[str, ...]
+    tests: tuple[str, ...]
+    timeout_sec: float = 600.0
+
+
+def load(repo: Path | None) -> list[Group]:
+    """The groups of the target repository (its own checkout, never the agent's worktree)."""
+    path = Path(repo) / REPO_FILE if repo is not None else DEFAULT_FILE
+    doc = json.loads((path if path.is_file() else DEFAULT_FILE).read_text(encoding="utf-8"))
+    return [Group(str(g["cwd"]), str(g["runner"]), tuple(g["when"]), tuple(g["tests"]),
+                  float(g.get("timeout_sec") or 600.0)) for g in doc["groups"]]
+
+
+@contextlib.contextmanager
+def _one_at_a_time():
+    fd = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def run_fenced(root: Path, group: Group, tests: Iterable[str], *, prefix: str = "", **kw) -> tuple[int | None, str]:
+    """Run `tests` in the acceptance fence. Returns (exit code or None on a timeout, output)."""
+    from claude_mux_lite.sandbox import acceptance_argv
+    command = f"cd {group.cwd} && {prefix}{group.runner} {' '.join(tests)}"
+    with _one_at_a_time():
+        result = run_command(acceptance_argv(command, root), cwd=root, env=agents.child_env(None),
+                             timeout=group.timeout_sec, **kw)
+    return result.returncode, result.output
+
+
+def _failed(tests: list[str], output: str) -> list[str]:
+    """The tests that the runner names on a FAIL line, or all when it names none."""
+    lines = _FAIL_RE.findall(output)
+    return [t for t in tests if any(t in line for line in lines)] or tests
+
+
+def _red_at_base(repo: Path, base_sha: str, group: Group, tests: list[str], **kw) -> list[str]:
+    """The tests that are red at `base_sha` too, in a checkout that this call makes and removes."""
+    unknown = [t for t in tests if (base_sha, t) not in _BASE_RED]
+    if unknown:
+        parent = Path(tempfile.mkdtemp(prefix="jbi-registry-base-"))
+        tree = parent / "tree"
+        try:
+            wt.git(repo, "worktree", "add", "-q", "--detach", str(tree), base_sha)
+            wt.prepare_worktree(tree, repo=repo)
+            present = [t for t in unknown if (tree / group.cwd / t).is_file()]
+            code, output = run_fenced(tree, group, present, **kw) if present else (0, "")
+            red = _failed(present, output) if code else []
+        finally:
+            wt.remove_worktree(repo, tree)
+            shutil.rmtree(parent, ignore_errors=True)
+        _BASE_RED.update({(base_sha, t): t in red for t in unknown})
+    return [t for t in tests if _BASE_RED[base_sha, t]]
+
+
+def check(repo: Path, worktree: Path, base_sha: str, changed: Iterable[str], *,
+          proven: Iterable[str] = (), log: Callable[[str], None] = lambda _m: None, **kw) -> tuple[bool, str]:
+    """(passed, output of the red tests). A test that is red at the base too does not block the task.
+
+    `proven` names tests that the caller has just seen pass on this tree."""
+    changed = list(changed)
+    for group in load(repo):
+        if not any(p.startswith(group.when) for p in changed):
+            continue
+        tests = [t for t in group.tests if t not in proven and (worktree / group.cwd / t).is_file()]
+        if not tests:
+            continue
+        code, output = run_fenced(worktree, group, tests, **kw)
+        if code == 0:
+            continue
+        if code is None:
+            log(f"registry tests passed {group.timeout_sec:.0f}s without a result; CI still runs them")
+            continue
+        red = _failed(tests, output)
+        old = _red_at_base(repo, base_sha, group, red, **kw)
+        if old:
+            log(f"registry tests are red at base {base_sha[:9]} too, so they do not block: {', '.join(old)}")
+        new = [t for t in red if t not in old]
+        if new:
+            if old:
+                code, output = run_fenced(worktree, group, new, **kw)
+            return False, f"registry tests failed (exit {code}): {', '.join(new)}\n{output[-12000:]}"
+    return True, ""
