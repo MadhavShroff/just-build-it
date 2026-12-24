@@ -929,8 +929,11 @@ class Tracking:
                                  f"{have!r}, not {want!r}")
         return task
 
-    def update_task_owns(self, task_id: str, owns: Iterable[str]) -> dict:
-        """Update the owned path set of an existing task and any live lease it holds."""
+    def update_task_owns(self, task_id: str, owns: Iterable[str],
+                         additive: Iterable[str] | None = None) -> dict:
+        """Update the owned path set of an existing task and any live lease it holds.
+
+        Two tasks may own the same `additive` path, as in `dispatch` and `widen_lease`."""
         _check_id(task_id, "task")
         owned = normalize_owns(owns)
         stamp = _now()
@@ -942,7 +945,7 @@ class Tracking:
                                    (task_id,)).fetchall():
                 for new in owned:
                     for old in json.loads(held["owns"]):
-                        if paths_overlap(new, old):
+                        if paths_conflict(new, old, additive):
                             raise LeaseError(
                                 f"lease conflict: task {task_id} asks for {new!r}, "
                                 f"which overlaps {old!r} held by task {held['task_id']}")

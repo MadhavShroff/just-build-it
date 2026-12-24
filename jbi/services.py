@@ -38,7 +38,7 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -341,6 +341,37 @@ def load_config(repo: Path | str) -> ServicesConfig | None:
         return parse_config(doc)
     except ServicesConfigError as error:
         raise ServicesConfigError(f"{SERVICES_FILE}: {error}") from None
+
+
+OVERRIDE_FIELDS = {"env", "depends_on"}
+
+
+def with_overrides(config: ServicesConfig, *overrides: dict | None, node: str = "") -> ServicesConfig:
+    """`config` with per-run and per-task changes of `env` and `depends_on`; a later one wins.
+
+    `{{task.node}}` in a value is the task's node in lower case. A task that tests a feature behind a
+    flag needs that flag in its own services only: `.jbi/services.json` is shared by all tasks."""
+    specs = dict(config.services)
+    for block in overrides:
+        if block is not None and not isinstance(block, dict):
+            raise ServicesConfigError("service_overrides must map service names to objects")
+        for name, change in (block or {}).items():
+            if name not in specs:
+                raise ServicesConfigError(f"service_overrides names unknown service {name!r}")
+            if not isinstance(change, dict) or set(change) - OVERRIDE_FIELDS:
+                raise ServicesConfigError(f"service_overrides.{name} accepts only {', '.join(sorted(OVERRIDE_FIELDS))}")
+            env, deps = change.get("env") or {}, change.get("depends_on") or []
+            if not isinstance(env, dict) or not all(isinstance(k, str) and EXPORT_NAME_RE.match(k)
+                                                    and isinstance(v, str) for k, v in env.items()):
+                raise ServicesConfigError(f"service_overrides.{name}.env must map env names to strings")
+            if not isinstance(deps, list) or not all(isinstance(d, str) for d in deps):
+                raise ServicesConfigError(f"service_overrides.{name}.depends_on must be a list of names")
+            merged = {**dict(specs[name].env), **{k: v.replace("{{task.node}}", node.lower()) for k, v in env.items()}}
+            specs[name] = replace(specs[name], env=tuple(merged.items()),
+                                  depends_on=tuple(dict.fromkeys([*specs[name].depends_on, *deps])))
+    out = ServicesConfig(specs, config.home_allow, config.idle_ttl_s)
+    out.order(specs)
+    return out
 
 
 def validate_task_services(config: ServicesConfig | None, tasks: dict) -> None:

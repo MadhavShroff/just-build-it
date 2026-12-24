@@ -556,6 +556,24 @@ def _unfinished_run(run_dir: Path) -> bool:
         return True
 
 
+def _open_tasks(run_dirs: set[Path]) -> set[str]:
+    """The unmerged task ids of every run in `run_dirs`, live or stopped."""
+    tasks: set[str] = set()
+    for run_dir in run_dirs:
+        store = run_dir / "fleet.db"
+        if not store.is_file():
+            continue
+        try:
+            db = sqlite3.connect(f"file:{store}?mode=ro", uri=True, timeout=5)
+            try:
+                tasks.update(str(r[0]) for r in db.execute("select id from tasks where state is not 'merged'"))
+            finally:
+                db.close()
+        except sqlite3.Error:
+            continue
+    return tasks
+
+
 def _park_unmerged_branch(repo: Path, branch: str) -> str | None:
     """Rename a `jbi/<task>` branch that alone holds its commits to `jbi-parked/`; None when none are at risk."""
     ref = f"refs/heads/{branch}"
@@ -662,6 +680,19 @@ def reclaim_start_orphans(repo: Path | None, *, current_run_dir: Path | None = N
             if line.strip()]
     except Exception as error:
         report.notes.append(f"cannot list jbi/* branches: {error}")
+        jbi_branches = []
+
+    # A run that starts now attaches its branches after the worktree list above. Its branch looked like
+    # an orphan here and was renamed under a live session (2026-12-24, five runs that start together).
+    try:
+        run_dirs = {Path(e["path"]).parent.parent for e in _list_repo_worktrees(repo)
+                    if Path(e.get("path") or "").parent.name == "worktrees"}
+        live_branches.update(str(e.get("branch") or "").removeprefix("refs/heads/") for e in _list_repo_worktrees(repo))
+        if runs_root is not None and Path(runs_root).is_dir():
+            run_dirs.update(d for d in Path(runs_root).iterdir() if d.is_dir())
+        live_branches.update(f"jbi/{tid}" for tid in _open_tasks(run_dirs))
+    except Exception as error:
+        report.notes.append(f"cannot prove which jbi/* branches are free; none removed: {error}")
         jbi_branches = []
 
     for branch in jbi_branches:

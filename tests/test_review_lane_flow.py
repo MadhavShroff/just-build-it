@@ -27,8 +27,16 @@ def test_fail_verdicts_from_a_reviewer_never_cool_its_lane() -> None:
         assert not _record(role, False, 6).cooling("/".join(LANE)), role
 
 
-def test_failed_implement_receipts_still_trip_the_breaker() -> None:
-    assert _record("implement", False, 3).cooling("/".join(LANE))
+def test_honest_fail_receipts_of_implementers_never_cool_the_lane() -> None:
+    """2026-12-24: three tasks reported a file they did not own; the Opus lane stopped for 5 minutes."""
+    assert not _record("implement", False, 6).cooling("/".join(LANE))
+
+
+def test_sessions_with_no_valid_receipt_still_trip_the_breaker() -> None:
+    lane = models.ProviderCooldowns()
+    for _ in range(3):
+        lane.record_failure(*LANE, "no valid receipt")
+    assert lane.cooling("/".join(LANE))
 
 
 def _lease(run: str, task: str, awaiting: bool) -> pc.PeerLease:

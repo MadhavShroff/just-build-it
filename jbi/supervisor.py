@@ -961,6 +961,9 @@ def _extract_ownership_gap_findings(detail: str, current_owns: Iterable[str], wo
         m_blk = _BLOCKED_OWNERSHIP_HEAD_RE.match(body)
         if not m_oos and not (m_blk and _OWNERSHIP_PHRASE_RE.search(body)):
             continue
+        # "OUT_OF_SCOPE: none." says that there is no gap (2026-12-24: it stopped I05-B1b).
+        if m_oos and not m_oos.group(1) and re.fullmatch(r"(?:none|n/a|nothing|no\b[^/]*)\W*", m_oos.group(2), re.I):
+            continue
         named_paths: list[str] = []
         if m_oos and m_oos.group(1):
             for part in m_oos.group(1).split(","):
@@ -1392,6 +1395,17 @@ class Supervisor:
     def _task_services(self, task: dict) -> list[str]:
         return [str(n) for n in (task.get("services") or [])]
 
+    def _services_for(self, tid: str) -> services_mod.ServicesConfig | None:
+        """The services config of one task: the shared file, then the run's changes, then the task's."""
+        if self.services_config is None or getattr(self, "store", None) is None:
+            return self.services_config
+        task = self.store.read(f"/plan/tasks/{tid}") or {}
+        # The run's defaults apply only to the services that this repository declares.
+        shared = {name: change for name, change in (self.store.read("/config/service_overrides") or {}).items()
+                  if name in self.services_config.services}
+        return services_mod.with_overrides(self.services_config, shared, task.get("service_overrides"),
+                                           node=str(task.get("node") or ""))
+
     def _open_service_channel(self, tid: str, worktree: Path, names: list[str]) -> tuple[str, str] | None:
         """One control socket per task. It grants only the services that the task lists."""
         if not names or self.services_config is None:
@@ -1400,12 +1414,13 @@ class Supervisor:
             channel = self._service_channels.get(tid)
             if channel is None:
                 sock = Path(tempfile.mkdtemp(prefix="jbictl-", dir=str(self.services.socket_root))) / "ctl.sock"
-                channel = services_mod.ControlServer(self.services, tid, sock, config=self.services_config,
-                                                     worktree=worktree, allowed=self.services_config.order(names))
+                channel = services_mod.ControlServer(self.services, tid, sock, config=self._services_for(tid),
+                                                     worktree=worktree, allowed=self._services_for(tid).order(names))
                 self._service_channels[tid] = channel
             else:
                 # A task.override of `services` takes effect here, at the next session.
-                channel.allowed = set(self.services_config.order(names))
+                channel.config = self._services_for(tid)
+                channel.allowed = set(channel.config.order(names))
         # The lease directory exists before the agent starts, so the path in its spec is fixed.
         return str(channel.path), str(self.services.pin(tid))
 
@@ -1449,11 +1464,11 @@ class Supervisor:
         failed: str | None = None
         lock = getattr(self, "_service_up_lock", None)
         with lock if lock is not None else contextlib.nullcontext():
-            for name in self.services_config.order(names):
+            for name in self._services_for(tid).order(names):
                 try:
                     if not head:
                         raise services_mod.ServiceError("the task worktree has no commit to build services from")
-                    self.services.up(tid, [name], f"commit:{head}", config=self.services_config, worktree=worktree)
+                    self.services.up(tid, [name], f"commit:{head}", config=self._services_for(tid), worktree=worktree)
                 except (services_mod.ServiceError, services_mod.ServicesConfigError) as error:
                     full = str(error).strip() or type(error).__name__
                     failed = f"{name}: {full}"
@@ -1789,7 +1804,8 @@ class Supervisor:
         base.parent.mkdir(parents=True, exist_ok=True)
         spec = {"cmd": cmd, "cwd": str(cwd), "provider": provider, "env": agents.extra_env(provider),
                 "parent_pid": self.parent_pid, "parent_start": process_start(self.parent_pid),
-                "status": f"{base}.status.json", "log": f"{base}.log"}
+                # The name has this process: after a kill, the shim of the old process still writes its own end.
+                "status": f"{base}.{os.getpid()}.status.json", "log": f"{base}.log"}
         lite_usage_path = base / "usage.json"
         if provider != "simulator":
             if cmd[:3] != [sys.executable, "-m", "claude_mux_lite"] or len(cmd) != 4:
@@ -2075,7 +2091,7 @@ class Supervisor:
     @staticmethod
     def _remove_session_files(base: Path) -> None:
         """Drop the step's scratch files (REQUIREMENT 1.6). The receipt is not here: it lives in `receipts/`."""
-        for suffix in (".spec.json", ".status.json", ".log"):
+        for suffix in (".spec.json", f".{os.getpid()}.status.json", ".log"):
             Path(f"{base}{suffix}").unlink(missing_ok=True)
         for file_name in ("spec.json", "checkpoint.json"):
             (base / file_name).unlink(missing_ok=True)
@@ -3269,10 +3285,12 @@ class Supervisor:
         worktree = wt.restore_worktree(self.repo, tid, base, self.run_dir / "worktrees",
                                        expected_head=expected_restore_head)
         wt.pin_git_metadata(worktree, self.repo)
+        wt.abort_merge(worktree, interrupted=True)          # a killed run leaves its merge open
         setup_cmds = self.store.read("/config/worktree_setup_commands") or ()
         wt.prepare_worktree(worktree, repo=self.repo, setup_commands=setup_cmds, cache_key=base)
         if not self._acquire_task_lease_or_wait(tid, worktree):
             return
+        self._recover_lost_commit(tid, worktree, base, str(task.get("commit") or ""))
         head_now = wt.head(worktree, "HEAD")
         if head_now:
             self.tracking.record_commit(tid, head_now)
@@ -3430,7 +3448,7 @@ class Supervisor:
                             self._task_update(tid, resume_after=stage_name)
                             return
                         failed = self._start_task_services(tid, worktree)
-                    if failed and self._stopping:
+                    if failed and (self._stopping or "the run is stopping" in failed):
                         return      # the stop refused the service, not the host; the next start runs the stage again
                     if failed:
                         self._defer_infra_fault(tid, stage_name, stage.name, "service did not start", failed)
@@ -4059,7 +4077,7 @@ class Supervisor:
                             else:
                                 self.services.end_task(tid)
                             lease = self.services.up(tid, names, f"commit:{head}",
-                                                     config=self.services_config, worktree=worktree)
+                                                     config=self._services_for(tid), worktree=worktree)
                         break
                     except (services_mod.ServiceError, services_mod.ServicesConfigError) as error:
                         # Release any partial containers and idle pooled containers immediately
@@ -4939,6 +4957,12 @@ class Supervisor:
                             f"{tid}: host autofix formatted {len(fixed_files)} owned file(s): {', '.join(fixed_files[:5])}",
                             task=tid,
                         )
+                    plain = guards.undo_reformatting(
+                        worktree, self._sync_base_branch(rigor.effective(task, state.get("config") or {})[0]), owns,
+                        source_root=wt.deps_source_root(self.repo))
+                    if plain:
+                        self.store.log("task", f"{tid}: removed whole-file reformatting from {len(plain)} old "
+                                       f"file(s): {', '.join(plain[:5])}", task=tid)
                     guard_errors = guards.validate_worktree_edits(worktree, owns)
                 elif owns:
                     unowned = [p for p in wt.dirty_paths(worktree) if not wt.path_owned(p, owns)]
@@ -4947,6 +4971,10 @@ class Supervisor:
                     guard_errors = []
                 if guard_errors:
                     if any(e.startswith("modified unowned path") for e in guard_errors):
+                        kept = wt.commit_owned(worktree, f"{tid}: implement draft attempt {attempt + 1}", owns)
+                        if kept:
+                            self._task_update(tid, commit=kept)
+                            self.tracking.record_commit(tid, kept)
                         wt.discard_changes(worktree)
                     else:
                         draft_sha = wt.commit_all(worktree, f"{tid}: implement draft attempt {attempt + 1}") or wt.head(worktree, "HEAD")
@@ -5080,23 +5108,12 @@ class Supervisor:
 
     def _record_lane_verdict(self, tid: str, stage: rigor.Stage, choice: models.Choice, passed: bool,
                              findings: Iterable[str]) -> None:
-        """Feed one valid receipt to the lane circuit breaker.
+        """Tell the lane circuit breaker that the model answered.
 
-        A reviewer that returns a valid receipt did its work. Its FAIL verdict is about the code,
-        never about the model, so it must not cool the review lane (2026-12-24: correct FAIL
-        verdicts paused the Opus lane for up to an hour)."""
-        if passed or stage.role in ("review", "security", "verify"):
-            self.cooldowns.record_success(choice.provider, choice.model)
-            return
-        reason = (next(iter(findings), "") or "stage failed")[:160]
-        circuit_s = self.cooldowns.record_failure(choice.provider, choice.model, reason)
-        if circuit_s is not None:
-            self._persist_cooldowns()
-            self.store.log(
-                "cascade",
-                f"{tid}: {choice.provider}/{choice.model} tripped consecutive-failure circuit breaker ({int(circuit_s)}s)",
-                task=tid,
-            )
+        A model that returns a valid receipt works. A FAIL verdict is about the code or the task, never
+        about the model (2026-12-24: correct FAIL receipts of reviewers, and later of implementers that
+        reported a missing file, paused the Opus lane). Only a session with no valid receipt counts."""
+        self.cooldowns.record_success(choice.provider, choice.model)
 
     def _maybe_cool_lane(self, tid: str, choice: models.Choice, session: Session, detail: str) -> exhaustion_mod.ExhaustionEvent | None:
         """Cool a provider/model lane when dispatch failed before productive work or hit a provider limit.
@@ -5848,6 +5865,9 @@ class Supervisor:
                 if auto_resolved and remaining_files:
                     norm_files = remaining_files
 
+            taken_back = wt.restore_interrupted_merge(worktree)
+            if taken_back:
+                self.store.log("git", f"{tid}: {len(taken_back)} file(s) restored from the interrupted merge", task=tid)
             self._end_task_services(tid)
             resolver_findings = [
                 f"CONFLICT RESOLVER ({reason}, attempt {used}/{max_runs}): host started "
@@ -5896,6 +5916,12 @@ class Supervisor:
 
         if is_merge_conflict:
             remaining_markers = wt.has_conflict_markers(worktree, norm_files) or wt.has_conflict_markers(worktree)
+            if not ok and (self._stopping or self._is_task_interrupted_by_pause(tid)):
+                wt.abort_merge(worktree, interrupted=True)
+                attempts_cache[(tid, base_sha)] = prev_used     # a stop is not a failed attempt
+                stored_map[base_sha] = prev_used
+                self._task_update(tid, conflict_resolver_attempts=stored_map)
+                return False, ["conflict resolver interrupted; its finished files are saved"]
             if not ok or remaining_markers:
                 wt.abort_merge(worktree)
                 err_msg = (
@@ -6190,6 +6216,18 @@ class Supervisor:
                     return True
         return False
 
+    def _recover_lost_commit(self, tid: str, worktree: Path, base: str, recorded: str) -> bool:
+        """Put the branch back on the recorded commit when a lost branch was made again from the base."""
+        head, start = wt.head(worktree, "HEAD"), wt.head(worktree, base)
+        if (not recorded or not head or head != start or recorded == head
+                or not self._commit_exists(worktree, recorded) or wt.dirty_paths(worktree)
+                or wt.git(worktree, "merge-base", recorded, head, check=False).strip() == wt.head(worktree, recorded)):
+            return False
+        wt.git(worktree, "reset", "-q", "--hard", recorded)
+        self.store.log("task", f"{tid}: the branch was at its base; restored the recorded commit {recorded[:10]}",
+                       task=tid)
+        return True
+
     def _run_host_pre_merge_checks(self, tid: str, worktree: Path, merge_base: str) -> tuple[bool, list[str]]:
         """Run fast deterministic host census checks, pin updates, and guard preflight before CI handover."""
         if bool(self.store.read("/config/dry_run")) or not (worktree / ".git").exists():
@@ -6199,7 +6237,9 @@ class Supervisor:
         changed_raw = wt.git(worktree, "diff", "--name-only", f"{base_ref}...HEAD", check=False)
         changed = [p.strip() for p in changed_raw.splitlines() if p.strip()]
         if not changed:
-            return True, []
+            # 2026-12-23: S03-B1a and W05-B3b lost their branch, merged with no change and counted as done.
+            return False, [f"the branch has no change against {base_ref}: an empty merge would mark {tid} "
+                           "as done with no code on the base. Do the work of the task again."]
         backend_dir = worktree / "tangram-backend" / "nest-backend"
         node_bin = shutil.which("node")
         if backend_dir.is_dir() and node_bin and any(
@@ -6787,7 +6827,7 @@ class Supervisor:
         from . import tracking as tracking_mod
         normalized = tracking_mod.normalize_owns(owns)
         if self.tracking.get_task(task_id) is not None:
-            return self.tracking.update_task_owns(task_id, normalized)["owns"]
+            return self.tracking.update_task_owns(task_id, normalized, additive=self._additive_paths())["owns"]
         return normalized
 
     def send_message(self, target: str, text: str, all_sessions: bool = False) -> None:
@@ -7143,12 +7183,20 @@ class Supervisor:
             task = self.tracking.get_task(tid) or {}
             # Yarn rewrites this tracked file on each install. It is never the task's work, and it made
             # the stand-down refuse to commit the real edits beside it (2026-12-24).
+            wt.abort_merge(worktree, interrupted=True)      # the resolver takes its finished files back
             derived = [rel for rel in wt.dirty_paths(worktree) if rel.endswith(".yarn/install-state.gz")]
             if derived:
                 wt.git(worktree, "checkout", "--", *derived, check=False)
             unsafe = [rel for rel in wt.dirty_paths(worktree)
                       if not wt.path_owned(rel, task.get("owns") or [])]
             if unsafe:
+                try:
+                    sha = wt.commit_owned(worktree, f"{tid}: work in progress (stand down)", task.get("owns") or [])
+                    if sha:
+                        self.tracking.record_commit(tid, sha)
+                    wt.save_work(worktree, "stand down with unowned edits")
+                except wt.GitError as error:
+                    self.store.log("task", f"{tid}: uncommitted work preserved: {error}", task=tid)
                 self.store.log("task", f"{tid}: unowned work preserved; stand-down commit refused: "
                                f"{', '.join(unsafe)}", task=tid)
                 return

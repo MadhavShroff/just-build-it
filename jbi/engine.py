@@ -292,6 +292,10 @@ class Engine:
                 raise ProtocolError("payload_invalid", "threat_model must be a path in the repository.", field="threat_model")
             changes.set("config", "threat_model", path)
             parts.append(f"threat model {path}")
+        if payload.get("service_overrides") is not None:
+            self._check_service_overrides(payload["service_overrides"])
+            changes.set("config", "service_overrides", payload["service_overrides"])
+            parts.append(f"service settings for {', '.join(sorted(payload['service_overrides'])) or 'none'}")
         self.store.log("config", ", ".join(parts) or "Configuration unchanged",
                        extra=changes, etype="run.config")
         if self.runtime and callable(getattr(self.runtime, "_reconcile_quota_pause", None)):
@@ -606,13 +610,27 @@ class Engine:
         if "services" in payload:
             changes.set("plan", "tasks", payload["task"], "services", names)
             parts.append(f"services ({', '.join(names) or 'none'})")
-        if override or not ({"owns", "services"} & set(payload)):
+        if "service_overrides" in payload:
+            self._check_service_overrides(payload["service_overrides"])
+            changes.set("plan", "tasks", payload["task"], "service_overrides", payload["service_overrides"])
+            parts.append(f"service settings for {', '.join(sorted(payload['service_overrides'])) or 'none'}")
+        if override or not ({"owns", "services", "service_overrides"} & set(payload)):
             changes.set("plan", "tasks", payload["task"], "override", override)
         text = ", ".join(parts) or "defaults"
         self.store.log("config", f"{payload['task']}: {text}",
                        extra=changes, etype="task.override", task=payload["task"])
         if self.runtime and self.store.read("/run/phase") == "execute":
             self.runtime.wake()
+
+    def _check_service_overrides(self, overrides: dict) -> None:
+        from . import services as services_mod
+        config = getattr(self.runtime, "services_config", None) if self.runtime else None
+        try:
+            if config is None and getattr(self.runtime, "repo", None) is not None:
+                config = services_mod.load_config(self.runtime.repo)
+            services_mod.with_overrides(config or services_mod.ServicesConfig({}), overrides)
+        except services_mod.ServicesConfigError as exc:
+            raise ProtocolError("payload_invalid", str(exc), field="service_overrides") from exc
 
     def _task_services_override(self, tid: str, names: list) -> list[str]:
         """Validate a `services` override against the run's services config. The new list
