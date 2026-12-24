@@ -38,6 +38,9 @@ REVIEW_DEEPSEEK_STAGES: tuple[str, ...] = ()
 TEST_AUDIT_STAGE = "test-audit"
 METHODOLOGY_AUDIT_STAGE = "methodology-audit"
 DRY_RUN_STAGE = "dry-run"
+# Not in a pipeline: the supervisor runs it one time for a task whose reviews do not converge.
+METHOD_REVIEW = Stage("method-review", "review", "Review of the method")
+METHOD_REVIEW_AFTER = 3     # failed review rounds of one task before that session
 
 PARALLEL_GATE_STAGES: tuple[Stage, ...] = (
     Stage(REVIEW_CASCADE_STAGE, "review", "Review (cascade model)"),

@@ -63,6 +63,14 @@ STAGE_DIRECTIVES: dict[str, tuple[int, str]] = {
         "the real landing path without merging, and report whether it would work in practice and "
         "whether it meets the specification. Do not edit files."
     ),
+    "method-review": (
+        13,
+        "Review the method, not the code. The review rounds of this task do not converge; the findings of each "
+        "round are below. Compare the rounds. State the cause: the specification is unclear or contradicts itself, "
+        "the task is too large, or the approach is wrong. Give the evidence. Then write the method for a new "
+        "implementer who knows nothing of the earlier attempts: what to keep, what to remove, the order of the work, "
+        "and how to prove each finding closed. Do not edit files. PASS in line 1 means that this review is complete."
+    ),
 }
 
 ROLE_DIRECTIVES: dict[str, tuple[int, str]] = {
@@ -330,7 +338,7 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
     if checkpoint_note:
         middle_blocks += ["## Checkpoint Resume", checkpoint_note, ""]
     diff_only_stage = (role in ("review", "security") or stage in ("review-cascade", "security", "test-audit")) and stage != "dry-run"
-    finding_lines = _flatten(["## Findings from the last attempt", *(f"- {f}" for f in findings[:20]), ""]) if findings else []
+    finding_lines = _flatten(["## Findings of each review round" if stage == "method-review" else "## Findings from the last attempt", *(f"- {f}" for f in findings[:20]), ""]) if findings else []
     findings_at = len(_flatten(middle_blocks))
     if diff_only_stage and delta_from and prior_review_findings:
         prior_lines = [str(f).strip() for f in prior_review_findings if str(f).strip()][:25]

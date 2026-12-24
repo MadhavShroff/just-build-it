@@ -184,6 +184,12 @@ def _infra_fault(role: str, detail: str, gates: dict[str, tuple[bool, str]] | No
     return "provider error or no receipt" if role == "implement" else "review outage"
 
 
+def _review_rounds_that_failed(history: list[dict]) -> list[list[str]]:
+    """The findings of each failed LLM review round. A host rule that stopped a round is not a review."""
+    return [list(h.get("findings") or []) for h in history
+            if h.get("stage") == rigor.REVIEW_CASCADE_STAGE and "(host)" not in "".join((h.get("findings") or [])[:1])]
+
+
 def _clip_middle(text: str) -> str:
     """Keep the first line and the last 3500 characters of a long request body."""
     if len(text) <= 4000:
@@ -1461,6 +1467,29 @@ class Supervisor:
             self.store.log("services", f"{tid}: services up: {', '.join(started)}", task=tid)
         return failed
 
+    def _review_method(self, tid: str, task: dict, worktree: Path, resume_after: str | None) -> list[str] | None:
+        """Ask one fresh session why the review rounds do not converge. Return its lines for a fresh implementer.
+
+        None means that the task stops here: a pause, a stop, or a provider that did not answer. The mark
+        "due" stays then, so the next start asks again."""
+        rounds = _review_rounds_that_failed(task.get("attempt_history") or [])
+        share = max(2, 20 // max(1, len(rounds)))
+        evidence = [f"Round {n}: {line}" for n, found in enumerate(rounds, 1) for line in found[:share]]
+        _ok, detail, model = self._agent_stage(task, rigor.METHOD_REVIEW, worktree, evidence)
+        if self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid):
+            self._task_update(tid, resume_after=resume_after)
+            return None
+        if not detail.strip() or _SESSION_FAULT_RE.search(detail):
+            self._defer_infra_fault(tid, resume_after, rigor.METHOD_REVIEW.name, "review outage", detail)
+            return None
+        lines = [f"Method review: {line}" for line in detail.splitlines() if line.strip()][:20]
+        findings = [*lines, *(task.get("findings") or [])][:100]
+        # `attempt` marks the implement attempt that starts with no history of the earlier sessions.
+        self._task_update(tid, method_review={"attempt": int(task.get("attempts") or 0), "model": model,
+                                              "rounds": len(rounds), "result": lines}, findings=findings)
+        self.store.log("task", f"{tid}: method review done; a fresh implementer starts", task=tid)
+        return lines
+
     def _defer_infra_fault(self, tid: str, resume_after: str | None, stage: str, fault: str, detail: str) -> None:
         """Retry a stage later, because the infrastructure failed and not the work (audit R5).
 
@@ -1682,7 +1711,9 @@ class Supervisor:
                 history_key = f"h-{digest[:32]}-{lease['task_id'][-12:]}-{stage_key[-12:]}"
             self.tracking.start_history_session(history_key, node=self.dag_name())
             is_implement = stage_key == "implement" or stage_key.endswith("-implement")
-            history = self.tracking.session_history(history_key) if (attempt > 0 and is_implement) else []
+            method = self.store.read(f"/plan/tasks/{task_id}/method_review")
+            fresh = isinstance(method, dict) and method.get("attempt") == attempt
+            history = self.tracking.session_history(history_key) if (attempt > 0 and is_implement and not fresh) else []
             digest = hashlib.sha256(brief.read_bytes()).hexdigest() if brief else None
             continuation = bool(history)
             role_label = stage_key.removeprefix(f"s-{task_id}-") if stage_key.startswith(f"s-{task_id}-") else stage_key
@@ -3279,6 +3310,12 @@ class Supervisor:
             if stage is None:
                 self._reclaim_worktree(tid, worktree)
                 return
+            if stage.role == "implement" and task.get("method_review") == "due":
+                method = self._review_method(tid, task, worktree, stage_name)
+                if method is None:
+                    return
+                findings = [*method, *findings][:100]
+                task = self.store.read(f"/plan/tasks/{tid}") or task
             if stage.role in ("review", "security", "verify"):
                 cfg_cur = self.store.read("/config") or {}
                 state_cur = self.store.snapshot()[1]
@@ -3733,6 +3770,19 @@ class Supervisor:
                                             "\n".join(findings[:10]), retry=attempts < rigor.MAX_CUMULATIVE_ATTEMPTS)
                 self._emit_task_terminal_metrics(tid, "request")
                 return
+            if stage.name == rigor.REVIEW_CASCADE_STAGE and attempts < rigor.MAX_CUMULATIVE_ATTEMPTS:
+                rounds = len(_review_rounds_that_failed(history))
+                if latest_task.get("method_review"):
+                    self._open_request(tid, attempts, findings,
+                                       reason="the review failed again after a review of the method")
+                    self._emit_task_terminal_metrics(tid, "request")
+                    return
+                if rounds >= rigor.METHOD_REVIEW_AFTER:
+                    self.store.log("task", f"{tid}: {rounds} failed review rounds; a fresh session reviews the method", task=tid)
+                    self._task_update(tid, method_review="due", stage_stall_count=0)
+                    if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
+                        return
+                    continue
             repeat_sig = bool(
                 not transient_merge_infra
                 and failure_sig
@@ -4690,7 +4740,7 @@ class Supervisor:
         review_head = wt.head(worktree, "HEAD") if stage.role != "implement" and (worktree / ".git").exists() else None
         fold_meth = bool(stage.name == rigor.REVIEW_CASCADE_STAGE and self._folded_methodology.get(tid, False))
         brief, receipt = briefs.write(self.run_dir, task=task, role=stage.role, stage=stage.name,
-                                      attempt=attempt, findings=findings if stage.role == "implement" else None,
+                                      attempt=attempt, findings=findings if stage.role == "implement" or stage == rigor.METHOD_REVIEW else None,
                                       shared_helpers=shared, checkpoint_note=ckpt_note,
                                       base_branch=base_branch, delta_from=delta_from,
                                       service_catalog=self._service_catalog(),
