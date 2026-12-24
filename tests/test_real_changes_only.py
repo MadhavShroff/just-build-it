@@ -53,6 +53,13 @@ class RealChangesOnly(unittest.TestCase):
         self.assertEqual(self.undo(), [])
         self.assertEqual((self.repo / "old.ts").read_text(), text)
 
+    def test_the_find_rule_reads_only_unbounded_queries(self):
+        text = ("async function f() {\n  const a = await this.find(id);\n"
+                "  const b = repo.find(filter as never, options as never);\n"
+                "  const c = await this.model.find({ userId });\n}\n")
+        found = [f for f in guards._check_ts_quality("src/a.ts", text, is_test=False) if ".find()" in f]
+        self.assertEqual(found, ["src/a.ts:4: Mongoose .find() without .limit()"])
+
     def supervisor(self):
         logs = []
         sup = object.__new__(supervisor.Supervisor)

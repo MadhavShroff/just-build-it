@@ -512,6 +512,10 @@ def _check_ts_quality(rel: str, text: str, *, is_test: bool) -> list[str]:
             r"^[A-Z][A-Za-z0-9_$]*\s*,", after_find
         ):
             continue
+        # A class's own lookup method, or a query whose caller passes the options that hold the limit
+        # (2026-12-24: five false findings used one attempt of S04-B3b).
+        if re.search(r"\bthis\s*$", before_find) or re.match(r"[^;]*,\s*options\b", after_find):
+            continue
         if ".limit(" not in stmt and not re.search(r"\blimit\s*:", stmt):
             findings.append(f"{rel}:{idx + 1}: Mongoose .find() without .limit()")
     return findings
