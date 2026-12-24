@@ -514,13 +514,13 @@ class Engine:
         """Replace a task's goal, done criteria or invariants. Each change keeps the old value and
         the reason in `amendments`, so the brief of the next attempt and the audit trail agree."""
         task = self._task(payload["task"])
-        fields = [k for k in ("goal", "done_criteria", "invariants", "acceptance") if k in payload]
+        fields = [k for k in ("goal", "done_criteria", "invariants", "spec_details", "acceptance") if k in payload]
         if not fields:
-            raise ProtocolError("payload_invalid", "task.amend needs goal, done_criteria, invariants or acceptance", task=payload["task"])
+            raise ProtocolError("payload_invalid", "task.amend needs goal, done_criteria, invariants, spec_details or acceptance", task=payload["task"])
         reason = str(payload.get("reason") or "").strip()
         if not reason:
             raise ProtocolError("payload_invalid", "task.amend needs a reason", task=payload["task"])
-        for k in ("done_criteria", "invariants"):
+        for k in ("done_criteria", "invariants", "spec_details"):
             if k in payload and not all(isinstance(x, str) and x.strip() for x in payload[k]):
                 raise ProtocolError("payload_invalid", f"{k} must be a list of non-empty strings", task=payload["task"])
         if "acceptance" in payload and not str(payload["acceptance"]).strip():
@@ -562,7 +562,7 @@ class Engine:
         while len(groups) < wave:
             groups.append([])
         groups[wave - 1].append(tid)
-        new.update(wave=wave, status="blocked" if new["deps"] else "ready",
+        new.update(wave=wave, status="paused" if new.get("hold") else "blocked" if new["deps"] else "ready",
                    amendments=[{"at": time.time(), "reason": reason, "before": {}, "after": {"added": True}}])
         changes = Changes().set("plan", "tasks", tid, new)
         changes.set("plan", "order", [*(plan.get("order") or []), tid]).set("plan", "waves", groups)

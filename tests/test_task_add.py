@@ -20,6 +20,11 @@ class TaskAddTest(_Base):
         self.assertEqual(plan["tasks"]["T2"]["deps"], ["T1", "T3"])
         self.assertIn("T3", plan["waves"][1])
 
+    def test_a_hold_on_another_run_starts_the_task_paused(self):
+        self.add(spec={**SPEC, "hold": "waits for S03-B2a to merge"})
+        task = self.store.read("/plan/tasks/T2")
+        self.assertEqual((task["status"], task["hold"]), ("paused", "waits for S03-B2a to merge"))
+
     def test_refusals_change_nothing(self):
         bad = [dict(spec={**SPEC, "id": "T1"}), dict(spec={**SPEC, "deps": ["NOPE"]}), dict(spec={**SPEC, "acceptance": "true"}),
                dict(dependents=["T1"]), dict(reason=" ")]

@@ -141,7 +141,7 @@ POST /api/v1/commands
 | `provider.resume` | any | `target`: string |
 | `run.start` | configure, execute | — |
 | `task.override` | configure, execute | `task`: id, optional `rigor`, optional `profile`, optional `model` |
-| `task.amend` | configure, execute | `task`: id, `reason`: string, optional `goal`, optional `done_criteria` (list), optional `invariants` (list), optional `acceptance` |
+| `task.amend` | configure, execute | `task`: id, `reason`: string, optional `goal`, optional `done_criteria` (list), optional `invariants` (list), optional `spec_details` (list), optional `acceptance` |
 | `task.add` | configure, execute | `spec`: object (one DAG task), `reason`: string, optional `dependents`: list of blocked task ids |
 | `task.retry` | execute | `task`: id |
 | `task.pause` | execute | `task`: id |

@@ -137,6 +137,7 @@ COMMANDS: dict[str, Command] = {c.type: c for c in (
              "goal": Field("string", required=False, max_length=8000),
              "done_criteria": Field("list", required=False),
              "invariants": Field("list", required=False),
+             "spec_details": Field("list", required=False),
              "acceptance": Field("string", required=False, max_length=4000)}),
     Command("task.add", ("configure", "execute"),
             "Add one task to the live plan by a recorded owner ruling; named blocked tasks then wait for it.",

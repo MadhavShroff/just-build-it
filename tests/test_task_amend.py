@@ -23,7 +23,9 @@ class TaskAmendTest(unittest.TestCase):
         return self.engine.submit({"id": cid, "type": "task.amend", "payload": {"task": "T1", **payload}})
 
     def test_amend_replaces_fields_and_records_the_ruling(self):
-        self.send({"reason": "founder: no Astra, use Opus", "done_criteria": ["Two Opus 5.5 reviews pass."]})
+        self.send({"reason": "founder: no Astra, use Opus", "done_criteria": ["Two Opus 5.5 reviews pass."],
+                   "spec_details": ["Only this part."]})
+        self.assertEqual(self.store.read("/plan/tasks/T1/spec_details"), ["Only this part."])
         self.assertEqual(self.store.read("/plan/tasks/T1/done_criteria"), ["Two Opus 5.5 reviews pass."])
         self.assertEqual(self.store.read("/plan/tasks/T1/goal"), "old goal")
         rec = self.store.read("/plan/tasks/T1/amendments")
