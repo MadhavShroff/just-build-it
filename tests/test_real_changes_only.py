@@ -121,6 +121,16 @@ class RealChangesOnly(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("no change against develop", findings[0])
 
+    def test_a_branch_with_only_a_host_written_hash_never_merges(self):
+        path = self.repo / sorted(supervisor.HOST_WRITTEN_PATHS)[1]
+        path.parent.mkdir(parents=True)
+        path.write_text("{}\n")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-qm", "chore(jbi): refresh")
+        ok, findings = self.supervisor()[0]._run_host_pre_merge_checks("T1", self.repo, "develop")
+        self.assertFalse(ok)
+        self.assertIn("which the host writes", findings[0])
+
     def test_a_branch_at_its_base_returns_to_the_recorded_commit(self):
         (self.repo / "new.ts").write_text("let n = 1;\n")
         git(self.repo, "add", ".")

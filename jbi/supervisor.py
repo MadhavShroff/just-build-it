@@ -116,6 +116,12 @@ TRANSIENT_MERGE_INFRA_TOKENS: tuple[str, ...] = (
 )
 
 MERGE_TRANSIENT_BACKOFFS: tuple[float, ...] = (5.0, 15.0, 30.0)
+# The host makes these files from the other code. A branch with only these files carries no work of its task.
+HOST_WRITTEN_PATHS = frozenset({
+    "scripts/lib/ci-tier2-paths",
+    "tangram-backend/nest-backend/docs/runbooks/a02-auth-deployment.rc.json",
+    "tangram-backend/nest-backend/src/projects/storage/project-store-paths.ts",
+})
 P02_CENSUS = "src/projects/storage/__tests__/p02-source-census.spec.ts"
 # The answers to a defect request. "split" and "change spec" pause the task until the plan has changed.
 DEFECT_CHOICES = {
@@ -6236,9 +6242,12 @@ class Supervisor:
         base_ref = origin_ref if wt.head(worktree, origin_ref) else merge_base
         changed_raw = wt.git(worktree, "diff", "--name-only", f"{base_ref}...HEAD", check=False)
         changed = [p.strip() for p in changed_raw.splitlines() if p.strip()]
-        if not changed:
+        owns = [str(p) for p in self.store.read(f"/plan/tasks/{tid}/owns") or []]
+        if all(p in HOST_WRITTEN_PATHS for p in changed) and not (owns and all(p in HOST_WRITTEN_PATHS for p in owns)):
             # 2026-12-23: S03-B1a and W05-B3b lost their branch, merged with no change and counted as done.
-            return False, [f"the branch has no change against {base_ref}: an empty merge would mark {tid} "
+            # 2026-12-14: W03-B7a, C01-B2b and I04-B5b merged with only the deployment hash that the host wrote.
+            only = f" except {', '.join(changed)}, which the host writes" if changed else ""
+            return False, [f"the branch has no change against {base_ref}{only}: an empty merge would mark {tid} "
                            "as done with no code on the base. Do the work of the task again."]
         backend_dir = worktree / "tangram-backend" / "nest-backend"
         node_bin = shutil.which("node")
