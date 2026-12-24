@@ -24,6 +24,8 @@ from . import guards
 
 MAX_FINDING_LINES = 30     # kept in a brief that the size limit cuts
 MAX_LINES = 100
+THREAT_MODEL_PATH = "docs/THREAT-MODEL.md"     # default of the run config value `threat_model`
+MAX_THREAT_LINES = 120
 SHARED_DIFF_MAX_CHARS = 32_000
 SHARED_PREFIX_END_MARKER = "<!-- JBI-SHARED-PREFIX-END -->"
 FOLDED_METHODOLOGY_CHECK = (
@@ -283,6 +285,16 @@ def build_shared_diff_block(
     return (prefix + diff_open + diff_body + diff_close).rstrip()
 
 
+def threat_model_lines(text: str | None) -> list[str]:
+    """The threat model of the target repository as one brief section, or no lines."""
+    lines = (text or "").strip().splitlines()
+    if not lines:
+        return []
+    cut = [f"... ({len(lines) - MAX_THREAT_LINES} more lines in the file)"] if len(lines) > MAX_THREAT_LINES else []
+    return ["## Threat model of this repository", "Check the diff against each rule and question that applies.",
+            *lines[:MAX_THREAT_LINES], *cut, ""]
+
+
 def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
            findings: list[str] | None = None, goal: str | None = None,
            shared_helpers: list[str] | None = None,
@@ -294,7 +306,8 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
            worktree: Path | None = None,
            fold_methodology: bool = False,
            prior_review_findings: list[str] | None = None,
-           reviewed_commit: str | None = None) -> str:
+           reviewed_commit: str | None = None,
+           threat_model: str | None = None) -> str:
     """The directive text for one step of one task, clipped to MAX_LINES.
 
     The common block is read once and the step block once, and the
@@ -406,6 +419,9 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
           if reviewed_commit else []),
         f"First line: `BRIEF {task['id']} | {(reviewed_commit or '')[:12] or '<commit sha or uncommitted>'} | PASS` "
         "or `... | FAIL`.",
+        *(["A PASS also needs two proofs. `PROOF:` and the last lines of the output of the proving command, as printed. "
+           "`BREAK:` and one real attempt to break your change (a bad input, a race, a missing right, a reverted "
+           "line), with the result that you saw."] if role == "implement" else []),
         "Then one finding per line.",
     ]
     stable = _flatten(stable_blocks)
@@ -444,6 +460,7 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
                 prefix_lines.extend([*resolved_diff.splitlines(), ""])
             if prefix_lines:
                 prefix_lines.extend([SHARED_PREFIX_END_MARKER, ""])
+            prefix_lines.extend(threat_model_lines(threat_model))
         return "\n".join([*prefix_lines, *h_lines, *m_lines, *f_lines]) + "\n"
 
     if len(stable) + len(header) + len(middle) + len(footer) <= MAX_LINES:
@@ -490,7 +507,8 @@ def write(run_dir: Path, *, task: dict, role: str, stage: str, attempt: int,
           worktree: Path | None = None,
           fold_methodology: bool = False,
           prior_review_findings: list[str] | None = None,
-          reviewed_commit: str | None = None) -> tuple[Path, Path]:
+          reviewed_commit: str | None = None,
+          threat_model: str | None = None) -> tuple[Path, Path]:
     """Write the brief for one stage. Returns (brief path, receipt path)."""
     path = brief_path(run_dir, task["id"], stage, attempt)
     receipt = receipt_path(run_dir, task["id"], stage, attempt)
@@ -504,7 +522,7 @@ def write(run_dir: Path, *, task: dict, role: str, stage: str, attempt: int,
                            shared_diff=shared_diff, worktree=worktree,
                            fold_methodology=fold_methodology,
                            prior_review_findings=prior_review_findings,
-                           reviewed_commit=reviewed_commit))
+                           reviewed_commit=reviewed_commit, threat_model=threat_model))
     return path, receipt
 
 

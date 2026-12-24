@@ -135,7 +135,7 @@ POST /api/v1/commands
 | `stack.accept` | stack | `target`: string, optional `name`: string |
 | `stack.back` | stack, bootstrap | — From `stack`: back to `intake`. From `bootstrap`: only when `/bootstrap/status` is `failed`; back to `stack`. |
 | `bootstrap.retry` | bootstrap | — Only when `/bootstrap/status` is `failed`. Runs bootstrap again at the same target. |
-| `run.configure` | configure, execute | optional `rigor`: level, optional `profile`: profile, optional `branch`: string, optional `max_sessions`: int, optional `implement_ahead`: bool |
+| `run.configure` | configure, execute | optional `rigor`: level, optional `profile`: profile, optional `branch`: string, optional `max_sessions`: int, optional `implement_ahead`: bool, optional `threat_model`: string |
 | `model.set` | any | `cascade`: string, optional `clear_cooldowns`: bool, optional `roles`: list |
 | `provider.pause` | any | `target`: string, `until`: string, optional `reason`: string, optional `implement_ahead`: bool |
 | `provider.resume` | any | `target`: string |

@@ -4694,6 +4694,15 @@ class Supervisor:
         finally:
             slot_lease.release()
 
+    def _threat_model(self, stage: rigor.Stage, worktree: Path, base_branch: str) -> str | None:
+        """The threat model for a review of the code. It comes from the base branch, so a task cannot edit
+        the rules of its own review."""
+        if stage.name not in (rigor.REVIEW_CASCADE_STAGE, rigor.SECURITY_STAGE) or not (worktree / ".git").exists():
+            return None
+        path = str(self.store.read("/config/threat_model") or briefs.THREAT_MODEL_PATH)
+        ref = f"origin/{base_branch}" if wt.head(worktree, f"origin/{base_branch}") else base_branch
+        return wt.git(worktree, "show", f"{ref}:{path}", check=False)
+
     def _agent_stage_with_choice(self, task: dict, stage: rigor.Stage, worktree: Path,
                                  findings: list[str], *, state: dict, choice: models.Choice,
                                  discard: bool = True,
@@ -4747,7 +4756,8 @@ class Supervisor:
                                       shared_diff=shared_diff,
                                       fold_methodology=fold_meth,
                                       prior_review_findings=prior_review_findings,
-                                      reviewed_commit=review_head)
+                                      reviewed_commit=review_head,
+                                      threat_model=self._threat_model(stage, worktree, base_branch))
         job = agents.AgentJob(choice.provider, choice.model, tid, stage.role, worktree, brief, receipt,
                               attempt, tuple(task.get("owns") or ()))
         if choice.provider != "simulator":

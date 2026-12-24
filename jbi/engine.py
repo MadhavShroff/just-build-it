@@ -286,6 +286,12 @@ class Engine:
             ia = bool(payload["implement_ahead"])
             changes.set("config", "implement_ahead", ia)
             parts.append(f"implement_ahead {str(ia).lower()}")
+        if payload.get("threat_model"):
+            path = payload["threat_model"].strip()
+            if not path or path.startswith(("/", "-")) or ".." in path.split("/"):
+                raise ProtocolError("payload_invalid", "threat_model must be a path in the repository.", field="threat_model")
+            changes.set("config", "threat_model", path)
+            parts.append(f"threat model {path}")
         self.store.log("config", ", ".join(parts) or "Configuration unchanged",
                        extra=changes, etype="run.config")
         if self.runtime and callable(getattr(self.runtime, "_reconcile_quota_pause", None)):
