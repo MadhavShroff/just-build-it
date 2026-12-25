@@ -41,3 +41,20 @@ def test_a_lasting_or_different_error_still_fails(tmp_path, monkeypatch, times, 
     with pytest.raises(wt.GitError):
         wt.commit_all(repo, "work")
     assert len(seen) == calls
+
+
+def test_saved_work_gets_a_new_scan_too(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    real, seen = wt._index_git, []
+
+    def index_git(path, index, *args, **kw):
+        if args[:2] == ("add", "-A"):
+            seen.append(1)
+            if len(seen) == 1:
+                raise wt.GitError("git add -A: fatal: unable to stat 'x.ts': No such file or directory")
+        return real(path, index, *args, **kw)
+
+    monkeypatch.setattr(wt, "_index_git", index_git)
+    monkeypatch.setattr(wt.time, "sleep", lambda _s: None)
+    assert wt.save_work(repo, "stop")
+    assert len(seen) == 2 and wt.git(repo, "show", f"{wt.saved_refs(repo)[0]}:b.txt") == "b"

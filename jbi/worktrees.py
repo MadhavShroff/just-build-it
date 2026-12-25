@@ -22,7 +22,7 @@ import time
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterable, Iterator
+from typing import Callable, Iterable, Iterator
 
 MAIN = "main"
 IDENTITY = ("-c", "user.name=just-build-it", "-c", "user.email=jbi@localhost")
@@ -316,18 +316,24 @@ def tree_of(repo: Path, sha: str) -> str:
     return git(repo, "rev-parse", f"{sha}^{{tree}}")
 
 
-def commit_all(path: Path, message: str) -> str | None:
-    """Stage everything and commit. Returns the new sha, or None when nothing changed."""
+def _scan_again(add: Callable[[], object]) -> None:
+    """Run an `add -A`, and run it again when a file went away between the scan and the read.
+
+    A stop or an agent still moved files (2026-12-25: W03-FX1, I05-B1b; then L02-FX4 and R02-B1b in
+    `save_work`, whose stand-down failed). A new scan reads the tree as it is now."""
     for left in (2, 1, 0):
         try:
-            git(path, "add", "-A")
-            break
+            add()
+            return
         except GitError as exc:
-            # A file went away between the scan and the read: a stop or an agent still moved files
-            # (2026-12-25: W03-FX1 and I05-B1b). A new scan reads the tree as it is now.
             if not left or "unable to stat" not in str(exc):
                 raise
             time.sleep(0.5)
+
+
+def commit_all(path: Path, message: str) -> str | None:
+    """Stage everything and commit. Returns the new sha, or None when nothing changed."""
+    _scan_again(lambda: git(path, "add", "-A"))
     if not git(path, "status", "--porcelain"):
         return None
     git(path, "commit", "-q", "--no-verify", "-m", message)
@@ -622,7 +628,7 @@ def save_work(path: Path, reason: str) -> str | None:
     with tempfile.TemporaryDirectory(prefix="jbi-save-") as tmp:
         index = Path(tmp) / "index"
         _index_git(path, index, "read-tree", "HEAD")
-        _index_git(path, index, "add", "-A")
+        _scan_again(lambda: _index_git(path, index, "add", "-A"))
         tree = _index_git(path, index, "write-tree")
     refs = saved_refs(path)
     if refs and git(path, "rev-parse", f"{refs[0]}^{{tree}}", check=False) == tree \
