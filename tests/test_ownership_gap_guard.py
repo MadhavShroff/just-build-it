@@ -191,6 +191,7 @@ class ServiceCatalogBriefTest(unittest.TestCase):
 class OwnershipGapSupervisorTest(RunFixture):
     def test_ownership_gap_pauses_immediately_on_first_attempt(self):
         sup = self.make([make_task("a", owns=["tests/**"])], rigor="high")
+        sup._task_update("a", diagnosis={"count": 99})         # the diagnoses are used up
         calls: list[str] = []
 
         def fake_agent_stage(task_, stage, worktree, findings, *, discard=True, forced_choice=None, delta_from=None):

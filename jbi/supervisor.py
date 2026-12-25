@@ -100,6 +100,8 @@ TRANSIENT_PROVIDER_TOKENS = (
     "resource_exhausted",
 )
 
+BASE_WATCH_S = 30.0             # seconds between two looks at the tip of the base branch
+
 TRANSIENT_MERGE_INFRA_TOKENS: tuple[str, ...] = (
     "failed to connect to github.com",
     "could not resolve host",
@@ -1321,6 +1323,7 @@ class Supervisor:
         self._handovers: dict[str, ci_mod.HandoverResult] = {}
         self._handover_lock = threading.Lock()
         self.ci_poll_interval = 1.0
+        self._base_conflict: set[str] = set()       # tasks whose queued pull request conflicts with the base
         self.sibling_lease_poll_interval = 1.0
         self._ci_lock = threading.Lock()
         self.session_dispatches: dict[str, int] = {}
@@ -1601,6 +1604,85 @@ class Supervisor:
                                               "rounds": len(rounds), "result": lines}, findings=findings)
         self.store.log("task", f"{tid}: method review done; a fresh implementer starts", task=tid)
         return lines
+
+    def _diagnosis_due(self, tid: str, reason: str, findings: list[str]) -> bool:
+        """Send a stopped task to one diagnosis session before a person must answer (founder, 2026-12-25).
+
+        False means that a person must answer: the diagnoses are used up, or the last one changed nothing."""
+        doc = self.store.read(f"/plan/tasks/{tid}") or {}
+        state = doc.get("diagnosis") or {}
+        signature = re.sub(r"\d+", "<n>", re.sub(r"\b[0-9a-f]{7,40}\b", "<sha>", _signature_line(findings)))[:160]
+        done = int(state.get("count") or 0)
+        if state.get("ask") or done >= rigor.DIAGNOSIS_MAX or (done and signature and signature == state.get("signature")):
+            return False
+        self._task_update(tid, resume_after=None, findings=findings, diagnosis={
+            "due": True, "count": done, "signature": signature, "reason": reason[:300]})
+        if doc.get("status") != "paused":
+            self._task_update(tid, status="ready")
+        self.store.log("task", f"{tid}: stopped ({reason[:160]}); a diagnosis runs before a person is asked", task=tid)
+        self.wake()
+        return True
+
+    def _diagnose_open_requests(self) -> list[str]:
+        """At the start of a run, send each open defect or ownership request to a diagnosis first."""
+        moved = []
+        for rid, request in (self.store.read("/requests") or {}).items():
+            tid = request.get("task")
+            doc = self.store.read(f"/plan/tasks/{tid}") or {}
+            if (request.get("status") != "open" or request.get("kind") not in ("defect", "ownership_gap")
+                    or doc.get("status") != "request"):
+                continue
+            body = [line for line in str(request.get("body") or "").splitlines() if line not in DEFECT_CHOICES.values()]
+            findings = list(doc.get("findings") or []) or body
+            if self._diagnosis_due(tid, str(request.get("reason") or "open request"), findings):
+                self.store.commit("request.closed", Changes().set("requests", rid, {
+                    **request, "status": "superseded", "closed_reason": "a diagnosis runs first"}), {"request": rid})
+                self._task_update(tid, hold=None)
+                moved.append(tid)
+        return moved
+
+    def _diagnose(self, tid: str, task: dict, worktree: Path) -> None:
+        """Run the due diagnosis and act on it: retry with guidance and the missing files, or ask one question."""
+        state = dict(task.get("diagnosis") or {})
+        findings = list(task.get("findings") or [])
+        _ok, detail, model = self._agent_stage(task, rigor.DIAGNOSIS, worktree,
+                                               [f"Stop reason: {state.get('reason')}", *findings])
+        if self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid):
+            self._task_update(tid, resume_after=None)       # "due" stays, so the next start asks again
+            return
+        if not detail.strip() or _SESSION_FAULT_RE.search(detail):
+            self._defer_infra_fault(tid, None, rigor.DIAGNOSIS.name, "review outage", detail)
+            return
+        state.update(due=False, count=int(state.get("count") or 0) + 1, model=model)
+        lines = [line.strip().lstrip("-* ").replace("**", "") for line in detail.splitlines() if line.strip()]
+        guidance = [line for line in lines if re.match(r"GUIDANCE:\s*\S", line)][:20]
+        if not guidance or not any(re.match(r"ACTION:\s*`?fix\b", line) for line in lines):
+            self._task_update(tid, diagnosis={**state, "ask": True})
+            asked = [line for line in lines if line.startswith("QUESTION:")] or lines[:10]
+            self._open_request(tid, int(task.get("attempts") or 0), [*asked, *findings][:10],
+                               reason="a diagnosis found a decision that a person must take")
+            return
+        wanted = [m.group(1).strip("` ") for line in lines if (m := re.match(r"OWNS\s*\[([^\]]+)\]", line))]
+        exact = [p for p in wanted if p and not re.search(r"[*?{}\s]", p) and not p.endswith("/")]
+        files, refused = _resolve_gap_files(worktree, exact, task.get("owns") or [])
+        refused += [p for p in wanted if p not in exact]
+        if refused:
+            self._task_update(tid, diagnosis={**state, "ask": True})
+            self._open_request(tid, int(task.get("attempts") or 0),
+                               [f"JBI cannot add these paths by itself: {', '.join(refused[:10])}", *guidance, *findings][:10],
+                               reason="the fix needs a path that JBI must not add by itself")
+            return
+        granted, held = self._widen_unleased_or_collect_conflicts(tid, files)
+        if held and self._wait_for_sibling_leases(tid, held):
+            granted, held = [*granted, *(p for p, _ in held)], []
+        if held:
+            self._task_update(tid, resume_after=None)       # a pause or a stop ended the wait; "due" stays
+            return
+        self.store.log("task", f"{tid}: diagnosis {state['count']}/{rigor.DIAGNOSIS_MAX} by {model}: "
+                       f"{len(guidance)} cause(s), {len(granted)} file(s) added; retry", task=tid)
+        self._task_update(tid, findings=[*(f"Diagnosis {g}" for g in guidance), *findings][:100])
+        self.control(tid, "retry")
+        self._task_update(tid, diagnosis=state)
 
     def _defer_infra_fault(self, tid: str, resume_after: str | None, stage: str, fault: str, detail: str) -> None:
         """Retry a stage later, because the infrastructure failed and not the work (audit R5).
@@ -2958,8 +3040,77 @@ class Supervisor:
                 self._release_paused_lease(tid)   # a restart leaves no session behind a pause or a request
             elif task.get("status") == "awaiting_review" and (self.repo / ".git").exists():
                 self._ensure_awaiting_review_lease(tid, task)
+        self._diagnose_open_requests()
         self._scheduler = threading.Thread(target=self._schedule, name="jbi-scheduler", daemon=True)
         self._scheduler.start()
+        threading.Thread(target=self._watch_base, name="jbi-base-watch", daemon=True).start()
+
+    def _watch_base(self) -> None:
+        """Tell each running implementer when the base branch moves (founder, 2026-12-25).
+
+        The task threads read the new local ref between two stages and in the CI queue."""
+        if bool(self.store.read("/config/dry_run")) or not (self.repo / ".git").exists():
+            return
+        seen = None
+        while not self._stopping:
+            try:
+                branch = self._sync_base_branch()
+                seen = seen or wt.head(self.repo, f"origin/{branch}")
+                time.sleep(BASE_WATCH_S)
+                if self._stopping:
+                    return
+                tip = (wt.git(self.repo, "ls-remote", "origin", f"refs/heads/{branch}", check=False).split() or [None])[0]
+                if not tip or tip == seen:
+                    continue
+                wt.git(self.repo, "fetch", "--quiet", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
+                self._base_moved(branch, seen, tip)
+                seen = tip
+            except Exception as error:                  # a network fault must never end the watch
+                if self._stopping:
+                    return
+                print(f"[jbi.supervisor] base watch: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+
+    def _base_moved(self, branch: str, old: str | None, new: str) -> list[str]:
+        """Send one message to each live implementer whose files changed on the base. Return the told tasks."""
+        changed = wt.git(self.repo, "diff", "--name-only", f"{old}..{new}", check=False).splitlines() if old else []
+        titles = wt.git(self.repo, "log", "--format=%s", "-5", f"{old}..{new}", check=False).splitlines() if old else []
+        told = []
+        for session in self._live_sessions():
+            tid, stage = session.task, session.role
+            owns = self.store.read(f"/plan/tasks/{tid}/owns") or []
+            shared = [path for path in changed if owns and wt.path_owned(path, owns)]
+            lease = next((row for row in self.tracking.fleet()["leases"]
+                          if row["task_id"] == tid and row["released_at"] is None), None)
+            if stage != "implement" or not shared or lease is None or tid in told:
+                continue
+            self.tracking.send(lease["session_id"], (
+                f"origin/{branch} moved to {new[:10]} while you work ({'; '.join(titles)}). It changed these files of "
+                f"your task: {', '.join(shared[:20])}. Read a new version with `git show origin/{branch}:<path>` and "
+                "make your change fit it. Do not fetch or merge, and do not copy whole files: the host merges "
+                f"{branch} when your session ends."), sender="jbi")
+            told.append(tid)
+        self.store.log("git", f"origin/{branch} moved to {new[:10]}; told {', '.join(told) or 'no running implementer'}")
+        self.wake()
+        return told
+
+    def _ci_place(self, number: int | None) -> str | None:
+        """The place of a pull request in CI. An unreadable service counts as "lane": then nothing changes."""
+        if not number:
+            return None
+        try:
+            return self.ci_adapter.place(self.repo, int(number))
+        except (ci_mod.CIAdapterError, OSError, ValueError):
+            return "lane"
+
+    def _still_in_ci(self, tid: str, task: dict, worktree: Path, base_branch: str) -> bool:
+        """True when a restart finds the exact head of the task in CI. A new commit would void that run
+        (2026-12-25: a restart merged develop into S03-B3a and voided two groups of #1379)."""
+        if task.get("resume_after") is None:
+            return False                        # an implement attempt is due
+        mine = wt.head(worktree, "HEAD")
+        row = next((r for r in self.tracking.pending_ci(tid) if r["head_sha"] == mine), None)
+        place = self._ci_place(row["pr_number"]) if row else None
+        return place == "lane" or (place == "queue" and not wt.base_conflicts(worktree, f"origin/{base_branch}"))
 
     def wake(self) -> None:
         self._wake.set()
@@ -3402,6 +3553,7 @@ class Supervisor:
         transient_reroutes = 0
         exhaustion_reroutes = 0
         last_synced_attempt = -1
+        tried_base: str | None = None
         last_implement_model: str | None = None
         implement_commits: set[str] = set()   # commits the implement stage made or a hit restored
         if was_awaiting_review:
@@ -3464,6 +3616,22 @@ class Supervisor:
             level, profile = rigor.effective(task, self.store.read("/config"))
             self._stage_position[tid] = (level, stage_name)
             cur_attempts = int(task.get("attempts", 0) or 0)
+            base_now = self._sync_base_branch(level)
+            if last_synced_attempt == -1 and self._still_in_ci(tid, task, worktree, base_now):
+                last_synced_attempt, stage_name = cur_attempts, rigor.pipeline(level)[-2].name
+                self.store.log("ci", f"{tid}: CI still holds this head; the task waits for it with no new commit", task=tid)
+            elif cur_attempts == last_synced_attempt:
+                # The base can move during a long stage. The merge step has its own check.
+                due = rigor.next_stage(level, stage_name)
+                why = (wt.base_change_matters(worktree, f"origin/{base_now}", task.get("owns") or [])
+                       if due is not None and due.role != "merge" and (worktree / ".git").exists() else None)
+                tip = wt.head(worktree, f"origin/{base_now}") if why else None
+                if why and tip != tried_base:
+                    self.store.log("git", f"{tid}: {base_now} moved and {why}; merge it before {due.name}", task=tid)
+                    tried_base = tip            # a merge that fails is tried one time for each tip
+                    last_synced_attempt = -2
+                    if due.role != "implement":
+                        stage_name = "implement"        # acceptance runs again on the merged tree
             if cur_attempts != last_synced_attempt:
                 last_synced_attempt = cur_attempts
                 synced, sync_findings = self._sync_with_origin_base(
@@ -3485,9 +3653,17 @@ class Supervisor:
                 if self._merge(tid, level, worktree):
                     self._reclaim_worktree(tid, worktree)
                     self._progress()
+                elif tid in self._base_conflict:
+                    self._base_conflict.discard(tid)
+                    self._task_update(tid, status="verifying")
+                    stage_name, last_synced_attempt = "implement", -2
+                    continue
                 return
             if stage is None:
                 self._reclaim_worktree(tid, worktree)
+                return
+            if (task.get("diagnosis") or {}).get("due"):        # also when a restart kept a later stage position
+                self._diagnose(tid, task, worktree)
                 return
             if stage.role == "implement" and task.get("method_review") == "due":
                 method = self._review_method(tid, task, worktree, stage_name)
@@ -3570,6 +3746,12 @@ class Supervisor:
                         self._defer_infra_fault(tid, stage_name, stage.name, "service did not start", failed)
                         return
                 ok, detail, model = self._run_stage(task, stage, level, worktree, findings)
+            if tid in self._base_conflict:
+                self._base_conflict.discard(tid)
+                if not ok and not self._stopping:       # no failed attempt: the base moved, not the work
+                    self._task_update(tid, status="verifying", findings=[])
+                    stage_name, findings, last_synced_attempt = "implement", [], -2
+                    continue
             if stage.role == "implement" and model:
                 last_implement_model = model
             stage_dt = time.monotonic() - stage_t0
@@ -4986,7 +5168,7 @@ class Supervisor:
         review_head = wt.head(worktree, "HEAD") if stage.role != "implement" and (worktree / ".git").exists() else None
         fold_meth = bool(stage.name == rigor.REVIEW_CASCADE_STAGE and self._folded_methodology.get(tid, False))
         brief, receipt = briefs.write(self.run_dir, task=task, role=stage.role, stage=stage.name,
-                                      attempt=attempt, findings=findings if stage.role == "implement" or stage == rigor.METHOD_REVIEW else None,
+                                      attempt=attempt, findings=findings if stage.role == "implement" or stage in (rigor.METHOD_REVIEW, rigor.DIAGNOSIS) else None,
                                       shared_helpers=shared, checkpoint_note=ckpt_note,
                                       base_branch=base_branch, delta_from=delta_from,
                                       service_catalog=self._service_catalog(),
@@ -6774,8 +6956,26 @@ class Supervisor:
                 with self._handover_lock:
                     self._task_update(tid, status="merging", pr_number=handover.pr_number,
                                       commit=handover.head_sha)
+                base_seen = None
                 while not done.is_set() and self._stopping not in ("quit", "kill", "standdown"):
                     if self.ci_adapter.pending(self.repo, handover):
+                        tip = wt.head(worktree, f"origin/{merge_base}")
+                        if tip != base_seen:
+                            if not wt.base_conflicts(worktree, f"origin/{merge_base}"):
+                                base_seen = tip
+                            elif self._ci_place(handover.pr_number) == "queue":
+                                self.store.log("ci", f"{tid}: {merge_base} moved and conflicts with queued PR "
+                                               f"#{handover.pr_number}; merge it and queue the PR again", task=tid)
+                                try:
+                                    self.ci_adapter.withdraw(self.repo, handover.pr_number)
+                                except (ci_mod.CIAdapterError, OSError) as error:
+                                    self.store.log("ci", f"{tid}: the queue kept the PR: {error}"[:300], task=tid)
+                                self._handovers.pop(tid, None)
+                                self._base_conflict.add(tid)
+                                return False
+                            else:
+                                time.sleep(self.ci_poll_interval * 20)      # a run tests it: look again later
+                                continue
                         time.sleep(self.ci_poll_interval)
                         continue
                     # The wait stays parallel, but the confirm and the landing
@@ -7074,6 +7274,8 @@ class Supervisor:
 
         The body names the finding that repeats. A bare retry is no option: it gave a new request in 74%
         of the cases, so the choices change something."""
+        if self._diagnosis_due(tid, reason or f"{attempts} failed attempts", findings):
+            return
         history = (self.store.read(f"/plan/tasks/{tid}") or {}).get("attempt_history") or []
         signatures = Counter((h.get("stage"), h["failure_sig"]) for h in history if h.get("failure_sig"))
         (stage, signature), count = signatures.most_common(1)[0] if signatures else ((None, ""), 0)
@@ -7089,6 +7291,8 @@ class Supervisor:
     def _open_ownership_gap_request(
         self, tid: str, stage_name: str, attempts: int, gap_lines: list[str], findings: list[str]
     ) -> None:
+        if self._diagnosis_due(tid, f"ownership gap at {stage_name}", [*gap_lines, *findings][:100]):
+            return
         rid = f"r-{tid}-ownership-{attempts}"
         self.store.commit("request.opened", Changes().set("requests", rid, {
             "title": f"{tid} blocked by ownership gap at {stage_name}",
@@ -7381,6 +7585,7 @@ class Supervisor:
                     frontier_escalate=False,
                     frontier_escalation_stage=None,
                     conflict_resolver_attempts={},
+                    diagnosis=None,             # an answer of a person opens a new set of diagnoses
                     paused_by=None,
                     paused_from=None,
                     hold=None,

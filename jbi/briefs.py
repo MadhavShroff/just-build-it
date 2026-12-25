@@ -76,6 +76,21 @@ STAGE_DIRECTIVES: dict[str, tuple[int, str]] = {
         "implementer who knows nothing of the earlier attempts: what to keep, what to remove, the order of the work, "
         "and how to prove each finding closed. Do not edit files. PASS in line 1 means that this review is complete."
     ),
+    "diagnosis": (
+        14,
+        "Find why this task stopped. Do not edit files. The stop reason and the findings are below. Read the code, "
+        "the diff and each log or evidence file that a finding names. Find the cause of each open failure, and do not "
+        "repeat a finding that the current code already closes. Then write these lines:\n"
+        "ACTION: fix | ask\n"
+        "OWNS [<exact file path>]: <why the fix must change it>   (one line for each file that the task does not own)\n"
+        "GUIDANCE: <one cause, the file, the change, and the command that proves it>   (one line for each cause)\n"
+        "Choose `fix` when the specification, the code and the repository rules decide the answer. Never tell the "
+        "implementer to weaken, skip or delete a test, to widen a time limit without a measured cause, to bypass a "
+        "gate, or to loosen an authorization, privacy or audit rule. The host merges the base branch before the next "
+        "attempt. Choose `ask` only when a person must decide: product scope, legal text, spend, a secret, an "
+        "outside action, or two requirements that contradict each other. Then write one line `QUESTION: <the exact "
+        "question and the options>`. PASS in line 1 means that this diagnosis is complete."
+    ),
 }
 
 ROLE_DIRECTIVES: dict[str, tuple[int, str]] = {
@@ -354,7 +369,7 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
     if checkpoint_note:
         middle_blocks += ["## Checkpoint Resume", checkpoint_note, ""]
     diff_only_stage = (role in ("review", "security") or stage in ("review-cascade", "security", "test-audit")) and stage != "dry-run"
-    finding_lines = _flatten(["## Findings of each review round" if stage == "method-review" else "## Findings from the last attempt", *(f"- {f}" for f in findings[:100]), ""]) if findings else []
+    finding_lines = _flatten(["## Findings of each review round" if stage == "method-review" else "## Why the task stopped" if stage == "diagnosis" else "## Findings from the last attempt", *(f"- {f}" for f in findings[:100]), ""]) if findings else []
     findings_at = len(_flatten(middle_blocks))
     if diff_only_stage and delta_from and prior_review_findings:
         prior_lines = [str(f).strip() for f in prior_review_findings if str(f).strip()]

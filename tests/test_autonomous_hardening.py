@@ -145,6 +145,7 @@ class StageStallCounterTests(unittest.TestCase):
         )
         self.addCleanup(store.close)
         self.addCleanup(sup.tracking.close)
+        sup._task_update("T1", diagnosis={"count": rigor.DIAGNOSIS_MAX})      # the diagnoses are used up
 
         # Fail at review-cascade, then regress to acceptance, then implement => 3 non-advancing failures.
         fail_stages = ["review-cascade", "acceptance", "implement"]
@@ -177,6 +178,7 @@ class StageStallCounterTests(unittest.TestCase):
         )
         self.addCleanup(store.close)
         self.addCleanup(sup.tracking.close)
+        sup._task_update("T1", diagnosis={"count": rigor.DIAGNOSIS_MAX})      # the diagnoses are used up
 
         # With high-water stall tracking, oscillating implement <-> review-cascade
         # halts early at 4 attempts. To exercise the total-attempt circuit breaker
@@ -214,6 +216,7 @@ class StageStallCounterTests(unittest.TestCase):
         )
         self.addCleanup(store.close)
         self.addCleanup(sup.tracking.close)
+        sup._task_update("T1", diagnosis={"count": rigor.DIAGNOSIS_MAX})      # the diagnoses are used up
 
         orig_decision_after = rigor.DECISION_AFTER
         rigor.DECISION_AFTER = 100
@@ -229,6 +232,7 @@ class StageStallCounterTests(unittest.TestCase):
 
         sup.control("T1", "retry")
         self.assertEqual(store.read("/plan/tasks/T1/status"), "ready")
+        sup._task_update("T1", diagnosis={"count": rigor.DIAGNOSIS_MAX})      # used up again
         sup._run_task_body("T1")
         self.assertEqual(store.read("/plan/tasks/T1/status"), "request")
         self.assertEqual(store.read("/plan/tasks/T1/attempts"), 9)

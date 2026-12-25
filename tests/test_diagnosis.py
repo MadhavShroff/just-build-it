@@ -1,0 +1,111 @@
+"""A stopped task gets a diagnosis from JBI before a person must answer (founder, 2026-12-25)."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from jbi import briefs, rigor, worktrees as wt
+from tests.test_fast_parallel_gates import RunFixture, task
+
+FIX = "ACTION: fix\nOWNS [b.ts]: the pin is there\nGUIDANCE: update the pin in b.ts; prove it with jest b"
+
+
+class Diagnosis(RunFixture):
+    def start(self, *replies):
+        sup = self.make([task("a")], rigor="high")
+        self.tree = wt.create_worktree(self.repo, "a", "main", sup.run_dir / "worktrees")
+        (self.tree / "b.ts").write_text("x\n")
+        self.replies, self.evidence, self.stages = list(replies), [], []
+
+        def agent_stage(doc, stage, worktree, findings, **kw):
+            self.stages.append(stage.name)
+            self.evidence.append(findings)
+            return True, self.replies.pop(0), "m"
+        sup._agent_stage = agent_stage
+        sup._frontier_resolver_available = lambda: False
+        sup._capability_preflight = lambda tid: True
+        return sup
+
+    def doc(self):
+        return self.store.read("/plan/tasks/a")
+
+    def diagnose(self, sup):
+        sup._diagnose("a", {**self.doc(), "id": "a"}, self.tree)
+
+    def test_a_stop_is_diagnosed_and_retried_with_the_missing_file(self):
+        sup = self.start(FIX)
+        sup._task_update("a", attempts=8, conflict_resolver_attempts={"x": 2})
+        sup._open_request("a", 8, ["test b failed"], reason="8 failed attempts in total")
+        self.assertEqual((self.doc()["status"], self.store.read("/requests") or {}), ("ready", {}))
+        sup._run_task("a")
+        doc = self.doc()
+        self.assertEqual(self.stages, ["diagnosis"])
+        self.assertEqual(self.evidence[0], ["Stop reason: 8 failed attempts in total", "test b failed"])
+        self.assertIn("b.ts", doc["owns"])
+        self.assertTrue(doc["findings"][0].startswith("Diagnosis GUIDANCE: update the pin"))
+        self.assertEqual((doc["status"], doc["conflict_resolver_attempts"], doc["diagnosis"]["due"]), ("ready", {}, False))
+
+    def test_an_ownership_gap_is_diagnosed_too(self):
+        sup = self.start(FIX)
+        sup._open_ownership_gap_request("a", "implement", 2, ["OUT_OF_SCOPE [b.ts]: x"], [])
+        self.assertEqual((self.doc()["status"], self.store.read("/requests") or {}), ("ready", {}))
+
+    def test_the_same_failure_after_a_diagnosis_asks_a_person(self):
+        sup = self.start(FIX)
+        sup._open_request("a", 8, ["test b failed"])
+        self.diagnose(sup)
+        sup._open_request("a", 9, ["test b failed"])
+        self.assertEqual((self.doc()["status"], len(self.store.read("/requests"))), ("request", 1))
+
+    def test_a_start_sends_an_open_question_to_a_diagnosis_one_time(self):
+        sup = self.start(FIX)
+        sup._task_update("a", diagnosis={"count": rigor.DIAGNOSIS_MAX})
+        sup._open_request("a", 8, ["test b failed"])
+        self.assertEqual(sup._diagnose_open_requests(), [])         # the diagnoses are used up
+        sup._task_update("a", diagnosis=None)
+        self.assertEqual(sup._diagnose_open_requests(), ["a"])
+        (request,) = self.store.read("/requests").values()
+        self.assertEqual((request["status"], self.doc()["status"]), ("superseded", "ready"))
+        self.assertEqual(self.doc()["findings"], ["Reason: 8 failed attempts", "No finding repeats.", "test b failed"])
+        self.assertEqual(sup._diagnose_open_requests(), [])
+
+    def test_the_number_of_diagnoses_has_a_limit(self):
+        sup = self.start(*[FIX] * rigor.DIAGNOSIS_MAX)
+        for letter in "cdef"[:rigor.DIAGNOSIS_MAX]:
+            sup._open_request("a", 8, [f"failure {letter}"])
+            self.diagnose(sup)
+        sup._open_request("a", 9, ["failure z"])
+        self.assertEqual((self.doc()["status"], len(self.stages)), ("request", rigor.DIAGNOSIS_MAX))
+
+    def asks(self, reply, text):
+        sup = self.start(reply)
+        sup._open_request("a", 8, ["test b failed"])
+        self.diagnose(sup)
+        (request,) = self.store.read("/requests").values()
+        self.assertIn(text, request["body"])
+        self.assertEqual((request["status"], self.doc()["status"]), ("open", "request"))
+        self.assertNotIn("package.json", self.doc()["owns"])
+
+    def test_a_decision_goes_to_a_person(self):
+        self.asks("ACTION: ask\nQUESTION: keep rows for 1 or 2 years?", "keep rows for 1 or 2 years?")
+
+    def test_a_protected_path_goes_to_a_person(self):
+        self.asks(FIX.replace("b.ts]", "package.json]"), "package.json")
+
+    def test_a_reply_without_the_lines_goes_to_a_person(self):
+        self.asks("no lines", "no lines")
+
+    def test_a_provider_fault_keeps_the_diagnosis_due_and_an_answer_opens_a_new_set(self):
+        sup = self.start("ERROR: HTTP 502: no backend (exit 1)")
+        sup._open_request("a", 8, ["test b failed"])
+        self.diagnose(sup)
+        self.assertEqual((self.doc()["diagnosis"]["due"], self.doc()["infra_faults"]), (True, 1))
+        sup.control("a", "retry")
+        self.assertIsNone(self.doc()["diagnosis"])
+
+
+def test_the_brief_asks_for_the_cause_and_lists_the_findings() -> None:
+    text = briefs.render(task=task("a"), role="review", stage="diagnosis", attempt=3, receipt=Path("r"), findings=["x"])
+    assert "Find why this task stopped" in text and "## Why the task stopped" in text and "- x" in text
+
+
+del RunFixture

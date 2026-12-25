@@ -32,6 +32,7 @@ class MethodReview(RunFixture):
 
     def test_the_loop_stops_for_one_method_review_and_then_asks(self):
         sup = self.start()
+        sup._task_update("a", diagnosis={"count": rigor.DIAGNOSIS_MAX})      # the diagnoses are used up
         sup._run_task("a")
         rounds = [c for c in self.calls if c in (rigor.REVIEW_CASCADE_STAGE, "method-review")]
         self.assertEqual(rounds, ["review-cascade"] * 3 + ["method-review", "review-cascade"])

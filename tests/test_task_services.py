@@ -170,6 +170,7 @@ class StopWhenTheTaskLeavesRunning(TaskServicesBase):
     def test_a_task_paused_by_a_request_stops_its_services(self):
         sup, store = self.build()
         store.commit("cfg", Changes().set("plan", "tasks", "T1", "attempts", 24), {})
+        sup._task_update("T1", diagnosis={"count": 99})        # the diagnoses are used up
         pids = self.started(sup, store, lambda task, stage: (False, "red", "sim"))
         sup._run_task("T1")
         self.assertEqual(store.read("/plan/tasks/T1/status"), "request")

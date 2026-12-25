@@ -216,6 +216,7 @@ class EnvironmentStopRule(CapabilityBase):
 
     def test_an_ordinary_failure_still_gets_the_normal_retries(self):
         sup, store = self.build(self.doc(), None)
+        sup._task_update("T1", diagnosis={"count": 99})        # the diagnoses are used up
         self.outcome = lambda stage: ((False, "exit 1\nexpected 2, received 3", None)
                                       if stage.name == "acceptance" else (True, "ok", "sim"))
         sup._run_task("T1")

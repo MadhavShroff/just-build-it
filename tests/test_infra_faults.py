@@ -99,6 +99,7 @@ class Faults(RunFixture):
     def test_a_defect_request_shows_the_repeating_finding_and_the_choices(self):
         sup = self.run_with(lambda stage: (False, "exit 1\nexpected 409, received 200", "m")
                             if stage.name == "implement" else (True, "ok", "m"))
+        sup._task_update("x", diagnosis={"count": rigor.DIAGNOSIS_MAX})      # the diagnoses are used up
         sup._run_task("x")
         (rid, request), = self.store.read("/requests").items()
         self.assertEqual(request["kind"], "defect")
@@ -109,6 +110,7 @@ class Faults(RunFixture):
 
     def test_split_and_change_spec_pause_the_task(self):
         sup = self.run_with(lambda stage: (True, "ok", "m"))
+        sup._task_update("x", diagnosis={"count": rigor.DIAGNOSIS_MAX})      # the diagnoses are used up
         for answer in ("split", "change spec"):
             sup._open_request("x", 3, ["f"])
             rid = list(self.store.read("/requests"))[-1]
@@ -121,6 +123,7 @@ class Faults(RunFixture):
 
     def test_the_bare_word_guidance_is_refused(self):
         sup = self.run_with(lambda stage: (True, "ok", "m"))
+        sup._task_update("x", diagnosis={"count": rigor.DIAGNOSIS_MAX})      # the diagnoses are used up
         sup._open_request("x", 3, ["f"])
         engine = Engine(self.store, completer=None, runtime=sup)
         with self.assertRaises(ProtocolError):

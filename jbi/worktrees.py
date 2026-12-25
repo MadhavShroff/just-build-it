@@ -413,6 +413,26 @@ def _companion_owned(normalized: str, owns: Iterable[str]) -> bool:
     return False
 
 
+def base_change_matters(worktree: Path, base_ref: str, owns: Iterable[str]) -> str | None:
+    """Why the work in `worktree` must merge `base_ref` now, or None. It reads local refs only."""
+    owns = list(owns)
+    tip, mine = head(worktree, base_ref), head(worktree, "HEAD")
+    if not tip or not mine or is_ancestor(worktree, tip, mine):
+        return None
+    changed = git(worktree, "diff", "--name-only", f"{mine}...{tip}", check=False).splitlines()
+    shared = [path for path in changed if owns and path_owned(path, owns)]
+    if shared:
+        return f"it changed {len(shared)} file(s) of the task: {', '.join(shared[:4])}"
+    return "it conflicts with the branch" if base_conflicts(worktree, base_ref) else None
+
+
+def base_conflicts(worktree: Path, base_ref: str) -> bool:
+    """True when a merge of `base_ref` into HEAD has conflicts. The worktree does not change."""
+    done = subprocess.run(["git", *HOST_CONFIG, "-C", str(worktree), "merge-tree", "--write-tree", "--name-only",
+                           "HEAD", base_ref], capture_output=True, text=True, stdin=subprocess.DEVNULL, env=_host_env())
+    return done.returncode == 1         # 0 is clean; another number is an error and proves nothing
+
+
 def path_owned(path: str, owns: Iterable[str]) -> bool:
     """Return True when `path` matches at least one owned path, directory prefix, or glob."""
     normalized = _path_text(path)

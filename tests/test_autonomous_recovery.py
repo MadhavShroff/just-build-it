@@ -201,6 +201,7 @@ def test_repeat_signature_opens_request_after_one_failed_frontier_escalation(tmp
         sup._agent_stage_with_choice = fake_agent_stage_with_choice
         sup._sync_with_origin_base = MagicMock(return_value=(True, []))
 
+        sup._task_update("T1", diagnosis={"count": rigor.DIAGNOSIS_MAX})      # the diagnoses are used up
         sup._run_task_body("T1")
 
         # Exactly 2 non-frontier + 1 frontier escalation, then stops (no infinite loop).

@@ -338,6 +338,16 @@ class CIAdapter:
             raise
         return job_is_active(str(reply.get("text") or ""))
 
+    def place(self, repo: Path, number: int) -> str | None:
+        """Where the service holds a pull request: "lane" (a run tests it now), "queue", or None."""
+        text = str(self._service(repo, "status", [str(number)]).get("text") or "")
+        found = re.search(rf"#{number} (in L\d|queued)", text)
+        return None if not found else "queue" if found.group(1) == "queued" else "lane"
+
+    def withdraw(self, repo: Path, number: int) -> None:
+        """Take a pull request out of the queue, because its head is about to change."""
+        self._service(repo, "unready", [str(number)])
+
     def red_record(self, repo: Path, job: str | None, number: int, head: str) -> str | None:
         """Return the text of a finished red job for this exact pull request head, else None."""
         if not job:

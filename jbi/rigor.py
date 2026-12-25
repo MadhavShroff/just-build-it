@@ -40,6 +40,8 @@ METHODOLOGY_AUDIT_STAGE = "methodology-audit"
 DRY_RUN_STAGE = "dry-run"
 # Not in a pipeline: the supervisor runs it one time for a task whose reviews do not converge.
 METHOD_REVIEW = Stage("method-review", "review", "Review of the method")
+DIAGNOSIS = Stage("diagnosis", "review", "Diagnosis of a stopped task")
+DIAGNOSIS_MAX = 3           # diagnoses of one task before a person must answer
 METHOD_REVIEW_AFTER = 3     # failed review rounds of one task before that session
 
 PARALLEL_GATE_STAGES: tuple[Stage, ...] = (
