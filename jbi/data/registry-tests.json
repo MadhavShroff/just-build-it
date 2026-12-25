@@ -30,7 +30,9 @@
         "src/shared/object-store/__tests__/writer-classification.audit.spec.ts",
         "src/memory/privacy/__tests__/pii-inventory-completeness.spec.ts",
         "src/projects/storage/__tests__/p02-shared-mongo-adapter.integration.spec.ts",
-        "src/memory/privacy/__tests__/user-deletion.service.integration.spec.ts"
+        "src/memory/privacy/__tests__/user-deletion.service.integration.spec.ts",
+        "src/modules/library/__tests__/library-l02-residual-probe.spec.ts",
+        "src/modules/workflow-runtime/__tests__/pipeline-executor-delegation.w02-b2.spec.ts"
       ]
     },
     {
