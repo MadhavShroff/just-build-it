@@ -769,6 +769,8 @@ class Lease:
     # A pinned lease keeps its socket directory after `down`: an agent fence already names
     # that path. Only `end_task` (or `stop_all`) removes a pinned lease.
     pinned: bool = False
+    # An acceptance run holds the lease, also while it waits for a heavy-test slot. The idle reaper leaves it.
+    in_use: bool = False
 
     def endpoints(self) -> dict[str, dict]:
         return {n: {"uri": r.uri, "host": "127.0.0.1", "port": r.spec.port, "gate_id": r.gate_id}
@@ -1543,7 +1545,7 @@ class ServiceManager:
                 while not self._stopping.wait(min(30.0, max(0.2, ttl / 4))):
                     now = self.clock()
                     for task, lease in list(self.leases.items()):
-                        if now - lease.last_used >= ttl:
+                        if now - lease.last_used >= ttl and not lease.in_use:
                             try:
                                 self.down(task, None)
                             except Exception:

@@ -4179,13 +4179,13 @@ class Supervisor:
             names = self._task_services(task)
             services_dir: Path | None = None
             extra: dict[str, str] = {}
+            lease = None
             if names:
                 if self.services_config is None:
                     return False, "exit 1\nthe task lists services but .jbi/services.json is absent"
                 head = wt.head(worktree, "HEAD")
                 if not head:
                     return False, "exit 1\nacceptance needs a committed head to build services from"
-                lease = None
                 lock = getattr(self, "_service_up_lock", None)
                 while True:
                     try:
@@ -4225,6 +4225,7 @@ class Supervisor:
                             waited += step
                         if self._stopping or self.store.read(f"/plan/tasks/{tid}/status") == "paused":
                             return False, f"exit 1\nservices did not start: {msg}"
+                lease.in_use = True
                 services_dir, extra = lease.sock_dir, lease.env()
             acc_argv = acceptance_argv(task["acceptance"], worktree, services_dir=services_dir,
                                        home_allow=(self.services_config.home_allow
@@ -4243,6 +4244,8 @@ class Supervisor:
                     return False, (f"exit {result.returncode}\n{SERVICE_MEMORY_KILL}: {', '.join(killed)}\n"
                                    f"{result.output[-12000:]}")
         finally:
+            if lease is not None:
+                lease.in_use = False
             if self._task_services(task):
                 try:
                     if hasattr(self.services, "release_after_acceptance"):

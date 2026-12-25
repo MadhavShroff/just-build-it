@@ -435,9 +435,11 @@ class TestAccelerator6aAnd2(unittest.TestCase):
         svc1 = mock.Mock(spec=["up", "stop_code_backed", "release_after_acceptance", "end_task"])
         svc1.up.return_value = lease
         sup.services = svc1
-        with mock.patch("jbi.supervisor.run_command", return_value=fake_res):
+        held = []
+        with mock.patch("jbi.supervisor.run_command", side_effect=lambda *_a, **_k: held.append(lease.in_use) or fake_res):
             ok, _ = sup._run_acceptance_command(task, worktree)
         self.assertTrue(ok)
+        self.assertEqual((held, lease.in_use), ([True], False))     # the idle reaper leaves it during the run only
         svc1.release_after_acceptance.assert_called_once_with("t1", config=sup.services_config)
         svc1.end_task.assert_not_called()
 

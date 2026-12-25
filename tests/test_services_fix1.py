@@ -452,6 +452,22 @@ class L1ReaperSeesUse(Base):
         self.assertEqual(dial(), "conn")
         self.assertEqual(lease.last_used, 500.0)
 
+    def test_the_reaper_leaves_a_lease_that_an_acceptance_run_holds(self):
+        mgr = S.ServiceManager(self.tmp, run_id="r", clock=lambda: 1000.0, socket_root=self.sockets)
+        self.addCleanup(mgr._stopping.set)
+        down = []
+        mgr.down = lambda task, names=None: down.append(task)
+        for task in ("held", "idle"):
+            mgr.leases[task] = S.Lease(task, task, self.tmp, self.sockets, last_used=0.0)
+        mgr.leases["held"].in_use = True
+        mgr._ensure_reaper(0.4)
+        time.sleep(0.7)
+        self.assertIn("idle", down)
+        self.assertNotIn("held", down)
+        mgr.leases["held"].in_use = False
+        time.sleep(0.5)
+        self.assertIn("held", down)
+
 
 class L2ResumeDocker(unittest.TestCase):
     def test_resume_removes_labelled_containers_and_survives_a_hung_docker(self):

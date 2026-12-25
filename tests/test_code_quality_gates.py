@@ -232,3 +232,15 @@ def test_p6_dag_lint_l032_god_file_warning() -> None:
     assert len(bad_findings) == 1
     assert dag_lint.severity(bad_findings[0], 2) == dag_lint.WARNING
     assert ok_findings == []
+
+
+def test_the_reason_of_a_long_await_can_be_on_its_last_line(tmp_path: Path) -> None:
+    src = tmp_path / "src" / "s.ts"
+    src.parent.mkdir(parents=True)
+    body = ("export async function run(rows: string[]) {\n  for (const row of rows) {\n"
+            "    await store.update(row, {\n      done: true,\n    });%s\n    await other(row);%s\n  }\n}\n")
+    src.write_text(body % (" // sequential-ok: order matters", " // sequential-ok: order matters"))
+    assert not [f for f in guards.check_code_quality(tmp_path, ["src/s.ts"]) if "await inside loop" in f]
+    src.write_text(body % ("", " // sequential-ok: this reason belongs to the second call"))
+    found = [f for f in guards.check_code_quality(tmp_path, ["src/s.ts"]) if "await inside loop" in f]
+    assert len(found) == 1 and "s.ts:3:" in found[0]

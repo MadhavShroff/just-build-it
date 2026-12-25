@@ -340,6 +340,17 @@ def _is_test_source(rel: str) -> bool:
     return name.startswith("test_") or name.endswith(_TEST_SUFFIXES)
 
 
+def _await_statement(lines: list[str], start: int, limit: int = 12) -> str:
+    """The lines of the call that starts at `start`. A formatter puts the comment of a long call on its last line."""
+    depth = 0
+    for end in range(start, min(len(lines), start + limit)):
+        code = _strip_ts_literals(lines[end])
+        depth += code.count("(") + code.count("[") - code.count(")") - code.count("]")
+        if depth <= 0:
+            return "\n".join(lines[start:end + 1])
+    return lines[start]
+
+
 def _strip_ts_literals(text: str) -> str:
     return _TS_STRING_OR_COMMENT_RE.sub(" ", text)
 
@@ -483,7 +494,7 @@ def _check_ts_quality(rel: str, text: str, *, is_test: bool) -> list[str]:
                 entered = True
             brace_depth += c_line.count("{") - c_line.count("}")
             if re.search(r"\bawait\b", c_line):
-                if not loop_comment_ok and "sequential-ok:" not in lines[j]:
+                if not loop_comment_ok and "sequential-ok:" not in _await_statement(lines, j):
                     findings.append(
                         f"{rel}:{j + 1}: await inside loop without '// sequential-ok:' comment"
                     )
