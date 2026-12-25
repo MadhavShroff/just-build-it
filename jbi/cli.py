@@ -417,6 +417,9 @@ def prepare_resume(store: Store, *, offline: bool = False) -> list[str]:
     from .store import Changes
 
     _reclaim_orphans_on_resume(store, resume_mod)
+    from . import worktrees as worktrees_mod
+    for tree in worktrees_mod.clear_dead_locks(Path(store.path).parent / "worktrees"):
+        store.log("git", f"{tree}: removed the index lock that a stopped git command left", task=tree)
     cascade = store.read("/config/provider_cascade")
     if isinstance(cascade, list) and cascade:
         _enable_cascade_accounts(store, cascade, offline=offline)

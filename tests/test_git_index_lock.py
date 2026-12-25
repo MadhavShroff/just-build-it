@@ -62,3 +62,29 @@ def test_one_failed_stand_down_does_not_end_the_stop(tmp_path: Path) -> None:
     finally:
         store.close()
         sup.tracking.close()
+
+
+def test_a_resume_removes_a_lock_that_no_process_owns(tmp_path: Path) -> None:
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    trees = tmp_path / "run" / "worktrees"
+    trees.mkdir(parents=True)
+    wt.git(repo, "worktree", "add", "--detach", str(trees / "T1"), "HEAD")
+    lock = repo / ".git" / "worktrees" / "T1" / "index.lock"
+    lock.touch()
+    with lock.open():       # a live owner: the lock stays
+        assert wt.clear_dead_locks(trees) == []
+    assert wt.clear_dead_locks(trees) == ["T1"]
+    assert not lock.exists()
+
+
+def test_prepare_resume_clears_the_locks(tmp_path: Path) -> None:
+    from jbi import cli
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    sup, store = _make_supervisor(tmp_path, repo, [_task("T1")], name="locks")
+    tree = Path(store.path).parent / "worktrees" / "T1"
+    tree.parent.mkdir(parents=True, exist_ok=True)
+    wt.git(repo, "worktree", "add", "--detach", str(tree), "HEAD")
+    lock = repo / ".git" / "worktrees" / "T1" / "index.lock"
+    lock.touch()
+    cli.prepare_resume(store, offline=True)
+    assert not lock.exists()

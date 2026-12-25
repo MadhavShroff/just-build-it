@@ -132,6 +132,43 @@ def trusted_git_metadata(workdir: Path, repository: Path | None = None) -> tuple
     raise GitError("trusted Git storage requires the repository path")
 
 
+def _git_runs_on(git_dir: Path, workdir: Path) -> bool:
+    """True when a live process has the index lock open, or a git process works on this worktree."""
+    lock, own = str(git_dir / "index.lock"), str(workdir)
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            if (proc / "comm").read_text().strip().startswith("git"):
+                cwd = os.readlink(proc / "cwd")
+                env = (proc / "environ").read_bytes()
+                if cwd == own or cwd.startswith(own + "/") or os.fsencode(str(git_dir)) in env:
+                    return True
+            if any(os.readlink(fd) == lock for fd in (proc / "fd").iterdir()):
+                return True
+        except OSError:
+            continue        # the process ended, or it belongs to another user
+    return False
+
+
+def clear_dead_locks(worktrees_dir: Path) -> list[str]:
+    """Remove each `index.lock` that a killed git command left in a task worktree of this run.
+
+    Only a resume calls this, before a task starts: the earlier supervisor is gone then. A lock that a live
+    process can own stays (2026-12-25: a restart left one, and D06-B4h failed after three retries)."""
+    cleared: list[str] = []
+    for tree in sorted(p for p in Path(worktrees_dir).glob("*") if (p / ".git").exists()):
+        entry = tree / ".git"
+        try:
+            git_dir = entry if entry.is_dir() else Path(entry.read_text().split("gitdir:", 1)[1].strip())
+            if (git_dir / "index.lock").is_file() and not _git_runs_on(git_dir.resolve(), tree.resolve()):
+                (git_dir / "index.lock").unlink()
+                cleared.append(tree.name)
+        except (OSError, IndexError):
+            continue
+    return cleared
+
+
 GIT_LOCK_WAIT_S = 10.0       # a git command in a worktree holds its index for less than this
 
 
