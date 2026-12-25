@@ -83,6 +83,8 @@ STAGE_DIRECTIVES: dict[str, tuple[int, str]] = {
         "repeat a finding that the current code already closes. Then write these lines:\n"
         "ACTION: fix | ask\n"
         "OWNS [<exact file path>]: <why the fix must change it>   (one line for each file that the task does not own)\n"
+        "SERVICE [<name in .jbi/services.json>]: <why>   (one line for each service that the task needs and does not have; "
+        "JBI grants it, and it replaces a service on the same port. Never ask a person for a service)\n"
         "GUIDANCE: <one cause, the file, the change, and the command that proves it>   (one line for each cause)\n"
         "Choose `fix` when the specification, the code and the repository rules decide the answer. Never tell the "
         "implementer to weaken, skip or delete a test, to widen a time limit without a measured cause, to bypass a "

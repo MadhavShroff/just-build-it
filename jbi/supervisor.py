@@ -1692,6 +1692,8 @@ class Supervisor:
                                [f"JBI cannot add these paths by itself: {', '.join(refused[:10])}", *guidance, *findings][:10],
                                reason="the fix needs a path that JBI must not add by itself")
             return
+        self._grant_diagnosed_services(tid, [m.group(1).strip("` ") for line in lines
+                                             if (m := re.match(r"SERVICE\s*\[([^\]]+)\]", line))])
         granted, held = self._widen_unleased_or_collect_conflicts(tid, files)
         if held and self._wait_for_sibling_leases(tid, held):
             granted, held = [*granted, *(p for p, _ in held)], []
@@ -1703,6 +1705,21 @@ class Supervisor:
         self._task_update(tid, findings=[*(f"Diagnosis {g}" for g in guidance), *findings][:100])
         self.control(tid, "retry")
         self._task_update(tid, diagnosis=state)
+
+    def _grant_diagnosed_services(self, tid: str, wanted: list[str]) -> None:
+        """Give the task each declared service that its diagnosis names. A service on the same port leaves.
+
+        2026-12-26: S01-B6b asked a person for `ui-prod`, which the host declares on the port of `ui`."""
+        if self.services_config is None:
+            return
+        held = self._task_services(self.store.read(f"/plan/tasks/{tid}") or {})
+        names = list(held)
+        for name in wanted:
+            if name in self.services_config.services and name not in names:
+                names = [n for n in names if not services_mod.port_clash(self.services_config, [name, n])] + [name]
+        if names != held:
+            self._task_update(tid, services=names)
+            self.store.log("services", f"{tid}: a diagnosis changed the services: {', '.join(names)}", task=tid)
 
     def _created_by_other_tasks(self, tid: str, worktree: Path, paths: Iterable[str]) -> dict[str, str]:
         """Each absent path that another unmerged task `creates`, with the id of that task.

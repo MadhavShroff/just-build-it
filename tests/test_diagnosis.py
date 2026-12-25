@@ -87,6 +87,16 @@ class Diagnosis(RunFixture):
         self.assertEqual((request["status"], self.doc()["status"]), ("open", "request"))
         self.assertNotIn("package.json", self.doc()["owns"])
 
+    def test_a_declared_service_is_granted_and_replaces_the_one_on_its_port(self):
+        from types import SimpleNamespace
+        spec = lambda port: SimpleNamespace(port=port, depends_on=())
+        sup = self.start(FIX + "\nSERVICE [ui-prod]: the case needs a production build\nSERVICE [other]: unknown name")
+        sup.services_config = SimpleNamespace(services={"mongo": spec(1), "ui": spec(2), "ui-prod": spec(2)})
+        sup._task_update("a", services=["mongo", "ui"])
+        sup._open_request("a", 8, ["test b failed"])
+        self.diagnose(sup)
+        self.assertEqual((self.doc()["services"], self.doc()["status"]), (["mongo", "ui-prod"], "ready"))
+
     def test_a_decision_goes_to_a_person(self):
         self.asks("ACTION: ask\nQUESTION: keep rows for 1 or 2 years?", "keep rows for 1 or 2 years?")
 

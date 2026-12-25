@@ -69,6 +69,7 @@ def main(argv: list[str]) -> int:
         upstream = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             upstream.connect(("127.0.0.1", port))
+            upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
             client.close()
             upstream.close()

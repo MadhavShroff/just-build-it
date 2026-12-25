@@ -13,8 +13,8 @@ Isolation (proven on this host 2026-11-29):
   network included, HOME default-deny, /run empty. It sees its snapshot, its data
   directory and the sockets of its dependencies.
 - A `container` service runs with `--network none`, no new privileges, a small capability
-  set, a memory, CPU, CPU-set and PID cap, no host mount except a read-only static busybox,
-  and the JBI labels. A Docker `--internal` network still reaches the host gateway
+  set, a memory, CPU, CPU-set and PID cap, no host mount except a read-only static busybox
+  and relay, and the JBI labels. A Docker `--internal` network still reaches the host gateway
   address, so this module uses no Docker network at all.
 - Each service is one unix socket in a per-lease directory. The host side holds the only
   bridges. A fence binds the lease directory read-only, and `jbi-svc-port` forwards
@@ -69,6 +69,8 @@ CONTAINER_CAPS = ("CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE", "FOWNER")
 SOCKET_ROOT_ENV = "JBI_SERVICES_SOCKET_ROOT"
 SVC_LISTEN = Path(__file__).resolve().parent / "data" / "svc_listen.py"
 LISTEN_MOUNT = "/run/jbi-listen"
+RELAY_SOURCE = SVC_LISTEN.with_name("tcp_relay.c")
+RELAY_MOUNT = "/jbi/tcp-relay"
 
 
 class ServicesConfigError(ValueError):
@@ -551,12 +553,13 @@ def unix_dialer(path: Path) -> Callable[[], socket.socket]:
     return dial
 
 
-def exec_dialer(container: str, port: int, docker: str) -> Callable[[], Callable]:
-    """Each connection runs `docker exec -i <c> /jbi/busybox nc 127.0.0.1 <port>`.
+def exec_dialer(container: str, port: int, docker: str, relay: tuple[str, ...] = ("/jbi/busybox", "nc")
+                ) -> Callable[[], Callable]:
+    """Each connection runs `docker exec -i <c> <relay> 127.0.0.1 <port>`.
 
     The container has a loopback interface only, so this exec is the one path into it."""
     def dial() -> Callable:
-        proc = subprocess.Popen([docker, "exec", "-i", container, "/jbi/busybox", "nc", "127.0.0.1", str(port)],
+        proc = subprocess.Popen([docker, "exec", "-i", container, *relay, "127.0.0.1", str(port)],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
         def run(client: socket.socket, stop: threading.Event) -> None:
@@ -746,6 +749,7 @@ class Running:
     bridges: list[Bridge] = field(default_factory=list)
     listen_dir: Path | None = None
     snapshot: Path | None = None
+    relay: tuple[str, ...] = ("/jbi/busybox", "nc")
 
 
 def rmtree_force(path: Path) -> None:
@@ -832,6 +836,26 @@ def _busybox() -> Path:
         if data[:4] == b"\x7fELF" and b"/lib/ld-" not in data and b"/lib64/ld-" not in data:
             return path
     raise ServiceError("a static busybox (package busybox-static) is required for container services")
+
+
+def tcp_relay() -> Path | None:
+    """The static relay for service containers, built one time from its source. None without a compiler:
+    the bridge then uses `busybox nc`, which works and adds 41 ms to each message over 1 KB."""
+    digest = hashlib.sha256(RELAY_SOURCE.read_bytes()).hexdigest()[:12]
+    out = Path.home() / ".cache" / "jbi" / f"tcp-relay-{digest}"
+    if out.is_file():
+        return out
+    tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["cc", "-static", "-O2", "-o", str(tmp), str(RELAY_SOURCE)],
+                       check=True, capture_output=True, timeout=60)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, out)
+    except (OSError, subprocess.SubprocessError):
+        tmp.unlink(missing_ok=True)
+        return None
+    return out
 
 
 def _tail(path: Path, lines: int) -> str:
@@ -1240,7 +1264,7 @@ class ServiceManager:
                 running.bridges.append(
                     Bridge(
                         public,
-                        self._touching(lease, exec_dialer(running.container, spec.port, self.docker)),
+                        self._touching(lease, exec_dialer(running.container, spec.port, self.docker, running.relay)),
                         spec.name,
                     )
                 )
@@ -1484,6 +1508,9 @@ class ServiceManager:
                 "--label", f"{LABEL_RUN}={self.run_id}", "--label", f"{LABEL_TASK}={lease.task}",
                 "--label", f"{LABEL_SERVICE}={spec.name}", "--label", f"{LABEL_LEASE}={lease.lease_id}",
                 "--mount", f"type=bind,src={_busybox()},dst=/jbi/busybox,readonly"]
+        relay = tcp_relay()
+        if relay is not None:
+            argv += ["--mount", f"type=bind,src={relay},dst={RELAY_MOUNT},readonly"]
         if spec.data_dir:
             argv.append(f"--tmpfs={spec.data_dir}:rw,size={mem}g")
         img_lower = (image or "").lower()
@@ -1503,7 +1530,8 @@ class ServiceManager:
                 subprocess.run([self.docker, "rmi", "-f", built_image], capture_output=True, timeout=60)
             raise
         self._register(gid, lease, spec, container)
-        running = Running(spec, gid, log, public, uri, container=container, built_image=built_image)
+        running = Running(spec, gid, log, public, uri, container=container, built_image=built_image,
+                          **({"relay": (RELAY_MOUNT,)} if relay is not None else {}))
         try:
             deadline = self.clock() + spec.ready_timeout_s
             while not self._alive(running):
@@ -1511,8 +1539,8 @@ class ServiceManager:
                     raise ServiceError(f"{spec.name}: the container did not start\n{_tail(log, 40)}")
                 beat(f"pull {spec.name}")
                 time.sleep(0.5)
-            running.bridges.append(Bridge(public, self._touching(lease, exec_dialer(container, spec.port, self.docker)),
-                                          spec.name))
+            running.bridges.append(Bridge(public, self._touching(
+                lease, exec_dialer(container, spec.port, self.docker, running.relay)), spec.name))
             self._wait_health(running, deadline, beat)
         except BaseException:
             self._stop_one(running)
