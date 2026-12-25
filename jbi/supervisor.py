@@ -963,12 +963,9 @@ def _extract_ownership_gap_findings(detail: str, current_owns: Iterable[str], wo
     gaps: list[str] = []
     seen: set[str] = set()
     for raw_line in text.splitlines():
-        line = re.sub(r"^(?:\s*>)+", "", raw_line).strip()
-        line = re.sub(r"^[-*]\s+", "", line).strip()
-        if not line:
+        body = _gap_line_body(raw_line)
+        if not body:
             continue
-        # Strip optional `<stage-name>: ` prefix added by parallel gate aggregation.
-        body = _STAGE_PREFIX_RE.sub("", line, count=1).strip() if not line.startswith(("OUT_OF_SCOPE", "BLOCKED")) else line
         m_oos = _OUT_OF_SCOPE_HEAD_RE.match(body)
         m_blk = _BLOCKED_OWNERSHIP_HEAD_RE.match(body)
         if not m_oos and not (m_blk and _OWNERSHIP_PHRASE_RE.search(body)):
@@ -1011,6 +1008,37 @@ def _extract_ownership_gap_findings(detail: str, current_owns: Iterable[str], wo
             seen.add(body)
             gaps.append(body)
     return gaps
+
+
+def _gap_line_body(raw_line: str) -> str:
+    """Return a receipt line without its quote marks, bullets, bold marks and stage prefix."""
+    bare = lambda text: re.sub(r"^(?:[-*]\s+|\*\*)+", "", re.sub(r"^(?:\s*>)+", "", text).strip()).strip()
+    line = bare(raw_line)
+    if not line.startswith(("OUT_OF_SCOPE", "BLOCKED")):
+        line = bare(_STAGE_PREFIX_RE.sub("", line, count=1))
+    return re.sub(r"^((?:OUT_OF_SCOPE|BLOCKED)\s*(?:\[[^\]]+\])?\s*)(?:\*\*\s*:|:\s*\*\*)", r"\1:", line)
+
+
+def _unlisted_owned_gap_paths(detail: str, current_owns: Iterable[str], worktree: Path) -> list[str]:
+    """Return `OUT_OF_SCOPE [<path>]` files that the task owns by the companion rule but that no owns entry names.
+
+    The agent reads the owns list, not the rule, so it stops for a file that it may edit. JBI saw no
+    gap and ran the same attempt again (2026-12-25: S03-B4a lost three attempts)."""
+    owns_list = list(current_owns)
+    listed = {tracking_mod.normalize_path(o) for o in owns_list if o and not any(ch in o for ch in "*?[")}
+    out: list[str] = []
+    for raw_line in str(detail or "").splitlines():
+        match = _OUT_OF_SCOPE_HEAD_RE.match(_gap_line_body(raw_line))
+        for part in (match.group(1) or "").split(",") if match else ():
+            try:
+                rel = tracking_mod.normalize_path(re.sub(r":\d+(?:-\d+)?$", "", part.strip().strip("`\"'")))
+            except Exception:
+                continue
+            if (rel not in listed and rel not in out and not any(ch in rel for ch in "*?[")
+                    and not _is_protected_infra_path(rel) and wt.path_owned(rel, owns_list)
+                    and (Path(worktree) / rel).is_file() and not (Path(worktree) / rel).is_symlink()):
+                out.append(rel)
+    return out
 
 
 def _extract_shared_registry_oos_paths(
@@ -3732,6 +3760,12 @@ class Supervisor:
                 detail, worktree, (self.store.read(f"/plan/tasks/{tid}/owns") or []), repo=self.repo
             )
             widened_any = False
+            unlisted = _unlisted_owned_gap_paths(
+                detail, self.store.read(f"/plan/tasks/{tid}/owns") or [], worktree
+            )
+            if unlisted:
+                named, _held = self._widen_unleased_or_collect_conflicts(tid, unlisted, name_owned=True)
+                widened_any = bool(named)
             if candidates:
                 _widened, sibling_conflicts = self._widen_unleased_or_collect_conflicts(tid, candidates)
                 if sibling_conflicts:
@@ -5348,9 +5382,11 @@ class Supervisor:
                 self._waiting_for_lease.discard(tid)
 
     def _widen_unleased_or_collect_conflicts(
-        self, tid: str, candidates: Iterable[str]
+        self, tid: str, candidates: Iterable[str], *, name_owned: bool = False
     ) -> tuple[list[str], list[tuple[str, str]]]:
-        """Widen `owns` for unleased paths and return `(widened, [(path, holder_tid), ...])`."""
+        """Widen `owns` for unleased paths and return `(widened, [(path, holder_tid), ...])`.
+
+        `name_owned` also adds a path that a companion rule already covers, so that the brief names it."""
         with self._lock:
             current_owns = list(self.store.read(f"/plan/tasks/{tid}/owns") or [])
             needed: list[str] = []
@@ -5359,7 +5395,9 @@ class Supervisor:
                     norm = tracking_mod.normalize_path(raw)
                 except Exception:
                     continue
-                if _is_protected_infra_path(norm) or wt.path_owned(norm, current_owns):
+                if _is_protected_infra_path(norm) or (
+                    norm in current_owns if name_owned else wt.path_owned(norm, current_owns)
+                ):
                     continue
                 if norm not in needed:
                     needed.append(norm)

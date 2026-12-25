@@ -431,7 +431,8 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
     tail = _flatten(tail_blocks)
     companion_rule = (
         "Companion helper split rule: to stay under the 450 / +150 line limit, extract sibling modules named "
-        "<owned-file-without-ext>.<part>.<ext> (e.g. foo.service.helpers.ts beside foo.service.ts) in the same directory."
+        "<owned-file-without-ext>.<part>.<ext> (e.g. foo.service.helpers.ts beside foo.service.ts) in the same directory. "
+        "You also own the tests of an owned file: __tests__/<owned-file-without-ext>*.spec.<ext> or .test.<ext>."
     )
     # The host rejects these by machine after the session, so the implementer must know them before.
     quality_rule = (
