@@ -1681,8 +1681,13 @@ class Supervisor:
         exact = [p for p in wanted if p and not re.search(r"[*?{}\s]", p) and not p.endswith("/")]
         files, refused = _resolve_gap_files(worktree, exact, task.get("owns") or [])
         refused += [p for p in wanted if p not in exact]
+        later = self._created_by_other_tasks(tid, worktree, refused)
+        refused = [p for p in refused if p not in later]
+        guidance += [f"GUIDANCE: do not create {p}: task {other} creates it. Leave it out." for p, other in later.items()]
         if refused:
-            self._task_update(tid, diagnosis={**state, "ask": True})
+            # The request shows ten lines. The task keeps every guidance line for the next attempt.
+            self._task_update(tid, diagnosis={**state, "ask": True},
+                              findings=[*(f"Diagnosis {g}" for g in guidance), *findings][:100])
             self._open_request(tid, int(task.get("attempts") or 0),
                                [f"JBI cannot add these paths by itself: {', '.join(refused[:10])}", *guidance, *findings][:10],
                                reason="the fix needs a path that JBI must not add by itself")
@@ -1698,6 +1703,15 @@ class Supervisor:
         self._task_update(tid, findings=[*(f"Diagnosis {g}" for g in guidance), *findings][:100])
         self.control(tid, "retry")
         self._task_update(tid, diagnosis=state)
+
+    def _created_by_other_tasks(self, tid: str, worktree: Path, paths: Iterable[str]) -> dict[str, str]:
+        """Each absent path that another unmerged task `creates`, with the id of that task.
+
+        2026-12-25: W05-B4 asked a person for test/w05/cases.json, and W05-B7 creates that file later."""
+        makers = {str(p): other for other, doc in (self.store.read("/plan/tasks") or {}).items()
+                  if other != tid and isinstance(doc, dict) and doc.get("status") not in ("merged", "skipped")
+                  for p in doc.get("creates") or []}
+        return {p: makers[p] for p in paths if p in makers and not (worktree / p).exists()}
 
     def _defer_infra_fault(self, tid: str, resume_after: str | None, stage: str, fault: str, detail: str) -> None:
         """Retry a stage later, because the infrastructure failed and not the work (audit R5).

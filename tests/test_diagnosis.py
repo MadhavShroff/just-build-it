@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 from jbi import briefs, ci_adapter as ci_mod, rigor, worktrees as wt
+from jbi.store import Changes
 from tests.test_fast_parallel_gates import RunFixture, task
 
 FIX = "ACTION: fix\nOWNS [b.ts]: the pin is there\nGUIDANCE: update the pin in b.ts; prove it with jest b"
@@ -91,6 +92,25 @@ class Diagnosis(RunFixture):
 
     def test_a_protected_path_goes_to_a_person(self):
         self.asks(FIX.replace("b.ts]", "package.json]"), "package.json")
+
+    def test_a_file_that_a_later_task_creates_is_left_out_and_the_task_retries(self):
+        sup = self.start(FIX + "\nOWNS [cases.json]: the plan wants it")
+        self.store.commit("plan.updated", Changes().set("plan", "tasks", "z", {
+            "id": "z", "status": "blocked", "deps": ["a"], "creates": ["cases.json"], "owns": ["cases.json"]}), {})
+        sup._open_request("a", 8, ["test b failed"])
+        self.diagnose(sup)
+        doc = self.doc()
+        self.assertEqual((doc["status"], self.store.read("/requests") or {}), ("ready", {}))
+        self.assertIn("b.ts", doc["owns"])
+        self.assertNotIn("cases.json", doc["owns"])
+        self.assertTrue(any("do not create cases.json: task z creates it" in f for f in doc["findings"]))
+
+    def test_a_question_about_a_path_keeps_all_the_guidance(self):
+        lines = "\n".join(f"GUIDANCE: cause {n}" for n in range(12))
+        sup = self.start(f"ACTION: fix\nOWNS [package.json]: x\n{lines}")
+        sup._open_request("a", 8, ["test b failed"])
+        self.diagnose(sup)
+        self.assertEqual(sum("cause" in f for f in self.doc()["findings"]), 12)
 
     def test_a_reply_without_the_lines_goes_to_a_person(self):
         self.asks("no lines", "no lines")
