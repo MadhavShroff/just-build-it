@@ -50,12 +50,20 @@
     {
       "about": "The count pins of the P02 store registry. The parts that need Mongo run in CI only. The P02 reporter needs the whole suite, so this part uses the default one.",
       "cwd": "tangram-backend/nest-backend",
-      "runner": "node_modules/.bin/jest -c test/jest-p02.json --runInBand --forceExit --reporters=default -t 'P02-T06 the (family helper contract (?!on a real)|real case: every)'",
+      "runner": "node_modules/.bin/jest -c test/jest-p02.json --runInBand --forceExit --reporters=default -t 'P02-T06 (F7|the (family helper contract (?!on a real)|real case: every))'",
       "when": ["tangram-backend/nest-backend/src/"],
       "timeout_sec": 180,
       "tests": [
         "test/p02/t06-family-helper.e2e-spec.ts",
-        "test/p02/p02-t06-real-case.e2e-spec.ts"
+        "test/p02/p02-t06-real-case.e2e-spec.ts",
+        "test/p02/p02-t06-secret-sweep.e2e-spec.ts"
+      ],
+      "fixes": [
+        {
+          "test": "p02-t06-secret-sweep.e2e-spec.ts",
+          "file": "tangram-backend/nest-backend/test/p02/p02-t06-secret-sweep.e2e-spec.ts",
+          "do": "A new field has a name that looks like a secret. Read the code that writes the value. If the value is a plain digest or identifier, add one row to REVIEWED_NOT_SECRET with that verdict. If the value is a secret, give its store an export allowlist. Do not change the pattern or the test logic."
+        }
       ]
     }
   ]
