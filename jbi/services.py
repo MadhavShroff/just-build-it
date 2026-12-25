@@ -686,6 +686,17 @@ class Gate:
         return {str(row.get("id")) for row in finished if isinstance(row, dict)
                 and str(row.get("id")) in wanted and "oom-kill" in str(row.get("verdict") or "")}
 
+    def ci_waits(self) -> bool:
+        """True when a CI job waits for capacity. An unreadable GATE says False: then nothing changes."""
+        try:
+            proc = subprocess.run([self.binary, "status", "--json"], capture_output=True, text=True,
+                                  stdin=subprocess.DEVNULL, timeout=20)
+            waiting = json.loads(proc.stdout or "{}").get("waiting") or []
+        except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+            return False
+        rows = waiting.values() if isinstance(waiting, dict) else waiting
+        return any(isinstance(row, dict) and str(row.get("name") or "").startswith("ci-train") for row in rows)
+
     def stop(self, job: str) -> tuple[bool, str]:
         try:
             proc = subprocess.run([self.binary, "stop", str(job)], capture_output=True, text=True,
@@ -1544,6 +1555,10 @@ class ServiceManager:
             def reap() -> None:
                 while not self._stopping.wait(min(30.0, max(0.2, ttl / 4))):
                     now = self.clock()
+                    # An idle pooled service keeps its CPU share in GATE, and CI waited for it (2026-12-25).
+                    waits = getattr(self.gate, "ci_waits", None)
+                    if self._warm_pool and callable(waits) and waits() is True:
+                        self._evict_warm_pool()
                     for task, lease in list(self.leases.items()):
                         if now - lease.last_used >= ttl and not lease.in_use:
                             try:

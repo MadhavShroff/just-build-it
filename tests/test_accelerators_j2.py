@@ -324,6 +324,28 @@ class TestWarmPoolAndBuildDedup(unittest.TestCase):
         self.assertIn("gate-reap", gate.stopped)
         self.assertEqual(mgr._warm_pool, {})
 
+    def test_idle_pooled_services_stop_when_ci_waits(self) -> None:
+        for waits in (True, False):
+            cfg, gate = _make_config(idle_ttl_s=1000.0), FakeGate()
+            gate.ci_waits = lambda waits=waits: waits
+            mgr = self._manager(gate)
+            pooled = svc.Running(spec=cfg.services["redis"], gate_id="gate-ci", log=self.tmp / "r.log",
+                                 socket=self.tmp / "r.sock", uri="tcp://127.0.0.1:6379", container="c-ci")
+            mgr._warm_pool["redis"] = [(pooled, self.now[0])]
+            with mock.patch("jbi.services.subprocess.run", return_value=subprocess.CompletedProcess([], 0)):
+                mgr._ensure_reaper(0.8)                 # the time limit of the pool has not passed
+                deadline = time.monotonic() + (3.0 if waits else 0.8)
+                while "gate-ci" not in gate.stopped and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertEqual("gate-ci" in gate.stopped, waits)
+                mgr.stop_all()
+
+    def test_ci_waits_reads_the_waiting_list_of_gate(self) -> None:
+        for text, want in (('{"waiting": [{"name": "ci-train-1"}]}', True), ('{"waiting": {"a": {"name": "jbi-svc-x"}}}', False),
+                           ('{"waiting": []}', False), ("ID  NAME", False)):
+            with mock.patch("jbi.services.subprocess.run", return_value=subprocess.CompletedProcess([], 0, text, "")):
+                self.assertIs(svc.Gate("gatectl").ci_waits(), want, text)
+
     def test_process_build_dedup_stamp_in_run_sh(self) -> None:
         cfg = _make_config()
         gate = FakeGate()
