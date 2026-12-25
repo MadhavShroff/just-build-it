@@ -24,6 +24,10 @@ exit $rc
 class RegistryTests(RunFixture):
     def start(self, *, census: str = "green", other: str = "green", base_other: str = "green"):
         sup = self.make([task("a")], rigor="high")
+        # The live runs hold the real lock for minutes, and a test must not wait for them.
+        lock = mock.patch.object(registry_tests, "LOCK_FILE", sup.run_dir / "registry.lock")
+        lock.start()
+        self.addCleanup(lock.stop)
         repo, back = self.repo, self.repo / BACKEND
         (back / "node_modules/.bin").mkdir(parents=True)
         (back / "node_modules/.bin/jest").write_text(JEST)

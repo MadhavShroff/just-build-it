@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
@@ -24,8 +25,12 @@ from .shim import run_command
 
 DEFAULT_FILE = Path(__file__).resolve().parent / "data" / "registry-tests.json"
 REPO_FILE = Path(".jbi") / "registry-tests.json"
-# One run at a time on this host: the source census needs up to 4.4 GiB, and the fence hides its own lock.
+# One census at a time on this host: it needs up to 4.4 GiB, and the fence hides its own lock.
 LOCK_FILE = Path(tempfile.gettempdir()) / f"jbi-registry-tests-{os.getuid()}.lock"
+HEAVY_TESTS = ("p02-source-census.spec.ts",)
+# The other tests are light. With one lock for all, six approved tasks waited in one line while each CI
+# lane was empty (2026-12-25).
+LIGHT_SLOTS = 2
 _BASE_RED: dict[tuple[str, str], bool] = {}     # (base commit, test) -> red there
 # A log line of the code under test can end without a newline, directly before FAIL (2026-12-25: C01-FX1
 # got 12 red names for one red test).
@@ -52,20 +57,38 @@ def load(repo: Path | None) -> list[Group]:
 
 
 @contextlib.contextmanager
-def _one_at_a_time():
-    fd = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+def _host_slot(tests: Iterable[str]):
+    """Hold the census lock for a heavy test, else one of the light slots."""
+    heavy = any(t.endswith(HEAVY_TESTS) for t in tests)
+    paths = [LOCK_FILE] if heavy else [LOCK_FILE.with_suffix(f".light{n}") for n in range(LIGHT_SLOTS)]
+    fds: list[int] = []
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        for path in paths:
+            fds.append(os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600))
+        if heavy:
+            fcntl.flock(fds[0], fcntl.LOCK_EX)      # the kernel keeps the order of the waiting runs
+        while not heavy and not any(_try_lock(fd) for fd in fds):
+            time.sleep(0.5)
         yield
     finally:
-        os.close(fd)
+        for fd in fds:
+            os.close(fd)
+
+
+def _try_lock(fd: int) -> bool:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
 
 
 def run_fenced(root: Path, group: Group, tests: Iterable[str], *, prefix: str = "", **kw) -> tuple[int | None, str]:
     """Run `tests` in the acceptance fence. Returns (exit code or None on a timeout, output)."""
     from claude_mux_lite.sandbox import acceptance_argv
+    tests = list(tests)
     command = f"cd {group.cwd} && {prefix}{group.runner} {' '.join(tests)}"
-    with _one_at_a_time():
+    with _host_slot(tests):
         result = run_command(acceptance_argv(command, root), cwd=root, env=agents.child_env(None),
                              timeout=group.timeout_sec, **kw)
     return result.returncode, result.output
