@@ -504,6 +504,12 @@ def restore_worktree(repo: Path, task: str, base: str, root: Path, expected_head
             return create_worktree(repo, task, base, root)
     if current_branch_or_none(path) == branch:
         return path
+    if (path / ".git").exists():
+        # Yarn rewrites this tracked file; it refused the checkout three times (2026-12-25: C01-B2d).
+        stale = [rel for rel in git(path, "diff", "--name-only", check=False).splitlines()
+                 if rel == INSTALL_STATE or rel.endswith("/" + INSTALL_STATE)]
+        if stale:
+            git(path, "checkout", "--", *stale)
     if expected_head is not None and head(repo, branch) == expected_head:
         if (path / ".git").exists() and dirty_paths(path):
             _clean_untracked_test_outputs(path)

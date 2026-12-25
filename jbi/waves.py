@@ -442,7 +442,14 @@ def prioritize_ready(plan: dict[str, Any], ready_ids: Iterable[str] | None = Non
             node = str((tasks.get(tid) or {}).get("node") or tid)
             rest_grouped.setdefault(node, []).append(tid)
     # Only `< 3`-descendant tasks group by node so a sibling never jumps ahead of a `>= 3` blocker.
-    return [*front, *(tid for group in rest_grouped.values() for tid in group)]
+    out = [*front, *(tid for group in rest_grouped.values() for tid in group)]
+    # A stop took these from the merge step. They go first, or a task that has only started takes a path
+    # that they own and an approved PR waits for it (2026-12-25: S01-FX1 behind D09-B3b).
+    return sorted(out, key=lambda tid: not _stopped_at_merge(tasks.get(tid) or {}))
+
+
+def _stopped_at_merge(task: dict[str, Any]) -> bool:
+    return task.get("stage") == "merge" and bool(task.get("resume_after"))
 
 
 def wave_preflight(plan: dict[str, Any], wave_number: int, *,
