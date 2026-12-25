@@ -3598,6 +3598,14 @@ class Supervisor:
             if (was_awaiting_review and not branch_existed_before)
             else (existing or {}).get("head_commit")
         )
+        planned = str(task.get("commit") or "")
+        heads = [wt.head(self.repo, ref) for ref in parked_refs_before]
+        if (expected_restore_head == base and wt.head(self.repo, branch_name) is None
+                and planned and planned != base and heads.count(planned) == 1 and base not in heads):
+            # The record names the empty base, and one parked branch holds the commit of the plan.
+            self.store.log("task", f"{tid}: the parked branch at {planned[:10]} holds the work; the record named the base",
+                           task=tid)
+            expected_restore_head = planned
         worktree = wt.restore_worktree(self.repo, tid, base, self.run_dir / "worktrees",
                                        expected_head=expected_restore_head)
         wt.pin_git_metadata(worktree, self.repo)
@@ -7703,7 +7711,10 @@ class Supervisor:
                        for row in self.tracking.fleet()["leases"]):
                 return False
             worktree = self.run_dir / "worktrees" / tid
-            head = wt.head(worktree, "HEAD") if (worktree / ".git").exists() else None
+            # A detached worktree is at the base, not at the work (2026-12-25: a stop at the start of
+            # I05-B1d recorded the base here, and no parked branch matched it after the restart).
+            head = (wt.head(worktree, "HEAD") if (worktree / ".git").exists()
+                    and wt.current_branch_or_none(worktree) == f"jbi/{tid}" else None)
             try:
                 if head:
                     self.tracking.record_commit(tid, head)
