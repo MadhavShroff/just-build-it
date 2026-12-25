@@ -71,10 +71,13 @@ class RealChangesOnly(unittest.TestCase):
 
     def test_a_receipt_with_no_gap_is_not_an_ownership_gap(self):
         gaps = supervisor._extract_ownership_gap_findings
-        for line in ("OUT_OF_SCOPE: none.", "test-audit: - OUT_OF_SCOPE: none", "- OUT_OF_SCOPE: None"):
+        for line in ("OUT_OF_SCOPE: none.", "test-audit: - OUT_OF_SCOPE: none", "- OUT_OF_SCOPE: None",
+                     "OUT_OF_SCOPE: none. All five findings can be fixed in the owned spec."):
             self.assertEqual(gaps(line, ["src/a.ts"]), [], line)
         self.assertEqual(len(gaps("OUT_OF_SCOPE [src/b.ts]: none of the owned files can fix it", ["src/a.ts"])), 1)
         self.assertEqual(len(gaps("OUT_OF_SCOPE: the fix needs src/b.ts", ["src/a.ts"])), 1)
+        self.assertEqual(len(gaps("OUT_OF_SCOPE: none of the owned files can fix it", ["src/a.ts"])), 1)
+        self.assertEqual(len(gaps("OUT_OF_SCOPE: none. But the fix needs src/b.ts", ["src/a.ts"])), 1)
 
     def _with_yarn_state(self):
         state = self.repo / "pkg" / ".yarn" / "install-state.gz"
