@@ -801,7 +801,7 @@ def _gap_path_patterns(detail: str, current_owns: Iterable[str], worktree: Path 
         m = _OUT_OF_SCOPE_HEAD_RE.match(body)
         raw_tokens: list[str] = []
         if m and m.group(1):
-            raw_tokens = [part.strip().strip("`\"'") for part in m.group(1).split(",")]
+            raw_tokens = _bracket_paths(m.group(1))
         else:
             raw_tokens = [t.strip("`\"'.,;:") for t in re.findall(r"[A-Za-z0-9_./@\[\]()*?-]+/[A-Za-z0-9_./@\[\]()*?-]+", body)]
             for bare in _PATH_TOKEN_RE.findall(body):
@@ -976,8 +976,7 @@ def _extract_ownership_gap_findings(detail: str, current_owns: Iterable[str], wo
             continue
         named_paths: list[str] = []
         if m_oos and m_oos.group(1):
-            for part in m_oos.group(1).split(","):
-                bracket_raw = re.sub(r":\d+(?:-\d+)?$", "", part.strip().strip("`\"'"))
+            for bracket_raw in _bracket_paths(m_oos.group(1)):
                 if "/" in bracket_raw or _is_safe_widenable_path(bracket_raw):
                     try:
                         named_paths.append(tracking_mod.normalize_path(bracket_raw))
@@ -1010,6 +1009,20 @@ def _extract_ownership_gap_findings(detail: str, current_owns: Iterable[str], wo
     return gaps
 
 
+def _bracket_paths(bracket: str | None) -> list[str]:
+    """Return each path of `OUT_OF_SCOPE [<a>, and probably <b>]`, without words, quotes and line numbers."""
+    out: list[str] = []
+    for part in re.split(r",|\s+(?:and|or|plus)\s+", bracket or ""):
+        words = [w.strip("`\"'") for w in part.split()]
+        # A path with a space stays whole. Words before a path ("probably src/b.ts") go away.
+        while len(words) > 1 and "/" not in words[0] and "." not in words[0]:
+            words.pop(0)
+        path = re.sub(r":\d+(?:-\d+)?$", "", " ".join(words)).strip("`\"'")
+        if path:
+            out.append(path)
+    return out
+
+
 def _gap_line_body(raw_line: str) -> str:
     """Return a receipt line without its quote marks, bullets, bold marks and stage prefix."""
     bare = lambda text: re.sub(r"^(?:[-*]\s+|\*\*)+", "", re.sub(r"^(?:\s*>)+", "", text).strip()).strip()
@@ -1029,9 +1042,9 @@ def _unlisted_owned_gap_paths(detail: str, current_owns: Iterable[str], worktree
     out: list[str] = []
     for raw_line in str(detail or "").splitlines():
         match = _OUT_OF_SCOPE_HEAD_RE.match(_gap_line_body(raw_line))
-        for part in (match.group(1) or "").split(",") if match else ():
+        for part in _bracket_paths(match.group(1)) if match else ():
             try:
-                rel = tracking_mod.normalize_path(re.sub(r":\d+(?:-\d+)?$", "", part.strip().strip("`\"'")))
+                rel = tracking_mod.normalize_path(part)
             except Exception:
                 continue
             if (rel not in listed and rel not in out and not any(ch in rel for ch in "*?[")

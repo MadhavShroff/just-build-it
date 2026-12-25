@@ -69,3 +69,12 @@ def test_each_common_way_to_write_a_gap_is_read():
         assert _extract_ownership_gap_findings(line, ["src/a.ts"]) == ["OUT_OF_SCOPE [src/b.ts]: x"], line
     for line in ("**OUT_OF_SCOPE: none.**", "- **OUT_OF_SCOPE**: none", "test-audit: - OUT_OF_SCOPE: none"):
         assert _extract_ownership_gap_findings(line, ["src/a.ts"]) == [], line
+
+
+def test_words_between_the_paths_of_a_bracket_do_not_hide_a_path():
+    """2026-12-25: I04-B5d got both files and stopped, because "and probably <path>" was no path."""
+    line = "OUT_OF_SCOPE [src/b.ts, and probably src/c.ts:12]: nothing runs it."
+    assert _extract_ownership_gap_findings(line, ["src/b.ts", "src/c.ts"]) == []
+    assert len(_extract_ownership_gap_findings(line, ["src/b.ts"])) == 1
+    assert supervisor._bracket_paths("`src/a b.ts`, src/c.ts and src/d.ts:3-9") == ["src/a b.ts", "src/c.ts", "src/d.ts"]
+    assert supervisor._gap_path_patterns(line, ["src/a.ts"]) == ["src/b.ts", "src/c.ts"]
