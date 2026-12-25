@@ -1031,6 +1031,14 @@ class ReviewFindings(unittest.TestCase):
             wt.commit_all(worktree, "a: repair")
             self.assertTrue(sup._run_stage(task_doc, gate, "vibe", worktree, [])[0])
 
+    def test_11e_a_refused_head_is_never_submitted_again(self):
+        sup, store, repo, worktree, head_sha = self.lander("resubmit_repo", "a", {"src/a.txt": "x = 1\n"})
+        self.ci.script["a"] = ["red", "green"]
+        self.assertFalse(sup._merge("a", "vibe", worktree))
+        self.assertFalse(sup._merge("a", "vibe", worktree))
+        self.assertEqual(self.ci.prs[901]["submissions"], 1)
+        self.assertIn("CI red", "\n".join(sup._merge_notes["a"]))
+
     def test_14_cli_resume_reopens_stored_run_and_finishes_remaining_tasks(self):
         from jbi import cli
         repo = self.tmp / "resume_repo"

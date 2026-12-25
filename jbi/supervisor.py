@@ -3594,10 +3594,13 @@ class Supervisor:
             except Exception:
                 pass
             if stage.name != rigor.REVIEW_CASCADE_STAGE:
+                # The start of a run reads this commit: without it, a restart sent a commit that CI had
+                # refused back to the merge step and skipped the fix (2026-12-25: S03-B3a).
+                refused = {} if ok or stage.role == "implement" else {"reviewed_commit": wt.head(worktree, "HEAD")}
                 self.store.commit("task.stage", Changes()
                                   .set("plan", "tasks", tid, "stages", {**(task.get("stages") or {}),
                                        stage.name: {"status": "passed" if ok else "failed",
-                                                    "detail": detail[:2000], "model": model,
+                                                    "detail": detail[:2000], "model": model, **refused,
                                                     "provider": self._stage_provider(
                                                         tid, stage.name, task.get("attempts", 0))}}),
                                   {"task": tid})
@@ -4273,7 +4276,8 @@ class Supervisor:
         then, so a red notice was lost and the reviews ran again on a refused head (2026-12-25: S03-B3a).
         The question goes to CI each time, so a stopped or restarted run loses nothing."""
         head = wt.head(worktree, "HEAD") if (worktree / ".git").exists() else None
-        row = next((r for r in reversed(self.tracking.pending_ci(tid)) if head and r["head_sha"] == head), None)
+        row = next((r for r in reversed(self.tracking.fleet()["ci_submissions"])
+                    if head and r["task_id"] == tid and r["head_sha"] == head and r["state"] != "green"), None)
         if row is None:
             return None
         try:
@@ -6752,6 +6756,11 @@ class Supervisor:
                             task = self.store.read(f"/plan/tasks/{tid}")
                         handover = self._handovers.get(tid)
                         if handover is None or (expected_head and handover.head_sha != expected_head):
+                            # The first try only: a retry after a broken CI host sends the same head on purpose.
+                            red = self._ci_refused_head(tid, worktree) if merge_attempt == 0 else None
+                            if red:
+                                self._merge_failed(job, red.splitlines())
+                                return False
                             handover = self.ci_adapter.handover(self.repo, task, base=merge_base,
                                                                 tracking=self.tracking)
                             self._handovers[tid] = handover

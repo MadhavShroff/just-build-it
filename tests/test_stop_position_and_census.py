@@ -8,6 +8,7 @@ from unittest import mock
 import pytest
 
 from jbi import rigor, site_census, worktrees as wt
+from jbi.store import Changes
 from tests.test_autonomous_recovery import _git, _make_repo_with_origin, _make_supervisor
 
 TASK = {"id": "T1", "title": "T1", "goal": "G", "deps": [], "owns": ["tangram-backend/**"], "acceptance": "true"}
@@ -38,6 +39,39 @@ def test_a_stop_keeps_the_stage_position(tmp_path: Path, stop_in: str, resume: s
         sup._stand_down_task("T1")
         assert store.read("/plan/tasks/T1/status") == "paused"
         assert store.read("/plan/tasks/T1/resume_after") == resume
+    finally:
+        store.close()
+        sup.tracking.close()
+
+
+@pytest.mark.parametrize("refused_by", ["acceptance", "merge"])
+def test_a_restart_after_a_refused_commit_runs_the_fix(tmp_path: Path, refused_by: str) -> None:
+    from jbi import cli
+    _origin, repo, base = _make_repo_with_origin(tmp_path, branch="develop")
+    sup, store = _make_supervisor(tmp_path, repo, [TASK], rigor_level="fast", name="refused")
+    ran: list[str] = []
+    try:
+        def run_stage(task, stage, level, worktree, findings):
+            if stage.name == "implement" and refused_by in ran:
+                sup._stopping = "standdown"             # the stop comes before the fix starts
+                return False, "stopped", None
+            ran.append(stage.name)
+            store.commit("t", Changes().set("plan", "tasks", "T1", "stage", stage.name))
+            if stage.name == refused_by:
+                store.commit("t", Changes().set("plan", "tasks", "T1", "commit", wt.head(worktree, "HEAD")))
+                return False, "FAIL refused", None
+            return True, "ok", None
+
+        sup._run_stage = run_stage
+        sup._sync_with_origin_base = mock.Mock(return_value=(True, []))
+        sup._review_blocked = mock.Mock(return_value=None)
+        sup._run_task_body("T1")
+        sup._stand_down_task("T1")
+        assert ran[-1] == refused_by
+        store.commit("t", Changes().set("plan", "tasks", "T1", "stage", refused_by))
+        cli.prepare_resume(store, offline=True)
+        assert store.read("/plan/tasks/T1/status") == "ready"
+        assert store.read("/plan/tasks/T1/resume_after") is None
     finally:
         store.close()
         sup.tracking.close()
