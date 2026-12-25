@@ -46,6 +46,7 @@ class Group:
     when: tuple[str, ...]
     tests: tuple[str, ...]
     timeout_sec: float = 600.0
+    fixes: tuple[tuple[str, str, str], ...] = ()      # (test, the file that repairs it, what to do there)
 
 
 def load(repo: Path | None) -> list[Group]:
@@ -53,7 +54,15 @@ def load(repo: Path | None) -> list[Group]:
     path = Path(repo) / REPO_FILE if repo is not None else DEFAULT_FILE
     doc = json.loads((path if path.is_file() else DEFAULT_FILE).read_text(encoding="utf-8"))
     return [Group(str(g["cwd"]), str(g["runner"]), tuple(g["when"]), tuple(g["tests"]),
-                  float(g.get("timeout_sec") or 600.0)) for g in doc["groups"]]
+                  float(g.get("timeout_sec") or 600.0),
+                  tuple((str(f["test"]), str(f["file"]), str(f["do"])) for f in g.get("fixes") or ()))
+            for g in doc["groups"]]
+
+
+def fixes_for(repo: Path | None, detail: str) -> list[tuple[str, str]]:
+    """(file, what to do there) for each red test in the first line of `detail` that has a known repair."""
+    first = detail.split("\n", 1)[0]
+    return [(path, do) for group in load(repo) for test, path, do in group.fixes if test in first]
 
 
 @contextlib.contextmanager

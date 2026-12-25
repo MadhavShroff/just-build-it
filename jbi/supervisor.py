@@ -6591,7 +6591,19 @@ class Supervisor:
                 wt.discard_changes(worktree)
         if not ok:
             self.store.log("ci", f"{tid}: {detail.splitlines()[0][:400]}", task=tid)
-        return ok, _summarize_findings(detail) if not ok else []
+            return ok, [*self._registry_fix_notes(tid, detail), *_summarize_findings(detail)]
+        return ok, []
+
+    def _registry_fix_notes(self, tid: str, detail: str) -> list[str]:
+        """Give the task the file that repairs a known registry red, and say what to do there.
+
+        Three tasks each used an attempt or a request to ask for the same file (2026-12-25: C01-B2a, C01-B2d,
+        CAL-B1)."""
+        notes = []
+        for path, do in registry_tests.fixes_for(Path(self.repo), detail):
+            held = self._widen_unleased_or_collect_conflicts(tid, [path], name_owned=True)[1]
+            notes.append(f"{do} File: {path} ({'held by ' + held[0][1] if held else 'you own it'}).")
+        return notes
 
     # ---- merging ---------------------------------------------------------------------
 

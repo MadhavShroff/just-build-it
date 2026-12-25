@@ -33,6 +33,13 @@
         "src/memory/privacy/__tests__/user-deletion.service.integration.spec.ts",
         "src/modules/library/__tests__/library-l02-residual-probe.spec.ts",
         "src/modules/workflow-runtime/__tests__/pipeline-executor-delegation.w02-b2.spec.ts"
+      ],
+      "fixes": [
+        {
+          "test": "library-l02-residual-probe.spec.ts",
+          "file": "tangram-backend/nest-backend/src/modules/library/library-erasure.service.stores.ts",
+          "do": "The Library residual probe does not know a new project store of this task. Read the entity. If no field can hold an Artifact id or Artifact content, add the store to the NO_ARTIFACT_CONTENT group whose reason is true for it. If a field can hold one, add a real counter to the probe. Do not change the test."
+        }
       ]
     },
     {

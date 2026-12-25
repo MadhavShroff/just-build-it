@@ -145,10 +145,24 @@ class RegistryTests(RunFixture):
             self.assertEqual(run.call_count, 2 * first)
 
 
+    def test_a_known_red_gives_the_task_the_file_that_repairs_it(self):
+        sup, tree = self.start(other="red")
+        path = BACKEND + "/src/stores.ts"
+        listing = self.repo / ".jbi/registry-tests.json"
+        doc = json.loads(listing.read_text())
+        doc["groups"][0]["fixes"] = [{"test": "reg.spec.ts", "file": path, "do": "Add the store."}]
+        listing.write_text(json.dumps(doc))
+        ok, notes = sup._run_registry_tests("a", tree, "main")
+        self.assertFalse(ok)
+        self.assertEqual(notes[0], f"Add the store. File: {path} (you own it).")
+        self.assertIn("registry tests failed", notes[1])
+        self.assertIn(path, self.store.read("/plan/tasks/a/owns"))
+
 def test_the_shipped_list_is_valid_and_names_the_most_frequent_red_test() -> None:
     names = [t for g in registry_tests.load(None) for t in g.tests]
     assert any(t.endswith("r01-t20-scheduler-lease.integration.spec.ts") for t in names)
     assert any(t.endswith("p02-source-census.spec.ts") for t in names)
+    assert registry_tests.fixes_for(None, "registry tests failed: src/library-l02-residual-probe.spec.ts")
 
 
 del RunFixture
