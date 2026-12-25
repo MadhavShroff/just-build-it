@@ -27,7 +27,21 @@
         "src/database/__tests__/background-context-coverage.audit.spec.ts",
         "src/bootstrap/__tests__/startup-assertions.service.spec.ts",
         "src/memory/privacy/__tests__/s3-prefix-completeness.spec.ts",
-        "src/shared/object-store/__tests__/writer-classification.audit.spec.ts"
+        "src/shared/object-store/__tests__/writer-classification.audit.spec.ts",
+        "src/memory/privacy/__tests__/pii-inventory-completeness.spec.ts",
+        "src/projects/storage/__tests__/p02-shared-mongo-adapter.integration.spec.ts",
+        "src/memory/privacy/__tests__/user-deletion.service.integration.spec.ts"
+      ]
+    },
+    {
+      "about": "The count pins of the P02 store registry. The parts that need Mongo run in CI only. The P02 reporter needs the whole suite, so this part uses the default one.",
+      "cwd": "tangram-backend/nest-backend",
+      "runner": "node_modules/.bin/jest -c test/jest-p02.json --runInBand --forceExit --reporters=default -t 'P02-T06 the (family helper contract (?!on a real)|real case: every)'",
+      "when": ["tangram-backend/nest-backend/src/"],
+      "timeout_sec": 180,
+      "tests": [
+        "test/p02/t06-family-helper.e2e-spec.ts",
+        "test/p02/p02-t06-real-case.e2e-spec.ts"
       ]
     }
   ]
