@@ -5522,6 +5522,7 @@ class Supervisor:
         for path, other_tid in conflicts:
             self.store.log("lease", f"waiting on sibling lease from {other_tid} for {path}", task=tid)
         wanted_paths = [path for path, _other in conflicts]
+        released = False
         while not self._stopping:
             if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
                 return False
@@ -5546,8 +5547,22 @@ class Supervisor:
                 for path, other_tid in remaining:
                     self.store.log("lease", f"waiting on sibling lease from {other_tid} for {path}", task=tid)
                 wanted_paths = [path for path, _other in remaining]
+            if not released:
+                # The wait can take hours, and no session of `tid` runs in it. The next stage starts the
+                # services again (2026-12-25: L02-FX5 held four services and 2.75 CPUs for an idle wait).
+                released = True
+                self._release_services_for_wait(tid)
             self.store.wait(self.store.seq, self.sibling_lease_poll_interval)
         return False
+
+    def _release_services_for_wait(self, tid: str) -> None:
+        try:
+            stopped = self.services.end_task(tid)
+        except Exception as error:
+            self.store.log("services", f"{tid}: service stop before a lease wait failed: {error}", task=tid)
+            return
+        if stopped:
+            self.store.log("services", f"{tid}: services down for the lease wait: {', '.join(stopped)}", task=tid)
 
     def _host_commit_paths(
         self,
