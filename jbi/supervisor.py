@@ -6559,13 +6559,30 @@ class Supervisor:
         if not base_sha or not any(changed):
             return True, []
         was_clean = not wt.dirty_paths(worktree)
+        # Acceptance and the merge step run these tests on the same commit. The second run took each approved
+        # PR through the census queue again while CI was empty (2026-12-25). CI still runs all of them.
+        passes = self.__dict__.setdefault("_registry_passes", set())
+        no_result: list[str] = []
+
+        def key() -> tuple[str, str, str]:
+            tree = wt.git(worktree, "rev-parse", "HEAD^{tree}", check=False)
+            return tree, base_sha, repr(registry_tests.load(Path(self.repo)))
+
+        def log(m: str) -> None:
+            if "without a result" in m:
+                no_result.append(m)
+            self.store.log("ci", f"{tid}: {m}", task=tid)
         try:
+            if was_clean and key() in passes:
+                log("registry tests: this exact tree passed before; not run again")
+                return True, []
             in_src = any(p.startswith("tangram-backend/nest-backend/src/") for p in changed)
             proven = (P02_CENSUS,) if in_src and self._refresh_p02_snapshot(tid, worktree) else ()
             ok, detail = registry_tests.check(
                 Path(self.repo), worktree, base_sha, changed, proven=proven,
-                log=lambda m: self.store.log("ci", f"{tid}: {m}", task=tid),
-                parent_pid=self.parent_pid, groups=self.groups)
+                log=log, parent_pid=self.parent_pid, groups=self.groups)
+            if ok and was_clean and not no_result:
+                passes.add(key())
         except (OSError, ValueError, KeyError, RuntimeError) as error:
             self.store.log("ci", f"{tid}: registry tests did not run: {type(error).__name__}: {error}"[:400], task=tid)
             return True, []

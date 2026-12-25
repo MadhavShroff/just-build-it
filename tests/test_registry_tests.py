@@ -121,6 +121,29 @@ class RegistryTests(RunFixture):
         with mock.patch.object(registry_tests, "run_fenced", side_effect=AssertionError("ran")):
             self.assertEqual(registry_tests.check(self.repo, tree, "main", ["docs/a.md"]), (True, ""))
 
+    def test_the_same_tree_runs_one_time_and_a_changed_tree_runs_again(self):
+        sup, tree = self.start()
+        with mock.patch.object(registry_tests, "run_fenced", return_value=(0, "")) as run:
+            self.assertTrue(sup._run_registry_tests("a", tree, "main")[0])
+            first = run.call_count
+            self.assertGreater(first, 0)
+            self.assertTrue(sup._run_registry_tests("a", tree, "main")[0])
+            self.assertEqual(run.call_count, first)
+            (tree / BACKEND / "src/x.ts").write_text("export const x = 2;\n")
+            wt.commit_all(tree, "more work")
+            self.assertTrue(sup._run_registry_tests("a", tree, "main")[0])
+            self.assertGreater(run.call_count, first)
+
+    def test_a_red_run_or_a_run_without_a_result_is_not_kept(self):
+        sup, tree = self.start(other="red")
+        self.assertFalse(sup._run_registry_tests("a", tree, "main")[0])
+        self.assertFalse(sup._run_registry_tests("a", tree, "main")[0])
+        with mock.patch.object(registry_tests, "run_fenced", return_value=(None, "")) as run:
+            sup._run_registry_tests("a", tree, "main")
+            first = run.call_count
+            sup._run_registry_tests("a", tree, "main")
+            self.assertEqual(run.call_count, 2 * first)
+
 
 def test_the_shipped_list_is_valid_and_names_the_most_frequent_red_test() -> None:
     names = [t for g in registry_tests.load(None) for t in g.tests]
