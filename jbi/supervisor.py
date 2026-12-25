@@ -6139,6 +6139,8 @@ class Supervisor:
                 self.store.log("git", f"{tid}: rebuilt for the resolver: {', '.join(built)}", task=tid)
         if is_merge_conflict and self.store.read(f"/plan/tasks/{tid}") is not None:
             self._task_update(tid, receipt=None)        # the report of an earlier stage says nothing about this merge
+        if self.store.read(f"/plan/tasks/{tid}") is not None:
+            self._task_update(tid, conflict_resolver_open={"base": base_sha, "used_before": prev_used})
         ok, turn_detail, model_used = self._agent_stage(
             fresh_task,
             resolver_stage,
@@ -6146,6 +6148,8 @@ class Supervisor:
             resolver_findings,
             forced_choice=frontier_choice,
         )
+        if not self._stopping and self.store.read(f"/plan/tasks/{tid}") is not None:
+            self._task_update(tid, conflict_resolver_open=None)
 
         if is_merge_conflict:
             remaining_markers = wt.has_conflict_markers(worktree, norm_files) or wt.has_conflict_markers(worktree)
@@ -7517,6 +7521,13 @@ class Supervisor:
             self.tracking.release(tid, reason="abandon", abandon=True, repository=self.repo)
         except Exception as error:
             self.store.log("lease", f"{tid}: uncommitted work and lease preserved: {error}", task=tid)
+        cut = self.store.read(f"/plan/tasks/{tid}/conflict_resolver_open")
+        if cut:
+            # The process can end before the resolver thread gives its try back. Two restarts then used both
+            # tries, and the task could never merge the base (2026-12-25: W05-B6c).
+            tries = dict(self.store.read(f"/plan/tasks/{tid}/conflict_resolver_attempts") or {})
+            tries[cut["base"]] = cut["used_before"]
+            self._task_update(tid, conflict_resolver_attempts=tries, conflict_resolver_open=None)
         if cur_status != "request":
             values: dict[str, Any] = {"status": "paused"}
             if tid in self._stage_position:

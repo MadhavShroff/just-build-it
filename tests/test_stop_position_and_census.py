@@ -77,6 +77,43 @@ def test_a_restart_after_a_refused_commit_runs_the_fix(tmp_path: Path, refused_b
         sup.tracking.close()
 
 
+@pytest.mark.parametrize("stopped, tries", [(True, 0), (False, 1)])
+def test_a_stop_gives_the_resolver_try_back(tmp_path: Path, stopped: bool, tries: int) -> None:
+    _origin, repo, base = _make_repo_with_origin(tmp_path, branch="develop")
+    (repo / "tangram-backend").mkdir()
+    (repo / "tangram-backend/a.txt").write_text("base\n")
+    base = wt.commit_all(repo, "seed")
+    (repo / "tangram-backend/a.txt").write_text("theirs\n")
+    theirs = wt.commit_all(repo, "theirs")
+    sup, store = _make_supervisor(tmp_path, repo, [TASK], name="cut")
+    tree = wt.create_worktree(repo, "T1", base, sup.run_dir / "worktrees")
+    try:
+        (tree / "tangram-backend/a.txt").write_text("ours\n")
+        wt.commit_all(tree, "ours")
+        sup._task_lease("T1", tree)
+
+        class Cut(Exception):
+            pass
+
+        def agent(*a, **k):
+            if stopped:
+                sup._stopping = "standdown"
+                raise Cut                       # the process ends here: no code after the agent runs
+            return False, "not solved", "m"
+
+        sup._agent_stage = agent
+        wt.start_merge_no_commit(tree, theirs)
+        try:
+            sup._run_conflict_resolver_subagent("T1", tree, ["tangram-backend/a.txt"], theirs, "merge_conflict")
+        except Cut:
+            pass
+        sup._stand_down_task("T1")
+        assert (store.read("/plan/tasks/T1/conflict_resolver_attempts") or {}).get(theirs, 0) == tries
+    finally:
+        store.close()
+        sup.tracking.close()
+
+
 def _census_tree(tmp_path: Path, change: str):
     _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
     (repo / FILE).parent.mkdir(parents=True, exist_ok=True)
