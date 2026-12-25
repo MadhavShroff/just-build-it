@@ -405,6 +405,25 @@ _BLOCKING_WORD_RE = re.compile(
 )
 
 
+_SEVERITY_TAG_RE = re.compile(r"\b(?:CRITICAL|HIGH|MEDIUM|BLOCKERS?|BLOCKING)\b|(?i:\bblocking\b)")
+_SETTLED_RE = re.compile(r"\bRESOLVED\b|(?i:\b(?:is|are|now)\s+(?:resolved|fixed)\b|:\s*\**\s*resolved\b)")
+_UNSETTLED_RE = re.compile(r"(?i)\b(?:not|un|partly|partially|never)[ -]*(?:resolved|fixed)\b")
+
+
+def _signature_line(findings: list[str]) -> str:
+    """The line that names the failure: the first open finding with a severity near its start.
+
+    A review starts with a sentence about its method. That sentence is almost the same each time, so two
+    different findings looked like one repeated finding (2026-12-25: D09-B3b)."""
+    lines = [str(f).strip() for f in findings if str(f).strip()]
+    for line in lines:
+        head = _NEGATED_SEVERITY_RE.sub(" ", _STAGE_PREFIX_RE.sub("", line, count=1))
+        if len(head) >= 30 and _SEVERITY_TAG_RE.search(head[:60]) and (
+                not _SETTLED_RE.search(line) or _UNSETTLED_RE.search(line)):
+            return line
+    return lines[0] if lines else ""
+
+
 def _has_blocking_severity(detail: str) -> bool:
     """True when gate failure text reports CRITICAL/HIGH/BLOCKER findings or an execution error."""
     text = str(detail or "").strip()
@@ -3907,7 +3926,7 @@ class Supervisor:
                 entry["env_reason"] = env_reason
             if ownership_gaps:
                 entry["ownership_gaps"] = ownership_gaps[:10]
-            raw_sig = (findings[0] if findings else "").strip()
+            raw_sig = _signature_line(findings) if stage.role != "implement" else (findings[0] if findings else "").strip()
             failure_sig = (
                 re.sub(r"\d+", "<n>", re.sub(r"\b[0-9a-f]{7,40}\b", "<sha>", raw_sig))[:160]
                 if raw_sig
