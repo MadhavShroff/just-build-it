@@ -171,6 +171,11 @@ def load_union_paths(repo: Path | str | None) -> tuple[str, ...]:
     return load_additive_paths(repo, keys=("paths",))
 
 
+def load_turn_paths(repo: Path | str | None) -> tuple[str, ...]:
+    """The files that give out one next number. Two approved tasks that change one of them land in turn."""
+    return load_additive_paths(repo, keys=("one_at_a_time",))
+
+
 def load_additive_paths(repo: Path | str | None, keys: tuple[str, ...] = ("paths", "lease_only")) -> tuple[str, ...]:
     """Read `.jbi/additive-paths.json` from `repo` and return normalized shared-hub paths.
 

@@ -10,6 +10,7 @@ A refusal preserves the lease and uncommitted work.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import fnmatch
 import hashlib
 import json
@@ -1305,6 +1306,7 @@ class Supervisor:
         saved_op_pause = store.read("/run/operator_pause")
         self._operator_paused: bool = bool(isinstance(saved_op_pause, dict) and saved_op_pause.get("paused"))
         self._paused_interrupting: set[str] = set()
+        self._turns: dict[str, Any] = {}             # task -> the open lock file of its landing turn
         self._stage_position: dict[str, tuple[str, str | None]] = {}   # the last stage that each task passed
         self._model_switch_preempted: set[str] = set()
         self._suspended_targets: list[tuple[int, str, bool]] = []
@@ -3116,6 +3118,52 @@ class Supervisor:
         except (ci_mod.CIAdapterError, OSError, ValueError) as error:
             self.store.log("ci", f"{tid}: the queue kept PR #{number}: {error}"[:300], task=tid)
 
+    def _take_turn(self, tid: str, worktree: Path, base_branch: str, *, wait: bool = True) -> bool:
+        """Let one approved task at a time merge, test and land a change of a `one_at_a_time` file.
+
+        Each landing took the next version number, so every other finished pull request conflicted again
+        and paid for one more resolver (2026-12-25: #1391, #1399 and #1400 all claimed version 39).
+        The lock is a file lock that all runs of the repository share; the end of a process frees it.
+        False says that a stop or a pause ended the wait: the caller does no more work."""
+        paths = tracking_mod.load_turn_paths(self.repo)
+        if tid in self._turns or not paths or not (worktree / ".git").exists():
+            return True
+        if not wt.git(worktree, "diff", "--name-only", f"origin/{base_branch}...HEAD", "--", *paths,
+                      check=False).strip():
+            return True
+        name = hashlib.sha256(self._peer_monitor.repo_id.encode()).hexdigest()[:12]
+        handle = open(self.run_dir.parent / f".landing-turn-{name}.lock", "a+", encoding="utf-8")
+        waited = False
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                pass
+            if not wait or self._stopping or self.store.read(f"/plan/tasks/{tid}/status") == "paused":
+                handle.close()
+                return not wait
+            if not waited:
+                waited = True
+                handle.seek(0)
+                self.store.log("lease", f"{tid}: waits for its landing turn; {handle.read(80).strip() or 'another task'} "
+                               f"lands a change of {paths[0]} first", task=tid)
+                self._release_services_for_wait(tid)
+            self.store.wait(self.store.seq, self.sibling_lease_poll_interval)
+        handle.seek(0)
+        handle.truncate()
+        handle.write(tid)
+        handle.flush()
+        self._turns[tid] = handle
+        if waited:
+            self.store.log("lease", f"{tid}: has the landing turn", task=tid)
+        return True
+
+    def _drop_turn(self, tid: str) -> None:
+        handle = self._turns.pop(tid, None)
+        if handle is not None:
+            handle.close()
+
     def _still_in_ci(self, tid: str, task: dict, worktree: Path, base_branch: str) -> bool:
         """True when a restart finds the exact head of the task in CI. A new commit would void that run
         (2026-12-25: a restart merged develop into S03-B3a and voided two groups of #1379)."""
@@ -3449,6 +3497,7 @@ class Supervisor:
             except Exception:
                 pass
         finally:
+            self._drop_turn(tid)
             self._end_task_services(tid)        # a lease never outlives its task
             self._release_paused_lease(tid)     # a paused task holds no lease once its session ends
             if not self._stopping:
@@ -3648,6 +3697,10 @@ class Supervisor:
                         stage_name = "implement"        # acceptance runs again on the merged tree
             if cur_attempts != last_synced_attempt:
                 last_synced_attempt = cur_attempts
+                # Only finished and approved code takes a turn. Other work would hold it for hours.
+                if stage_name is not None and task.get("full_review_passed") and not self._take_turn(tid, worktree, base_now):
+                    self._task_update(tid, resume_after=stage_name)
+                    return
                 synced, sync_findings = self._sync_with_origin_base(
                     tid, worktree, self._sync_base_branch(level)
                 )
@@ -3773,6 +3826,7 @@ class Supervisor:
                 return
             if not ok:
                 self._stage_position[tid] = (level, None)      # a failed stage can need a new implement attempt
+                self._drop_turn(tid)
             if self._is_task_interrupted_by_pause(tid):
                 if tid in getattr(self, "_model_switch_preempted", ()):
                     updates_sw: dict[str, Any] = {"status": "ready", "resume_after": stage_name}
@@ -5748,6 +5802,7 @@ class Supervisor:
         for path, other_tid in conflicts:
             self.store.log("lease", f"waiting on sibling lease from {other_tid} for {path}", task=tid)
         wanted_paths = [path for path, _other in conflicts]
+        self._drop_turn(tid)                    # the holder of the file can wait for this turn
         released = False
         while not self._stopping:
             if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
@@ -6936,6 +6991,8 @@ class Supervisor:
                                                                  row["service_reply"], row["base_commit"])
                         if handover is not None:
                             self._handovers[tid] = handover
+                if not self._take_turn(tid, worktree, merge_base, wait=handover is None):
+                    return False
                 if handover is None:
                     head_before = wt.head(worktree, "HEAD")
                     synced, sync_findings = self._sync_with_origin_base(tid, worktree, merge_base)
