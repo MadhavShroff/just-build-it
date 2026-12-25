@@ -1458,14 +1458,17 @@ _PIN_LINE_RE = re.compile(r'\s*"(\w+)": "[0-9a-f]{64}",?')
 
 def _resolve_derived_pin_text(text: str, keys: frozenset[str]) -> str | None:
     """Take the incoming side when each conflict holds only computed hash lines. The refresh script then
-    writes the correct values. Any other conflict returns None: an agent must read it."""
+    writes the correct values. A side that holds the all-zero template hash wins on either side: a template
+    has no refresh script (2026-12-25: A02-FX1 got the hash of develop back at each sync). Any other conflict
+    returns None: an agent must read it."""
     blocks = list(_CONFLICT_BLOCK_RE.finditer(text))
     for block in blocks:
         sides = [_PIN_LINE_RE.fullmatch(line) for side in ("ours", "theirs")
                  for line in block[side].splitlines()]
         if not all(m and m[1] in keys for m in sides) or not block["ours"] or not block["theirs"]:
             return None
-    return _CONFLICT_BLOCK_RE.sub(lambda m: m["theirs"], text) if blocks else None
+    side = "ours" if any(f'"{"0" * 64}"' in block["ours"] for block in blocks) else "theirs"
+    return _CONFLICT_BLOCK_RE.sub(lambda m: m[side], text) if blocks else None
 
 
 def resolve_additive_conflicts(
