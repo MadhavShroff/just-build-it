@@ -396,7 +396,15 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
         *service_catalog_lines(services, service_catalog)[2:],
         "",
     ] if services and service_catalog else []
-    if diff_only_stage:
+    if stage == "diagnosis":
+        # A stopped task can have a red acceptance (2026-12-25: S01-B5b), so never say that it passed.
+        acceptance_blocks = [
+            "## Acceptance",
+            f"The command is `{task.get('acceptance') or 'none'}`. The stop reason and the findings tell whether it passed.",
+            "Do not run it. Read the code, the diff and the evidence.",
+            "",
+        ]
+    elif diff_only_stage:
         if delta_from:
             short = delta_from[:10]
             diff_hint = f" Delta review base: `{short}` (`git diff {short}..HEAD`)."
@@ -458,9 +466,17 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
         f"{guards.MAX_CYCLOMATIC_COMPLEXITY} or less; an `await` in a loop needs a `// sequential-ok: <reason>` "
         "comment on its line, or Promise.all; a Mongoose `.find()` needs `.limit()`."
     )
+    # 2026-12-25: specs of D09-FX1 and W04-FX1 passed here and could not pass in CI.
+    ci_env_rule = (
+        "CI also runs each `*.integration.spec.*` file, without the services of this task. It sets only the "
+        "variables that the repository's CI script names. Such a spec, helpers included, must not need another "
+        "service variable: use one that CI sets, or put the case in the suite of the acceptance command. Never skip."
+    )
     owns_bullets = [f"- {p}" for p in owns_items]
     if role == "implement":
         owns_bullets += [f"- {companion_rule}", f"- {quality_rule}"]
+        if task.get("services"):
+            owns_bullets.append(f"- {ci_env_rule}")
     owns = _flatten(["## Owns", *owns_bullets, ""])
     footer = [*owns, *tail]
 

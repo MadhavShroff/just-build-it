@@ -138,6 +138,15 @@ class Diagnosis(RunFixture):
 def test_the_brief_asks_for_the_cause_and_lists_the_findings() -> None:
     text = briefs.render(task=task("a"), role="review", stage="diagnosis", attempt=3, receipt=Path("r"), findings=["x"])
     assert "Find why this task stopped" in text and "## Why the task stopped" in text and "- x" in text
+    assert "Already passed at HEAD" not in text and "tell whether it passed" in text
+
+def test_an_implementer_with_services_learns_that_ci_does_not_have_them() -> None:
+    def text(role, **extra):
+        return briefs.render(task={**task("a"), **extra}, role=role, stage="implement" if role == "implement" else "security",
+                             attempt=0, receipt=Path("r"))
+    rule = "without the services of this task"
+    assert rule in text("implement", services=["mongo"])
+    assert rule not in text("implement") and rule not in text("review", services=["mongo"])
 
 
 del RunFixture
