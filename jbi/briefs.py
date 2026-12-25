@@ -90,7 +90,8 @@ STAGE_DIRECTIVES: dict[str, tuple[int, str]] = {
         "implementer to weaken, skip or delete a test, to widen a time limit without a measured cause, to bypass a "
         "gate, or to loosen an authorization, privacy or audit rule. The host merges the base branch before the next "
         "attempt. Choose `ask` only when a person must decide: product scope, legal text, spend, a secret, an "
-        "outside action, or two requirements that contradict each other. Then write one line `QUESTION: <the exact "
+        "outside action, two requirements that contradict each other, or a change to what an existing test expects. For "
+        "a test, name the file, the lines, the clause of the plan and the new expectation. Then write one line `QUESTION: <the exact "
         "question and the options>`. PASS in line 1 means that this diagnosis is complete."
     ),
 }

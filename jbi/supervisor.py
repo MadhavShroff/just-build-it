@@ -726,6 +726,18 @@ def _is_widenable_worktree_target(worktree: Path, norm: str) -> bool:
         return False
 
 
+_SUITE_RESULT_RE = re.compile(r"^[\s>|-]*(PASS|FAIL)\s+(?:[\w-]+\s+)?(\S+\.[cm]?[jt]sx?)\b", re.M)
+_DECISION_ASKED_RE = re.compile(
+    r"^[\s>#*-]*(?:decisions? needed|permission needed|needs? a decision)\b(?![\s:*-]*(?:none|no)\b)", re.I | re.M)
+
+
+def _passed_suites(text: str) -> tuple[str, ...]:
+    """The test files that a runner reports as passed and never as failed."""
+    rows = _SUITE_RESULT_RE.findall(text)
+    failed = {path for verdict, path in rows if verdict == "FAIL"}
+    return tuple({path.removeprefix("./") for verdict, path in rows if verdict == "PASS" and path not in failed})
+
+
 def _extract_widenable_paths(detail: str, worktree: Path, current_owns: Iterable[str], *,
                              repo: Path | None = None) -> list[str]:
     """Extract unowned, safe-widenable repo-relative file paths mentioned in `detail`."""
@@ -740,6 +752,9 @@ def _extract_widenable_paths(detail: str, worktree: Path, current_owns: Iterable
     owns_list = list(current_owns)
     found: list[str] = []
     seen: set[str] = set()
+    # A suite that passed can print the stack trace of an error that it provokes (2026-12-26: I04-B5d and
+    # S04-B3b took a library spec from such a trace, and then waited hours for the task that changes it).
+    passed = _passed_suites(text)
     for line in text.splitlines():
         # The harness quotes each agent line with "> ". A quoted "ok " line is still a passing test line.
         if re.sub(r"^(?:\s*>)+", "", line).lstrip().startswith("ok "):
@@ -776,7 +791,10 @@ def _extract_widenable_paths(detail: str, worktree: Path, current_owns: Iterable
                     seen.add(out_glob)
                     found.append(out_glob)
                     break
-                if not explicit_lease_gap and not _is_safe_widenable_path(norm):
+                if not explicit_lease_gap and (
+                    not _is_safe_widenable_path(norm)
+                    or any(norm == p or norm.endswith(f"/{p}") for p in passed)
+                ):
                     continue
                 if wt.path_owned(norm, owns_list):
                     continue
@@ -4267,6 +4285,11 @@ class Supervisor:
                 # Unresolvable out-of-scope ownership gap (cannot be safely auto-widened):
                 # pause immediately with a targeted request instead of burning retries.
                 self._open_ownership_gap_request(tid, stage.name, attempts, ownership_gaps, findings)
+                self._emit_task_terminal_metrics(tid, "request")
+                return
+            if stage.role == "implement" and _DECISION_ASKED_RE.search(detail):
+                # The same brief gives the same question (2026-12-26: L02-FX5 asked twice, and nobody read it).
+                self._open_request(tid, attempts, findings, reason="the implementer asks for a decision")
                 self._emit_task_terminal_metrics(tid, "request")
                 return
             if env_reason and prev_history and (prev_history[-1] or {}).get("env_reason") == env_reason:
