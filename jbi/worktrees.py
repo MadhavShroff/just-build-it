@@ -281,7 +281,16 @@ def tree_of(repo: Path, sha: str) -> str:
 
 def commit_all(path: Path, message: str) -> str | None:
     """Stage everything and commit. Returns the new sha, or None when nothing changed."""
-    git(path, "add", "-A")
+    for left in (2, 1, 0):
+        try:
+            git(path, "add", "-A")
+            break
+        except GitError as exc:
+            # A file went away between the scan and the read: a stop or an agent still moved files
+            # (2026-12-25: W03-FX1 and I05-B1b). A new scan reads the tree as it is now.
+            if not left or "unable to stat" not in str(exc):
+                raise
+            time.sleep(0.5)
     if not git(path, "status", "--porcelain"):
         return None
     git(path, "commit", "-q", "--no-verify", "-m", message)
