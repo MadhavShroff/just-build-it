@@ -15,6 +15,7 @@ IMPLEMENT = SimpleNamespace(name="implement", role="implement")
 
 @pytest.mark.parametrize("subject, kept", [
     ("chore(jbi): sync origin/develop (0123456789)", True),
+    ("T1: edits of the conflict resolver", True),       # 2026-12-25: R02-B1b lost a finished merge
     ("T1: implement attempt 2", False),         # not the work that the entry names
 ])
 def test_a_hit_keeps_only_host_commits(tmp_path: Path, subject: str, kept: bool) -> None:

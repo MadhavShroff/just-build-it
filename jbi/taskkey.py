@@ -275,7 +275,8 @@ class WorkCache:
             return None
         line = wt.git(worktree, "log", "--first-parent", "--format=%s", f"{commit}..{head}", check=False)
         subjects = line.splitlines()
-        return head if subjects and all(s.startswith("chore(jbi): ") for s in subjects) else None
+        return head if subjects and all(
+            s.startswith("chore(jbi): ") or s.endswith(": edits of the conflict resolver") for s in subjects) else None
 
     def _move_entry(self, key: str | None, commit: str) -> None:
         with self._lock:
