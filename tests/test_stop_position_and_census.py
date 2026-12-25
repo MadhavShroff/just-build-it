@@ -114,6 +114,14 @@ def test_a_stop_gives_the_resolver_try_back(tmp_path: Path, stopped: bool, tries
         sup.tracking.close()
 
 
+@pytest.mark.parametrize("text, transient", [
+    ("ci job returned no JSON (exit -15): ", True), ("ci job returned no JSON (exit 1): bad", False),
+    ("ci job returned no JSON (exit -15): \nFAIL src/a.spec.ts", False)])
+def test_a_signal_that_ends_the_ci_command_is_no_failed_merge(text: str, transient: bool) -> None:
+    from jbi import supervisor
+    assert supervisor._is_transient_merge_infra_error(text) is transient
+
+
 def _census_tree(tmp_path: Path, change: str):
     _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
     (repo / FILE).parent.mkdir(parents=True, exist_ok=True)

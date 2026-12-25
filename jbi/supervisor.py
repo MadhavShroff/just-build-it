@@ -214,6 +214,9 @@ def _is_transient_merge_infra_error(detail: str) -> bool:
     text = str(detail or "")
     if re.search(r"^\s*FAIL\s+\S", text, re.M):
         return False
+    # A signal ended the CI command: a restart signals each process of the unit. It is no CI result (S01-B6a).
+    if re.search(r"returned no JSON \(exit -\d+\)", text):
+        return True
     lower = text.lower()
     return any(token in lower for token in TRANSIENT_MERGE_INFRA_TOKENS)
 
