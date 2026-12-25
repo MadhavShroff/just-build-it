@@ -41,3 +41,15 @@ def test_both_merge_routes_use_only_the_union_list():
     assert len(calls) == 2
     for i in calls:
         assert "load_union_paths(self.repo)" in "\n".join(lines[i - 5:i])
+
+
+def test_the_scheduler_and_the_lease_table_agree_on_a_companion_glob():
+    """2026-12-25: I05-B1b held seven tasks that the lease table permits."""
+    shared = ("src/boot/startup.service.ts",)
+    glob, hub = "src/boot/startup.*.ts", "src/boot/startup.service.ts"
+    plan = {"tasks": {"A": {"id": "A", "owns": [glob]}, "B": {"id": "B", "owns": [hub]},
+                      "C": {"id": "C", "owns": ["src/boot/startup.extra.ts"]}}}
+    assert not tracking.paths_conflict(glob, hub, shared)
+    assert waves.owns_conflict(plan, "B", ["A"], additive=shared) is None
+    assert waves.owns_conflict(plan, "A", ["B"], additive=shared) is None
+    assert waves.owns_conflict(plan, "C", ["A"], additive=shared) == "A"

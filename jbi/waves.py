@@ -327,6 +327,8 @@ def _is_additive_own(path: str, additive: Iterable[str] | None) -> bool:
 
 def _owns_overlap(mine_raw: Iterable[str], theirs_raw: Iterable[str],
                   additive: Iterable[str] | None = None) -> bool:
+    from . import tracking
+
     mine = [p for p in mine_raw if isinstance(p, str) and p.strip()]
     theirs = [p for p in theirs_raw if isinstance(p, str) and p.strip()]
     if any(_is_universal_own(p) for p in mine) or any(_is_universal_own(p) for p in theirs):
@@ -338,6 +340,10 @@ def _owns_overlap(mine_raw: Iterable[str], theirs_raw: Iterable[str],
         for b in theirs:
             if _paths_overlap(a, b):
                 if add_norm and _is_additive_own(a, add_norm) and _is_additive_own(b, add_norm):
+                    continue
+                # The lease table permits this pair, so the scheduler must not hold the task for it.
+                if add_norm and (tracking._concrete_additive_vs_sibling_glob(_norm_own(a), _norm_own(b), add_norm)
+                                 or tracking._concrete_additive_vs_sibling_glob(_norm_own(b), _norm_own(a), add_norm)):
                     continue
                 return True
     return False
