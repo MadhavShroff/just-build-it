@@ -263,7 +263,8 @@ class TestAccelerator5DeltaReviewAndBriefs(unittest.TestCase):
         self.assertTrue(ok)
         # Previously failed review-cascade and test-delta-touched test-audit both run in delta mode.
         self.assertEqual(captured[rigor.REVIEW_CASCADE_STAGE][0], gate_base)
-        self.assertEqual(len(captured[rigor.REVIEW_CASCADE_STAGE][1] or ()), 25)
+        # Each finding arrives. The old cut at 25 lines hid findings from the next reviewer (2026-12-25).
+        self.assertEqual(len(captured[rigor.REVIEW_CASCADE_STAGE][1] or ()), len(long_detail.splitlines()))
         self.assertEqual((captured[rigor.REVIEW_CASCADE_STAGE][1] or [])[0], "finding-0")
         self.assertEqual(captured[rigor.TEST_AUDIT_STAGE][0], gate_base)
         self.assertEqual(captured[rigor.TEST_AUDIT_STAGE][1], ["prior test audit note"])

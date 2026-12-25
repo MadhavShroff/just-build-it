@@ -22,7 +22,10 @@ from typing import Iterable
 
 from . import guards
 
-MAX_FINDING_LINES = 30     # kept in a brief that the size limit cuts
+# A task stores at most 100 findings. A cut one never gets a repair, so the next review fails on it again
+# (2026-12-25: S03-B4a and S04-B3b lost attempts to findings that a brief had cut).
+MAX_FINDING_LINES = 160    # kept in a brief that the size limit cuts
+MAX_REVIEW_DETAIL = 16_000  # characters of one review that the next reviewer of the same stage reads
 MAX_LINES = 100     # a longer brief loses its repository map and old findings, never a specification line
 THREAT_MODEL_PATH = "docs/THREAT-MODEL.md"     # default of the run config value `threat_model`
 MAX_THREAT_LINES = 120
@@ -351,10 +354,10 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
     if checkpoint_note:
         middle_blocks += ["## Checkpoint Resume", checkpoint_note, ""]
     diff_only_stage = (role in ("review", "security") or stage in ("review-cascade", "security", "test-audit")) and stage != "dry-run"
-    finding_lines = _flatten(["## Findings of each review round" if stage == "method-review" else "## Findings from the last attempt", *(f"- {f}" for f in findings[:20]), ""]) if findings else []
+    finding_lines = _flatten(["## Findings of each review round" if stage == "method-review" else "## Findings from the last attempt", *(f"- {f}" for f in findings[:100]), ""]) if findings else []
     findings_at = len(_flatten(middle_blocks))
     if diff_only_stage and delta_from and prior_review_findings:
-        prior_lines = [str(f).strip() for f in prior_review_findings if str(f).strip()][:25]
+        prior_lines = [str(f).strip() for f in prior_review_findings if str(f).strip()]
         if prior_lines:
             middle_blocks += ["## Prior Review Findings to Verify", *(f"- {f}" for f in prior_lines), ""]
 

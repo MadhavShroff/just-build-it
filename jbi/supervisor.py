@@ -4471,7 +4471,7 @@ class Supervisor:
                 recorded = dict(self.store.read(f"/plan/tasks/{tid}/stages") or {})
                 recorded[rigor.METHODOLOGY_AUDIT_STAGE] = {
                     "status": "failed",
-                    "detail": mech_detail[:2000],
+                    "detail": mech_detail[:briefs.MAX_REVIEW_DETAIL],
                     "model": None,
                     "provider": "host",
                 }
@@ -4542,7 +4542,7 @@ class Supervisor:
             )
             if use_delta and (passed_at_base or failed_with_real_review):
                 delta_for[stage.name] = gate_base
-                trimmed_lines = [ln.strip() for ln in raw_detail.splitlines() if ln.strip()][:25]
+                trimmed_lines = [ln.strip() for ln in raw_detail.splitlines() if ln.strip()]
                 prior_for[stage.name] = trimmed_lines or None
             else:
                 delta_for[stage.name] = None
@@ -4653,7 +4653,7 @@ class Supervisor:
                 )
                 stage_entry: dict[str, Any] = {
                     "status": "passed" if effective_ok else "failed",
-                    "detail": (f"[advisory-capped round {review_rounds}] {s_detail}" if (advisory_capped and not s_ok) else s_detail)[:2000],
+                    "detail": (f"[advisory-capped round {review_rounds}] {s_detail}" if (advisory_capped and not s_ok) else s_detail)[:briefs.MAX_REVIEW_DETAIL],
                     "model": s_model,
                     "provider": provider_label,
                 }
@@ -4666,7 +4666,7 @@ class Supervisor:
                 if mech_failed:
                     recorded[rigor.METHODOLOGY_AUDIT_STAGE] = {
                         "status": "failed",
-                        "detail": ("methodology-audit (host): " + "; ".join(mech_findings))[:2000],
+                        "detail": ("methodology-audit (host): " + "; ".join(mech_findings))[:briefs.MAX_REVIEW_DETAIL],
                         "model": None,
                         "provider": "host",
                     }
