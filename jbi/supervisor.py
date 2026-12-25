@@ -3102,6 +3102,20 @@ class Supervisor:
         except (ci_mod.CIAdapterError, OSError, ValueError):
             return "lane"
 
+    def _leave_queue(self, tid: str) -> None:
+        """Take the pull request of `tid` out of the CI queue before an agent changes its code.
+
+        The old head stayed queued, and CI tried it first again and again (2026-12-25: C01-B2d, #1385).
+        A pull request that a lane tests now stays there. The next handover queues the new head."""
+        number = self.store.read(f"/plan/tasks/{tid}/pr_number")
+        if self._ci_place(number) != "queue":
+            return
+        try:
+            self.ci_adapter.withdraw(self.repo, int(number))
+            self.store.log("ci", f"{tid}: PR #{number} left the queue; an agent changes its code", task=tid)
+        except (ci_mod.CIAdapterError, OSError, ValueError) as error:
+            self.store.log("ci", f"{tid}: the queue kept PR #{number}: {error}"[:300], task=tid)
+
     def _still_in_ci(self, tid: str, task: dict, worktree: Path, base_branch: str) -> bool:
         """True when a restart finds the exact head of the task in CI. A new commit would void that run
         (2026-12-25: a restart merged develop into S03-B3a and voided two groups of #1379)."""
@@ -4479,6 +4493,8 @@ class Supervisor:
                               status=STAGE_STATUS.get(stage.role, "verifying"))
         else:
             self._task_update(tid, "task.stage", stage=stage.name)
+        if stage.role == "implement":
+            self._leave_queue(tid)
         if stage.role not in ("implement", "merge"):
             red = self._ci_refused_head(tid, worktree)
             if red:
@@ -6314,6 +6330,7 @@ class Supervisor:
             f"({used}/{max_runs}) for {', '.join(norm_files[:5])}",
             task=tid,
         )
+        self._leave_queue(tid)
         if is_merge_conflict:
             # The merge brought new package sources. The agent runs type checks before the merge commit, so
             # build them now. A package with a conflict cannot build yet.

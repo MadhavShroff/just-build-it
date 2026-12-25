@@ -167,6 +167,25 @@ def test_a_queued_conflict_leaves_ci_and_a_running_test_stays(world, place) -> N
     assert wt.head(world.tree, "HEAD") == mine
 
 
+@pytest.mark.parametrize("by", ["resolver", "implement"])
+@pytest.mark.parametrize("place, out", [("queue", [7]), ("lane", []), (None, [])])
+def test_an_agent_that_changes_the_code_takes_the_pr_out_of_the_queue(world, by, place, out) -> None:
+    sup, left = world.sup, []
+    own_work(world)
+    sup._task_lease("T1", world.tree)
+    sup._task_update("T1", pr_number=7)
+    sup.ci_adapter = SimpleNamespace(place=lambda r, n: place, withdraw=lambda r, n: left.append(n))
+    sup._agent_stage = lambda *a, **k: (False, "not solved", "m")
+    if by == "resolver":
+        theirs = world.move("src/a.txt")
+        wt.start_merge_no_commit(world.tree, theirs)
+        sup._run_conflict_resolver_subagent("T1", world.tree, ["src/a.txt"], theirs, "merge_conflict")
+    else:
+        stage = next(s for s in rigor.pipeline("fast") if s.role == "implement")
+        sup._run_stage({**world.store.read("/plan/tasks/T1"), "id": "T1"}, stage, "fast", world.tree, [])
+    assert left == out
+
+
 @pytest.mark.parametrize("text, want", [("#7 queued", "queue"), ("#7 in L1+L2", "lane"),
                                         ("No lane and no queue entry names #7.", None), ("#77 queued", None)])
 def test_the_place_comes_from_the_service_text(tmp_path: Path, text: str, want: str | None) -> None:
