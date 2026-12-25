@@ -1527,6 +1527,20 @@ class Supervisor:
             self.store.log("services", f"{tid}: services up: {', '.join(started)}", task=tid)
         return failed
 
+    def _own_code_stops_service(self, tid: str, worktree: Path, failed: str) -> bool:
+        """True when a service process ended by itself at start and the branch of the task holds changes.
+
+        A signal (rc 128 and more, a memory kill) and a refused start stay infrastructure faults
+        (2026-12-25: the backend of I04-B6a ended with rc 1 four times and no agent could repair it)."""
+        ended = re.search(r"exited before listening on port \d+ \(rc=(\d+)\)", failed)
+        if not ended or not 0 < int(ended.group(1)) < 128:
+            return False
+        base = self._sync_base_branch()
+        for ref in (f"origin/{base}", base):
+            if ref and wt.git(worktree, "rev-parse", "-q", "--verify", f"{ref}^{{commit}}", check=False):
+                return bool(wt.git(worktree, "diff", "--name-only", f"{ref}...HEAD", check=False).strip())
+        return False
+
     def _review_method(self, tid: str, task: dict, worktree: Path, resume_after: str | None) -> list[str] | None:
         """Ask one fresh session why the review rounds do not converge. Return its lines for a fresh implementer.
 
@@ -3507,6 +3521,13 @@ class Supervisor:
                         failed = self._start_task_services(tid, worktree)
                     if failed and (self._stopping or "the run is stopping" in failed):
                         return      # the stop refused the service, not the host; the next start runs the stage again
+                    if failed and stage.role == "implement" and self._own_code_stops_service(tid, worktree, failed):
+                        # Only the agent can repair its own code, so a retry of the start never helps.
+                        self.store.log("services", f"{tid}: the code of the task stops a service at start; the agent "
+                                       f"gets the error: {failed.splitlines()[0][:200]}", task=tid)
+                        findings = [f"A service does not start from your present code. Repair this first, then start it "
+                                    f"with the `services` tool: {_clip_middle(failed)}", *findings][:100]
+                        failed = None
                     if failed:
                         self._defer_infra_fault(tid, stage_name, stage.name, "service did not start", failed)
                         return
