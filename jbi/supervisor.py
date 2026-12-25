@@ -1031,7 +1031,10 @@ def _extract_ownership_gap_findings(detail: str, current_owns: Iterable[str], wo
 def _bracket_paths(bracket: str | None) -> list[str]:
     """Return each path of `OUT_OF_SCOPE [<a>, and probably <b>]`, without words, quotes and line numbers."""
     out: list[str] = []
-    for part in re.split(r",|\s+(?:and|or|plus)\s+", bracket or ""):
+    # An agent shortens a list as `v{2-21,31}.spec.ts`. A comma in it is not a separator, and `2-21` is no
+    # shell range, so the group becomes a wildcard (2026-12-25: R02-B1b got `35}.spec.ts` as an owned path).
+    text = re.sub(r"\{[^{}]*\}", "*", bracket or "")
+    for part in re.split(r",|\s+(?:and|or|plus)\s+", text):
         words = [w.strip("`\"'") for w in part.split()]
         # A path with a space stays whole. Words before a path ("probably src/b.ts") go away.
         while len(words) > 1 and "/" not in words[0] and "." not in words[0]:

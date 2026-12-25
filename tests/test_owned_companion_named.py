@@ -77,4 +77,5 @@ def test_words_between_the_paths_of_a_bracket_do_not_hide_a_path():
     assert _extract_ownership_gap_findings(line, ["src/b.ts", "src/c.ts"]) == []
     assert len(_extract_ownership_gap_findings(line, ["src/b.ts"])) == 1
     assert supervisor._bracket_paths("`src/a b.ts`, src/c.ts and src/d.ts:3-9") == ["src/a b.ts", "src/c.ts", "src/d.ts"]
+    assert supervisor._bracket_paths("src/v{2-21,31,35}.spec.ts, src/d.ts") == ["src/v*.spec.ts", "src/d.ts"]
     assert supervisor._gap_path_patterns(line, ["src/a.ts"]) == ["src/b.ts", "src/c.ts"]
