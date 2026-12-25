@@ -3698,7 +3698,9 @@ class Supervisor:
             if cur_attempts != last_synced_attempt:
                 last_synced_attempt = cur_attempts
                 # Only finished and approved code takes a turn. Other work would hold it for hours.
-                if stage_name is not None and task.get("full_review_passed") and not self._take_turn(tid, worktree, base_now):
+                # Approved code with no finding is finished too: a stop during its merge clears the stage.
+                finished = task.get("full_review_passed") and (stage_name is not None or not findings)
+                if finished and not self._take_turn(tid, worktree, base_now):
                     self._task_update(tid, resume_after=stage_name)
                     return
                 synced, sync_findings = self._sync_with_origin_base(

@@ -93,3 +93,20 @@ def test_a_wait_for_a_file_gives_the_turn_back(world) -> None:
     world.sup._stopping = "standdown"
     world.sup._wait_for_sibling_leases("T1", [("src/x.txt", "T9")])
     assert not world.sup._turns
+
+
+@pytest.mark.parametrize("findings, turn", [([], True), (["BLOCKER: repair this"], False)])
+def test_a_merge_that_a_stop_cut_takes_the_turn_again(world, findings, turn) -> None:
+    setup(world)
+    sup, held = world.sup, []
+    sup._task_update("T1", full_review_passed=True, findings=findings, resume_after=None)
+
+    def sync(*a):
+        held.append("T1" in sup._turns)
+        sup._stopping = "standdown"
+        return True, []
+
+    sup._sync_with_origin_base = sync
+    sup._run_stage = lambda *a, **k: (False, "stopped", None)
+    sup._run_task("T1")
+    assert held[0] is turn
