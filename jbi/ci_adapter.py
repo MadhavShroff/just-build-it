@@ -339,10 +339,13 @@ class CIAdapter:
         return job_is_active(str(reply.get("text") or ""))
 
     def place(self, repo: Path, number: int) -> str | None:
-        """Where the service holds a pull request: "lane" (a run tests it now), "queue", or None."""
+        """Where the service holds a pull request: "lane" (a run tests it now), "queue", or None.
+
+        "held" is a green result that waits to merge, and it counts as "queue": a new commit voids it
+        (2026-12-26: a restart merged develop into P02-FX1 while CI held its green result)."""
         text = str(self._service(repo, "status", [str(number)]).get("text") or "")
-        found = re.search(rf"#{number} (in L\d|queued)", text)
-        return None if not found else "queue" if found.group(1) == "queued" else "lane"
+        found = re.search(rf"#{number} (in L\d|queued|held)", text)
+        return None if not found else "queue" if found.group(1) in ("queued", "held") else "lane"
 
     def withdraw(self, repo: Path, number: int) -> None:
         """Take a pull request out of the queue, because its head is about to change."""
