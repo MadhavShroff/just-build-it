@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import MagicMock
 
-from jbi import briefs, rigor, worktrees as wt
+from jbi import briefs, ci_adapter as ci_mod, rigor, worktrees as wt
 from tests.test_fast_parallel_gates import RunFixture, task
 
 FIX = "ACTION: fix\nOWNS [b.ts]: the pin is there\nGUIDANCE: update the pin in b.ts; prove it with jest b"
@@ -101,6 +102,17 @@ class Diagnosis(RunFixture):
         self.assertEqual((self.doc()["diagnosis"]["due"], self.doc()["infra_faults"]), (True, 1))
         sup.control("a", "retry")
         self.assertIsNone(self.doc()["diagnosis"])
+
+    def test_a_ci_result_that_comes_after_the_stop_reaches_the_diagnosis(self):
+        sup = self.start(FIX)
+        sup._open_request("a", 7, ["CI void (job 1)"], reason="31 model sessions (limit 25)")
+        sup.ci_adapter = MagicMock()
+        sup.ci_adapter.confirm_merge.side_effect = ci_mod.CIAdapterError("the job is red")
+        sup._handovers["a"] = MagicMock()
+        sup.ci_notice("a", {"verdict": "red", "job": "2", "first_failure_excerpt": "FAIL erase.e2e-spec.ts"})
+        self.diagnose(sup)
+        self.assertIn("FAIL erase.e2e-spec.ts", self.evidence[0])
+        self.assertIn("CI void (job 1)", self.evidence[0])
 
 
 def test_the_brief_asks_for_the_cause_and_lists_the_findings() -> None:

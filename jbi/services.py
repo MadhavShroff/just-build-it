@@ -374,6 +374,26 @@ def with_overrides(config: ServicesConfig, *overrides: dict | None, node: str = 
     return out
 
 
+def port_clash(config: ServicesConfig, names: Iterable[str]) -> tuple[str, str] | None:
+    """Two different services of `names`, dependencies included, that listen on one port, or None.
+
+    A fence forwards 127.0.0.1:<port> to one socket, so the second service cannot bind and its health
+    check reads the first one (2026-12-25: S01-B5b held `ui` and `ui-prod`)."""
+    holder: dict[int, str] = {}
+    todo, seen = list(names), set()
+    while todo:
+        name = todo.pop(0)
+        spec = config.services.get(name)
+        port = getattr(spec, "port", None)
+        if name in seen or port is None:
+            continue
+        seen.add(name)
+        todo.extend(spec.depends_on)
+        if holder.setdefault(port, name) != name:
+            return holder[port], name
+    return None
+
+
 def validate_task_services(config: ServicesConfig | None, tasks: dict) -> None:
     """Every name that a task lists must exist in the configuration."""
     for tid, task in (tasks or {}).items():
@@ -385,6 +405,10 @@ def validate_task_services(config: ServicesConfig | None, tasks: dict) -> None:
         if config is None:
             raise ServicesConfigError(f"task {tid!r} lists services but {SERVICES_FILE} is absent")
         config.order(names)
+        clash = port_clash(config, names)
+        if clash:
+            raise ServicesConfigError(f"task {tid!r} lists {clash[0]!r} and {clash[1]!r}, and both listen on "
+                                      f"port {config.services[clash[1]].port}; keep one")
 
 
 def missing_capabilities(config: ServicesConfig | None, names: Iterable[str]) -> list[str]:

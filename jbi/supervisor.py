@@ -1477,6 +1477,19 @@ class Supervisor:
             self.store.log("run", f"Services: {', '.join(sorted(config.services))} "
                                   f"(idle TTL {config.idle_ttl_s:g}s)")
 
+    def _grantable_services(self, tid: str, held: list[str], wanted: list[str]) -> list[str]:
+        """The names of `wanted` that can run next to the services that the task holds."""
+        grant: list[str] = []
+        known = [n for n in held if n in self.services_config.services]
+        for name in wanted:
+            clash = services_mod.port_clash(self.services_config, [*known, *grant, name])
+            if clash:
+                self.store.log("services", f"{tid}: {name} is not granted: {clash[0]} and {clash[1]} use one port",
+                               task=tid)
+            else:
+                grant.append(name)
+        return grant
+
     def _task_services(self, task: dict) -> list[str]:
         return [str(n) for n in (task.get("services") or [])]
 
@@ -4142,6 +4155,7 @@ class Supervisor:
                 missing_svcs = _extract_missing_declared_services(
                     detail, cur_svcs, self.services_config.services.keys()
                 )
+                missing_svcs = self._grantable_services(tid, cur_svcs, missing_svcs)
                 if missing_svcs:
                     merged_svcs = list(dict.fromkeys([*cur_svcs, *missing_svcs]))
                     self._task_update(tid, services=merged_svcs)
@@ -7322,6 +7336,13 @@ class Supervisor:
                             if len(notes) >= 100:
                                 break
                 self._merge_failed(job, notes)
+                # A stopped task has no merge step that waits, and its diagnosis reads the findings only
+                # (2026-12-25: I04-B5d got a red result three minutes after a void one stopped it).
+                doc = self.store.read(f"/plan/tasks/{tid}") or {}
+                if (doc.get("diagnosis") or {}).get("due"):
+                    fresh = self._merge_notes.get(tid) or notes
+                    old = [f for f in doc.get("findings") or [] if f not in fresh]
+                    self._task_update(tid, findings=[*fresh, *old][:100])
             else:
                 self._finish_verified_merge(job, handover, evidence["squash_sha"])
 
@@ -7400,6 +7421,8 @@ class Supervisor:
             if raw.lower().startswith("grant-services:") and self.services_config is not None:
                 req_names = [s.strip() for s in re.split(r"[,\s]+", raw.split(":", 1)[1]) if s.strip()]
                 valid = [s for s in req_names if s in self.services_config.services]
+                held = list((self.store.read(f"/plan/tasks/{tid}") or {}).get("services") or [])
+                valid = self._grantable_services(tid, held, valid)
                 if valid:
                     cur_svcs = list((self.store.read(f"/plan/tasks/{tid}") or {}).get("services") or [])
                     merged = list(dict.fromkeys([*cur_svcs, *valid]))
