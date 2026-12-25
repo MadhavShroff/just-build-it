@@ -5911,7 +5911,7 @@ class Supervisor:
                             return True, []
 
             # Before invoking the frontier LLM, try deterministic additive union merge on additive paths.
-            additive = self._additive_paths()
+            additive = tracking_mod.load_union_paths(self.repo)
             if additive and wt.merge_in_progress(worktree):
                 auto_resolved, remaining_files = wt.resolve_additive_conflicts(worktree, norm_files, additive)
                 if auto_resolved:
@@ -6156,7 +6156,7 @@ class Supervisor:
             self.store.log("git", f"{tid}: {msg}", task=tid)
             return False, [msg]
         # Deterministic additive-list union merge runs BEFORE invoking any LLM conflict resolver.
-        additive = self._additive_paths()
+        additive = tracking_mod.load_union_paths(self.repo)
         if additive:
             auto_resolved, remaining_conflicts = wt.resolve_additive_conflicts(worktree, norm_conflicted, additive)
             if auto_resolved:

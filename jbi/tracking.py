@@ -166,12 +166,20 @@ def paths_overlap(a: str, b: str) -> bool:
     return True
 
 
-def load_additive_paths(repo: Path | str | None) -> tuple[str, ...]:
+def load_union_paths(repo: Path | str | None) -> tuple[str, ...]:
+    """The shared paths whose merge conflicts the host may solve as a plain union of both sides."""
+    return load_additive_paths(repo, keys=("paths",))
+
+
+def load_additive_paths(repo: Path | str | None, keys: tuple[str, ...] = ("paths", "lease_only")) -> tuple[str, ...]:
     """Read `.jbi/additive-paths.json` from `repo` and return normalized shared-hub paths.
 
     Additive paths are shared append-only registries, barrels, and audit allowlists
     where parallel tasks merge cleanly via git 3-way merge instead of serializing
     their entire multi-hour implement/review/CI lifecycles.
+
+    `lease_only` paths are shared for leases too, but a conflict in them can be semantic
+    (a version number, a count in a test), so it goes to the conflict resolver, never to a union.
     """
     if not repo:
         return ()
@@ -182,9 +190,8 @@ def load_additive_paths(repo: Path | str | None) -> tuple[str, ...]:
         raw = json.loads(cfg.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return ()
-    items = raw.get("paths") if isinstance(raw, dict) else raw
-    if not isinstance(items, list):
-        return ()
+    lists = [raw.get(k) for k in keys] if isinstance(raw, dict) else [raw]
+    items = [item for one in lists if isinstance(one, list) for item in one]
     out: list[str] = []
     seen: set[str] = set()
     for item in items:

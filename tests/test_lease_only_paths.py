@@ -1,0 +1,43 @@
+"""A `lease_only` path does not serialize two tasks, and the host never union-merges it."""
+import json
+from pathlib import Path
+
+from jbi import supervisor, tracking, waves
+
+GLOB = "src/privacy/__tests__/**"
+
+
+def _repo(tmp_path: Path, doc) -> Path:
+    (tmp_path / ".jbi").mkdir()
+    (tmp_path / ".jbi" / "additive-paths.json").write_text(json.dumps(doc), encoding="utf-8")
+    return tmp_path
+
+
+def test_lease_only_paths_are_shared_but_not_union_merged(tmp_path):
+    repo = _repo(tmp_path, {"paths": ["src/features.ts"], "lease_only": ["src/codec.ts", GLOB]})
+    shared = tracking.load_additive_paths(repo)
+    assert shared == ("src/features.ts", "src/codec.ts", GLOB)
+    assert tracking.load_union_paths(repo) == ("src/features.ts",)
+
+    plan = {"tasks": {
+        "A": {"id": "A", "owns": ["src/codec.ts", GLOB, "src/a.ts"]},
+        "B": {"id": "B", "owns": ["src/codec.ts", "src/privacy/__tests__/v2.spec.ts", "src/b.ts"]},
+        "C": {"id": "C", "owns": ["src/a.ts"]},
+    }}
+    assert waves.owns_conflict(plan, "B", ["A"], additive=shared) is None
+    assert waves.owns_conflict(plan, "C", ["A"], additive=shared) == "A"
+    assert not tracking.paths_conflict(GLOB, "src/privacy/__tests__/v2.spec.ts", shared)
+
+
+def test_a_plain_list_still_loads(tmp_path):
+    repo = _repo(tmp_path, ["src/features.ts"])
+    assert tracking.load_additive_paths(repo) == ("src/features.ts",)
+    assert tracking.load_union_paths(repo) == ("src/features.ts",)
+
+
+def test_both_merge_routes_use_only_the_union_list():
+    lines = Path(supervisor.__file__).read_text(encoding="utf-8").splitlines()
+    calls = [i for i, text in enumerate(lines) if "wt.resolve_additive_conflicts(" in text]
+    assert len(calls) == 2
+    for i in calls:
+        assert "load_union_paths(self.repo)" in "\n".join(lines[i - 5:i])
