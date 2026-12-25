@@ -1012,6 +1012,25 @@ class ReviewFindings(unittest.TestCase):
         self.assertIn("no green verdict", second_brief)
         self.assertEqual(len(sup.tracking.fleet()["merges"]), 1)
 
+    def test_11d_a_red_job_after_a_restart_stops_the_next_gate(self):
+        from types import SimpleNamespace
+        sup, store, repo, worktree, head_sha = self.lander("late_red_repo", "a", {"src/a.txt": "x = 1\n"})
+        self.ci.script["a"] = ["red"]
+        task_doc = store.read("/plan/tasks/a")
+        sup._handovers["a"] = sup.ci_adapter.handover(repo, task_doc, tracking=sup.tracking)
+        sup._task_update("a", status="verifying")          # a restart put the task back at acceptance
+        gate = SimpleNamespace(name="acceptance", role="acceptance")
+        with mock.patch.object(sup, "_run_acceptance_command", return_value=(True, "ok")) as ran, \
+                mock.patch.object(sup, "_run_registry_tests", return_value=(True, [])):
+            sup._handovers.clear()      # no notice came: the run was stopped. The record in fleet.db stays.
+            ok, detail, _model = sup._run_stage(task_doc, gate, "vibe", worktree, [])
+            self.assertFalse(ok)
+            self.assertIn("CI red", detail)
+            ran.assert_not_called()
+            (worktree / "src/a.txt").write_text("x = 2\n")       # a new head: the old result says nothing
+            wt.commit_all(worktree, "a: repair")
+            self.assertTrue(sup._run_stage(task_doc, gate, "vibe", worktree, [])[0])
+
     def test_14_cli_resume_reopens_stored_run_and_finishes_remaining_tasks(self):
         from jbi import cli
         repo = self.tmp / "resume_repo"

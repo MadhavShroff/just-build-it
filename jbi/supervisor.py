@@ -4266,6 +4266,22 @@ class Supervisor:
         code, out = result.returncode, result.output
         return code == 0, f"exit {'timeout' if code is None else code}\n{out[-12000:]}"
 
+    def _ci_refused_head(self, tid: str, worktree: Path) -> str | None:
+        """Ask CI for the result of this exact head. Return the red record, or None.
+
+        A restart sends a task back to acceptance while its pull request stays in CI. No merge step waits
+        then, so a red notice was lost and the reviews ran again on a refused head (2026-12-25: S03-B3a).
+        The question goes to CI each time, so a stopped or restarted run loses nothing."""
+        head = wt.head(worktree, "HEAD") if (worktree / ".git").exists() else None
+        row = next((r for r in reversed(self.tracking.pending_ci(tid)) if head and r["head_sha"] == head), None)
+        if row is None:
+            return None
+        try:
+            return self.ci_adapter.red_record(self.repo, row["service_reply"].get("job"), row["pr_number"], head)
+        except (ci_mod.CIAdapterError, OSError, ValueError) as error:
+            self.store.log("ci", f"{tid}: CI gave no result before the gate: {str(error)[:160]}", task=tid)
+            return None         # the merge step reads the same record again before it can land
+
     def _run_stage(self, task: dict, stage: rigor.Stage, level: str, worktree: Path,
                    findings: list[str]) -> tuple[bool, str, str | None]:
         tid = task["id"]
@@ -4274,6 +4290,11 @@ class Supervisor:
                               status=STAGE_STATUS.get(stage.role, "verifying"))
         else:
             self._task_update(tid, "task.stage", stage=stage.name)
+        if stage.role not in ("implement", "merge"):
+            red = self._ci_refused_head(tid, worktree)
+            if red:
+                self.store.log("ci", f"{tid}: CI already refused this head; {stage.name} does not run", task=tid)
+                return False, red, None
         if stage.role == "acceptance":
             ok, detail = self._run_acceptance_command(task, worktree)
             if ok:

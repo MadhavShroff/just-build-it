@@ -338,6 +338,22 @@ class CIAdapter:
             raise
         return job_is_active(str(reply.get("text") or ""))
 
+    def red_record(self, repo: Path, job: str | None, number: int, head: str) -> str | None:
+        """Return the text of a finished red job for this exact pull request head, else None."""
+        if not job:
+            return None
+        try:
+            text = str(self._service(repo, "job", [str(job)]).get("text") or "")
+        except CIAdapterError as error:
+            if "no-such-job" in str(error):
+                return None
+            raise
+        if f"#{number}@{head[:9]}" not in text or not re.search(r"verdict\s+RED\b", text, re.I):
+            return None
+        evidence = _EVIDENCE_PATH_RE.search(text)
+        extra = extract_evidence_failures(evidence.group(0) if evidence else None, job_id=job, max_lines=25)
+        return "\n".join([f"CI red (job {job}, PR #{number}, head {head[:12]})", text, *extra])
+
     def _confirm_symbolic_merge(self, repo: Path, result: HandoverResult, job: str,
                                 tracking: Any | None = None) -> dict[str, Any]:
         """Complete a `pr-<N>` handover whose job record the service cannot resolve.
