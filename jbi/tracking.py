@@ -248,8 +248,12 @@ def _concrete_additive_vs_sibling_glob(concrete: str, pattern: str, additive: It
 
 def paths_conflict(a: str, b: str, additive: Iterable[str] | None = None) -> bool:
     """Return True when two owns entries conflict for exclusive leasing."""
-    if not (paths_overlap(a, b) or _companion_owned(a, (b,)) or _companion_owned(b, (a,))):
-        return False
+    if not paths_overlap(a, b):
+        bases = [base for part, base in ((a, b), (b, a)) if _companion_owned(part, (base,))]
+        # Many tasks hold a shared file at one time, so it reserves none of its part files. A part that
+        # two tasks name still conflicts (2026-12-25: four tasks waited hours for a part of a shared file).
+        if not bases or any(is_additive_path(base, additive) for base in bases):
+            return False
     if additive:
         if is_additive_path(a, additive) and is_additive_path(b, additive):
             return False

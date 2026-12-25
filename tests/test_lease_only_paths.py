@@ -53,3 +53,11 @@ def test_the_scheduler_and_the_lease_table_agree_on_a_companion_glob():
     assert waves.owns_conflict(plan, "B", ["A"], additive=shared) is None
     assert waves.owns_conflict(plan, "A", ["B"], additive=shared) is None
     assert waves.owns_conflict(plan, "C", ["A"], additive=shared) == "A"
+
+
+def test_a_shared_file_does_not_reserve_its_part_files() -> None:
+    base, part = "src/run/foo.service.ts", "src/run/foo.service.stakes.ts"
+    assert tracking.paths_conflict(base, part) and tracking.paths_conflict(part, base)
+    assert not tracking.paths_conflict(base, part, (base,)) and not tracking.paths_conflict(part, base, (base,))
+    assert tracking.paths_conflict(part, part, (base,))
+    assert tracking.paths_conflict("src/run/other.service.ts", "src/run/other.service.stakes.ts", (base,))
