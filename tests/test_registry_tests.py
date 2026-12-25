@@ -163,6 +163,7 @@ def test_the_shipped_list_is_valid_and_names_the_most_frequent_red_test() -> Non
     assert any(t.endswith("r01-t20-scheduler-lease.integration.spec.ts") for t in names)
     assert any(t.endswith("p02-source-census.spec.ts") for t in names)
     assert registry_tests.fixes_for(None, "registry tests failed: src/library-l02-residual-probe.spec.ts")
+    assert registry_tests.fixes_for(None, "registry tests failed: src/r01-t20-scheduler-lease.integration.spec.ts")
 
 
 del RunFixture
