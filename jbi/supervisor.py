@@ -3890,7 +3890,8 @@ class Supervisor:
                     ownership_gaps = [g for g in ownership_gaps if g not in held_gaps]
                     self.store.log("services", f"{tid}: gap names a service the task already holds; "
                                    f"retrying with the service catalog in the brief", task=tid)
-                    granted_services = granted_services or ["(held)"]
+                    if self._first_held_gap(tid):
+                        granted_services = granted_services or ["(held)"]
             if (widened_any or granted_services) and not ownership_gaps:
                 findings = _summarize_findings(detail)
                 self._task_update(tid, findings=findings, resume_after=None)
@@ -6593,6 +6594,16 @@ class Supervisor:
             self.store.log("ci", f"{tid}: {detail.splitlines()[0][:400]}", task=tid)
             return ok, [*self._registry_fix_notes(tid, detail), *_summarize_findings(detail)]
         return ok, []
+
+    def _first_held_gap(self, tid: str) -> bool:
+        """True one time for each counted attempt. A free retry each time ran four sessions that all gave
+        the same result, and no attempt limit saw them (2026-12-25: W02-FX2)."""
+        key = (tid, int((self.store.read(f"/plan/tasks/{tid}") or {}).get("attempts") or 0))
+        seen = self.__dict__.setdefault("_held_gap_retries", set())
+        if key in seen:
+            return False
+        seen.add(key)
+        return True
 
     def _registry_fix_notes(self, tid: str, detail: str) -> list[str]:
         """Give the task the file that repairs a known registry red, and say what to do there.
