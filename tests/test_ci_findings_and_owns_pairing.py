@@ -56,6 +56,39 @@ def test_extract_evidence_failures_from_text_inline_path(tmp_path: Path) -> None
     assert any("Error: snapshot mismatch" in ln for ln in extracted)
 
 
+def test_a_red_gate_without_a_jest_line_still_gives_its_error(tmp_path: Path) -> None:
+    ev_dir = tmp_path / "ci-conductor-job100"
+    ev_dir.mkdir()
+    (ev_dir / "run.log").write_text(
+        "==> tangram-ui — unit tests\n"
+        "\x1b[31m⎯⎯\x1b[39m Unhandled Errors ⎯⎯\n"
+        "Vitest caught 1 unhandled error during the test run.\n"
+        "⎯⎯ Uncaught Exception ⎯⎯\n"
+        "ReferenceError: document is not defined\n"
+        " ❯ Timeout._onTimeout x.mjs:8:64\n"
+        'This error originated in "app/Outage.test.tsx" test file.\n'
+        " Tests 3753 passed\n"
+        "FAIL tangram-ui (151s)\n"
+        "==> w01-browser — Playwright\n"
+        "  1) [chromium] › e2e/w01/workflows.spec.ts:876:9 › t15-signout-erased\n"
+        "    Error: New console errors:\n"
+        "FAIL w01-browser (221s)\n"
+        "==> shell-gate — a script\n"
+        "the port is in use\n"
+        "FAIL shell-gate (2s)\n"
+        "==> authority — next gate\n"
+        "PASS authority (9s)\n",
+        encoding="utf-8",
+    )
+    joined = "\n".join(ci_adapter.extract_evidence_failures(str(ev_dir), max_lines=25))
+    assert "ReferenceError: document is not defined" in joined
+    assert "app/Outage.test.tsx" in joined
+    assert "workflows.spec.ts:876:9" in joined
+    assert "New console errors" in joined
+    assert "the port is in use" in joined
+    assert "==> authority" not in joined
+
+
 def test_suspected_unrelated_w01_flake_detection() -> None:
     detail_only_w01 = "CI RED (job j1)\nfailed_gates: w01-browser\nError: timeout"
     assert _is_suspected_unrelated_w01_flake(detail_only_w01, ["src/privacy/pii-inventory.ts"]) is True

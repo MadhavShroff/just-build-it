@@ -574,6 +574,41 @@ def _resolve_evidence_run_log(evidence_ref: Any, *, job_id: Any = None) -> Path 
     return None
 
 
+_GATE_RED_RE = re.compile(r"^FAIL (\S+) \(\d+s\)\s*$")
+_RUNNER_FAILURE_RE = re.compile(
+    r"\bUn(?:handled|caught) (?:Exception|Rejection|Error)\b(?!s)|^\s*\d+\) \[[^\]]+\] ›|^\s*This error originated in "
+)
+
+
+def _unnamed_gate_failures(lines: list[str], max_lines: int) -> list[str]:
+    """The error text of each red gate that has no Jest or TSC failure line, or the end of its output.
+
+    2026-12-26: S03-F1a asked a person, because a Vitest unhandled error and a Playwright failure
+    reached it as two gate names only."""
+    blocks: list[tuple[str, list[str]]] = []
+    start = None
+    for idx, line in enumerate(lines):
+        if line.startswith("==> "):
+            start = idx
+        elif start is not None and (red := _GATE_RED_RE.match(line)) and lines[start].startswith(f"==> {red.group(1)} "):
+            body = [ln for ln in lines[start + 1:idx] if ln.strip() and not _is_ignored_log_noise(ln)]
+            if not any(_SUITE_FAILURE_RE.search(ln) or _CASE_FAILURE_RE.search(ln) for ln in body):
+                blocks.append((line, body))
+            start = None
+    if not blocks:
+        return []
+    share = max(3, max_lines // len(blocks))
+    out: list[str] = []
+    for red_line, body in blocks:
+        picked: list[int] = []
+        for idx, line in enumerate(body):
+            if _RUNNER_FAILURE_RE.search(line):
+                picked += [n for n in range(idx, min(len(body), idx + 6)) if n not in picked]
+        text = [body[n] for n in picked] or body[-(share - 1):]
+        out += [red_line, *text[:share - 1]]
+    return out[:max_lines]
+
+
 def extract_evidence_failures(evidence_ref: Any, *, job_id: Any = None, max_lines: int = 25) -> list[str]:
     """Read up to `max_lines` relevant failure lines from `<evidence_dir>/run.log`."""
     log_file = _resolve_evidence_run_log(evidence_ref, job_id=job_id)
@@ -588,8 +623,10 @@ def extract_evidence_failures(evidence_ref: Any, *, job_id: Any = None, max_line
     except OSError:
         return []
     raw_lines = [_clean_log_line(ln) for ln in raw.splitlines()]
-    out: list[str] = []
-    seen: set[str] = set()
+    out: list[str] = _unnamed_gate_failures(raw_lines, max_lines)
+    seen: set[str] = set(out)
+    if len(out) >= max_lines:
+        return out
     # Pass 1A: suite-level FAIL / TSC / census / grant anchors first so failing file paths
     # never get starved by earlier case bullets; Pass 1B: case-level `● ` bullets.
     for anchor_re in (_SUITE_FAILURE_RE, _CASE_FAILURE_RE):
@@ -603,7 +640,7 @@ def extract_evidence_failures(evidence_ref: Any, *, job_id: Any = None, max_line
                 cand = raw_lines[pos]
                 if not cand.strip() or _is_ignored_log_noise(cand):
                     continue
-                if pos > idx and cand.startswith("PASS "):
+                if pos > idx and cand.startswith(("PASS ", "==> ")):
                     break
                 if cand not in seen:
                     seen.add(cand)
