@@ -356,8 +356,14 @@ def detect_exhaustion(
             auth_reprobe=is_auth,
         )
 
-    # Pass 3: raw provider sign-in failure in harness output before AGENT_TEXT_MARKER.
-    if AUTH_SIGNIN_RE.search(harness):
+    # Pass 3: raw provider sign-in failure of a process that FAILED. Review findings use the same words
+    # ("an unauthenticated caller"), and they carry no exit code.
+    if exit_code is not None or exit_match:
+        failed_text = harness
+    else:
+        failed_text = "\n".join(line for line in harness.splitlines()
+                                if (m := _DETAIL_EXIT.search(line)) and m.group("code") != "0")
+    if AUTH_SIGNIN_RE.search(failed_text):
         return ExhaustionEvent(
             provider=prov,
             model=mod,

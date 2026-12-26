@@ -129,6 +129,27 @@ class ExhaustionDetectorTests(unittest.TestCase):
                     exhaustion.detect_exhaustion(detail, provider="claude", model="claude-opus-5-5")
                 )
 
+    def test_review_findings_about_sign_in_are_not_a_provider_outage(self) -> None:
+        """R02-B2a, 2026-12-26: "unauthenticated" in a finding gave five free review rounds on one commit."""
+        for detail in (
+            "review-cascade: HIGH: the route answers an unauthenticated caller with 200",
+            "security: HIGH: no test covers a login required redirect\ntest-audit: the page says please sign in",
+        ):
+            with self.subTest(detail=detail):
+                self.assertIsNone(exhaustion.detect_exhaustion(detail))
+                self.assertFalse(sup_mod._is_session_outage(detail))
+
+    def test_a_failed_process_that_asks_for_sign_in_is_an_outage(self) -> None:
+        for detail, code in (
+            ("Please sign in to Google Antigravity (exit 1)", None),
+            ("Please sign in to Google Antigravity", 1),
+            ("review-cascade: Please sign in to continue (exit 1)\nsecurity: HIGH: a finding", None),
+        ):
+            with self.subTest(detail=detail):
+                ev = exhaustion.detect_exhaustion(detail, provider="agy", exit_code=code)
+                self.assertIsNotNone(ev)
+                self.assertTrue(ev.auth_reprobe)
+
 
 class PersistentCooldownAndCascadeStatusTests(unittest.TestCase):
     def test_snapshot_and_restore_survives_restart_and_drops_expired(self) -> None:
