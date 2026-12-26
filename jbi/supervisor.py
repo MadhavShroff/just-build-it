@@ -320,6 +320,26 @@ SUMMARY_FAILURE_MARKERS: tuple[str, ...] = (
 _SUMMARY_TS_RE = re.compile(r"\bTS\d+:")
 
 
+# The header of a jest diff. The values that differ stand under it, out of reach of the context lines.
+_JEST_DIFF_HEAD_RE = re.compile(r"^\s*- Expected\s+- \d+\s*$")
+_JEST_DIFF_VALUE_RE = re.compile(r"^\s*[-+]\s")
+JEST_DIFF_MAX_LINES = 60
+
+
+def _jest_diff_lines(lines: list[str]) -> set[int]:
+    """The indices of the changed values in each jest diff, up to its stack trace."""
+    found: set[int] = set()
+    for i, line in enumerate(lines):
+        if not _JEST_DIFF_HEAD_RE.match(line):
+            continue
+        for j in range(i, min(len(lines), i + JEST_DIFF_MAX_LINES)):
+            if re.match(r"\s*(?:at |\d+ \||> \d+ \||● )", lines[j]):
+                break
+            if _JEST_DIFF_VALUE_RE.match(lines[j]):
+                found.add(j)
+    return found
+
+
 def _is_summary_failure_line(line: str) -> bool:
     return any(marker in line for marker in SUMMARY_FAILURE_MARKERS) or bool(_SUMMARY_TS_RE.search(line))
 
@@ -348,7 +368,8 @@ def _summarize_findings(detail: str, max_lines: int = 100) -> list[str]:
     kept = head_indices | tail_indices
     budget = max(0, max_lines - len(kept))
     if budget > 0:
-        matches = [i for i, line in enumerate(raw_lines) if _is_summary_failure_line(line)]
+        diffs = _jest_diff_lines(raw_lines)
+        matches = [i for i, line in enumerate(raw_lines) if i in diffs or _is_summary_failure_line(line)]
         with_context = sorted({
             j for i in matches for j in range(max(0, i - 2), min(n, i + 3))
             if j not in kept
