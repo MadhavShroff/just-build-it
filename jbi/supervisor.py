@@ -941,6 +941,18 @@ def _anchor_gap_patterns(worktree: Path, patterns: Iterable[str], owns: Iterable
     return out
 
 
+def _is_new_file_path(root: Path, rel: str) -> bool:
+    """True when a diagnosis may add `rel` as a new file of any type: inside an existing part of the
+    repository, with no hidden directory and no symlink on the way (2026-12-26: D09-B5b needed two font files)."""
+    parts = rel.split("/")
+    if len(parts) < 2 or any(p in ("", "..") or p.startswith(".") for p in parts) or "node_modules" in parts:
+        return False
+    if (root / rel).exists() or (root / rel).is_symlink() or not (root / parts[0]).is_dir():
+        return False
+    return not any((root / "/".join(parts[:i])).is_symlink() or (root / "/".join(parts[:i])).is_file()
+                   for i in range(1, len(parts)))
+
+
 def _resolve_gap_files(worktree: Path, patterns: Iterable[str], owns: Iterable[str] = ()) -> tuple[list[str], list[str]]:
     """Expand gap patterns against the worktree.
 
@@ -1701,6 +1713,9 @@ class Supervisor:
         refused += [p for p in wanted if p not in exact]
         later = self._created_by_other_tasks(tid, worktree, refused)
         refused = [p for p in refused if p not in later]
+        created = [p for p in refused if not _is_protected_infra_path(p) and "*" not in p
+                   and _is_new_file_path(Path(worktree).resolve(), p)]
+        files, refused = [*files, *created], [p for p in refused if p not in created]
         guidance += [f"GUIDANCE: do not create {p}: task {other} creates it. Leave it out." for p, other in later.items()]
         if refused:
             # The request shows ten lines. The task keeps every guidance line for the next attempt.
@@ -7503,9 +7518,30 @@ class Supervisor:
         return normalized
 
     def send_message(self, target: str, text: str, all_sessions: bool = False) -> None:
-        for message in self.tracking.send(target, text, all_sessions=all_sessions):
-            self.tracking.message_receipt(message["id"], "sent", "recorded for the agent")
-            self.store.log("message", f"Message accepted for {message['target']}", target=message["target"])
+        """Send to a live agent by its session name or its task id, or to every live agent.
+
+        Raises ValueError when no live agent can read it. Only an implementer of the Claude CLI keeps its
+        input open; any other agent gets the message when the next session of its task starts."""
+        everyone = all_sessions or target == "all"
+        live = {s.task: s for s in self._live_sessions() if everyone or target in (s.sid, s.task)}
+        leases = {row["task_id"]: row["session_id"] for row in self.tracking.fleet()["leases"]
+                  if row["released_at"] is None and row["task_id"] in live}
+        if not leases:
+            raise ValueError(f"no live agent for {target}. Use task.amend for the next attempt of a task")
+        for tid, session_id in leases.items():
+            for message in self.tracking.send(session_id, text):
+                self.tracking.message_receipt(message["id"], "sent", "recorded for the agent")
+            self.store.log("message", f"Message accepted for {tid} ({live[tid].role})", target=tid)
+
+    def tell_implementer(self, tid: str, text: str) -> bool:
+        """Send one message to the live implementer of a task. False when no implementer works on it."""
+        if not any(s.task == tid and s.role == "implement" for s in self._live_sessions()):
+            return False
+        try:
+            self.send_message(tid, text)
+        except ValueError:
+            return False
+        return True
 
 
     def _refresh_review_lanes_for_task(self, task_doc: dict) -> None:

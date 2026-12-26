@@ -183,6 +183,16 @@ class C1Fixture(unittest.TestCase):
 class SymbolicJobTest(C1Fixture):
     """C1: a queued pr-<N> handover is pending, never a failed handover."""
 
+    def test_c1_an_old_red_run_does_not_hide_a_merge(self):
+        """2026-12-26: `job pr-1255` showed the red run that the CI service ran again, after the merge."""
+        result = _handover(self.head, self.base)
+        self.job_script["pr-42"] = f"prs: #42@{self.head[:9]}\nfinished x\nverdict RED  failed gates: tangram-ui\n"
+        with self.assertRaisesRegex(CIAdapterError, "has no green verdict"):
+            self.adapter.confirm_merge(self.repo, result)
+        squash = self._merge_on_origin()
+        self.pr_state = {"state": "MERGED", "headRefOid": self.head, "mergeCommit": {"oid": squash}}
+        self.assertEqual(self.adapter.confirm_merge(self.repo, result)["squash_sha"], squash)
+
     def test_queued_pr_job_is_pending_not_an_error(self):
         result = _handover(self.head, self.base)
         self.assertTrue(self.adapter.pending(self.repo, result),

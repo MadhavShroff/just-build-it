@@ -8,6 +8,7 @@ and returns at once. Model calls run on a worker thread and show progress in
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 import traceback
@@ -546,6 +547,10 @@ class Engine:
         if self.runtime and self.store.read("/run/phase") == "execute":
             if task.get("waits_for") == "change spec" and task.get("status") == "paused":
                 self.runtime.control(payload["task"], "retry")
+            tell = getattr(self.runtime, "tell_implementer", None)
+            if tell is not None:                        # a live agent read its brief before this change
+                tell(payload["task"], f"The task changed while you work. Reason: {reason}\n" + "\n".join(
+                    f"New {k}: {json.dumps(payload[k], ensure_ascii=False)}" for k in fields))
             self.runtime.wake()
 
     def _task_add(self, ctype: str, payload: dict) -> None:
@@ -680,8 +685,11 @@ class Engine:
             self.runtime.answer(payload["request"], payload["answer"])
 
     def _message_send(self, ctype: str, payload: dict) -> None:
-        self._require_runtime().send_message(payload["target"], payload["text"],
-                                             bool(payload.get("all_sessions", False)))
+        try:
+            self._require_runtime().send_message(payload["target"], payload["text"],
+                                                 bool(payload.get("all_sessions", False)))
+        except ValueError as error:
+            raise ProtocolError("conflict", str(error), field="target") from error
 
     # ---- accounts ----------------------------------------------------------------------
 

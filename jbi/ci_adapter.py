@@ -443,6 +443,13 @@ class CIAdapter:
             if not hotfix_ok:
                 raise CIAdapterError(f"job {job} does not name PR #{number} at head {head[:9]}")
         if not re.search(r"verdict\s+GREEN\b", text):
+            if PR_JOB_RE.match(job):
+                # `pr-<N>` names no single run, so it can show an old red run of a pull request that merged
+                # (2026-12-26: #1255 merged after a second run, and JBI recorded a failure).
+                try:
+                    return self._confirm_symbolic_merge(repo, result, job, tracking)
+                except CIAdapterError:
+                    pass
             detail_lines = [f"job {job} has no green verdict"]
             for line in text.splitlines():
                 stripped = line.rstrip()

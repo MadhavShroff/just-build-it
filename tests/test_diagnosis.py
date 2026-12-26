@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from jbi import briefs, ci_adapter as ci_mod, rigor, worktrees as wt
+from jbi import briefs, ci_adapter as ci_mod, rigor, supervisor, worktrees as wt
 from jbi.store import Changes
 from tests.test_fast_parallel_gates import RunFixture, task
 
@@ -114,6 +114,17 @@ class Diagnosis(RunFixture):
         self.assertIn("b.ts", doc["owns"])
         self.assertNotIn("cases.json", doc["owns"])
         self.assertTrue(any("do not create cases.json: task z creates it" in f for f in doc["findings"]))
+
+    def test_a_new_file_of_any_type_is_added_and_a_hidden_or_linked_path_is_not(self):
+        sup = self.start(FIX + "\nOWNS [src/fonts/inter.woff2]: the worker needs the font")
+        (self.tree / "src").mkdir(exist_ok=True)
+        sup._open_request("a", 8, ["test b failed"])
+        self.diagnose(sup)
+        self.assertEqual((self.doc()["status"], self.store.read("/requests") or {}), ("ready", {}))
+        self.assertIn("src/fonts/inter.woff2", self.doc()["owns"])
+        (self.tree / "link").symlink_to("/tmp")
+        for bad in ("link/x.woff2", ".jbi/x.json", "nowhere/x.woff2", "top.woff2", "src/../../x", "b.ts/x"):
+            self.assertFalse(supervisor._is_new_file_path(self.tree, bad), bad)
 
     def test_a_question_about_a_path_keeps_all_the_guidance(self):
         lines = "\n".join(f"GUIDANCE: cause {n}" for n in range(12))

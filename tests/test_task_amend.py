@@ -33,6 +33,17 @@ class TaskAmendTest(unittest.TestCase):
         self.assertEqual(rec[0]["before"]["done_criteria"], ["Both Astra reviews pass."])
         self.assertIn("Opus", rec[0]["reason"])
 
+    def test_a_live_implementer_hears_of_the_change(self):
+        from types import SimpleNamespace
+        from jbi.store import Changes
+        told = []
+        self.store.commit("run.phase", Changes().replace("run", "phase", "execute"))
+        self.engine.runtime = SimpleNamespace(tell_implementer=lambda *a: told.append(a), wake=lambda: None)
+        self.send({"reason": "the old line was wrong", "spec_details": ["Use the real loader."]})
+        self.assertEqual(told[0][0], "T1")
+        self.assertIn("the old line was wrong", told[0][1])
+        self.assertIn("Use the real loader.", told[0][1])
+
     def test_amend_needs_a_reason_and_a_field(self):
         from jbi.protocol import ProtocolError
         with self.assertRaises(ProtocolError):

@@ -192,3 +192,23 @@ def test_the_place_comes_from_the_service_text(tmp_path: Path, text: str, want: 
     adapter = ci_mod.CIAdapter()
     adapter._service = lambda repo, verb, args: {"type": "data", "text": text}
     assert adapter.place(tmp_path, 7) == want
+
+
+def test_a_message_reaches_the_lease_of_a_live_agent_or_is_refused(world) -> None:
+    """2026-12-26: the name that `jbi status` shows is not the name of the lease, so each message failed."""
+    sup = world.sup
+    sup._task_lease("T1", world.tree)
+    lease = next(r for r in sup.tracking.fleet()["leases"] if r["task_id"] == "T1")
+    sup._live_sessions = lambda: []
+    with pytest.raises(ValueError, match="no live agent for T1"):
+        sup.send_message("T1", "x")
+    assert sup.tell_implementer("T1", "x") is False
+    live = SimpleNamespace(task="T1", role="implement", sid="s-T1-implement-1")
+    sup._live_sessions = lambda: [live]
+    for target in ("s-T1-implement-1", "T1", "all"):
+        sup.send_message(target, f"to {target}")
+    assert sup.tell_implementer("T1", "the spec changed") is True
+    texts = [m["text"] for m in sup.tracking.pending_messages(lease["session_id"])]
+    assert texts == ["to s-T1-implement-1", "to T1", "to all", "the spec changed"]
+    live.role = "review-cascade"
+    assert sup.tell_implementer("T1", "x") is False

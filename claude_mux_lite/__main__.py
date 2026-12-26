@@ -126,6 +126,10 @@ def quality_findings(spec: dict) -> list[str]:
         return []
 
 
+MESSAGE_TAIL = ("\n\nUse this message in the work of this session. Then end with your complete receipt, "
+                "in the form that the brief gives.")
+
+
 def user_event(text: str) -> str:
     """One user message in the stream-json input form of the CLI."""
     return json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n"
@@ -595,7 +599,7 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
         killed = ""
         quality_rounds = earlier_turns = 0
         earlier_usage = Usage()
-        next_reap = time.monotonic() + 2.0
+        next_reap = next_inbox = time.monotonic() + 2.0
         while True:
             if stop_sig:
                 killed = "signal"
@@ -606,6 +610,12 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
             if reaper_set and time.monotonic() >= next_reap:
                 _reap_adopted(keep)                      # a dead orphan of the CLI tree is never left a zombie
                 next_reap = time.monotonic() + 2.0
+            if inbox and check_receipt and final_event is None and time.monotonic() >= next_inbox:
+                # The CLI reads stdin between two tool calls, so a message reaches an agent that works.
+                more, more_ids = inbox.take()
+                if more and stream.send(user_event(more + MESSAGE_TAIL), last=False):
+                    inbox.ack(more_ids)
+                next_inbox = time.monotonic() + 2.0
             try:
                 line = stream.read(0.5)
             except queue.Empty:
@@ -645,6 +655,9 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
                 if isinstance(rate.get("rateLimitType"), str):
                     windows[rate["rateLimitType"]] = rate
             elif kind == "result":
+                if final_event is not None:             # a late message got its own answer after the last one
+                    earlier_usage = add_usage(earlier_usage, _cli_usage(final_event.get("usage")))
+                    earlier_turns += int(final_event.get("num_turns") or 0)
                 final_event = event
                 if not check_receipt:
                     continue

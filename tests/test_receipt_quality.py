@@ -6,6 +6,7 @@ import stat
 import subprocess
 import sys
 import textwrap
+import threading
 
 import tests.test_claude_cli_transport as cli_t
 import tests.test_claude_mux_lite as lite
@@ -73,6 +74,35 @@ class CliSession(cli_t.CliBase):
         self.assertIn("--input-format", argv)
         usage = json.loads((self.tmp / "state" / "usage.json").read_text())
         self.assertEqual((usage["input_tokens"], usage["turns"]), (20, 2), "both answers count")
+
+
+    def test_a_message_reaches_the_cli_while_it_works(self):
+        script, log = self.tmp / "fake-claude", self.tmp / "turns.json"
+        script.write_text(textwrap.dedent(f"""\
+            #!{sys.executable}
+            import json, sys
+            turns = [json.loads(sys.stdin.readline())["message"]["content"]]
+            print(json.dumps({{"type": "assistant", "message": {{"id": "1", "content": []}}}}), flush=True)
+            turns.append(json.loads(sys.stdin.readline())["message"]["content"])
+            for n in (1, 2):
+                print(json.dumps({{"type": "result", "result": {PASS!r}, "num_turns": 1,
+                                  "usage": {{"input_tokens": 10, "output_tokens": 1}}}}), flush=True)
+            json.dump(turns, open({str(log)!r}, "w"))
+            """))
+        script.chmod(script.stat().st_mode | stat.S_IEXEC)
+        base = subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout
+        spec, path = self.cli_spec(quality_base=base.strip())
+        timer = threading.Timer(3, lambda: self.tracking.send("s1", "the spec changed", sender="operator"))
+        timer.start()
+        self.addCleanup(timer.cancel)
+        done = self.run_main(path, script)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        turns = json.loads(log.read_text())
+        self.assertNotIn("the spec changed", turns[0])
+        self.assertIn("the spec changed", turns[1])
+        self.assertEqual(self.tracking.pending_messages("s1"), [])
+        usage = json.loads((self.tmp / "state" / "usage.json").read_text())
+        self.assertEqual(usage["input_tokens"], 20, "both answers count")
 
 
 class SpecNamesTheBase(RunFixture):
