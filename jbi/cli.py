@@ -1408,6 +1408,33 @@ def _model_snapshot_dict(snap: dict) -> dict:
 REVIEW_ROLES = ("review", "security", "test-audit", "methodology-audit", "dry-run")
 
 
+def _paused_in_cascades(snap: dict) -> list[tuple[str, dict]]:
+    """The cascade models that an operator pause keeps out, with the pause record.
+
+    A model update keeps an operator pause. On 2026-12-26 a pause that was set three days
+    earlier hid the only fallback model, and every run stopped when the first model hit its limit.
+    """
+    cooldowns = snap.get("cooldowns") or {}
+    entries = list(snap.get("provider_cascade") or [])
+    for cascade in (snap.get("role_cascades") or {}).values():
+        entries.extend(cascade or [])
+    found: dict[str, dict] = {}
+    for entry in entries:
+        provider = str(entry.get("provider") or "").strip().lower()
+        for lane in (f"{provider}/{entry['model']}" if entry.get("model") else provider, provider):
+            meta = cooldowns.get(lane)
+            if isinstance(meta, dict) and meta.get("scheduled"):
+                found.setdefault(lane, meta)
+    return sorted(found.items())
+
+
+def _print_paused(snap: dict) -> None:
+    for lane, meta in _paused_in_cascades(snap):
+        print(f"  WARNING: {lane} is in a cascade but PAUSED until {meta.get('reset_at')} "
+              f"({meta.get('reason') or 'no reason given'}). It takes no work. "
+              f"Resume it with: jbi provider resume {lane}")
+
+
 def _model_command(args: argparse.Namespace) -> int:
     """Inspect or live-update the active models for one DAG or all live DAGs seamlessly."""
     tokens = [str(t).strip() for t in (getattr(args, "cascade", None) or []) if str(t).strip()]
@@ -1468,6 +1495,7 @@ def _model_command(args: argparse.Namespace) -> int:
                 )
                 label = row.get("name") or row.get("run_id") or "run"
                 print(f"{label} ({row.get('run_id')}): cascade=[{casc_s}] | implement={act_s} | review={rev_s}")
+                _print_paused(row)
         return 0
 
     targets = _resolve_live_targets(
@@ -1510,6 +1538,8 @@ def _model_command(args: argparse.Namespace) -> int:
             "implement_active": info["implement_active"],
             "review_active": info["review_active"],
             "quota_pause": info["quota_pause"],
+            "cooldowns": info["cooldowns"],
+            "paused_in_cascades": [lane for lane, _meta in _paused_in_cascades(info)],
         })
 
     if getattr(args, "json", False):
@@ -1531,6 +1561,7 @@ def _model_command(args: argparse.Namespace) -> int:
             drain_note = "no-drain" if getattr(args, "no_drain", False) else "WIP-safe live drain"
             print(f"Updated {row['name']} ({row['run_id']}){mode_note}: cascade=[{casc_s}] | "
                   f"implement={act_s} | review={rev_s} ({drain_note})")
+            _print_paused(row)
     return 0
 
 
