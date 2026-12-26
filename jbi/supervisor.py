@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Iterable
 
 from . import (
+    gc as gc_mod,
     agents,
     briefs,
     ci_adapter as ci_mod,
@@ -7320,8 +7321,19 @@ class Supervisor:
         if job.task in self._merge_done:
             self._merge_done[job.task].set()
         self._emit_task_terminal_metrics(job.task, "merged")
+        self._drop_merged_refs(job.task)
         self._progress()
         self.wake()
+
+    def _drop_merged_refs(self, tid: str) -> None:
+        """Remove the parked and saved refs of a merged task. A failure never undoes the merge."""
+        try:
+            dropped = gc_mod.drop_merged_task_refs(self.repo, tid, self.run_dir.parent, self.run_dir)
+        except Exception as error:
+            self.store.log("lease", f"{tid}: merged refs cleanup warning: {error}", task=tid)
+            return
+        if dropped:
+            self.store.log("lease", f"{tid}: removed {len(dropped)} parked or saved refs after the merge", task=tid)
 
     def _emit_task_terminal_metrics(self, tid: str, outcome: str) -> None:
         """Fire deterministic (+ optional post-completion LLM) metrics dossier trigger for `tid`."""

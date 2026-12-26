@@ -48,6 +48,36 @@ def _active_container_leases(docker: str | None) -> tuple[set[str], set[str]]:
     return leases, images
 
 
+def drop_merged_task_refs(repo: Path, tid: str, runs_root: Path, this_run: Path | None = None) -> list[str]:
+    """Delete the parked branches and the saved-work refs of a task that merged. Return the deleted refs.
+
+    Both kinds of ref protect work that is not in the base yet. After the merge they protect nothing, and
+    nothing else removed them (2026-12-26: 89 saved refs and old parked branches stayed). A live run that
+    has the same task id and did not merge it keeps every ref."""
+    for run_dir in sorted(Path(runs_root).iterdir()) if Path(runs_root).is_dir() else ():
+        fleet_db = run_dir / "fleet.db"
+        if (this_run is not None and run_dir.resolve() == Path(this_run).resolve()) or not fleet_db.is_file():
+            continue
+        if not resume.pid_alive(resume.control_pid(run_dir)):
+            continue
+        con = sqlite3.connect(f"file:{fleet_db}?mode=ro", uri=True)
+        try:
+            row = con.execute("SELECT state FROM tasks WHERE id=?", (tid,)).fetchone()
+        finally:
+            con.close()
+        if row and row[0] != "merged":
+            return []
+    parked = re.compile(rf"^refs/heads/jbi-parked/{re.escape(tid)}-[0-9a-f]{{8,32}}$")
+    dropped: list[str] = []
+    for line in wt.git(repo, "for-each-ref", "--format=%(objectname) %(refname)",
+                       "refs/heads/jbi-parked/", f"{wt.SAVED_REFS}/{tid}/", check=False).splitlines():
+        sha, ref = line.split(" ", 1)
+        if ref.startswith(f"{wt.SAVED_REFS}/{tid}/") or parked.match(ref):
+            wt.git(repo, "update-ref", "-d", ref, sha)
+            dropped.append(ref)
+    return dropped
+
+
 def run_gc(
     *,
     repo: Path | None = None,
@@ -65,6 +95,7 @@ def run_gc(
         "dry_run": dry_run,
         "merged_worktrees_removed": [],
         "parked_refs_removed": [],
+        "saved_refs_removed": [],
         "service_dirs_removed": [],
         "ephemeral_runs_removed": [],
         "jbi_build_images_removed": [],
@@ -190,6 +221,13 @@ def run_gc(
                 if wt.head(repo_path, f"refs/heads/{short}") is None:
                     summary["parked_refs_removed"].append(short)
 
+        for ref in wt.git(repo_path, "for-each-ref", "--format=%(refname)", f"{wt.SAVED_REFS}/", check=False).splitlines():
+            if ref.removeprefix(f"{wt.SAVED_REFS}/").split("/")[0] not in safe_merged:
+                continue
+            if not dry_run:
+                wt.git(repo_path, "update-ref", "-d", ref, check=False)
+            summary["saved_refs_removed"].append(ref)
+
     # 5. Docker cleanup: stale jbi-svc-build-* images, dangling images, and 64-hex anonymous dangling volumes
     if docker:
         try:
@@ -256,6 +294,7 @@ def run_cli(args) -> int:
         print(f"JBI {mode} Summary:")
         print(f"  Merged worktrees removed : {len(res['merged_worktrees_removed'])}")
         print(f"  Merged parked refs removed: {len(res['parked_refs_removed'])}")
+        print(f"  Merged saved refs removed : {len(res['saved_refs_removed'])}")
         print(f"  Service snapshot dirs    : {len(res['service_dirs_removed'])}")
         print(f"  Ephemeral preview runs   : {len(res['ephemeral_runs_removed'])}")
         print(f"  Stale JBI build images   : {len(res['jbi_build_images_removed'])}")
