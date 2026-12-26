@@ -12,6 +12,7 @@ import fcntl
 import json
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +26,9 @@ DEFAULT_MODEL_CAPS: dict[str, int] = {
     "anthropic-glm-5-3": 6,
     "anthropic-glm-5-3-flash": 6,
 }
+
+WAIT_LIVE_SEC = 30.0        # a waiter that did not ask for this long no longer holds its place
+WAIT_KEEP_SEC = 3600.0      # a waiter that comes back in this time, for example after a restart, keeps its place
 
 _SAFE_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 
@@ -178,6 +182,9 @@ class ModelSlotPool:
         if entry is None:
             return ModelSlotLease(provider=provider, model=model, slot=None, fd=None, path=None)
         canon_key, cap = entry
+        ahead = self._waiters_ahead(canon_key, run_id, task_id)
+        if ahead and self._free_slots(canon_key, cap) <= ahead:
+            return None                     # each free slot belongs to a task that waits longer
         try:
             self.slots_dir.mkdir(parents=True, exist_ok=True)
         except OSError:
@@ -236,11 +243,82 @@ class ModelSlotPool:
         (no check-then-acquire TOCTOU race). Returns `(index, lease)` for the first candidate
         with a free slot (or no cap), or `None` when every candidate is currently at cap.
         """
+        candidates = list(candidates)
         for idx, (provider, model) in enumerate(candidates):
             lease = self.try_acquire(provider, model, task_id=task_id, run_id=run_id, role=role)
             if lease is not None:
+                self._leave_line(run_id, task_id)
                 return idx, lease
+        for key in {e[0] for p, m in candidates if (e := self.cap_for(p, m, role)) is not None}:
+            self._join_line(key, run_id, task_id)
         return None
+
+    # The waiting line. Without it each waiter polled for a free slot and the winner was chance: S04-B3b waited
+    # for four hours while later tasks took the one Qwen slot twice (2026-12-27).
+    def _line_dir(self, key: str) -> Path:
+        return self.slots_dir / "waiting" / _safe_key(key)
+
+    @staticmethod
+    def _ticket_name(run_id: str, task_id: str) -> str:
+        return f"{_safe_key(run_id)}__{_safe_key(task_id)}.json"
+
+    @staticmethod
+    def _ticket(path: Path) -> tuple[float, float] | None:
+        """Return (start of the wait, age of the last request) or None for a missing or damaged ticket."""
+        try:
+            return float(json.loads(path.read_text(encoding="utf-8"))["since"]), time.time() - path.stat().st_mtime
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def _join_line(self, key: str, run_id: str, task_id: str) -> None:
+        if not task_id:
+            return
+        path = self._line_dir(key) / self._ticket_name(run_id, task_id)
+        old = self._ticket(path)
+        try:
+            if old is not None and old[1] < WAIT_KEEP_SEC:
+                os.utime(path)
+                return
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f"{path.name}.tmp{os.getpid()}-{threading.get_ident()}")
+            tmp.write_text(json.dumps({"since": time.time(), "run": run_id, "task": task_id}), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def _leave_line(self, run_id: str, task_id: str) -> None:
+        if task_id:
+            for path in (self.slots_dir / "waiting").glob(f"*/{self._ticket_name(run_id, task_id)}"):
+                path.unlink(missing_ok=True)
+
+    def _waiters_ahead(self, key: str, run_id: str, task_id: str) -> int:
+        if not task_id:
+            return 0
+        own_path = self._line_dir(key) / self._ticket_name(run_id, task_id)
+        own = self._ticket(own_path)
+        mine = (own[0] if own is not None and own[1] < WAIT_KEEP_SEC else time.time(), own_path.name)
+        ahead = 0
+        for path in self._line_dir(key).glob("*.json"):
+            other = self._ticket(path) if path.name != own_path.name else None
+            ahead += other is not None and other[1] < WAIT_LIVE_SEC and (other[0], path.name) < mine
+        return ahead
+
+    def _free_slots(self, key: str, cap: int) -> int:
+        free = 0
+        for idx in range(cap):
+            try:
+                fd = os.open(str(self.slots_dir / f"{_safe_key(key)}-{idx}.lock"), os.O_RDWR)
+            except OSError:
+                free += 1                   # no lock file: nobody took this slot yet
+                continue
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)      # shared: two probes do not disturb each other
+                free += 1
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+        return free
 
     def snapshot(self) -> dict[str, dict[str, Any]]:
         """Probe lockfiles non-blockingly and return {key: {cap, held, holders}}."""
