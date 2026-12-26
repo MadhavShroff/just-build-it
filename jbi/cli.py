@@ -1538,7 +1538,7 @@ def _model_command(args: argparse.Namespace) -> int:
             "implement_active": info["implement_active"],
             "review_active": info["review_active"],
             "quota_pause": info["quota_pause"],
-            "cooldowns": info["cooldowns"],
+            "cooldowns": info.get("cooldowns") or {},
             "paused_in_cascades": [lane for lane, _meta in _paused_in_cascades(info)],
         })
 

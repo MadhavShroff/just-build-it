@@ -1337,6 +1337,7 @@ class Supervisor:
             self.cooldowns.restore(saved_cooldowns)
         self._persisted_cooldowns_sig: str = ""
         self.model_slots = model_slots.ModelSlotPool()
+        self._reserved_slots: dict[str, tuple[str, models.Choice, model_slots.ModelSlotLease]] = {}
         raw_pool = store.read("/config/provider_pool") or []
         self.provider_pool = models.ProviderPool(
             (item.get("provider"), item.get("model"))
@@ -1628,6 +1629,43 @@ class Supervisor:
         if started:
             self.store.log("services", f"{tid}: services up: {', '.join(started)}", task=tid)
         return failed
+
+    def _reserve_model_slot(self, tid: str, stage: rigor.Stage) -> None:
+        """Take the model slot of the next agent stage BEFORE its services start.
+
+        A task that waits for a slot holds no service. On 2026-12-26 one model served every run, and
+        the waiting tasks held up to 14 GB of GATE memory each while CI waited for memory.
+        `_agent_stage` takes the reserved slot. A task with no services waits there as before."""
+        self._drop_reserved_slot(tid)
+        if self.services_config is None or not self._task_services(self.store.read(f"/plan/tasks/{tid}") or {}):
+            return
+        told = False
+        while not self._stopping and not self._is_task_interrupted_by_pause(tid):
+            state = self.store.snapshot()[1]
+            task = ((state.get("plan") or {}).get("tasks") or {}).get(tid) or {}
+            candidates = models.ordered_candidates(
+                state, stage.role, stage=stage.name, task=task, attempts=task.get("attempts", 0),
+                pool=self.provider_pool, cooldowns=self.cooldowns,
+            )
+            if not candidates:
+                return                      # `_agent_stage` reports a cascade with no healthy model
+            acquired = self.model_slots.try_acquire_priority(
+                [(c.provider, c.model) for c in candidates], task_id=tid,
+                run_id=str((state.get("run") or {}).get("id") or ""), role=stage.role,
+            )
+            if acquired is not None:
+                self._reserved_slots[tid] = (stage.name, candidates[acquired[0]], acquired[1])
+                return
+            if not told:
+                told = True
+                self.store.log("services", f"{tid}: waits for a free model slot with no services up", task=tid)
+                self._end_task_services(tid)
+            time.sleep(max(0.02, float(self._slot_poll_interval)))
+
+    def _drop_reserved_slot(self, tid: str) -> None:
+        reserved = getattr(self, "_reserved_slots", {}).pop(tid, None)
+        if reserved is not None:
+            reserved[2].release()
 
     def _own_code_stops_service(self, tid: str, worktree: Path, failed: str) -> bool:
         """True when a service process ended by itself at start and the branch of the task holds changes.
@@ -3889,8 +3927,10 @@ class Supervisor:
                                    f"are resolved: {', '.join(self._unresolved_conflict_files(worktree)[:5])}",
                                    task=tid)
                 elif stage.role != "acceptance":
+                    self._reserve_model_slot(tid, stage)
                     failed = self._start_task_services(tid, worktree)
                     while failed and self._is_transient_gate_refusal(failed) and not self._stopping and not self._is_task_interrupted_by_pause(tid):
+                        self._drop_reserved_slot(tid)       # another task can use the model during this wait
                         self.store.log("services", f"{tid}: waiting for GATE capacity ({failed[:160]})", task=tid)
                         waited = 0.0
                         while waited < self._gate_retry_interval and not self._stopping and not self._is_task_interrupted_by_pause(tid):
@@ -3902,8 +3942,10 @@ class Supervisor:
                         if self._is_task_interrupted_by_pause(tid) or self.store.read(f"/plan/tasks/{tid}/status") == "paused":
                             self._task_update(tid, resume_after=stage_name)
                             return
+                        self._reserve_model_slot(tid, stage)
                         failed = self._start_task_services(tid, worktree)
                     if failed and (self._stopping or "the run is stopping" in failed):
+                        self._drop_reserved_slot(tid)
                         return      # the stop refused the service, not the host; the next start runs the stage again
                     if failed and stage.role == "implement" and self._own_code_stops_service(tid, worktree, failed):
                         # Only the agent can repair its own code, so a retry of the start never helps.
@@ -3913,9 +3955,13 @@ class Supervisor:
                                     f"with the `services` tool: {_clip_middle(failed)}", *findings][:100]
                         failed = None
                     if failed:
+                        self._drop_reserved_slot(tid)
                         self._defer_infra_fault(tid, stage_name, stage.name, "service did not start", failed)
                         return
-                ok, detail, model = self._run_stage(task, stage, level, worktree, findings)
+                try:
+                    ok, detail, model = self._run_stage(task, stage, level, worktree, findings)
+                finally:
+                    self._drop_reserved_slot(tid)           # a stage that ran no agent did not take it
             if tid in self._base_conflict:
                 self._base_conflict.discard(tid)
                 if not ok and not self._stopping:       # no failed attempt: the base moved, not the work
@@ -5280,7 +5326,13 @@ class Supervisor:
         state = self.store.snapshot()[1]
         run_id = str(state.get("run", {}).get("id") or "")
         slot_lease: model_slots.ModelSlotLease | None = None
-        if forced_choice is not None:
+        reserved = getattr(self, "_reserved_slots", {}).pop(tid, None)
+        if reserved is not None and (forced_choice is not None or reserved[0] != stage.name):
+            reserved[2].release()
+            reserved = None
+        if reserved is not None:
+            _name, choice, slot_lease = reserved
+        elif forced_choice is not None:
             slot_lease = self.model_slots.try_acquire(
                 forced_choice.provider, forced_choice.model, task_id=tid, run_id=run_id,
                 role=stage.role,
