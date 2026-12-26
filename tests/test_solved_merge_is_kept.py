@@ -88,3 +88,25 @@ def test_an_abort_always_closes_the_merge(tmp_path: Path) -> None:
     finally:
         store.close()
         sup.tracking.close()
+
+
+def test_the_next_resolver_gets_the_finished_files_of_a_failed_session(tmp_path: Path) -> None:
+    """2026-12-26: S04-B3b solved a merge in 95 minutes and ended at the turn limit. The next session began again."""
+    sup, store, tree, _tip = _setup(tmp_path)
+    try:
+        seen = []
+
+        def agent(task, stage, path, findings, **_kw):
+            seen.append((tree / "src/a.ts").read_text())
+            (tree / "src/a.ts").write_text("export const a = 3;\n")
+            return False, "unproductive read-only spin", "m"
+
+        sup._agent_stage = agent
+        for _ in range(2):
+            ok, _findings = sup._sync_with_origin_base("T1", tree, "develop")
+            assert not ok and not wt.merge_in_progress(tree)
+        assert "<<<<<<<" in seen[0]
+        assert seen[1] == "export const a = 3;\n"
+    finally:
+        store.close()
+        sup.tracking.close()

@@ -6645,7 +6645,9 @@ class Supervisor:
             solved = (not ok and not remaining_markers and tid not in self._guard_failed
                       and briefs.parse_receipt(self._receipt_of(tid)) is not None)
             if (not ok and not solved) or remaining_markers:
-                wt.abort_merge(worktree)
+                # A merge with no marker left is finished work, also when its session failed. Save it as an
+                # interrupted merge, so the next resolver gets the files back (2026-12-26: S04-B3b).
+                wt.abort_merge(worktree, interrupted=not remaining_markers and tid not in self._guard_failed)
                 err_msg = (
                     f"conflict resolver left unresolved markers in {', '.join(remaining_markers)}"
                     if remaining_markers

@@ -2210,11 +2210,17 @@ class LiteHarness(ToolExecutor):
         # (2026-12-24: three reviewers passed 190 turns because only `not owns` bounded them).
         read_only = bool(self.wrap_up_final_turn or not self.owns)
         turns_since_write = 0
+        spin_wrapped = False
         try:
             turn = 0
             while self.max_turns <= 0 or turn < self.max_turns:
                 turn += 1
-                if self.max_turns <= 0 and not read_only and turns_since_write >= 80:
+                # The first time at the limit, one turn with no tools asks for the receipt. A session that had
+                # finished a merge and its acceptance run lost both here (2026-12-26: S04-B3b).
+                spinning = self.max_turns <= 0 and not read_only and turns_since_write >= 80
+                spin_wrap = spinning and not spin_wrapped
+                spin_wrapped = spin_wrapped or spin_wrap
+                if spinning and not spin_wrap:
                     return self._fail(
                         result,
                         f"unproductive read-only spin ({turns_since_write} consecutive turns without editing leased files or emitting a receipt)",
@@ -2229,7 +2235,7 @@ class LiteHarness(ToolExecutor):
                 if self.clock() >= deadline:
                     return self._fail(result, "timeout", last_text, timed_out=True, code=124)
                 readonly_spin_wrap = bool(self.max_turns <= 0 and read_only and turn >= 48)
-                final_wrap_up = readonly_spin_wrap or (
+                final_wrap_up = readonly_spin_wrap or spin_wrap or (
                     self.wrap_up_final_turn and self.max_turns >= 4 and turn == self.max_turns
                 )
                 if self.max_turns <= 0 and not final_wrap_up:
@@ -2328,6 +2334,7 @@ class LiteHarness(ToolExecutor):
                         order = quality_message(self.receipt_check(), last_text, self.task_id)
                         if order:
                             quality_rounds += 1
+                            turns_since_write = 0       # the order is new work, with its own turns
                             self._messages.append({"role": "user", "content": [{"type": "text", "text": order}]})
                             if tracked_prompt_tokens:
                                 tracked_prompt_tokens += max(1, len(order) // 4)

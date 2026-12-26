@@ -867,6 +867,26 @@ class NeonHostAndSandboxRegression(GitFence):
             with self.assertRaises(OSError):            # a short poll still runs
                 harness._t_bash({"command": "sleep 5; curl -s localhost"}, harness.clock() + 500)
 
+    def spin(self, last):
+        t = Script(*[reply(use(f"r{i}", "read_file", path="src/a.py")) for i in range(80)], last)
+        h = LiteHarness(workdir=self.work, model="m", task_id="t1", tracking=self.tr, owns=("src",),
+                        transport=t, max_turns=0)
+        return h.run("do it"), t
+
+    def test_a_session_at_the_spin_limit_gets_one_turn_for_its_receipt(self):
+        """2026-12-26: S04-B3b finished a merge and its acceptance, then lost both at turn 80."""
+        done = "BRIEF t1 | uncommitted | PASS\nPROOF: exit 0"
+        result, t = self.spin(reply(text(done)))
+        self.assertEqual((result.exit_code, result.final_text), (0, done))
+        self.assertFalse(t.payloads[-1].get("tools"))                    # the last turn cannot call a tool
+        self.assertIn("Emit your complete", json.dumps(t.payloads[-1]["messages"][-1]))
+
+    def test_a_session_that_still_calls_tools_at_the_spin_limit_fails(self):
+        result, t = self.spin(reply(use("x", "read_file", path="src/a.py")))
+        self.assertEqual(result.exit_code, 2)
+        self.assertIn("unproductive read-only spin", result.final_text)
+        self.assertEqual(len(t.payloads), 81)
+
     def test_sleep_seconds_reads_only_real_sleep_commands(self):
         self.assertEqual(H.sleep_seconds("sleep 90; vmstat && sleep 2m"), 210)
         self.assertEqual(H.sleep_seconds("for i in 1 2; do sleep 30; done"), 30)
