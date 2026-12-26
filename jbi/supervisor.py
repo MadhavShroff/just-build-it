@@ -1691,6 +1691,10 @@ class Supervisor:
             if not told:
                 told = True
                 self.store.log("services", f"{tid}: waits for a free model slot with no services up", task=tid)
+                # The last stage is over. A task that still showed `verifying` here looked busy, and it held back
+                # a restart of its wave for five hours (2026-12-26).
+                if task.get("status") not in ("paused", "failed"):
+                    self._task_update(tid, stage=stage.name, status=STAGE_STATUS.get(stage.role, "verifying"))
                 self._end_task_services(tid)
             time.sleep(max(0.02, float(self._slot_poll_interval)))
 
@@ -7667,7 +7671,7 @@ class Supervisor:
         if not leases:
             raise ValueError(f"no live agent for {target}. Use task.amend for the next attempt of a task")
         for tid, session_id in leases.items():
-            for message in self.tracking.send(session_id, text):
+            for message in self.tracking.send(session_id, text, sender="operator"):
                 self.tracking.message_receipt(message["id"], "sent", "recorded for the agent")
             self.store.log("message", f"Message accepted for {tid} ({live[tid].role})", target=tid)
 

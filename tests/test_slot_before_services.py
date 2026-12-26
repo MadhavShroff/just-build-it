@@ -51,6 +51,21 @@ class SlotBeforeServices(TaskServicesBase):
         self.sup._drop_reserved_slot("T1")
         self.take().release()
 
+    def test_a_waiting_task_shows_the_stage_that_it_waits_for(self):
+        """2026-12-26: a task kept `verifying` after its failed acceptance and held back a restart for hours."""
+        self.sup._task_update("T1", status="verifying", stage="acceptance")
+        other = self.take()
+        waiter = threading.Thread(target=self.sup._reserve_model_slot, args=("T1", STAGE), daemon=True)
+        waiter.start()
+        deadline = time.monotonic() + 10
+        while self.store.read("/plan/tasks/T1/stage") != "implement" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        task = self.store.read("/plan/tasks/T1")
+        other.release()
+        waiter.join(10)
+        self.sup._drop_reserved_slot("T1")
+        self.assertEqual((task["stage"], task["status"]), ("implement", "running"))
+
     def test_the_agent_stage_uses_the_reserved_slot_and_frees_it(self):
         self.sup._reserve_model_slot("T1", STAGE)
         used = []

@@ -208,7 +208,9 @@ def test_a_message_reaches_the_lease_of_a_live_agent_or_is_refused(world) -> Non
     for target in ("s-T1-implement-1", "T1", "all"):
         sup.send_message(target, f"to {target}")
     assert sup.tell_implementer("T1", "the spec changed") is True
-    texts = [m["text"] for m in sup.tracking.pending_messages(lease["session_id"])]
+    pending = sup.tracking.pending_messages(lease["session_id"])
+    assert {m["sender"] for m in pending} == {"operator"}       # a command is not the word of the founder
+    texts = [m["text"] for m in pending]
     assert texts == ["to s-T1-implement-1", "to T1", "to all", "the spec changed"]
     live.role = "review-cascade"
     assert sup.tell_implementer("T1", "x") is False
