@@ -63,6 +63,9 @@ FENCE_DETAIL_MAX_CHARS = 1000
 FENCE_DETAIL_MAX_PATHS = 10
 RECEIPT_LINE = re.compile(r"^BRIEF\s+\S+\s*\|\s*(?:[0-9a-f]{7,64}|uncommitted)\s*\|\s*(?:PASS|FAIL)\s*$")
 PASS_LINE = re.compile(r"^BRIEF\s+\S+\s*\|[^|]*\|\s*PASS\s*$")
+# W04-FX3 spent three sessions of 80 turns with no edit, and each one read the same code again (2026-12-26).
+SPIN_HANDOVER = (" If the work is not finished, report FAIL. The next session sees only this receipt, so state the facts "
+                 "that you proved, and for each open finding the file, the line and the exact edit to make first.")
 QUALITY_ROUNDS = 2          # times that the host rules send an implementer back to work in one session
 COMPACT_PROMPT = (
     "Create a factual technical checkpoint of the work completed in the turns above so execution can continue "
@@ -2255,6 +2258,7 @@ class LiteHarness(ToolExecutor):
                     self._messages.append({"role": "user", "content": [{"type": "text", "text": (
                         "Final turn reached: do not call any more tools. Emit your complete "
                         "BRIEF <task> | <sha-or-uncommitted> | PASS or FAIL receipt now based on the evidence gathered."
+                        + (SPIN_HANDOVER if spin_wrap else "")
                     )}]})
                 elif self._maybe_compact(turn, deadline, tracked_prompt_tokens, last_text):
                     tracked_prompt_tokens = 0

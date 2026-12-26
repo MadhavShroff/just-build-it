@@ -880,6 +880,7 @@ class NeonHostAndSandboxRegression(GitFence):
         self.assertEqual((result.exit_code, result.final_text), (0, done))
         self.assertFalse(t.payloads[-1].get("tools"))                    # the last turn cannot call a tool
         self.assertIn("Emit your complete", json.dumps(t.payloads[-1]["messages"][-1]))
+        self.assertIn("the exact edit to make first", json.dumps(t.payloads[-1]["messages"][-1]))
 
     def test_a_session_that_still_calls_tools_at_the_spin_limit_fails(self):
         result, t = self.spin(reply(use("x", "read_file", path="src/a.py")))
