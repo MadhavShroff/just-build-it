@@ -133,3 +133,17 @@ class Faults(RunFixture):
 
 
 del RunFixture
+
+
+@pytest.mark.parametrize("detail, fault", [
+    ("exit 1\nFAIL a.spec.ts\n  expected 200, got HTTP 429 Too Many Requests", False),
+    ("exit 1\nERROR: HTTP 503 from the test server", False),
+    ("HIGH a.ts:10 the client does not handle rate_limit_error", False),
+    ("The page shows 'HTTP 502' when the pod is down.", False),
+    ("ERROR: HTTP 429: limit\nLast agent text: done", True),
+    ("security: ERROR: HTTP 529: overloaded_error", True),
+    ("upstream said resource_exhausted (exit 1)", True),
+    ("ERROR: max_turns 9 reached\nLast agent text: the API gave HTTP 429 (exit 1)", False),
+])
+def test_only_a_harness_line_is_a_provider_fault(detail: str, fault: bool) -> None:
+    assert sup_mod._transient_provider_error(detail) is fault

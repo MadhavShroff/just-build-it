@@ -137,10 +137,25 @@ REVIEW_NOT_DONE = "review not done: "    # a PASS that is no evidence of a revie
 REVIEW_RERUNS = 2
 
 
+# The host starts the detail of an acceptance run with its exit code.
+_ACCEPTANCE_DETAIL = re.compile(r"exit (?:-?\d+|timeout)\n")
+# A harness failure line, with the name of a parallel gate before it or not.
+_PROVIDER_FAILURE_LINE = re.compile(r"\s*(?:[\w-]+: )?(?:error: |http [45]\d\d\b)")
+
+
 def _transient_provider_error(detail: str) -> bool:
-    """True when a dispatch failed on provider rate-limiting or overload rather than task code."""
-    lower = str(detail).lower()
-    return any(token in lower for token in TRANSIENT_PROVIDER_TOKENS)
+    """True when a dispatch failed on provider rate-limiting or overload rather than task code.
+
+    Test output and review findings can hold the same words ("expected 200, got HTTP 429"). They gave a free
+    run of the stage each time (board row 17126), so only a failure line of the harness counts."""
+    text = str(detail)
+    if _ACCEPTANCE_DETAIL.match(text):
+        return False
+    lines = _harness_text(text).lower().splitlines()
+    exit_match = _DETAIL_EXIT.search(text)
+    if not (exit_match and exit_match.group("code") not in ("0", "None")):
+        lines = [line for line in lines if _PROVIDER_FAILURE_LINE.match(line)]
+    return any(token in line for line in lines for token in TRANSIENT_PROVIDER_TOKENS)
 
 
 def _is_session_outage(detail: str) -> bool:
