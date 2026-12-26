@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from claude_mux_lite import harness as H
@@ -849,6 +850,27 @@ class NeonHostAndSandboxRegression(GitFence):
         self.assertIn("correct", subprocess.run(["git", "-C", str(self.repo), "log", "-1", "--format=%s", "jbi/t1"],
                                                capture_output=True, text=True).stdout)
         self.assertEqual(result.returncode, 0)
+
+    def test_a_session_cannot_hold_its_model_slot_with_sleep(self):
+        """2026-12-26: a session asked for 69 minutes of sleep and held the only local model slot."""
+        harness = LiteHarness(workdir=self.work, model="m", task_id="t1", tracking=self.tr,
+                              owns=("src",), transport=Script(reply(use("b", "bash", command="true"))))
+        ran = []
+        with mock.patch.object(H.subprocess, "Popen", side_effect=lambda *a, **k: ran.append(a) or (_ for _ in ()).throw(OSError("stop"))):
+            for _ in range(2):
+                with self.assertRaises(OSError):
+                    harness._t_bash({"command": "sleep 420; head -1 /proc/loadavg"}, harness.clock() + 500)
+            before = len(ran)
+            with self.assertRaisesRegex(H.ToolError, "840 of its 900 seconds"):
+                harness._t_bash({"command": "sleep 240; vmstat 1 3"}, harness.clock() + 500)
+            self.assertEqual(len(ran), before)          # the refused command never started
+            with self.assertRaises(OSError):            # a short poll still runs
+                harness._t_bash({"command": "sleep 5; curl -s localhost"}, harness.clock() + 500)
+
+    def test_sleep_seconds_reads_only_real_sleep_commands(self):
+        self.assertEqual(H.sleep_seconds("sleep 90; vmstat && sleep 2m"), 210)
+        self.assertEqual(H.sleep_seconds("for i in 1 2; do sleep 30; done"), 30)
+        self.assertEqual(H.sleep_seconds("grep -n 'sleep 500' src/a.ts; echo usleep 900"), 0)
 
     def test_polishing_one_file_does_not_overwrite_a_second_uncommitted_file(self):
         harness = LiteHarness(workdir=self.work, model="m", task_id="t1", tracking=self.tr,

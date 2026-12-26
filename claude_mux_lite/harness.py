@@ -623,6 +623,18 @@ INJECTION_VARS = frozenset({"BASH_ENV", "ENV", "PYTHONSTARTUP", "PYTHONHOME", "P
                             "PERL5OPT", "NODE_OPTIONS", "NODE_PATH", "RUBYOPT", "RUBYLIB", "LD_PRELOAD",
                             "LD_LIBRARY_PATH", "ZDOTDIR"})
 SYSTEM_BIN_PREFIXES = ("/bin/", "/usr/bin/", "/usr/sbin/", "/sbin/", "/usr/games/", "/snap/bin/")
+# A session that sleeps keeps its model slot. On 2026-12-26 the only local implementer asked for 69 minutes of
+# sleep to wait for a quiet host. Short sleeps, such as a poll for a server, do not count.
+SLEEP_BUDGET_SEC = 900
+SLEEP_COUNT_MIN_SEC = 20
+_SLEEP_RE = re.compile(r"(?:^|[;&|(\n]|\bdo\b|\bthen\b)\s*sleep\s+(\d+(?:\.\d+)?)([smh]?)(?=\s|[;&|)]|$)")
+
+
+def sleep_seconds(cmd: str) -> float:
+    """The seconds that the `sleep` commands of one shell command ask for. A loop counts one time."""
+    return sum(float(n) * {"": 1, "s": 1, "m": 60, "h": 3600}[u] for n, u in _SLEEP_RE.findall(cmd))
+
+
 SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ash", "ksh", "mksh", "yash", "csh", "tcsh", "fish",
                     "rbash"})
 # Writers whose execution can put content into a file the same command later runs.
@@ -1859,6 +1871,7 @@ class ToolExecutor:
             raise
         self._finalized = False
         self._shell_rejected: list[str] = []
+        self._slept_sec = 0.0
 
     def _finish(self, result: HarnessResult) -> HarnessResult:
         """Accept only valid owned private commits. Destroy all other private Git operations."""
@@ -1950,6 +1963,14 @@ class ToolExecutor:
         reason = self.guard.check(cmd)
         if reason:
             raise ToolError(f"command refused by the fence: {reason}")
+        asked = sleep_seconds(cmd)
+        if asked >= SLEEP_COUNT_MIN_SEC:
+            if self._slept_sec + asked > SLEEP_BUDGET_SEC:
+                raise ToolError(
+                    f"the command did not run: this session used {self._slept_sec:.0f} of its {SLEEP_BUDGET_SEC} seconds "
+                    "of sleep, and it holds a model slot that other tasks need. Do not wait for a quiet machine. "
+                    "Run the check now, or end with your receipt and state what stops you")
+            self._slept_sec += asked
         wanted = inp.get("timeout_sec")
         wanted = wanted if isinstance(wanted, int) and not isinstance(wanted, bool) and wanted > 0 else 180
         caps = [float(wanted), deadline - self.clock()]
