@@ -713,6 +713,24 @@ class Gate:
         return {str(row.get("id")) for row in finished if isinstance(row, dict)
                 and str(row.get("id")) in wanted and "oom-kill" in str(row.get("verdict") or "")}
 
+    def container_killed(self, jobs: Iterable[str]) -> set[str]:
+        """The container jobs that ended by SIGKILL (exit code 137). JBI asks only for services that it did not stop.
+
+        The kernel counts a container apart from its GATE unit, so GATE reports "exit-code, rc 137" and never
+        "oom-kill". GATE also lists its last ten jobs only and clears the unit, so the journal answers here
+        (2026-12-26: 83 test databases killed at 1 GB in one day, and no fault was reported)."""
+        killed = set()
+        for job in {str(j) for j in jobs}:
+            try:
+                proc = subprocess.run(["journalctl", "--user", "--unit", f"gate-job-{job}.service", "--output", "cat",
+                                       "--no-pager", "--lines", "50"], capture_output=True, text=True,
+                                      stdin=subprocess.DEVNULL, timeout=20)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if "status=137" in (proc.stdout or ""):
+                killed.add(job)
+        return killed
+
     def ci_waits(self) -> bool:
         """True when a CI job waits for capacity. An unreadable GATE says False: then nothing changes."""
         try:
@@ -963,6 +981,9 @@ class ServiceManager:
             try:
                 for name in wanted:
                     spec = config.services[name]
+                    if name in lease.running and lease.running[name].container and not self._alive(lease.running[name]):
+                        beat(f"{name} died; start it again")
+                        self._stop_one(lease.running.pop(name))
                     if name in lease.running:
                         if _is_poolable(spec) and str(source).startswith("commit:"):
                             existing = lease.running[name]
@@ -1151,8 +1172,12 @@ class ServiceManager:
         """The services of `task` that ended at their memory limit since they started."""
         with self._lock:
             lease = self.leases.get(task)
-            jobs = {r.gate_id: name for name, r in lease.running.items()} if lease else {}
-        return sorted(jobs[j] for j in self.gate.memory_killed(jobs)) if jobs else []
+            jobs = {str(r.gate_id): name for name, r in lease.running.items()} if lease else {}
+            containers = [str(r.gate_id) for r in lease.running.values() if getattr(r, "container", None)] if lease else []
+        if not jobs:
+            return []
+        killed = self.gate.memory_killed(jobs) | (self.gate.container_killed(containers) if containers else set())
+        return sorted(jobs[j] for j in killed)
 
     def running(self) -> dict[str, list[str]]:
         """Each task that holds a running service, with the names that run, in start order."""
