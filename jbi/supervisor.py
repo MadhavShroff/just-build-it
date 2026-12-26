@@ -3038,7 +3038,7 @@ class Supervisor:
             with self._lock:
                 state_after = self.store.snapshot()[1]
                 cfg_after = state_after.get("config") or {}
-                frontier_ok = self._frontier_resolver_available()
+                frontier_ok = self._frontier_escalation_available()
                 for tid in victim_tids:
                     td = dict(self.store.read(f"/plan/tasks/{tid}") or {})
                     cur_status = td.get("status")
@@ -3933,7 +3933,7 @@ class Supervisor:
             if self._is_task_interrupted_by_pause(tid):
                 if tid in getattr(self, "_model_switch_preempted", ()):
                     updates_sw: dict[str, Any] = {"status": "ready", "resume_after": stage_name}
-                    if not self._frontier_resolver_available():
+                    if not self._frontier_escalation_available():
                         updates_sw["frontier_escalate"] = False
                     self._task_update(tid, **updates_sw)
                 else:
@@ -4358,7 +4358,7 @@ class Supervisor:
                 and (frontier_stage is None or frontier_stage == stage.name or stage.role == "implement")
             )
             blocked_desc = waves.transitive_dependents(self.store.read("/plan") or {}).get(tid, 0)
-            frontier_avail = self._frontier_resolver_available()
+            frontier_avail = self._frontier_escalation_available()
             high_fanout_blocker = not transient_merge_infra and frontier_avail and blocked_desc >= 5 and (attempts - anchor) >= 2
             # One stall before DECISION_AFTER, so that a stalled task gets its one frontier attempt
             # and then stops (2026-12-24: the stop moved from 5 to 3, and the trigger moved with it).
@@ -4759,7 +4759,7 @@ class Supervisor:
                     return False, detail, None
                 if pre_notes:
                     self.store.log("task", f"{tid}: worktree preflight: {'; '.join(pre_notes)}", task=tid)
-        if stage.role == "implement" and task.get("frontier_escalate") and self._frontier_resolver_available():
+        if stage.role == "implement" and task.get("frontier_escalate") and self._frontier_escalation_available():
             frontier_choice = self._select_frontier_choice(self.store.snapshot()[1])
             return self._agent_stage(task, stage, worktree, findings, forced_choice=frontier_choice)
         return self._agent_stage(task, stage, worktree, findings)
@@ -5121,11 +5121,35 @@ class Supervisor:
 
     _slot_poll_interval: float = 1.0
 
+    def _frontier_models(self) -> list[tuple[str, str]]:
+        """The frontier models that may write code: all of them, less the ones that the operator blocks.
+
+        `blocked` in model-caps.json holds the block, for example `["implement:claude/claude-opus-5-6"]`. A cap of 0
+        means "no limit", so a cap cannot say "none" (2026-12-26: the resolver started Opus while the order was 0 Opus
+        implement streams, and each live model switch then stopped it, so D06-B4h never finished its merge). A model
+        that the implement cascade names is an order for that model, and it wins over the block.
+        """
+        blocked = self.model_slots.blocked()
+        if not blocked:
+            return list(rigor.FRONTIER_ESCALATION_MODELS)
+        listed = self.store.read("/config/role_cascades/implement")
+        named = {f"{e.get('provider')}/{e.get('model')}".lower() for e in listed or [] if isinstance(e, dict)}
+        return [(p, m) for p, m in rigor.FRONTIER_ESCALATION_MODELS
+                if f"{p}/{m}".lower() in named or f"implement:{p}/{m}".lower() not in blocked]
+
+    def _frontier_escalation_available(self) -> bool:
+        """True when a stalled task may move its implement stage to a frontier model."""
+        return bool(self._frontier_models()) and self._frontier_resolver_available()
+
+    def _resolver_choice(self) -> models.Choice | None:
+        """The model for a resolver turn. None means the ordinary implement cascade, with its slots and cooldowns."""
+        return self._select_frontier_choice() if self._frontier_models() else None
+
     def _frontier_candidates(self) -> list[models.Choice]:
         """Return ordered non-cooling frontier escalation choices (neon-high -> opus-5-5-high; never carbon)."""
         cooldowns = getattr(self, "cooldowns", None)
         healthy: list[models.Choice] = []
-        for provider, model in rigor.FRONTIER_ESCALATION_MODELS:
+        for provider, model in self._frontier_models():
             if "gemini-4-carbon" in model.casefold():
                 continue
             if cooldowns is not None and (
@@ -5179,12 +5203,14 @@ class Supervisor:
             state = self.store.snapshot()[1]
 
     def _frontier_resolver_available(self) -> bool:
-        """True when at least one uncooled frontier provider/model is enabled or hooked."""
+        """True when at least one uncooled resolver model is enabled or hooked."""
+        if not self._frontier_models():
+            return True                 # the implement cascade serves the resolver and waits for its own slot
         cooldowns = getattr(self, "cooldowns", None)
         if cooldowns is not None:
             any_uncooled = any(
                 not (cooldowns.cooling(provider) or cooldowns.cooling(f"{provider}/{_model}"))
-                for provider, _model in rigor.FRONTIER_ESCALATION_MODELS
+                for provider, _model in self._frontier_models()
             )
             if not any_uncooled:
                 return False
@@ -5201,7 +5227,7 @@ class Supervisor:
         except Exception:
             state = {}
         accounts = state.get("accounts") or {}
-        for provider, _model in rigor.FRONTIER_ESCALATION_MODELS:
+        for provider, _model in self._frontier_models():
             if cooldowns is not None and (
                 cooldowns.cooling(provider) or cooldowns.cooling(f"{provider}/{_model}")
             ):
@@ -6479,7 +6505,8 @@ class Supervisor:
             if detail:
                 resolver_findings.extend(_summarize_findings(detail, max_lines=40))
 
-        frontier_choice = self._select_frontier_choice(self.store.snapshot()[1])
+        frontier_choice = self._resolver_choice()
+        resolver_model = f"{frontier_choice.provider}/{frontier_choice.model}" if frontier_choice else "the implement cascade"
         fresh_task = dict(self.store.read(f"/plan/tasks/{tid}") or task_doc or {"id": tid})
         fresh_task.setdefault("id", tid)
         fresh_task["owns"] = list(self.store.read(f"/plan/tasks/{tid}/owns") or fresh_task.get("owns") or norm_files)
@@ -6490,7 +6517,7 @@ class Supervisor:
         )
         self.store.log(
             "git" if is_merge_conflict else "lease",
-            f"{tid}: launching autonomous {reason} resolver on {frontier_choice.provider}/{frontier_choice.model} "
+            f"{tid}: launching autonomous {reason} resolver on {resolver_model} "
             f"({used}/{max_runs}) for {', '.join(norm_files[:5])}",
             task=tid,
         )
@@ -6570,7 +6597,7 @@ class Supervisor:
                     return False, [*said, *_summarize_findings(acc_detail)][:100]
             self.store.log(
                 "git",
-                f"{tid}: conflict resolver ({model_used or frontier_choice.model}) cleanly merged "
+                f"{tid}: conflict resolver ({model_used or resolver_model}) cleanly merged "
                 f"{base_ref} ({base_sha[:10]}) at {(new_head or '')[:10]}",
                 task=tid,
             )
@@ -6584,7 +6611,7 @@ class Supervisor:
                 return False, _summarize_findings(acc_detail)
         self.store.log(
             "lease",
-            f"{tid}: scope-gap resolver ({model_used or frontier_choice.model}) completed paired update on "
+            f"{tid}: scope-gap resolver ({model_used or resolver_model}) completed paired update on "
             f"{', '.join(norm_files[:5])}",
             task=tid,
         )

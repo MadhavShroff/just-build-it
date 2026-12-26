@@ -65,6 +65,16 @@ def load_model_caps(caps_file: Path | None = None) -> dict[str, int]:
     return caps
 
 
+def load_blocked(caps_file: Path | None = None) -> frozenset[str]:
+    """The `role:provider/model` lanes in the `blocked` list of model-caps.json. A cap of 0 means "no limit"."""
+    path = caps_file or Path(os.environ.get("JBI_MODEL_CAPS_FILE") or DEFAULT_CAPS_FILE)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8")).get("blocked")
+    except (OSError, ValueError, AttributeError):
+        return frozenset()
+    return frozenset(k.strip().lower() for k in raw if isinstance(k, str)) if isinstance(raw, list) else frozenset()
+
+
 def role_group(role: str) -> str:
     """The cap group of a stage role: `implement`, `reviews` for each other role, or "" for none."""
     text = str(role or "").strip().lower()
@@ -142,6 +152,9 @@ class ModelSlotPool:
         if self.caps_override is not None:
             return dict(self.caps_override)
         return load_model_caps(self.caps_file)
+
+    def blocked(self) -> frozenset[str]:
+        return load_blocked(self.caps_file)
 
     def cap_for(self, provider: str, model: str, role: str = "") -> tuple[str, int] | None:
         """Return (canonical_key, cap) when `provider`/`model` is capped, else None.
