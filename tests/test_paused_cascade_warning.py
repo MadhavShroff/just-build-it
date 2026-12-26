@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from jbi import cli
 
 QWEN = "glm/anthropic-local-qwen4-35b-a3b"
-PAUSE = {"scheduled": True, "until_epoch": 2113286071.0, "exhausted": True, "reset_at": "2036-12-20T07:54:31Z", "reason": "operator pause"}
+PAUSE = {"scheduled": True, "until_epoch": 2113372471.0, "exhausted": True, "reset_at": "2036-12-20T07:54:31Z", "reason": "operator pause"}
 
 
 def _state(cooldowns: dict) -> dict:
