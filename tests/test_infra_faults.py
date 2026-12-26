@@ -17,6 +17,8 @@ QUOTA = "ERROR: HTTP 502: glm-proxy could not reach the local backend (exit 1)"
 @pytest.mark.parametrize("role, detail, fault", [
     ("implement", QUOTA, "provider error or no receipt"),
     ("implement", "no valid receipt (exit 0, agent produced no stderr)", "provider error or no receipt"),
+    ("implement", sup_mod._no_receipt_note(2, None, "ERROR: HTTP 502: no backend"), "provider error or no receipt"),
+    ("implement", sup_mod._no_receipt_note(0, None, "I saw max_turns 9 reached in a log"), "provider error or no receipt"),
     ("review", "review not done: the PASS names commit 1234567", "review outage"),
     ("merge", "git -c user.name=just-build-it failed (exit 1): To https://x\n ! [rejected] a -> a (non-fast-forward)\n"
               "error: failed to push some refs to 'https://x'", "push refused"),
@@ -25,6 +27,8 @@ QUOTA = "ERROR: HTTP 502: glm-proxy could not reach the local backend (exit 1)"
     ("acceptance", "exit 1\nservices did not start: health timeout", "service did not start"),
     # The work failed: these count.
     ("implement", "ERROR: unproductive read-only spin (80 consecutive turns) (exit 2)", None),
+    ("implement", sup_mod._no_receipt_note(2, None, "ERROR: unproductive read-only spin (80 consecutive turns)\n"
+                                           "Last agent text:\nI read the file"), None),
     ("implement", "BLOCKED [a.ts]: the quota type is missing", None),
     ("review", "FAIL [a.ts:1]: returns HTTP 503 in place of 409", None),
     ("merge", "job pr-1 has no green verdict\nverdict RED  failed gates: backend-core\nFAIL unit a.spec.ts", None),

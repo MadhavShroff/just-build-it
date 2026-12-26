@@ -190,6 +190,17 @@ _AGENT_AT_FAULT_RE = re.compile(r"unproductive read-only spin|max_turns \d+ reac
 SERVICE_MEMORY_KILL = "a service ended at its memory limit during acceptance"
 
 
+def _no_receipt_note(code: object, reason: str | None, excerpt: str) -> str:
+    """The first finding after an implement session with no receipt.
+
+    It names a stop that is the fault of the agent. Without the name, `_infra_fault` read the stop as a provider
+    error and gave a free retry (2026-12-26: R02-B2a, W04-FX3 and D09-B5b each spent 80 turns with no edit)."""
+    first = (excerpt.splitlines() or [""])[0]
+    stop = _AGENT_AT_FAULT_RE.search(first) if first.startswith("ERROR: ") else None
+    why = "".join(f", {part}" for part in (reason, stop.group(0) if stop else None) if part)
+    return f"Prior implement attempt ended without a receipt (exit {code}{why}); continue fixing the remaining findings below:"
+
+
 def _infra_fault(role: str, detail: str, gates: dict[str, tuple[bool, str]] | None = None) -> str | None:
     """The infrastructure class of a failed stage, or None when the work itself failed (audit R5).
 
@@ -5662,7 +5673,7 @@ class Supervisor:
                 except OSError:
                     pass
             if stage.role == "implement" and findings and not provider_reroutable:
-                note = f"Prior implement attempt ended without a receipt (exit {code}{f', {reason}' if reason else ''}); continue fixing the remaining findings below:"
+                note = _no_receipt_note(code, reason, excerpt)
                 preserved = [f for f in findings if not f.startswith("Prior implement attempt ended without a receipt")]
                 detail = "\n".join([note, *preserved[:80]])
             return False, detail, choice.model
