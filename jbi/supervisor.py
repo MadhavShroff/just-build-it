@@ -1391,6 +1391,7 @@ class Supervisor:
         self._suspended_targets: list[tuple[int, str, bool]] = []
         self._running: dict[str, threading.Thread] = {}
         self._waiting_for_lease: set[str] = set()
+        self._lease_waits: dict[str, dict[str, str]] = {}   # waiting task -> {wanted path: holder}
         self._merge_done: dict[str, threading.Event] = {}
         self._merge_ok: dict[str, bool] = {}
         self._merge_notes: dict[str, list[str]] = {}
@@ -1425,6 +1426,48 @@ class Supervisor:
     _summarize_findings = staticmethod(_summarize_findings)
 
     def _additive_paths(self) -> tuple[str, ...]:
+        """The shared-hub paths of the repo, and each file that two live tasks share to end a wait loop."""
+        shared = self._shared_files()
+        return (*self._configured_additive_paths(), *shared) if shared else self._configured_additive_paths()
+
+    def _shared_files(self) -> list[str]:
+        """Files from `_end_lease_loop` while both of their tasks are still open. A restart keeps the record."""
+        try:
+            rows = json.loads((self.run_dir / "shared-files.json").read_text())
+        except (OSError, ValueError):
+            return []
+        closed = ("merged", "skipped", None)
+        return sorted({row["path"] for row in rows
+                       if all(self.store.read(f"/plan/tasks/{t}/status") not in closed for t in row["tasks"])})
+
+    def _end_lease_loop(self, tid: str, holders: dict[str, str]) -> bool:
+        """Tasks that wait for the files of each other wait for ever (2026-12-27: S04-FX1 and S04-FX3).
+        The task that closes the loop shares the file. The later one to land merges both changes."""
+        with self._lock:
+            self._lease_waits[tid] = holders
+
+            def leads_back(task: str, seen: set[str]) -> bool:
+                return task == tid or (task not in seen and any(
+                    leads_back(h, seen | {task}) for h in self._lease_waits.get(task, {}).values()))
+
+            loop = {path: holder for path, holder in holders.items() if leads_back(holder, set())}
+            if not loop:
+                return False
+            record = self.run_dir / "shared-files.json"
+            try:
+                rows = json.loads(record.read_text())
+            except (OSError, ValueError):
+                rows = []
+            rows += [{"path": path, "tasks": [tid, holder]} for path, holder in loop.items()]
+            temp = record.with_suffix(".tmp")
+            temp.write_text(json.dumps(rows, indent=1))
+            temp.replace(record)
+            del self._lease_waits[tid]
+        self.store.log("lease", f"{tid}: ends a wait loop; it shares "
+                       + ", ".join(f"{path} with {holder}" for path, holder in loop.items()), task=tid)
+        return True
+
+    def _configured_additive_paths(self) -> tuple[str, ...]:
         """Return mtime-cached additive shared-hub paths from `<repo>/.jbi/additive-paths.json`."""
         cfg = self.repo / ".jbi" / "additive-paths.json"
         try:
@@ -6032,6 +6075,13 @@ class Supervisor:
             return widened, conflicts
 
     def _wait_for_sibling_leases(self, tid: str, conflicts: list[tuple[str, str]]) -> bool:
+        try:
+            return self._sleep_until_leases_free(tid, conflicts)
+        finally:
+            with self._lock:
+                self._lease_waits.pop(tid, None)
+
+    def _sleep_until_leases_free(self, tid: str, conflicts: list[tuple[str, str]]) -> bool:
         """Sleep until sibling task leases holding `conflicts` release, then widen `tid`'s lease."""
         for path, other_tid in conflicts:
             self.store.log("lease", f"waiting on sibling lease from {other_tid} for {path}", task=tid)
@@ -6046,6 +6096,10 @@ class Supervisor:
                 if row.get("released_at") is None and row.get("task_id") != tid
             ]
             additive = self._additive_paths()
+            holders = {path: str(lease["task_id"]) for path in wanted_paths for lease in live_leases
+                       if any(tracking_mod.paths_conflict(path, held, additive) for held in (lease.get("owns") or []))}
+            if self._end_lease_loop(tid, holders):
+                continue
             peer_leases = self._peer_monitor.snapshot(force=True).active_leases
             still_held = [
                 path for path in wanted_paths
