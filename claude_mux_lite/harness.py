@@ -1453,7 +1453,11 @@ class BashGuard:
             head = args[:args.index(module_flag)] if module_flag is not None else args
             script_file = any(not a.startswith("-") for a in head)
             if script_file and not acceptance:
-                return "interpreter script files cannot be checked; use shell commands"
+                why = "interpreter script files cannot be checked; use shell commands"
+                if self.acceptance:         # 2026-12-27: W05-B7 ran a short form and reported its acceptance as blocked
+                    why += ("; your acceptance command is allowed as this exact text from the workspace root, whole or "
+                            f"one part, with nothing after it except ` 2>&1 | tail -50`: {self.acceptance}")
+                return why
             inline_prefixes = ("-c", "-e", "-p", "-r", "-f", "--eval", "--print", "--source",
                                "--file", "--exec", "--include")
             scan_args = head if module_flag is not None else args

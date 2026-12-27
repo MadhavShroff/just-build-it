@@ -867,6 +867,15 @@ class NeonHostAndSandboxRegression(GitFence):
             with self.assertRaises(OSError):            # a short poll still runs
                 harness._t_bash({"command": "sleep 5; curl -s localhost"}, harness.clock() + 500)
 
+    def test_a_refused_script_names_the_acceptance_text_that_is_allowed(self):
+        """2026-12-27: W05-B7 ran a short form of its acceptance and reported that the fence refuses it."""
+        acceptance = "node pkg/verify.mjs --self-test && node pkg/verify.mjs"
+        guard = H.BashGuard(self.work, ("src",), acceptance=acceptance)
+        for short in ("cd pkg && node verify.mjs", "node pkg/verify.mjs; echo exit=$?"):
+            self.assertIn(acceptance, guard.check(short) or "")
+        for allowed in (acceptance, "node pkg/verify.mjs", acceptance + " 2>&1 | tail -50"):
+            self.assertIsNone(guard.check(allowed))
+
     def spin(self, last):
         t = Script(*[reply(use(f"r{i}", "read_file", path="src/a.py")) for i in range(80)], last)
         h = LiteHarness(workdir=self.work, model="m", task_id="t1", tracking=self.tr, owns=("src",),
