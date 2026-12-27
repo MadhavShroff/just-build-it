@@ -26,6 +26,8 @@ Standard library only. No product is named here; a worked example is in docs/SER
 from __future__ import annotations
 
 import hashlib
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -757,6 +759,21 @@ class Gate:
                 killed.add(job)
         return killed
 
+    def free(self) -> tuple[float, float] | None:
+        """The free memory (GB) and CPUs of the GATE budget; no room while a CI job waits. None: GATE is unreadable."""
+        try:
+            proc = subprocess.run([self.binary, "status", "--json"], capture_output=True, text=True,
+                                  stdin=subprocess.DEVNULL, timeout=20)
+            doc = json.loads(proc.stdout or "{}")
+            waiting = doc.get("waiting") or []
+            rows = waiting.values() if isinstance(waiting, dict) else waiting
+            if any(isinstance(row, dict) and str(row.get("name") or "").startswith("ci-train") for row in rows):
+                return 0.0, 0.0
+            return (float(doc["budget_gb"]) - float(doc["committed_gb"]),
+                    float(doc["cpu_budget"]) - float(doc["committed_cpus"]))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired):
+            return None
+
     def ci_waits(self) -> bool:
         """True when a CI job waits for capacity. An unreadable GATE says False: then nothing changes."""
         try:
@@ -947,6 +964,59 @@ class ServiceManager:
         self._warm_pool: dict[str, list[tuple[Running, float]]] = {}
         self._reaper: threading.Thread | None = None
         self._stopping = threading.Event()
+        self.starts_dir = Path(os.environ.get("JBI_SERVICE_STARTS_DIR") or Path.home() / ".just-build-it" / "service-starts")
+        self._starts: dict[str, dict] = {}      # task -> its open reservation
+
+    @contextlib.contextmanager
+    def room(self, task: str, names: Iterable[str], *, config: ServicesConfig):
+        """Hold room in GATE for every service of one start, or refuse before the first service starts.
+
+        2026-12-27: three tasks each started a part of their services, met a full GATE, stopped that part and
+        began again. They took the memory from each other for 30 minutes, and none could start. The reservation
+        is a locked file that every run reads. The kernel frees the lock when a run ends. GATE still decides."""
+        with self._lock:
+            lease = self.leases.get(task)
+            have = set(lease.running) if lease else set()
+            specs = [config.services[n] for n in config.order(list(names)) if n not in have]
+            specs = [s for s in specs if not (_is_poolable(s) and self._warm_pool.get(s.name))]
+        free = self.gate.free() if specs else None
+        if free is None or task in self._starts:
+            yield
+            return
+        self.starts_dir.mkdir(parents=True, exist_ok=True)
+        path = self.starts_dir / f"{self.run_id}-{re.sub(r'[^A-Za-z0-9-]', '-', task)}.json"
+        with open(self.starts_dir / "lock", "a") as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            gb, cpus = self.gate.free() or free
+            for other in self.starts_dir.glob("*.json"):
+                with contextlib.suppress(OSError, ValueError, KeyError), open(other, "r+") as held:
+                    try:
+                        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        other.unlink()                      # its run ended
+                    except BlockingIOError:
+                        doc = json.loads(held.read())
+                        gb, cpus = gb - doc["gb"], cpus - doc["cpus"]
+            need = {"gb": sum(s.memory_gb for s in specs), "cpus": sum(s.cpus for s in specs)}
+            if need["gb"] > gb + 1e-6 or need["cpus"] > cpus + 1e-6:
+                raise ServiceError(f"GATE refused {', '.join(s.name for s in specs)} together: {need['gb']:g}G and "
+                                   f"{need['cpus']:g} CPUs exceeds free budget {max(gb, 0):.1f}G and {max(cpus, 0):.1f} CPUs")
+            handle = open(path, "w+")
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._starts[task] = {"handle": handle, **need}
+            self._write_start(task)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._starts.pop(task)
+                path.unlink(missing_ok=True)
+                handle.close()
+
+    def _write_start(self, task: str) -> None:
+        """Store what the start still needs. A shorter text is padded, so a reader never sees half a number."""
+        start = self._starts[task]
+        text = json.dumps({"gb": round(max(start["gb"], 0), 3), "cpus": round(max(start["cpus"], 0), 3)})
+        os.pwrite(start["handle"].fileno(), text.ljust(80).encode(), 0)
 
     # -- bookkeeping --
     def gate_ids(self) -> list[str]:
@@ -968,6 +1038,10 @@ class ServiceManager:
         with self._lock:
             self._jobs[gid] = {"task": lease.task, "service": spec.name, "lease": lease.lease_id,
                                "container": container}
+            if lease.task in self._starts:                  # GATE counts this service from now on
+                self._starts[lease.task]["gb"] -= spec.memory_gb
+                self._starts[lease.task]["cpus"] -= spec.cpus
+                self._write_start(lease.task)
             self._publish()
 
     def _unregister(self, gid: str) -> None:
@@ -1772,8 +1846,9 @@ class ControlServer:
             until = time.monotonic() + (min(float(wait), GATE_WAIT_MAX_S) if isinstance(wait, (int, float)) else 0.0)
             while True:
                 try:
-                    lease = self.manager.up(self.task, names, str(request.get("source") or "worktree"),
-                                            config=self.config, worktree=self.worktree, beat=beat)
+                    with self.manager.room(self.task, names, config=self.config):
+                        lease = self.manager.up(self.task, names, str(request.get("source") or "worktree"),
+                                                config=self.config, worktree=self.worktree, beat=beat)
                     break
                 except ServiceError as error:
                     # GATE has no room now. The refusal stands, and the same request asks again later, as the

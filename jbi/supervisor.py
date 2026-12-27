@@ -1669,6 +1669,13 @@ class Supervisor:
                 found.append(rel)
         return found
 
+    def _service_room(self, tid: str, names: list[str]):
+        """Room in GATE for the whole start. `up` itself reports a service that the config does not hold."""
+        config = self._services_for(tid)
+        if not hasattr(self.services, "room") or any(n not in config.services for n in names):
+            return contextlib.nullcontext()
+        return self.services.room(tid, names, config=config)
+
     def _start_task_services(self, tid: str, worktree: Path) -> str | None:
         """Start every service that `tid` lists, before an agent stage runs (row I).
 
@@ -1684,15 +1691,15 @@ class Supervisor:
         failed: str | None = None
         lock = getattr(self, "_service_up_lock", None)
         with lock if lock is not None else contextlib.nullcontext():
-            for name in self._services_for(tid).order(names):
-                try:
-                    if not head:
-                        raise services_mod.ServiceError("the task worktree has no commit to build services from")
-                    self.services.up(tid, [name], f"commit:{head}", config=self._services_for(tid), worktree=worktree)
-                except (services_mod.ServiceError, services_mod.ServicesConfigError) as error:
-                    full = str(error).strip() or type(error).__name__
-                    failed = f"{name}: {full}"
-                    break
+            name = "services"
+            try:
+                with self._service_room(tid, names):
+                    for name in self._services_for(tid).order(names):
+                        if not head:
+                            raise services_mod.ServiceError("the task worktree has no commit to build services from")
+                        self.services.up(tid, [name], f"commit:{head}", config=self._services_for(tid), worktree=worktree)
+            except (services_mod.ServiceError, services_mod.ServicesConfigError) as error:
+                failed = f"{name}: {str(error).strip() or type(error).__name__}"
             if failed is not None and self._is_transient_gate_refusal(failed):
                 # Roll back partially-started containers before sleeping so waiting tasks
                 # never deadlock GATE CPUs or starve higher-priority CI trains.
@@ -4702,8 +4709,9 @@ class Supervisor:
                                 self.services.stop_code_backed(tid, config=self.services_config)
                             else:
                                 self.services.end_task(tid)
-                            lease = self.services.up(tid, names, f"commit:{head}",
-                                                     config=self._services_for(tid), worktree=worktree)
+                            with self._service_room(tid, names):
+                                lease = self.services.up(tid, names, f"commit:{head}",
+                                                         config=self._services_for(tid), worktree=worktree)
                         break
                     except (services_mod.ServiceError, services_mod.ServicesConfigError) as error:
                         # Release any partial containers and idle pooled containers immediately

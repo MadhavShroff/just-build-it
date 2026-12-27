@@ -31,6 +31,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from claude_mux_lite import harness as H
@@ -710,6 +711,42 @@ class T7GateRefusal(Base):
         with self.assertRaises(S.ServiceError):         # a refusal for another reason returns at once
             mgr.down("t1", None)
             S.call_control(channel.path, {"action": "up", "names": ["api"], "gate_wait_s": 900})
+
+    def test_a_start_that_does_not_fit_as_a_whole_starts_nothing(self):
+        # 2026-12-27: three tasks took GATE memory from each other for 30 minutes, one service at a time.
+        ports = [free_port(), free_port()]
+        doc = stub_services(ports[0], extra={"other": {"kind": "process", "start": "python3 -I server.py", "port": ports[1]}})
+        repo = make_repo(self.tmp, doc)
+        config = S.load_config(repo)
+        size = {n: config.services[n].memory_gb for n in ("api", "other")}
+        budget = sum(size.values())
+
+        def gate():
+            stub = LocalGate()
+            stub.free = lambda: (budget - used[0], 10.0)
+            return stub
+        used = [size["other"]]
+        with mock.patch.dict(os.environ, {"JBI_SERVICE_STARTS_DIR": str(self.tmp / "starts")}):
+            one, gate_one, _ = self.manager(gate=gate())
+            two, gate_two, _ = self.manager(gate=gate())
+        two.run_id = "r-two"
+        with self.assertRaises(S.ServiceError) as caught:
+            with one.room("t1", ["api", "other"], config=config):
+                self.fail("the start must not begin")
+        self.assertTrue(S.gate_is_full(str(caught.exception)))
+        self.assertEqual(gate_one.calls, [])
+        used[0] = 0
+        with one.room("t1", ["api", "other"], config=config):
+            # The other run sees the room that t1 holds, and it also starts nothing.
+            with self.assertRaises(S.ServiceError):
+                with two.room("t2", ["api"], config=config):
+                    self.fail("t2 must wait")
+            one.up("t1", ["api"], "worktree", config=config, worktree=repo)
+            held = json.loads(next((self.tmp / "starts").glob("*.json")).read_text())
+            self.assertEqual(held["gb"], size["other"])     # GATE itself counts `api` now
+        with two.room("t2", ["api"], config=config):
+            pass
+        self.assertEqual(list((self.tmp / "starts").glob("*.json")), [])
 
     def test_the_real_gate_seam_reads_a_409_as_a_refusal(self):
         stub = self.tmp / "gatectl"
