@@ -6669,6 +6669,7 @@ class Supervisor:
                 wt.abort_merge(worktree)
                 self.store.log("git", f"{tid}: merge commit finalization failed: {error}", task=tid)
                 return False, [f"merge commit finalization failed: {error}"]
+            self.model_slots.return_to_line(str(self.store.read("/run/id") or ""), tid)
             new_head = self._post_sync_refresh(tid, worktree, pinned, head_before) or new_head
             if new_head:
                 if self.store.read(f"/plan/tasks/{tid}") is not None:

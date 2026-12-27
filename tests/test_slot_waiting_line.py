@@ -60,3 +60,17 @@ def test_each_free_slot_serves_one_waiter_and_a_second_model_stays_usable(tmp_pa
     assert _ask(pool, "OLD") is not None
     assert _ask(pool, "C", candidates=[*Q, ("glm", "uncapped")]) is not None
     assert not list(tmp_path.glob("waiting/*/r__c.json"))
+
+
+def test_a_task_gets_its_place_back_after_a_session_that_only_merged(tmp_path: Path) -> None:
+    pool = _pool(tmp_path)
+    held = _ask(pool, "A")
+    _ask(pool, "OLD"), _ask(pool, "NEW")
+    held.release()
+    merge = _ask(pool, "OLD")
+    pool.return_to_line("r", "OLD")
+    merge.release()
+    assert _ask(pool, "NEW") is None                    # the work of OLD comes first
+    work = _ask(pool, "OLD")
+    work.release()
+    assert _ask(pool, "NEW") is not None                # a normal session gives no place back

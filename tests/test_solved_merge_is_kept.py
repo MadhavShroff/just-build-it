@@ -55,8 +55,11 @@ def test_only_a_solved_merge_with_a_report_is_kept(tmp_path: Path, receipt: str 
             return False, BLOCKER, "m"
 
         sup._agent_stage = agent
+        places = []
+        sup.model_slots.return_to_line = lambda run, task: places.append((run, task))
         ok, findings = sup._sync_with_origin_base("T1", tree, "develop")
         assert not ok
+        assert places == ([(store.read("/run/id"), "T1")] if kept else [])
         assert not wt.merge_in_progress(tree)
         assert findings
         if kept:

@@ -149,6 +149,7 @@ class ModelSlotPool:
                  caps_override: dict[str, int] | None = None):
         env_dir = (os.environ.get("JBI_MODEL_SLOTS_DIR") or "").strip()
         self.slots_dir = Path(slots_dir) if slots_dir is not None else (Path(env_dir) if env_dir else DEFAULT_SLOTS_DIR)
+        self._last_places: dict[tuple[str, str], dict[str, float]] = {}
         self.caps_file = Path(caps_file) if caps_file is not None else None
         self.caps_override = {k.strip().lower(): int(v) for k, v in caps_override.items()} if caps_override is not None else None
 
@@ -247,7 +248,7 @@ class ModelSlotPool:
         for idx, (provider, model) in enumerate(candidates):
             lease = self.try_acquire(provider, model, task_id=task_id, run_id=run_id, role=role)
             if lease is not None:
-                self._leave_line(run_id, task_id)
+                self._leave_line(run_id, task_id, self.cap_for(provider, model, role))
                 return idx, lease
         for key in {e[0] for p, m in candidates if (e := self.cap_for(p, m, role)) is not None}:
             self._join_line(key, run_id, task_id)
@@ -286,10 +287,30 @@ class ModelSlotPool:
         except OSError:
             pass
 
-    def _leave_line(self, run_id: str, task_id: str) -> None:
-        if task_id:
-            for path in (self.slots_dir / "waiting").glob(f"*/{self._ticket_name(run_id, task_id)}"):
-                path.unlink(missing_ok=True)
+    def _leave_line(self, run_id: str, task_id: str, served: tuple[str, int] | None) -> None:
+        if not task_id:
+            return
+        places = {self._line_dir(served[0]).name: time.time()} if served is not None else {}
+        for path in (self.slots_dir / "waiting").glob(f"*/{self._ticket_name(run_id, task_id)}"):
+            old = self._ticket(path)
+            if old is not None and old[1] < WAIT_KEEP_SEC:
+                places[path.parent.name] = old[0]
+            path.unlink(missing_ok=True)
+        self._last_places[(run_id, task_id)] = places
+
+    def return_to_line(self, run_id: str, task_id: str) -> None:
+        """Give a task the place it had before its last slot, for a session that only prepared its work.
+
+        A merge of the base took the place of S04-B3b, and the real work went behind six tasks (2026-12-27)."""
+        for name, since in self._last_places.pop((run_id, task_id), {}).items():
+            path = self.slots_dir / "waiting" / name / self._ticket_name(run_id, task_id)
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(f"{path.name}.tmp{os.getpid()}-{threading.get_ident()}")
+                tmp.write_text(json.dumps({"since": since, "run": run_id, "task": task_id}), encoding="utf-8")
+                os.replace(tmp, path)
+            except OSError:
+                pass
 
     def _waiters_ahead(self, key: str, run_id: str, task_id: str) -> int:
         if not task_id:
