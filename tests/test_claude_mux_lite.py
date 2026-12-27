@@ -907,6 +907,31 @@ class NeonHostAndSandboxRegression(GitFence):
         told = [i for i, p in enumerate(t.payloads) if "consecutive turns without editing" in json.dumps(p["messages"][-1])]
         self.assertEqual(told, [30, 60])
 
+    def early_fail(self, *replies, owns=("src",)):
+        t = Script(*replies)
+        h = LiteHarness(workdir=self.work, model="m", task_id="t1", tracking=self.tr, owns=owns, transport=t, max_turns=0)
+        return h.run("do it"), t
+
+    def test_an_implementer_that_gives_up_early_is_sent_back_once(self):
+        """2026-12-27: W04-FX3 sent FAIL at turn 10 with no edit, and lost its place in the model line."""
+        fail, done = "BRIEF t1 | uncommitted | FAIL\nthe session ended", "BRIEF t1 | uncommitted | PASS\nPROOF: exit 0"
+        look = reply(use("r", "read_file", path="src/a.py"))
+        result, t = self.early_fail(look, reply(text(fail)), reply(use("w", "write_file", path="src/a.py", content="y = 2\n")),
+                                    reply(text(done)))
+        self.assertEqual((result.exit_code, result.final_text), (0, done))
+        self.assertIn("nothing ended this session", json.dumps(t.payloads[2]["messages"][-1]))
+        self.assertTrue(t.payloads[2].get("tools"))
+        blocked = "BRIEF t1 | uncommitted | FAIL\nBLOCKED: other/file.py is not mine"
+        result, t = self.early_fail(look, reply(text(fail)), reply(text(blocked)))
+        self.assertEqual((result.final_text, len(t.payloads)), (blocked, 3))      # a second FAIL is accepted
+        result, t = self.early_fail(reply(use("w", "write_file", path="src/a.py", content="y = 3\n")), reply(text(fail)))
+        self.assertEqual(len(t.payloads), 2)                                      # work was done: the FAIL ends it
+
+    def test_the_fail_of_a_reviewer_is_accepted_at_once(self):
+        result, t = self.early_fail(reply(use("r", "read_file", path="src/a.py")),
+                                    reply(text("BRIEF t1 | uncommitted | FAIL\n- finding")), owns=())
+        self.assertEqual(len(t.payloads), 2)
+
     def test_a_session_that_still_calls_tools_at_the_spin_limit_fails(self):
         result, t = self.spin(reply(use("x", "read_file", path="src/a.py")))
         self.assertEqual(result.exit_code, 2)

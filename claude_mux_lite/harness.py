@@ -67,6 +67,10 @@ PASS_LINE = re.compile(r"^BRIEF\s+\S+\s*\|[^|]*\|\s*PASS\s*$")
 SPIN_HANDOVER = (" If the work is not finished, report FAIL. The next session sees only this receipt, so state the facts "
                  "that you proved, and for each open finding the file, the line and the exact edit to make first.")
 EDIT_NUDGE_TURNS = (30, 60)  # a local model fills its context near turn 40, and the compaction drops what it read
+# W04-FX3 sent FAIL at turn 10 with no edit and "the session ended". Nothing had ended it (2026-12-27).
+EARLY_FAIL_ORDER = ("Your receipt says FAIL, but nothing ended this session: you still have turns and tools. Make the first open "
+                    "edit now with edit_file or write_file, then continue until the acceptance command passes. If a fact outside "
+                    "your files blocks the work, name that fact and send the complete receipt again; line 1 is ")
 QUALITY_ROUNDS = 2          # times that the host rules send an implementer back to work in one session
 COMPACT_PROMPT = (
     "Create a factual technical checkpoint of the work completed in the turns above so execution can continue "
@@ -2214,6 +2218,7 @@ class LiteHarness(ToolExecutor):
         non_receipt_nudges = 0
         truncation_continuations = 0
         quality_rounds = 0
+        early_fail_sent = edited = False
         tracked_prompt_tokens = 0
         # A review stage inherits the task's file list, so `owns` alone does not mark a writer
         # (2026-12-24: three reviewers passed 190 turns because only `not owns` bounded them).
@@ -2350,6 +2355,16 @@ class LiteHarness(ToolExecutor):
                                 tracked_prompt_tokens += max(1, len(order) // 4)
                             self._save(turn, last_text)
                             continue
+                    if (self.max_turns <= 0 and turn > 1 and not (read_only or edited or final_wrap_up or early_fail_sent)
+                            and RECEIPT_LINE.match(first_line) and not PASS_LINE.match(first_line)):
+                        early_fail_sent = True
+                        turns_since_write = 0
+                        order = f"{EARLY_FAIL_ORDER}BRIEF {self.task_id} | <sha-or-uncommitted> | PASS or FAIL."
+                        self._messages.append({"role": "user", "content": [{"type": "text", "text": order}]})
+                        if tracked_prompt_tokens:
+                            tracked_prompt_tokens += max(1, len(order) // 4)
+                        self._save(turn, last_text)
+                        continue
                     result.final_text = last_text
                     self._write_receipt(last_text)
                     if self.on_progress is not None:
@@ -2381,7 +2396,7 @@ class LiteHarness(ToolExecutor):
                     str(b.get("name") or "") in ("write_file", "edit_file") and not res.get("is_error")
                     for b, res in zip(uses, results)
                 ):
-                    turns_since_write = 0
+                    turns_since_write, edited = 0, True
                 else:
                     turns_since_write += 1
                 self._messages.append({"role": "user", "content": results})
