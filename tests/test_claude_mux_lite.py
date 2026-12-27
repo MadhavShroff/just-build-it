@@ -870,11 +870,13 @@ class NeonHostAndSandboxRegression(GitFence):
     def test_a_refused_script_names_the_acceptance_text_that_is_allowed(self):
         """2026-12-27: W05-B7 ran a short form of its acceptance and reported that the fence refuses it."""
         acceptance = "node pkg/verify.mjs --self-test && node pkg/verify.mjs"
-        guard = H.BashGuard(self.work, ("src",), acceptance=acceptance)
-        for short in ("cd pkg && node verify.mjs", "node pkg/verify.mjs; echo exit=$?"):
-            self.assertIn(acceptance, guard.check(short) or "")
+        t = Script(reply(use("1", "bash", command="cd pkg && node verify.mjs")), reply(text("done")))
+        h = LiteHarness(workdir=self.work, model="m", task_id="t1", tracking=self.tr, owns=("src",),
+                        transport=t, acceptance=acceptance)
+        h.run("do it")
+        self.assertIn(acceptance, json.dumps(t.payloads[-1]["messages"][-1]))
         for allowed in (acceptance, "node pkg/verify.mjs", acceptance + " 2>&1 | tail -50"):
-            self.assertIsNone(guard.check(allowed))
+            self.assertIsNone(h.guard.check(allowed))
 
     def spin(self, last):
         t = Script(*[reply(use(f"r{i}", "read_file", path="src/a.py")) for i in range(80)], last)
