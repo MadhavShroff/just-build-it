@@ -1253,6 +1253,24 @@ class Sessions(Base):
         self.assertEqual(compacted_msgs[4]["content"][0]["tool_use_id"], "u2")
         self.assertTrue(any("autocompact#1" in line for line in progress_lines))
 
+    def test_a_summary_of_one_line_keeps_the_record_of_the_folded_turns(self):
+        # 2026-12-27: Neon wrote one line of narration at each compaction, and read the same files ten times.
+        (self.repo / "src" / "big3.txt").write_text("\n".join(f"row-{i}-" + ("y" * 60) for i in range(60)))
+        t = Script(
+            reply(use("u1", "read_file", path="src/big3.txt")),
+            reply(use("u2", "list_dir", path="src")),
+            reply(text("Reading the service and its tests.")),
+            reply(text("BRIEF t1 | uncommitted | PASS")),
+        )
+        h = self.harness(t, compact_threshold=900)
+        h.model = "gemini-4-neon-xhigh"
+        self.assertEqual(h.run("brief text").exit_code, 0)
+        self.assertEqual(t.payloads[2]["tool_choice"], {"type": "none"})
+        self.assertNotIn("tool_choice", t.payloads[3])
+        kept = json.dumps(t.payloads[3]["messages"][1])
+        self.assertIn("Reading the service and its tests.", kept)
+        self.assertIn("read_file(src/big3.txt)", kept)
+
     def test_autocompact_deterministic_fallback_when_summary_has_no_text(self):
         (self.repo / "src" / "big2.txt").write_text("\n".join(f"row-{i}-" + ("y" * 60) for i in range(60)))
         t = Script(

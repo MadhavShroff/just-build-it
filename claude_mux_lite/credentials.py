@@ -82,6 +82,15 @@ _AGY_TURN_SCHEMA = json.dumps({
     },
     "required": ["text", "tool_calls"],
 }, separators=(",", ":"))
+# A payload with tool_choice none wants prose. With the turn schema, Gemini answers the order for a context
+# checkpoint with more tool calls and one line of text (2026-12-27: S03-B2c, W04-FX3).
+_AGY_TEXT_SCHEMA = json.dumps({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+                              separators=(",", ":"))
+
+
+def _text_only(payload: dict) -> bool:
+    choice = payload.get("tool_choice")
+    return isinstance(choice, dict) and choice.get("type") == "none"
 
 
 class BrokerError(RuntimeError):
@@ -207,6 +216,21 @@ class _AgyBridge:
         return "\n\n".join(parts)
 
     @staticmethod
+    def _render_text_prompt(payload: dict) -> str:
+        """The history as a closed record, then the last message as the only task. With the bridge prompt and its
+        tools, Neon went on with the work and wrote no summary (live test, 2026-12-27)."""
+        *history, order = [m for m in payload.get("messages") or [] if isinstance(m, dict)] or [{}]
+        record = "\n\n".join(f"[{str(m.get('role') or 'user')}]\n{_AgyBridge._flatten_content(m.get('content'))}"
+                             for m in history)
+        return ("You are a writer. An engineer stopped work and gave you the record of the session. You do not continue "
+                "the work, you run nothing and you request nothing.\n\n"
+                f"<record>\n{record}\n</record>\n\n"
+                f"YOUR ONLY TASK:\n{_AgyBridge._flatten_content(order.get('content') or '')}\n\n"
+                "Write the complete answer now, from the record only. Name the exact paths, line numbers, results and "
+                "open findings, because the next engineer cannot see the record. "
+                "Return JSON that matches {\"text\": string}, with the complete answer in text.")
+
+    @staticmethod
     def _lost_sections(messages: list, prompt: str) -> list[str]:
         """Brief sections that the payload holds and the rendered prompt lost."""
         from .harness import message_text, missing_sections
@@ -226,7 +250,32 @@ class _AgyBridge:
                 parts.append(f"{role}:\n{_AgyBridge._flatten_content(msg.get('content'))}")
         return "\n\n".join(parts)
 
-    def _invoke(self, model: str, prompt: str, timeout: float, *, conversation_id: str | None) -> subprocess.CompletedProcess:
+    # agy cuts one user message after about 192,000 bytes and drops the end, which holds the newest results and
+    # the order. 197 of 271 conversations of two days held such a cut (measured 2026-12-27). It runs one turn
+    # for each input line, so a long prompt goes in parts.
+    MESSAGE_MAX_BYTES = 180_000
+
+    @classmethod
+    def _parts(cls, prompt: str) -> list[str]:
+        raw, chunks = prompt.encode("utf-8"), []
+        while raw:
+            end = min(cls.MESSAGE_MAX_BYTES, len(raw))
+            if end < len(raw):
+                end = raw.rfind(b"\n", end // 2, end) + 1 or end
+                while raw[end] & 0xC0 == 0x80:       # never cut inside one UTF-8 character
+                    end -= 1
+            chunks.append(raw[:end].decode("utf-8"))
+            raw = raw[end:]
+        if len(chunks) < 2:
+            return chunks or [prompt]
+        n = len(chunks)
+        return [f"[PART {i} OF {n} of one message. Do nothing yet. Reply only {{\"text\":\"ok\",\"tool_calls\":[]}} "
+                f"and wait for part {n}.]\n{c}" if i < n else
+                f"[PART {n} OF {n}. The message is complete. Now answer the whole message.]\n{c}"
+                for i, c in enumerate(chunks, 1)]
+
+    def _invoke(self, model: str, prompt: str, timeout: float, *, conversation_id: str | None,
+                schema: str = _AGY_TURN_SCHEMA) -> subprocess.CompletedProcess:
         binary = shutil.which("agy")
         if not binary:
             fallback = Path.home() / ".local" / "bin" / "agy"
@@ -235,13 +284,13 @@ class _AgyBridge:
             else:
                 raise FileNotFoundError("agy CLI is not installed on PATH")
         argv = [binary, "--model", model, "--input-format", "stream-json", "--output-format", "stream-json",
-                "--disable-slash-commands", "--json-schema", _AGY_TURN_SCHEMA]
+                "--disable-slash-commands", "--json-schema", schema]
         if conversation_id:
             argv += ["--conversation", conversation_id]
         argv += ["-p", ""]
-        stdin_line = json.dumps({"event": "user", "message": {"role": "user", "content": prompt}},
-                                separators=(",", ":")) + "\n"
-        return subprocess.run(argv, cwd=str(self._workdir), input=stdin_line,
+        stdin_lines = "".join(json.dumps({"event": "user", "message": {"role": "user", "content": part}},
+                                         separators=(",", ":")) + "\n" for part in self._parts(prompt))
+        return subprocess.run(argv, cwd=str(self._workdir), input=stdin_lines,
                               capture_output=True, text=True, timeout=timeout)
 
     # Prompts travel over stdin via `--input-format stream-json`, avoiding the
@@ -255,8 +304,11 @@ class _AgyBridge:
             return 400, f"invalid request JSON: {exc}".encode("utf-8"), {}
         model = str(payload.get("model") or "gemini-4-neon-high")
         messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
-        use_conv = bool(self._conversation_id and self._sent_count > 0 and len(messages) > self._sent_count)
-        prompt = (self._render_delta_prompt(messages, self._sent_count) if use_conv
+        text_only = _text_only(payload)
+        use_conv = bool(not text_only and self._conversation_id and self._sent_count > 0
+                        and len(messages) > self._sent_count)
+        prompt = (self._render_text_prompt(payload) if text_only
+                  else self._render_delta_prompt(messages, self._sent_count) if use_conv
                   else self._render_full_prompt(payload))
         lost = [] if use_conv else self._lost_sections(messages, prompt)
         if lost:
@@ -266,7 +318,10 @@ class _AgyBridge:
             return 400, (f"prompt too large for the agy bridge: {len(prompt)} chars "
                          f"(max {self.PROMPT_MAX_CHARS})").encode("utf-8"), {}
         try:
-            proc = self._invoke(model, prompt, timeout, conversation_id=self._conversation_id if use_conv else None)
+            # A normal turn passes no schema argument, so a stand-in for `_invoke` in a test keeps its shape.
+            shape = {"schema": _AGY_TEXT_SCHEMA} if text_only else {}
+            proc = self._invoke(model, prompt, timeout, conversation_id=self._conversation_id if use_conv else None,
+                                **shape)
             if proc.returncode != 0 and use_conv:
                 self._conversation_id = None
                 full = self._render_full_prompt(payload)
@@ -319,7 +374,7 @@ class _AgyBridge:
             if any(tok in lower for tok in ("429", "rate limit", "rate_limit", "quota", "resource_exhausted", "capacity")):
                 return 429, clean.encode("utf-8"), {}
             return 502, b"", {TRANSPORT_HEADER: f"agy error: {clean}"[:300]}
-        if isinstance(doc, dict) and isinstance(doc.get("conversation_id"), str) and doc["conversation_id"]:
+        if not text_only and isinstance(doc, dict) and isinstance(doc.get("conversation_id"), str) and doc["conversation_id"]:
             self._conversation_id = doc["conversation_id"]
             self._sent_count = len(messages)
         structured = doc.get("structured_output") if isinstance(doc, dict) else None
@@ -332,6 +387,8 @@ class _AgyBridge:
                 structured = nested
         text = str(structured.get("text") or "")
         raw_calls = structured.get("tool_calls") if isinstance(structured.get("tool_calls"), list) else []
+        if text_only:
+            raw_calls = []
         content: list[dict[str, Any]] = []
         if text.strip():
             content.append({"type": "text", "text": text})

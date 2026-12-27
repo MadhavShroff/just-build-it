@@ -379,6 +379,28 @@ class TestShimWatchdogAndEpicLane(unittest.TestCase):
             self.assertEqual(updated["owns"], ["src/a.ts", "src/b.spec.ts"])
             self.assertEqual(tr.fleet()["leases"][0]["owns"], ["src/a.ts", "src/b.spec.ts"])
 
+    def test_a_long_agy_prompt_goes_in_parts_and_loses_nothing(self) -> None:
+        # 2026-12-27: agy cut each message after 192,000 bytes, so the newest results and the order were lost.
+        from claude_mux_lite import credentials
+        from unittest import mock
+        bridge = credentials._AgyBridge([])
+        self.addCleanup(bridge.close)
+        long = "".join(f"line {i} \u20ac\n" for i in range(30_000)) + "\u20ac" * 100_000 + "THE ORDER"
+        sent = []
+        def run(_argv, **kw):
+            sent.extend(json.loads(line)["message"]["content"] for line in kw["input"].splitlines())
+            return subprocess.CompletedProcess([], 0, "", "")
+        with mock.patch.object(credentials.subprocess, "run", side_effect=run), \
+                mock.patch.object(credentials.shutil, "which", return_value="/bin/agy"):
+            bridge._invoke("m", "short", 1.0, conversation_id=None)
+            self.assertEqual(sent, ["short"])
+            sent.clear()
+            bridge._invoke("m", long, 1.0, conversation_id=None)
+        self.assertGreater(len(sent), 2)
+        self.assertLess(max(len(x.encode()) for x in sent), 190_000)
+        self.assertEqual("".join(x.split("]\n", 1)[1] for x in sent), long)
+        self.assertIn("Now answer the whole message", sent[-1])
+
     def test_agy_stream_json_result_envelope_parses_structured_output_and_usage(self) -> None:
         from claude_mux_lite import credentials
         from unittest import mock
@@ -414,6 +436,20 @@ class TestShimWatchdogAndEpicLane(unittest.TestCase):
         ans2 = json.loads(body2.decode())
         self.assertEqual(ans2["stop_reason"], "tool_use")
         self.assertEqual(ans2["content"][1]["name"], "bash")
+
+        # A payload with tool_choice none: the schema has no tool_calls, and a stray call is dropped.
+        def stray(_model, prompt, _timeout, *, conversation_id, schema):
+            self.assertNotIn("tool_calls", schema)
+            self.assertNotIn("BRIDGE MODE", prompt)
+            self.assertLess(prompt.index("read a.ts"), prompt.index("YOUR ONLY TASK:\nSum up."))
+            self.assertIsNone(conversation_id)
+            return subprocess.CompletedProcess([], 0, fenced_ndjson, "")
+        with mock.patch.object(bridge, "_invoke", side_effect=stray):
+            code4, body4, _ = bridge.handle(json.dumps({"model": "gemini-4-neon-xhigh", "messages": [
+                                                            {"role": "assistant", "content": "read a.ts"},
+                                                            {"role": "user", "content": "Sum up."}],
+                                                        "tool_choice": {"type": "none"}}).encode(), 10.0)
+        self.assertEqual((code4, json.loads(body4)["stop_reason"]), (200, "end_turn"))
 
         empty_ndjson = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": ""}})
         with mock.patch.object(bridge, "_invoke", return_value=subprocess.CompletedProcess([], 0, empty_ndjson, "")):

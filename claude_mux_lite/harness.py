@@ -44,6 +44,7 @@ DEFAULT_MAX_OUTPUT_TOKENS = 65536
 MAX_TOKEN_STEPDOWN_LADDER: tuple[int, ...] = (32768, 16384, 8192, 4096)
 MAX_TRUNCATION_CONTINUATIONS = 12
 MAX_COMPACTIONS = 0
+MIN_CHECKPOINT_CHARS = 600      # a shorter summary gets the structural record of the folded turns too
 RETRYABLE_HTTP = frozenset({429, 500, 502, 503, 504, 529})
 GATEWAY_RETRYABLE_HTTP = frozenset({502, 503, 504})
 CLOUD_COMPACT_THRESHOLD = 200_000
@@ -2449,6 +2450,8 @@ class LiteHarness(ToolExecutor):
         payload = build_payload(model=self.model, max_tokens=self.max_output_tokens,
                                 effort=self.effort, system=self.system, messages=summary_messages,
                                 tools=None)
+        if self.model.startswith("gemini-"):
+            payload["tool_choice"] = {"type": "none"}       # other providers keep the payload, and so their cache
         resp, err = self._call(payload, deadline)
         summary_text = ""
         if not err and isinstance(resp, dict):
@@ -2457,8 +2460,10 @@ class LiteHarness(ToolExecutor):
             blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
             texts = [str(b.get("text") or "").strip() for b in blocks if b.get("type") == "text"]
             summary_text = "\n\n".join(t for t in texts if t)
-        if not summary_text:
-            summary_text = _deterministic_checkpoint(middle)
+        if len(summary_text) < MIN_CHECKPOINT_CHARS:
+            # One line of narration is no checkpoint: S03-B2c and W04-FX3 read the same files again after each
+            # of ten compactions, and one review used 700,000 output tokens (2026-12-27).
+            summary_text = "\n\n".join(t for t in (summary_text, _deterministic_checkpoint(middle)) if t)
         checkpoint_pair = [
             {"role": "assistant", "content": [{"type": "text", "text": (
                 f"<context_checkpoint>\n{summary_text}\n</context_checkpoint>"
