@@ -4902,24 +4902,7 @@ class Supervisor:
 
     @staticmethod
     def _is_transient_gate_refusal(detail: str) -> bool:
-        low = str(detail or "").lower()
-        if "gate refused" not in low:
-            return False
-        return any(tok in low for tok in (
-            "held for a higher-priority",
-            "insufficient",
-            "not enough",
-            "cpus: free",
-            "memory: free",
-            "free cpu",
-            "free memory",
-            "exceeds free",
-            "committed ",
-            "capacity",
-            "memavailable",
-            "ledger free",
-            "margin ",
-        ))
+        return services_mod.gate_is_full(detail)
 
     def _commit_exists(self, worktree: Path, sha: str | None) -> bool:
         if not sha:

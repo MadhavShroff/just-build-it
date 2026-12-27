@@ -2128,9 +2128,12 @@ class ToolExecutor:
         def beat(message: str) -> None:
             if self.on_progress is not None:
                 self.on_progress(f"[jbi.lite] task={self.task_id} services {action}: {message}")
+        # A start can wait for room in GATE, and it still has ten minutes to build after that wait.
+        timeout = max(5.0, min(1500.0 if action == "up" else 600.0, deadline - self.clock()))
+        if action == "up" and timeout > 600.0:
+            request["gate_wait_s"] = timeout - 600.0
         try:
-            result = call_control(self.services_channel, request, on_beat=beat,
-                                  timeout=max(5.0, min(600.0, deadline - self.clock())))
+            result = call_control(self.services_channel, request, on_beat=beat, timeout=timeout)
         except ServiceCallError as exc:
             raise ToolError(redact(str(exc), self._secrets)) from None
         return json.dumps(result, indent=1, sort_keys=True)[:BASH_OUT_MAX]

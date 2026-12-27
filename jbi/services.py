@@ -455,6 +455,32 @@ def environment_reason(output: str, names: Iterable[str] = (), *, acceptance_out
     return None
 
 
+GATE_WAIT_MAX_S = 900.0
+
+
+def gate_is_full(detail: str) -> bool:
+    """True when GATE refused a job only because the machine has no room at this time."""
+    low = str(detail or "").lower()
+    if "gate refused" not in low:
+        return False
+    return any(tok in low for tok in (
+        "held for a higher-priority",
+        "insufficient",
+        "not enough",
+        "cpus: free",
+        "memory: free",
+        "free cpu",
+        "free memory",
+        "exceeds free",
+        "committed ",
+        "capacity",
+        "memavailable",
+        "ledger free",
+        "margin ",
+        "headroom",
+    ))
+
+
 def substitute(text: str, deps: dict[str, dict[str, str]], own: dict[str, str]) -> str:
     """Replace `{{svc.attr}}` with a dependency value and `{{attr}}` with an own value."""
     def ref(match: re.Match) -> str:
@@ -1675,6 +1701,8 @@ class ControlServer:
     line per request; the server answers with heartbeat lines and one final result line.
     Each socket is bound to one task, so a request can never act on another task."""
 
+    gate_retry_s = 20.0
+
     def __init__(self, manager: ServiceManager, task: str, path: Path, *, config: ServicesConfig,
                  worktree: Path, allowed: Iterable[str] | None = None):
         self.manager, self.task, self.path = manager, task, Path(path)
@@ -1740,8 +1768,22 @@ class ControlServer:
         if action == "up":
             if not names:
                 raise ServiceError("up needs at least one name")
-            lease = self.manager.up(self.task, names, str(request.get("source") or "worktree"),
-                                    config=self.config, worktree=self.worktree, beat=beat)
+            wait = request.get("gate_wait_s")
+            until = time.monotonic() + (min(float(wait), GATE_WAIT_MAX_S) if isinstance(wait, (int, float)) else 0.0)
+            while True:
+                try:
+                    lease = self.manager.up(self.task, names, str(request.get("source") or "worktree"),
+                                            config=self.config, worktree=self.worktree, beat=beat)
+                    break
+                except ServiceError as error:
+                    # GATE has no room now. The refusal stands, and the same request asks again later, as the
+                    # host does at a stage start (2026-12-27: D06-B4h gave up its last attempt at one refusal).
+                    if not gate_is_full(str(error)) or time.monotonic() + self.gate_retry_s > until:
+                        raise
+                    beat(f"waiting for GATE capacity ({str(error)[:160]})")
+                    self.manager.evict_warm_pool()
+                    if self.stop.wait(self.gate_retry_s):
+                        raise
             return {"lease": lease.lease_id, "endpoints": lease.endpoints()}
         if action == "status":
             return self.manager.status(self.task)

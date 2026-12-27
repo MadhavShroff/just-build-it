@@ -685,6 +685,32 @@ class T7GateRefusal(Base):
         self.assertEqual(gate.calls[0][0], "run")
         self.assertEqual(mgr.gate_ids(), [])
 
+    def test_a_start_of_the_agent_waits_for_room_in_gate(self):
+        port = free_port()
+        repo = make_repo(self.tmp, stub_services(port))
+        mgr, gate, _ = self.manager(gate=LocalGate(refuse="rejected: cap 12G exceeds free budget 9G (committed 107G of 117G)"))
+        channel = S.ControlServer(mgr, "t1", self.sockets / "ctl.sock", config=S.load_config(repo), worktree=repo,
+                                  allowed=["api"])
+        channel.gate_retry_s = 0.05
+        self.addCleanup(channel.close)
+        beats = []
+
+        def beat(message):
+            beats.append(message)
+            if "waiting for GATE capacity" in message and len([b for b in beats if "waiting" in b]) == 2:
+                gate.refuse = None
+        lite = H.LiteHarness(workdir=repo, model="m", task_id="t1", tracking=None, owns=("src",),
+                             transport=lambda p: {}, services_channel=channel.path, on_progress=beat)
+        self.addCleanup(lambda: lite._finish(H.HarnessResult()))
+        out = lite._tool_result({"type": "tool_use", "id": "u1", "name": "services",
+                                 "input": {"action": "up", "names": ["api"]}}, time.monotonic() + 1200)
+        self.assertFalse(out.get("is_error"), out["content"])
+        self.assertIn("api", out["content"])
+        gate.refuse = "rejected: unknown image"
+        with self.assertRaises(S.ServiceError):         # a refusal for another reason returns at once
+            mgr.down("t1", None)
+            S.call_control(channel.path, {"action": "up", "names": ["api"], "gate_wait_s": 900})
+
     def test_the_real_gate_seam_reads_a_409_as_a_refusal(self):
         stub = self.tmp / "gatectl"
         stub.write_text("#!/bin/sh\necho '{\"id\": null, \"message\": \"rejected: cpus over budget\"}'\nexit 22\n")
