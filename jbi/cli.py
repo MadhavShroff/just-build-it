@@ -404,6 +404,10 @@ def _implement_is_due(store: Store, tid: str, task: dict) -> bool:
     last = max(own, key=lambda s: str(s["started"]), default=None)
     if last and last.get("role") == "implement" and last.get("status") != "ended":
         return True
+    if task.get("stage") is None and task.get("resume_after") is None and task.get("findings"):
+        # A retry clears the stage: a diagnosis or a person sent the task back with guidance. The base merge after
+        # it moved the commit, so the test below missed it, and the guidance was never used (2026-12-27: W05-B7).
+        return True
     commit = task.get("commit")
     return bool(commit) and task.get("resume_after") is None and any(
         s.get("status") == "failed" and s.get("reviewed_commit") == commit

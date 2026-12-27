@@ -77,6 +77,27 @@ def test_a_restart_after_a_refused_commit_runs_the_fix(tmp_path: Path, refused_b
         sup.tracking.close()
 
 
+def test_a_restart_after_a_retry_with_guidance_runs_the_implementer(tmp_path: Path) -> None:
+    # 2026-12-27: W05-B7 got a diagnosis, the wave restarted, and acceptance ran again on the same code.
+    from jbi import cli
+    _origin, repo, base = _make_repo_with_origin(tmp_path, branch="develop")
+    sup, store = _make_supervisor(tmp_path, repo, [TASK], rigor_level="fast", name="guided")
+    try:
+        store.commit("t", Changes().set("plan", "tasks", "T1", "commit", "b" * 40)       # moved by a base merge
+                     .set("plan", "tasks", "T1", "stage", "acceptance").set("plan", "tasks", "T1", "stages", {
+                         "implement": {"status": "passed", "reviewed_commit": "a" * 40},
+                         "acceptance": {"status": "failed", "reviewed_commit": "a" * 40}}))
+        sup.control("T1", "retry")
+        store.commit("t", Changes().set("plan", "tasks", "T1", "findings", ["Diagnosis GUIDANCE: change a.txt"])
+                     .set("plan", "tasks", "T1", "status", "paused"))                    # the stop of the wave
+        cli.prepare_resume(store, offline=True)
+        assert store.read("/plan/tasks/T1/status") == "ready"
+        assert store.read("/plan/tasks/T1/resume_after") is None
+    finally:
+        store.close()
+        sup.tracking.close()
+
+
 @pytest.mark.parametrize("stopped, tries", [(True, 0), (False, 1)])
 def test_a_stop_gives_the_resolver_try_back(tmp_path: Path, stopped: bool, tries: int) -> None:
     _origin, repo, base = _make_repo_with_origin(tmp_path, branch="develop")
