@@ -64,6 +64,7 @@ FENCE_DETAIL_MAX_PATHS = 10
 RECEIPT_LINE = re.compile(r"^BRIEF\s+\S+\s*\|\s*(?:[0-9a-f]{7,64}|uncommitted)\s*\|\s*(?:PASS|FAIL)\s*$")
 PASS_LINE = re.compile(r"^BRIEF\s+\S+\s*\|[^|]*\|\s*PASS\s*$")
 # W04-FX3 spent three sessions of 80 turns with no edit, and each one read the same code again (2026-12-26).
+FINAL_ORDER = "Final turn reached"
 SPIN_HANDOVER = (" If the work is not finished, report FAIL. The next session sees only this receipt, so state the facts "
                  "that you proved, and for each open finding the file, the line and the exact edit to make first.")
 EDIT_NUDGE_TURNS = (30, 60)  # a local model fills its context near turn 40, and the compaction drops what it read
@@ -2267,7 +2268,7 @@ class LiteHarness(ToolExecutor):
                         self._messages.append({"role": "user", "content": [{"type": "text", "text": nudge_rw}]})
                 if final_wrap_up:
                     self._messages.append({"role": "user", "content": [{"type": "text", "text": (
-                        "Final turn reached: do not call any more tools. Emit your complete "
+                        FINAL_ORDER + ": do not call any more tools. Emit your complete "
                         "BRIEF <task> | <sha-or-uncommitted> | PASS or FAIL receipt now based on the evidence gathered."
                         + (SPIN_HANDOVER if spin_wrap else "")
                     )}]})

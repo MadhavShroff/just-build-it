@@ -299,6 +299,21 @@ class NeutralDispatch(unittest.TestCase):
         self.assertEqual(retained, completed)
         self.assertEqual(note, "")
 
+    def test_the_order_to_stop_does_not_reach_the_next_session(self):
+        """2026-12-27: S04-B3b got only the old order and the old FAIL, and stopped after one turn."""
+        from claude_mux_lite.__main__ import _continuation_messages
+        say = lambda role, *texts: {"role": role, "content": [{"type": "text", "text": t} for t in texts]}
+        work = [m for i in range(20) for m in (
+            {"role": "assistant", "content": [{"type": "tool_use", "id": f"u{i}", "name": "bash", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"u{i}", "content": "ok"}]})]
+        receipt = say("assistant", "BRIEF t1 | uncommitted | FAIL\nleft")
+        first, second = say("user", "stable", "Brief:\nfirst"), say("user", "Brief:\nsecond")
+        nudge = say("user", "You have run 30 consecutive turns without editing any leased file.")
+        order = say("user", "Final turn reached: do not call any more tools. Emit your complete receipt.")
+        kept, note = _continuation_messages([first, *work, receipt, second, *work, nudge, order, receipt])
+        self.assertEqual(kept, [second, *work, nudge, receipt])
+        self.assertEqual(note, "")
+
     def test_rich_findings_do_not_change_the_stable_brief_prefix(self):
         receipt = self.run_dir / "receipt.txt"
         text = briefs.render(task=self.store.read("/plan/tasks/t1"), role="implement", stage="implement",

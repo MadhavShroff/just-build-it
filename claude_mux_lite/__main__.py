@@ -16,7 +16,7 @@ import threading
 import time
 from pathlib import Path
 
-from .harness import (DEFAULT_MAX_OUTPUT_TOKENS, RECEIPT_LINE, SYSTEM_RULES, TOOL_NAMES, BashGuard, HarnessResult,
+from .harness import (DEFAULT_MAX_OUTPUT_TOKENS, FINAL_ORDER, RECEIPT_LINE, SYSTEM_RULES, TOOL_NAMES, BashGuard, HarnessResult,
                       LiteHarness, QUALITY_ROUNDS, Usage, add_usage, agent_text_block, authorize_lease_write, build_system,
                       build_user_content, fence_env, missing_sections, quality_message, redact, section_refusal, strip_marks,
                       write_receipt)
@@ -35,14 +35,21 @@ def _is_brief_turn(msg: dict) -> bool:
     content = msg.get("content")
     if isinstance(content, str):
         return True
-    if isinstance(content, list):
-        return not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+    if isinstance(content, list):       # a host order (a reminder, the final turn) also has no tool result
+        return any(isinstance(b, dict) and str(b.get("text") or "").startswith("Brief:\n") for b in content)
     return False
+
+
+def _is_final_order(msg: dict) -> bool:
+    """The order to stop belongs to the session that got it. S04-B3b obeyed an old one at turn 1 (2026-12-27)."""
+    content = msg.get("content")
+    return (msg.get("role") == "user" and isinstance(content, list) and bool(content)
+            and all(isinstance(b, dict) and str(b.get("text") or "").startswith(FINAL_ORDER) for b in content))
 
 
 def _continuation_messages(messages: list[dict]) -> tuple[list[dict], str]:
     """Keep complete exchanges; cap multi-attempt history to the latest attempt."""
-    kept = list(messages)
+    kept = [m for m in messages if not _is_final_order(m)]
     discarded: list[str] = []
     while kept:
         last = kept[-1]
@@ -102,7 +109,7 @@ MCP_SERVER_NAME = "jbi"
 FOLLOWUP_MAX = 2
 FOLLOWUP_TIMEOUT_SEC = 300.0
 TRANSCRIPT_MAX_BYTES = 200_000
-WRAP_UP_TEXT = ("Final turn reached: do not call any more tools. Emit your complete "
+WRAP_UP_TEXT = (FINAL_ORDER + ": do not call any more tools. Emit your complete "
                 "BRIEF <task> | <sha-or-uncommitted> | PASS or FAIL receipt now based on the evidence gathered.")
 
 
