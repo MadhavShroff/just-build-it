@@ -957,8 +957,11 @@ class Tracking:
             task = self._task(task_id, db)
             if task["state"] == "merged":
                 raise LeaseError(f"task {task_id} is merged and keeps its owned paths")
-            for held in db.execute("SELECT * FROM leases WHERE released_at IS NULL AND task_id<>?",
-                                   (task_id,)).fetchall():
+            # A task with no live lease takes no path now: `dispatch` checks every path when it starts.
+            holds = db.execute("SELECT 1 FROM leases WHERE released_at IS NULL AND task_id=?", (task_id,)).fetchone()
+            others = db.execute("SELECT * FROM leases WHERE released_at IS NULL AND task_id<>?",
+                                (task_id,)).fetchall() if holds else []
+            for held in others:
                 for new in owned:
                     for old in json.loads(held["owns"]):
                         if paths_conflict(new, old, additive):
