@@ -66,6 +66,7 @@ PASS_LINE = re.compile(r"^BRIEF\s+\S+\s*\|[^|]*\|\s*PASS\s*$")
 # W04-FX3 spent three sessions of 80 turns with no edit, and each one read the same code again (2026-12-26).
 SPIN_HANDOVER = (" If the work is not finished, report FAIL. The next session sees only this receipt, so state the facts "
                  "that you proved, and for each open finding the file, the line and the exact edit to make first.")
+EDIT_NUDGE_TURNS = (30, 60)  # a local model fills its context near turn 40, and the compaction drops what it read
 QUALITY_ROUNDS = 2          # times that the host rules send an implementer back to work in one session
 COMPACT_PROMPT = (
     "Create a factual technical checkpoint of the work completed in the turns above so execution can continue "
@@ -2253,9 +2254,9 @@ class LiteHarness(ToolExecutor):
                             f"BRIEF {self.task_id} | <sha-or-uncommitted> | PASS or FAIL receipt."
                         )
                         self._messages.append({"role": "user", "content": [{"type": "text", "text": nudge_ro}]})
-                    elif not read_only and turns_since_write == 60:
+                    elif not read_only and turns_since_write in EDIT_NUDGE_TURNS:
                         nudge_rw = (
-                            "You have run 60 consecutive turns without editing any leased file. Apply your fix with "
+                            f"You have run {turns_since_write} consecutive turns without editing any leased file. Apply your fix with "
                             f"edit_file or write_file, or emit your BRIEF {self.task_id} | <sha-or-uncommitted> | PASS or FAIL receipt now."
                         )
                         self._messages.append({"role": "user", "content": [{"type": "text", "text": nudge_rw}]})

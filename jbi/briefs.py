@@ -26,6 +26,10 @@ from . import guards
 # (2026-12-25: S03-B4a and S04-B3b lost attempts to findings that a brief had cut).
 MAX_FINDING_LINES = 160    # kept in a brief that the size limit cuts
 MAX_REVIEW_DETAIL = 16_000  # characters of one review that the next reviewer of the same stage reads
+EDIT_FIRST_RULE = (
+    "Start with an edit. The lines below come from sessions and reviews that read this code. Do not prove them again: "
+    "for the first open item, read only the lines that you change, edit, and run its test. Then take the next item. "
+    "If the code differs from a line below, follow the code and say so in the receipt.")
 MAX_LINES = 100     # a longer brief loses its repository map and old findings, never a specification line
 THREAT_MODEL_PATH = "docs/THREAT-MODEL.md"     # default of the run config value `threat_model`
 MAX_THREAT_LINES = 120
@@ -373,6 +377,9 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
         middle_blocks += ["## Checkpoint Resume", checkpoint_note, ""]
     diff_only_stage = (role in ("review", "security") or stage in ("review-cascade", "security", "test-audit")) and stage != "dry-run"
     finding_lines = _flatten(["## Findings of each review round" if stage == "method-review" else "## Why the task stopped" if stage == "diagnosis" else "## Findings from the last attempt", *(f"- {f}" for f in findings[:100]), ""]) if findings else []
+    if finding_lines and role == "implement":
+        # 2026-12-27: three sessions got exact edits from the last one, proved them again and ended with no edit.
+        finding_lines.insert(1, EDIT_FIRST_RULE)
     findings_at = len(_flatten(middle_blocks))
     if diff_only_stage and delta_from and prior_review_findings:
         prior_lines = [str(f).strip() for f in prior_review_findings if str(f).strip()]

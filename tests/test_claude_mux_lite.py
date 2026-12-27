@@ -901,6 +901,12 @@ class NeonHostAndSandboxRegression(GitFence):
         self.assertIn("Emit your complete", json.dumps(t.payloads[-1]["messages"][-1]))
         self.assertIn("the exact edit to make first", json.dumps(t.payloads[-1]["messages"][-1]))
 
+    def test_a_session_with_no_edit_is_told_to_edit_at_turn_30_and_60(self):
+        """2026-12-27: D09-B5b, S03-B5b and S03-B2c read for 80 turns and wrote nothing."""
+        _result, t = self.spin(reply(text("BRIEF t1 | uncommitted | FAIL\nx")))
+        told = [i for i, p in enumerate(t.payloads) if "consecutive turns without editing" in json.dumps(p["messages"][-1])]
+        self.assertEqual(told, [30, 60])
+
     def test_a_session_that_still_calls_tools_at_the_spin_limit_fails(self):
         result, t = self.spin(reply(use("x", "read_file", path="src/a.py")))
         self.assertEqual(result.exit_code, 2)
