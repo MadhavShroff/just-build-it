@@ -319,6 +319,19 @@ def task_timeouts(task: dict | None = None) -> dict[str, float | int]:
     return dict(TASK_TIMEOUT_BY_EFFORT.get(effort, TASK_TIMEOUT_BY_EFFORT["M"]))
 
 
+def acceptance_timeout(task: dict | None = None) -> float:
+    """The time limit of the next acceptance run. Each earlier run that reached its limit moves it one step up.
+
+    2026-12-28: W04-FX4 and D09-B6 reached 900 s on a busy host with each finished step green, and every retry
+    got the same limit. The largest step stays the maximum. The time limits inside the tests do not change."""
+    limit = float(task_timeouts(task)["acceptance_timeout_s"])
+    cut = sum(1 for h in (task or {}).get("attempt_history") or [] if isinstance(h, dict)
+              and h.get("stage") == "acceptance" and str(h.get("failure_sig") or "").startswith("exit timeout"))
+    larger = sorted({float(v["acceptance_timeout_s"]) for v in TASK_TIMEOUT_BY_EFFORT.values()} - {0.0})
+    larger = [v for v in larger if v > limit]
+    return larger[min(cut, len(larger)) - 1] if cut and larger else limit
+
+
 def describe() -> dict:
     """Rigor and profile data for the dashboard."""
     return {

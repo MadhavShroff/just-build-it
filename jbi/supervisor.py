@@ -4682,7 +4682,7 @@ class Supervisor:
         wt.refresh_linked_workspace_dists(worktree, source_root=wt.deps_source_root(self.repo))
         wt.purge_tsbuildinfo(worktree)
         self._task_lease(tid, worktree)
-        acc_timeout = float(rigor.task_timeouts(task).get("acceptance_timeout_s") or ACCEPTANCE_TIMEOUT)
+        acc_timeout = rigor.acceptance_timeout(task) or ACCEPTANCE_TIMEOUT
         sid = f"s-{tid}-acceptance-{task.get('attempts', 0) + 1}"
         self._stage_dispatch(sid, tid, worktree, "acceptance", attempt=task.get("attempts", 0))
         try:
@@ -4773,7 +4773,11 @@ class Supervisor:
             if did is not None:
                 self.tracking.finish_dispatch(did, verdict="ended")
         code, out = result.returncode, result.output
-        return code == 0, f"exit {'timeout' if code is None else code}\n{out[-12000:]}"
+        if code is None:
+            return False, (f"exit timeout\nJBI stopped the acceptance command at its limit of {acc_timeout:g} s. The step "
+                           "that ran at that moment did not finish. The lines below are the last output before the stop: "
+                           f"they are not a failure by themselves.\n{out[-12000:]}")
+        return code == 0, f"exit {code}\n{out[-12000:]}"
 
     def _ci_refused_head(self, tid: str, worktree: Path) -> str | None:
         """Ask CI for the result of this exact head. Return the red record, or None.
