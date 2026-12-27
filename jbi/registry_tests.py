@@ -121,8 +121,12 @@ def _evidence(output: str, limit: int = 12000) -> str:
     return f"{chr(10).join(blocks)[:limit]}\n{tail}" if blocks else output[-limit:]
 
 
-def _red_at_base(repo: Path, base_sha: str, group: Group, tests: list[str], **kw) -> list[str]:
-    """The tests that are red at `base_sha` too, in a checkout that this call makes and removes."""
+def _red_at_base(repo: Path, base_sha: str, group: Group, tests: list[str], *,
+                 log: Callable[[str], None] = lambda _m: None, **kw) -> list[str]:
+    """The tests that are red at `base_sha` too, in a checkout that this call makes and removes.
+
+    One red run is no proof: on 2026-12-27 one bad run of a green census excused a real red in two tasks.
+    A test is red at the base only when two runs there name it on a FAIL line. Nothing else is kept."""
     unknown = [t for t in tests if (base_sha, t) not in _BASE_RED]
     if unknown:
         parent = Path(tempfile.mkdtemp(prefix="jbi-registry-base-"))
@@ -131,13 +135,23 @@ def _red_at_base(repo: Path, base_sha: str, group: Group, tests: list[str], **kw
             wt.git(repo, "worktree", "add", "-q", "--detach", str(tree), base_sha)
             wt.prepare_worktree(tree, repo=repo)
             present = [t for t in unknown if (tree / group.cwd / t).is_file()]
-            code, output = run_fenced(tree, group, present, **kw) if present else (0, "")
-            red = _failed(present, output) if code else []
+            red, no_name = present, []
+            for _run in range(2):
+                if not red:
+                    break
+                code, output = run_fenced(tree, group, red, **kw)
+                named = [t for t in red if any(t in line for line in _FAIL_RE.findall(output))] if code else []
+                if named:
+                    log(f"base {base_sha[:9]} run {_run + 1}: {_evidence(output, 600)[:600]}")
+                elif code != 0:
+                    log(f"base {base_sha[:9]} run {_run + 1} gave exit {code} and named no test: {output[-400:]}")
+                    no_name = red
+                red = named
         finally:
             wt.remove_worktree(repo, tree)
             shutil.rmtree(parent, ignore_errors=True)
-        _BASE_RED.update({(base_sha, t): t in red for t in unknown})
-    return [t for t in tests if _BASE_RED[base_sha, t]]
+        _BASE_RED.update({(base_sha, t): t in red for t in unknown if t not in no_name})
+    return [t for t in tests if _BASE_RED.get((base_sha, t))]
 
 
 def check(repo: Path, worktree: Path, base_sha: str, changed: Iterable[str], *,
@@ -159,7 +173,7 @@ def check(repo: Path, worktree: Path, base_sha: str, changed: Iterable[str], *,
             log(f"registry tests passed {group.timeout_sec:.0f}s without a result; CI still runs them")
             continue
         red = _failed(tests, output)
-        old = _red_at_base(repo, base_sha, group, red, **kw)
+        old = _red_at_base(repo, base_sha, group, red, log=log, **kw)
         if old:
             log(f"registry tests are red at base {base_sha[:9]} too, so they do not block: {', '.join(old)}")
         new = [t for t in red if t not in old]

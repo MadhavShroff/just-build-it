@@ -93,6 +93,27 @@ class RegistryTests(RunFixture):
         self.assertIn("red at base", str(log.call_args_list))
         self.assertNotIn("jbi-registry-base", wt.git(self.repo, "worktree", "list"))
 
+    def base_runs(self, *runs):
+        """What `_red_at_base` says when the runs at the base give `runs`, and how many runs it used."""
+        if not hasattr(self, "repo"):
+            self.start()
+        left, group = list(runs), registry_tests.Group(BACKEND, "jest", (), ())
+        registry_tests._BASE_RED.clear()
+        self.addCleanup(registry_tests._BASE_RED.clear)
+        with mock.patch.object(registry_tests, "run_fenced", side_effect=lambda *a, **k: left.pop(0)):
+            red = registry_tests._red_at_base(self.repo, wt.head(self.repo, "HEAD"), group, ["src/reg.spec.ts"])
+        return red, len(runs) - len(left)
+
+    def test_one_red_run_at_the_base_excuses_nothing(self):
+        # 2026-12-27: one bad run of a green census at the base excused a real red in S03-B5b and S03-B2c.
+        fail = (1, "FAIL unit src/reg.spec.ts\n")
+        self.assertEqual(self.base_runs(fail, (0, "")), ([], 2))
+        self.assertEqual(self.base_runs(fail, fail), (["src/reg.spec.ts"], 2))
+
+    def test_a_base_run_that_names_no_test_excuses_nothing_and_is_not_kept(self):
+        self.assertEqual(self.base_runs((137, "Killed")), ([], 1))
+        self.assertEqual(registry_tests._BASE_RED, {})
+
     def test_a_second_run_that_passes_does_not_block(self):
         # The first run names no test, so every test counts as red; the base explains one of them (S03-B1c).
         sup, tree = self.start()
