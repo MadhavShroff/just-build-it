@@ -878,6 +878,14 @@ class NeonHostAndSandboxRegression(GitFence):
         for allowed in (acceptance, "node pkg/verify.mjs", acceptance + " 2>&1 | tail -50"):
             self.assertIsNone(h.guard.check(allowed))
 
+    def test_a_long_handover_reaches_the_next_session_whole(self):
+        """2026-12-27: the receipts of S03-B2c (10633 characters) and S03-B5b (9265) lost their last steps."""
+        path = self.work.parent / "receipts-long" / "t1.txt"
+        path.parent.mkdir()
+        said = "BRIEF t1 | uncommitted | FAIL\n" + "x" * 36000 + "\nlast step"
+        H.write_receipt(self.tr, "t1", path, said, ())
+        self.assertTrue(path.read_text().endswith("last step\n"))
+
     def spin(self, last):
         t = Script(*[reply(use(f"r{i}", "read_file", path="src/a.py")) for i in range(80)], last)
         h = LiteHarness(workdir=self.work, model="m", task_id="t1", tracking=self.tr, owns=("src",),
