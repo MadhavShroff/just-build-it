@@ -1672,7 +1672,7 @@ class Supervisor:
         if self.services_config is None or not self._task_services(self.store.read(f"/plan/tasks/{tid}") or {}):
             return
         told = False
-        while not self._stopping and not self._is_task_interrupted_by_pause(tid):
+        while not self._stopping and not self._paused_before_agent(tid):
             state = self.store.snapshot()[1]
             task = ((state.get("plan") or {}).get("tasks") or {}).get(tid) or {}
             candidates = models.ordered_candidates(
@@ -3408,6 +3408,13 @@ class Supervisor:
             or (tid is not None and tid in getattr(self, "_paused_interrupting", ()))
         )
 
+    def _paused_before_agent(self, tid: str) -> bool:
+        """True when a task that waits for a model slot must stop: no agent runs, so the pause takes effect now.
+
+        2026-12-27: C01-B3a and R02-B2a stayed in the wait after a pause and kept the paths of S04-B3b."""
+        return (self._is_task_interrupted_by_pause(tid)
+                or bool(tid) and self.store.read(f"/plan/tasks/{tid}/status") == "paused")
+
     def _admit(self) -> None:
         if self._stopping or self._operator_paused:
             return
@@ -3964,6 +3971,10 @@ class Supervisor:
                                    task=tid)
                 elif stage.role != "acceptance":
                     self._reserve_model_slot(tid, stage)
+                    if not self._stopping and self._paused_before_agent(tid):
+                        self._drop_reserved_slot(tid)
+                        self._task_update(tid, resume_after=stage_name)
+                        return
                     failed = self._start_task_services(tid, worktree)
                     while failed and self._is_transient_gate_refusal(failed) and not self._stopping and not self._is_task_interrupted_by_pause(tid):
                         self._drop_reserved_slot(tid)       # another task can use the model during this wait

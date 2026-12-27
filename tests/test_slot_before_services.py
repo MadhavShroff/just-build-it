@@ -75,6 +75,28 @@ class SlotBeforeServices(TaskServicesBase):
         self.assertEqual(used, [self.choice])
         self.take().release()
 
+    def test_a_pause_ends_the_wait_of_a_task_and_releases_its_paths(self):
+        """2026-12-27: C01-B3a and R02-B2a were paused in this wait and kept the paths of S04-B3b."""
+        started = []
+        self.sup._agent_stage_with_choice = lambda *a, **k: started.append(1) or (True, "ok", "m1")
+        live = lambda: [r["task_id"] for r in self.sup.tracking.fleet()["leases"] if r["released_at"] is None]
+        other = self.take()
+        runner = threading.Thread(target=self.sup._run_task, args=("T1",), daemon=True)
+        self.sup._running["T1"] = runner
+        runner.start()
+        deadline = time.monotonic() + 20
+        while (not any("waits for a free model slot" in t for t in lines(self.store))
+               and time.monotonic() < deadline):
+            time.sleep(0.02)
+        self.assertEqual(live(), ["T1"])
+        self.sup.control("T1", "pause")
+        runner.join(10)
+        self.assertFalse(runner.is_alive())
+        task = self.store.read("/plan/tasks/T1")
+        self.assertEqual((task["status"], task["paused_by"], task["attempts"]), ("paused", "user", 0))
+        self.assertEqual((live(), started), ([], []))
+        other.release()
+
     def test_a_stop_ends_the_wait(self):
         other = self.take()
         waiter = threading.Thread(target=self.sup._reserve_model_slot, args=("T1", STAGE), daemon=True)

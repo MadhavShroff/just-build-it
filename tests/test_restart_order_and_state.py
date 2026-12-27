@@ -28,6 +28,15 @@ class RestartOrder(unittest.TestCase):
         plan = self.plan(stage="merge", resume_after=None)
         self.assertEqual(waves.prioritize_ready(plan), ["new", "approved"])
 
+    def test_a_task_that_waited_for_the_paths_of_another_goes_after_it(self):
+        """2026-12-27: a restart gave the paths of S04-B3b to C01-B3a, which had waited for them."""
+        plan = self.plan(stage="implement")
+        self.assertEqual(waves.prioritize_ready(plan), ["new", "approved"])
+        plan["tasks"]["new"]["not_started"] = {"reason": "approved holds a path that this task owns", "since": "x"}
+        self.assertEqual(waves.prioritize_ready(plan), ["approved", "new"])
+        plan["tasks"]["approved"]["status"] = "merged"
+        self.assertEqual(waves.prioritize_ready(plan), ["new"])
+
 
 class ParkedCheckout(unittest.TestCase):
     def setUp(self):

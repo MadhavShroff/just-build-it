@@ -9,6 +9,7 @@ as its own dependencies are merged (`ready_tasks`).
 from __future__ import annotations
 
 import fnmatch
+import re
 import shutil
 from pathlib import Path
 from typing import Any, Iterable
@@ -445,7 +446,19 @@ def prioritize_ready(plan: dict[str, Any], ready_ids: Iterable[str] | None = Non
     out = [*front, *(tid for group in rest_grouped.values() for tid in group)]
     # A stop took these from the merge step. They go first, or a task that has only started takes a path
     # that they own and an approved PR waits for it (2026-12-25: S01-FX1 behind D09-B3b).
-    return sorted(out, key=lambda tid: not _stopped_at_merge(tasks.get(tid) or {}))
+    out.sort(key=lambda tid: not _stopped_at_merge(tasks.get(tid) or {}))
+    # A restart releases every path. A task that waited for the paths of another ready task goes after it
+    # (2026-12-27: C01-B3a took the paths of S04-B3b, which was next for the model).
+    for tid in list(out):
+        found = _HOLDER_RE.match(str(((tasks.get(tid) or {}).get("not_started") or {}).get("reason") or ""))
+        holder = found.group(1) if found else None
+        if holder in out and out.index(holder) > out.index(tid):
+            out.remove(tid)
+            out.insert(out.index(holder) + 1, tid)
+    return out
+
+
+_HOLDER_RE = re.compile(r"(\S+) holds ")
 
 
 def _stopped_at_merge(task: dict[str, Any]) -> bool:
