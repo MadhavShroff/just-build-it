@@ -376,6 +376,40 @@ def _clean_stderr_excerpt(raw: str, max_chars: int = 2000) -> str:
     return cleaned[-max_chars:] if len(cleaned) > max_chars else cleaned
 
 
+ACCEPTANCE_TAIL = 12000
+_FAILED_CASE_RE = re.compile(r"^\s*(?:FAIL\s+\S|● (?!Console\b)\S|\d+\) \[\w[^\]]*\] › |×\s+\S)")
+
+
+def _acceptance_output(out: str, limit: int = ACCEPTANCE_TAIL) -> str:
+    """The end of the output, after the failed cases that the end does not show.
+
+    Application log lines after a failure can fill the whole end (2026-12-28: W04-FX4). The report then said
+    "1 failed" with no name, and the diagnosis had to guess the cause."""
+    text = str(out or "")
+    text = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    if len(text) <= limit:
+        return text
+    lost, tail = text[:-limit], text[-limit:]
+    lines, picked, last, size = lost.splitlines(), [], -1, 0
+    for n, line in enumerate(lines):
+        if n <= last or not _FAILED_CASE_RE.match(line):
+            continue
+        last = n
+        for m in range(n, min(n + 25, len(lines))):
+            if m > n and (_FAILED_CASE_RE.match(lines[m]) or "console." in lines[m]):
+                break
+            row = lines[m][:300]
+            if size + len(row) > 5000:
+                break
+            picked.append(row)
+            size += len(row) + 1
+            last = m
+    if not picked:
+        return tail
+    head = "Failed cases from earlier in the output:"
+    return "\n".join([head, *picked, "The end of the output:", tail])
+
+
 def _summarize_findings(detail: str, max_lines: int = 100) -> list[str]:
     """Extract up to `max_lines` of head, failure-marker context, and tail lines in order."""
     if max_lines <= 0:
@@ -4776,7 +4810,7 @@ class Supervisor:
                 killed = self.services.memory_killed(tid)
                 if killed:
                     return False, (f"exit {result.returncode}\n{SERVICE_MEMORY_KILL}: {', '.join(killed)}\n"
-                                   f"{result.output[-12000:]}")
+                                   f"{_acceptance_output(result.output)}")
         finally:
             if lease is not None:
                 lease.in_use = False
@@ -4798,8 +4832,8 @@ class Supervisor:
         if code is None:
             return False, (f"exit timeout\nJBI stopped the acceptance command at its limit of {acc_timeout:g} s. The step "
                            "that ran at that moment did not finish. The lines below are the last output before the stop: "
-                           f"they are not a failure by themselves.\n{out[-12000:]}")
-        return code == 0, f"exit {code}\n{out[-12000:]}"
+                           f"they are not a failure by themselves.\n{_acceptance_output(out)}")
+        return code == 0, f"exit {code}\n{_acceptance_output(out)}"
 
     def _ci_refused_head(self, tid: str, worktree: Path) -> str | None:
         """Ask CI for the result of this exact head. Return the red record, or None.
