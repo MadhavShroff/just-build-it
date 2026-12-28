@@ -790,6 +790,39 @@ class T7GateRefusal(Base):
         self.assertTrue(starts(one, "big", ["api", "other"]))
         self.assertEqual(list((self.tmp / "starts").glob("*.wait")), [])
 
+    def test_a_rebuild_keeps_the_room_and_a_refused_start_keeps_its_place(self):
+        # 2026-12-28: D06-B4h stopped its servers for the acceptance and other tasks took their 18 GB.
+        repo = make_repo(self.tmp, stub_services(free_port()))
+        config = S.load_config(repo)
+        size = config.services["api"].memory_gb
+        gate_one, gate_two = LocalGate(), LocalGate()
+        free = lambda: (float(size - size * len(gate_one.jobs)), 10.0)  # the budget holds one `api`
+        gate_one.free = gate_two.free = free
+        gate_one.held_by_jbi = gate_two.held_by_jbi = lambda: float(size * len(gate_one.jobs))
+        with mock.patch.dict(os.environ, {"JBI_SERVICE_STARTS_DIR": str(self.tmp / "starts")}):
+            one, _, _ = self.manager(gate=gate_one)
+            two, _, _ = self.manager(gate=gate_two)
+        two.run_id = "r-two"
+        with one.room("t1", ["api"], config=config):
+            one.up("t1", ["api"], "worktree", config=config, worktree=repo)
+        with one.room("t1", ["api"], config=config, rebuild=True):
+            one.stop_code_backed("t1", config=config)
+            self.assertEqual(free()[0], size)                   # GATE itself has the room now
+            with self.assertRaises(S.ServiceError):
+                with two.room("t2", ["api"], config=config):
+                    self.fail("the room belongs to the rebuild")
+            one.up("t1", ["api"], "worktree", config=config, worktree=repo)
+        one.end_task("t1")
+        (turn,) = (self.tmp / "starts").glob("*t2.wait")
+        since = json.loads(turn.read_text())["since"]
+        with self.assertRaises(S.ServiceError):
+            with two.room("t2", ["api"], config=config):
+                raise S.ServiceError("GATE refused api: not enough free memory")
+        self.assertEqual(json.loads(turn.read_text())["since"], since)
+        with two.room("t2", ["api"], config=config):
+            pass
+        self.assertFalse(turn.exists())
+
     def test_the_real_gate_seam_reads_a_409_as_a_refusal(self):
         stub = self.tmp / "gatectl"
         stub.write_text("#!/bin/sh\necho '{\"id\": null, \"message\": \"rejected: cpus over budget\"}'\nexit 22\n")

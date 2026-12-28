@@ -983,15 +983,23 @@ class ServiceManager:
         self._starts: dict[str, dict] = {}      # task -> its open reservation
 
     @contextlib.contextmanager
-    def room(self, task: str, names: Iterable[str], *, config: ServicesConfig):
+    def room(self, task: str, names: Iterable[str], *, config: ServicesConfig, rebuild: bool = False):
         """Hold room in GATE for every service of one start, or refuse before the first service starts.
 
         2026-12-27: three tasks each started a part of their services, met a full GATE, stopped that part and
         began again. They took the memory from each other for 30 minutes, and none could start. The reservation
-        is a locked file that every run reads. The kernel frees the lock when a run ends. GATE still decides."""
+        is a locked file that every run reads. The kernel frees the lock when a run ends. GATE still decides.
+
+        `rebuild`: the caller stops the code-backed services of the task inside this context and starts them
+        again, so their memory stays reserved between the stop and the start. A start that GATE refuses half-way
+        keeps its place in the line. 2026-12-28: D06-B4h waited a day for 24 GB, got it, stopped its servers for
+        the acceptance, and other tasks took the 18 GB; it then waited two hours behind them."""
         with self._lock:
             lease = self.leases.get(task)
-            have = set(lease.running) if lease else set()
+            holds = bool(lease and lease.running)
+            again = [r.spec for r in lease.running.values() if r.spec.kind == "process" or r.spec.build_context] \
+                if rebuild and lease else []
+            have = (set(lease.running) if lease else set()) - {s.name for s in again}
             specs = [config.services[n] for n in config.order(list(names)) if n not in have]
             specs = [s for s in specs if not (_is_poolable(s) and self._warm_pool.get(s.name))]
         free = self.gate.free() if specs else None
@@ -1013,22 +1021,29 @@ class ServiceManager:
                         gb, cpus = gb - doc["gb"], cpus - doc["cpus"]
             need = {"gb": sum(s.memory_gb for s in specs), "cpus": sum(s.cpus for s in specs)}
             turn = path.with_suffix(".wait")
-            first = None if have else self._first_in_line(turn, gb)
+            first = None if holds else self._first_in_line(turn, gb)
             if first:
                 self._wait_in_line(turn, need["gb"])
                 raise ServiceError(f"GATE refused {', '.join(s.name for s in specs)} together: {need['gb']:g}G exceeds free "
                                    f"budget 0G, because {gb:.1f}G is kept for {first}, which waits longer")
-            if need["gb"] > gb + 1e-6 or need["cpus"] > cpus + 1e-6:
+            own = {"gb": sum(s.memory_gb for s in again), "cpus": sum(s.cpus for s in again)}
+            fits = need["gb"] <= max(gb, 0) + own["gb"] + 1e-6 and need["cpus"] <= max(cpus, 0) + own["cpus"] + 1e-6
+            if not fits:
                 self._wait_in_line(turn, need["gb"])
                 raise ServiceError(f"GATE refused {', '.join(s.name for s in specs)} together: {need['gb']:g}G and "
                                    f"{need['cpus']:g} CPUs exceeds free budget {max(gb, 0):.1f}G and {max(cpus, 0):.1f} CPUs")
-            turn.unlink(missing_ok=True)
             handle = open(path, "w+")
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self._starts[task] = {"handle": handle, **need}
             self._write_start(task)
         try:
             yield
+        except ServiceError as error:
+            if gate_is_full(str(error)):
+                self._wait_in_line(turn, need["gb"])
+            raise
+        else:
+            turn.unlink(missing_ok=True)
         finally:
             with self._lock:
                 self._starts.pop(task)
@@ -1056,7 +1071,7 @@ class ServiceManager:
                 doc, age = json.loads(path.read_text()), now - path.stat().st_mtime
                 if age > TURN_KEEP_S:
                     path.unlink(missing_ok=True)
-                elif path == mine or age <= TURN_LIVE_S:
+                elif path == mine or (age <= TURN_LIVE_S and not path.with_suffix(".json").exists()):
                     rows.append((float(doc["since"]), path, float(doc["gb"])))
         if not rows:
             return None

@@ -1741,12 +1741,12 @@ class Supervisor:
                 found.append(rel)
         return found
 
-    def _service_room(self, tid: str, names: list[str]):
+    def _service_room(self, tid: str, names: list[str], *, rebuild: bool = False):
         """Room in GATE for the whole start. `up` itself reports a service that the config does not hold."""
         config = self._services_for(tid)
         if not hasattr(self.services, "room") or any(n not in config.services for n in names):
             return contextlib.nullcontext()
-        return self.services.room(tid, names, config=config)
+        return self.services.room(tid, names, config=config, rebuild=rebuild)
 
     def _start_task_services(self, tid: str, worktree: Path) -> str | None:
         """Start every service that `tid` lists, before an agent stage runs (row I).
@@ -4813,11 +4813,12 @@ class Supervisor:
                         # commit:<head>, while reusing already-running image containers (mongo,
                         # redis, minio) to avoid GATE re-admission thrash.
                         with lock if lock is not None else contextlib.nullcontext():
-                            if hasattr(self.services, "stop_code_backed"):
-                                self.services.stop_code_backed(tid, config=self.services_config)
-                            else:
-                                self.services.end_task(tid)
-                            with self._service_room(tid, names):
+                            # The room comes first: between the stop and the start no other task takes it.
+                            with self._service_room(tid, names, rebuild=True):
+                                if hasattr(self.services, "stop_code_backed"):
+                                    self.services.stop_code_backed(tid, config=self.services_config)
+                                else:
+                                    self.services.end_task(tid)
                                 lease = self.services.up(tid, names, f"commit:{head}",
                                                          config=self._services_for(tid), worktree=worktree)
                         break
