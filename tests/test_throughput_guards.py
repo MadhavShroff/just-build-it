@@ -175,6 +175,32 @@ class TestWavesAndStrictSpec(unittest.TestCase):
         self.assertEqual(wt.head(recovered, "HEAD"), saved)
         self.assertEqual((recovered / "new").read_text(), "preserved")
 
+    def test_a_file_that_is_missing_from_a_parked_worktree_does_not_stop_the_restore(self) -> None:
+        # 2026-12-28: a session that ended after the stand-down left one file missing, and D06-B4h failed.
+        import tempfile, shutil
+        tmp = Path(tempfile.mkdtemp(prefix="jbi-restore-deleted-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        repo = tmp / "repo"
+        wt.init_repo(repo)
+        for name in ("base", "gone"):
+            (repo / name).write_text(name)
+        base = wt.commit_all(repo, "base")
+        path = wt.create_worktree(repo, "task", base, tmp / "worktrees")
+        (path / "gone").unlink()
+        saved = wt.commit_all(path, "the work deletes a file")
+        wt.git(path, "checkout", "-q", "--detach", base)
+        wt.git(repo, "branch", "-m", "jbi/task", "jbi-parked/task-20261228")
+        (path / "gone").unlink()
+        (path / "base").write_text("an edit")
+        with self.assertRaisesRegex(wt.GitError, "dirty"):          # an edit is work and still stops it
+            wt.restore_worktree(repo, "task", base, tmp / "worktrees", expected_head=saved)
+        self.assertEqual((path / "base").read_text(), "an edit")
+        wt.git(path, "checkout", "--", "base")
+        (path / "gone").unlink(missing_ok=True)
+        recovered = wt.restore_worktree(repo, "task", base, tmp / "worktrees", expected_head=saved)
+        self.assertEqual(wt.head(recovered, "HEAD"), saved)
+        self.assertFalse((recovered / "gone").exists())
+
 
     def test_wave_preflight_blocks_open_decision_and_missing_tool(self) -> None:
         plan = waves.compile_plan([

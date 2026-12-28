@@ -515,6 +515,18 @@ def _clean_untracked_test_outputs(path: Path) -> list[str]:
     return cleaned
 
 
+def _restore_missing_files(path: Path) -> None:
+    """Put back files that are only missing from a parked worktree. HEAD holds each one, so no work is lost.
+
+    The caller found the work on a parked branch, and this tree is detached. 2026-12-28: a session that ended
+    after the stand-down left one file missing, and D06-B4h failed at the restart."""
+    if current_branch_or_none(path) is not None:
+        return
+    missing = [rel for rel in git(path, "diff", "--name-only", "--diff-filter=D", "-z", check=False).split("\0") if rel]
+    if missing:
+        git(path, "checkout", "HEAD", "--", *missing)
+
+
 def restore_worktree(repo: Path, task: str, base: str, root: Path, expected_head: str | None = None) -> Path:
     """Attach a released task to its exact parked branch. Never overwrite existing work."""
     path = root / task
@@ -560,6 +572,8 @@ def restore_worktree(repo: Path, task: str, base: str, root: Path, expected_head
         raise GitError(f"task {task} has {len(matches)} parked refs matching its recorded head")
     if (path / ".git").exists() and dirty_paths(path):
         _clean_untracked_test_outputs(path)
+    if (path / ".git").exists() and dirty_paths(path):
+        _restore_missing_files(path)
     if (path / ".git").exists() and dirty_paths(path):
         raise GitError(f"task {task} has dirty or untracked work; parked-checkout refused")
     if not (path / ".git").exists():
