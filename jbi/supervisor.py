@@ -189,6 +189,7 @@ _AGENT_AT_FAULT_RE = re.compile(r"unproductive read-only spin|max_turns \d+ reac
 
 SERVICE_MEMORY_KILL = "a service ended at its memory limit during acceptance"
 HOST_MEMORY_KILL = "the memory guard of the host stopped a test process during this run"
+REGISTRY_ALSO_RED = "These registry tests are red too. Close them in the same attempt:"
 HOST_GUARD_LOG = Path(os.environ.get("JBI_HOST_GUARD_LOG") or Path.home() / ".tangram-dev" / "memguard.log")
 _GUARD_KILL_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) .*\bshedding .*? pid=\d+ .*?\bcwd=(.*?) :: ")
 
@@ -246,6 +247,16 @@ def _infra_fault(role: str, detail: str, gates: dict[str, tuple[bool, str]] | No
     if not all(_SESSION_FAULT_RE.search(d) for d in failed):
         return None
     return "provider error or no receipt" if role == "implement" else "review outage"
+
+
+def _diagnosis_details(lines: list[str], guidance: list[str]) -> list[str]:
+    """The lines of a diagnosis that are no order to JBI: the exact edits, what to leave alone, what passed.
+
+    2026-12-28: 67 of 69 diagnoses lost these lines. D06-B4h did not get "the last browser run passed, so make
+    no product change", and the next session rewrote authorization code."""
+    control = re.compile(r"(?:ACTION:|OWNS\s*\[|SERVICE\s*\[|FEATURES\s*\[|BRIEF\s|(?:PASS|FAIL)\b)")
+    return [f"Diagnosis: {line}" for line in lines
+            if line not in guidance and not line.startswith("#") and not control.match(line)][:40]
 
 
 def _review_rounds_that_failed(history: list[dict]) -> list[list[str]]:
@@ -1859,6 +1870,10 @@ class Supervisor:
         state = doc.get("diagnosis") or {}
         signature = re.sub(r"\d+", "<n>", re.sub(r"\b[0-9a-f]{7,40}\b", "<sha>", _signature_line(findings)))[:160]
         done = int(state.get("count") or 0)
+        # 2026-12-28: D06-B4h had 11 diagnoses, because each answer started the count again. Nobody was asked
+        # to split it. This total stays after an answer.
+        if int(doc.get("diagnoses_total") or 0) >= rigor.DIAGNOSIS_LIFETIME_MAX:
+            return False
         if state.get("ask") or done >= rigor.DIAGNOSIS_MAX or (done and signature and signature == state.get("signature")):
             return False
         self._task_update(tid, resume_after=None, findings=findings, diagnosis={
@@ -1891,6 +1906,12 @@ class Supervisor:
         """Run the due diagnosis and act on it: retry with guidance and the missing files, or ask one question."""
         state = dict(task.get("diagnosis") or {})
         findings = list(task.get("findings") or [])
+        # An attempt that ends before acceptance never ran these tests, so their red came only after the last
+        # hard problem was closed (2026-12-28: D06-B4h, attempt 29).
+        if not any("registry tests failed" in f for f in findings):
+            clean, notes = self._run_registry_tests(tid, worktree, self._sync_base_branch())
+            if not clean:
+                findings = [*findings[:60], REGISTRY_ALSO_RED, *notes][:100]
         _ok, detail, model = self._agent_stage(task, rigor.DIAGNOSIS, worktree,
                                                [f"Stop reason: {state.get('reason')}", *findings])
         if self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid):
@@ -1900,6 +1921,7 @@ class Supervisor:
             self._defer_infra_fault(tid, None, rigor.DIAGNOSIS.name, "review outage", detail)
             return
         state.update(due=False, count=int(state.get("count") or 0) + 1, model=model)
+        self._task_update(tid, diagnoses_total=int(task.get("diagnoses_total") or 0) + 1)
         lines = [line.strip().lstrip("-* ").replace("**", "") for line in detail.splitlines() if line.strip()]
         guidance = [line for line in lines if re.match(r"GUIDANCE:\s*\S", line)][:20]
         if not guidance or not any(re.match(r"ACTION:\s*`?fix\b", line) for line in lines):
@@ -1938,7 +1960,8 @@ class Supervisor:
             return
         self.store.log("task", f"{tid}: diagnosis {state['count']}/{rigor.DIAGNOSIS_MAX} by {model}: "
                        f"{len(guidance)} cause(s), {len(granted)} file(s) added; retry", task=tid)
-        self._task_update(tid, findings=[*(f"Diagnosis {g}" for g in guidance), *findings][:100])
+        self._task_update(tid, findings=[*(f"Diagnosis {g}" for g in guidance),
+                                         *_diagnosis_details(lines, guidance), *findings][:100])
         self.control(tid, "retry")
         self._task_update(tid, diagnosis=state)
 
@@ -4913,10 +4936,19 @@ class Supervisor:
                 tested = wt.head(worktree, "HEAD")
                 ok, notes = self._run_registry_tests(tid, worktree, self._sync_base_branch(level))
                 if not ok:
-                    return False, judged("\n".join(notes)), None
+                    passed = (f"The acceptance command passed on this commit ({str(tested)[:10]}). Only these registry tests "
+                              "are red. Change only what they name, and leave the code that passed as it is.")
+                    return False, judged("\n".join([*notes, passed])), None
                 if wt.head(worktree, "HEAD") != tested:      # a refreshed pin moved the head
                     ok, detail = self._run_acceptance_command(self.store.read(f"/plan/tasks/{tid}") or task, worktree)
-            return ok, detail if ok else judged(detail), None
+            if ok:
+                return ok, detail, None
+            detail = judged(detail)
+            if not self._stopping and _infra_fault("acceptance", detail) is None:
+                clean, notes = self._run_registry_tests(tid, worktree, self._sync_base_branch(level))
+                if not clean:
+                    detail = "\n".join([detail, REGISTRY_ALSO_RED, *notes])
+            return False, detail, None
         if stage.role == "merge":
             ok = self._merge(tid, level, worktree)
             notes = self._merge_notes.pop(tid, None)
@@ -7759,7 +7791,10 @@ class Supervisor:
         shown = next((line for line in last if not re.fullmatch(r"\s*(?:exit -?\d+)?\s*", line)), signature)
         repeated = f"Repeating finding ({count} times at {stage}): {shown}" if count > 1 else "No finding repeats."
         reason = reason or f"{attempts} failed attempts"
-        body = [f"Reason: {reason}", repeated, *findings[:10], *DEFECT_CHOICES.values()]
+        total = int((self.store.read(f"/plan/tasks/{tid}") or {}).get("diagnoses_total") or 0)
+        spent = [f"{total} diagnoses did not close this task. Split it, or change its specification."
+                 ] if total >= rigor.DIAGNOSIS_LIFETIME_MAX else []
+        body = [f"Reason: {reason}", *spent, repeated, *findings[:10], *DEFECT_CHOICES.values()]
         self._post_request(tid, f"r-{tid}-{attempts}", f"{tid} failed {attempts} times", "\n".join(body),
                            kind="defect", reason=reason, options=[*DEFECT_CHOICES, "skip", "pause"])
         self._release_paused_lease(tid)

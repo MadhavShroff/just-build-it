@@ -42,6 +42,7 @@ DRY_RUN_STAGE = "dry-run"
 METHOD_REVIEW = Stage("method-review", "review", "Review of the method")
 DIAGNOSIS = Stage("diagnosis", "review", "Diagnosis of a stopped task")
 DIAGNOSIS_MAX = 3           # diagnoses of one task before a person must answer
+DIAGNOSIS_LIFETIME_MAX = 6  # in total: an answer or a retry opens a new set, but not above this number
 METHOD_REVIEW_AFTER = 3     # failed review rounds of one task before that session
 
 PARALLEL_GATE_STAGES: tuple[Stage, ...] = (

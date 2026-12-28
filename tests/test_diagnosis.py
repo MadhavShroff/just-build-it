@@ -78,6 +78,17 @@ class Diagnosis(RunFixture):
         sup._open_request("a", 9, ["failure z"])
         self.assertEqual((self.doc()["status"], len(self.stages)), ("request", rigor.DIAGNOSIS_MAX))
 
+    def test_an_answer_does_not_open_diagnoses_without_end(self):
+        sup = self.start(*[FIX] * (rigor.DIAGNOSIS_LIFETIME_MAX + 1))
+        for n in range(rigor.DIAGNOSIS_LIFETIME_MAX):
+            sup._open_request("a", 8, [f"failure {chr(99 + n)}"])
+            self.diagnose(sup)
+            sup.control("a", "retry")                       # what an answer of a person does
+        sup._open_request("a", 9, ["failure z"])
+        self.assertEqual((self.doc()["status"], len(self.stages)), ("request", rigor.DIAGNOSIS_LIFETIME_MAX))
+        (request,) = self.store.read("/requests").values()
+        self.assertIn("6 diagnoses did not close this task. Split it", request["body"])
+
     def asks(self, reply, text):
         sup = self.start(reply)
         sup._open_request("a", 8, ["test b failed"])
@@ -162,6 +173,30 @@ class Diagnosis(RunFixture):
         sup._open_request("a", 8, ["test b failed"])
         self.diagnose(sup)
         self.assertEqual(sum("cause" in f for f in self.doc()["findings"]), 12)
+
+    def test_the_next_attempt_gets_every_line_of_the_diagnosis(self):
+        # 2026-12-28: D06-B4h did not get these two lines and rewrote code that had passed.
+        sup = self.start("BRIEF a | abc | PASS\n" + FIX + "\n- Change: add exactly one row after line 733\n"
+                         "FINDING: The last browser run passed, so make no product change.")
+        sup._open_request("a", 8, ["test b failed"])
+        self.diagnose(sup)
+        self.assertEqual(self.doc()["findings"], [
+            "Diagnosis GUIDANCE: update the pin in b.ts; prove it with jest b",
+            "Diagnosis: Change: add exactly one row after line 733",
+            "Diagnosis: FINDING: The last browser run passed, so make no product change.",
+            "test b failed"])
+
+    def test_a_diagnosis_sees_red_registry_tests_that_no_attempt_reached(self):
+        sup = self.start(FIX, FIX)
+        sup._run_registry_tests = MagicMock(return_value=(False, ["registry tests failed (exit 1): census.spec.ts"]))
+        sup._open_request("a", 8, ["the browser test is slow"])
+        self.diagnose(sup)
+        self.assertEqual(self.evidence[0][1:], ["the browser test is slow", supervisor.REGISTRY_ALSO_RED,
+                                                "registry tests failed (exit 1): census.spec.ts"])
+        self.assertIn("registry tests failed (exit 1): census.spec.ts", self.doc()["findings"])
+        sup._open_request("a", 9, ["registry tests failed (exit 1): census.spec.ts"])
+        self.diagnose(sup)                                  # a known red does not run again
+        self.assertEqual(sup._run_registry_tests.call_count, 1)
 
     def test_a_reply_without_the_lines_goes_to_a_person(self):
         self.asks("no lines", "no lines")

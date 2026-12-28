@@ -5,7 +5,7 @@ import json
 import subprocess
 from unittest import mock
 
-from jbi import registry_tests, rigor, worktrees as wt
+from jbi import registry_tests, rigor, supervisor, worktrees as wt
 from tests.test_fast_parallel_gates import RunFixture, task
 
 BACKEND = "tangram-backend/nest-backend"
@@ -58,6 +58,27 @@ class RegistryTests(RunFixture):
         self.assertFalse(ok)
         self.assertIn("registry tests failed (exit 1): src/projects/storage/__tests__/p02-source-census.spec.ts", detail)
         self.assertIn("census mismatch", detail)
+
+    def test_a_registry_red_after_a_green_acceptance_says_what_passed(self):
+        sup, tree = self.start(census="red")
+        _ok, detail, _ = self.accept(sup, tree)
+        self.assertTrue(detail.startswith("registry tests failed"), detail[:80])
+        self.assertIn(f"The acceptance command passed on this commit ({wt.head(tree, 'HEAD')[:10]})", detail)
+
+    def test_a_red_acceptance_shows_the_red_registry_tests_in_the_same_attempt(self):
+        # 2026-12-28: D06-B4h learned of a missing census row only in attempt 29, after its browser tests passed.
+        sup, tree = self.start(census="red")
+        sup._run_acceptance_command = mock.Mock(return_value=(False, "exit 1\nthe page is slow"))
+        ok, detail, _ = self.accept(sup, tree)
+        self.assertFalse(ok)
+        self.assertTrue(detail.startswith("exit 1\nthe page is slow"), detail[:80])
+        self.assertIn("p02-source-census.spec.ts", detail)
+
+    def test_a_host_fault_in_acceptance_runs_no_registry_test(self):
+        sup, tree = self.start(census="red")
+        fault = f"exit 1\n{supervisor.SERVICE_MEMORY_KILL}: ui"
+        sup._run_acceptance_command = mock.Mock(return_value=(False, fault))
+        self.assertEqual(self.accept(sup, tree)[1], fault)
 
     def test_a_red_that_the_base_fixed_after_the_branch_started_does_not_block(self):
         sup, tree = self.start(other="red", base_other="red")
