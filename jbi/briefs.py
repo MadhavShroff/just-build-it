@@ -89,6 +89,7 @@ STAGE_DIRECTIVES: dict[str, tuple[int, str]] = {
         "OWNS [<exact file path>]: <why the fix must change it>   (one line for each file that the task does not own)\n"
         "SERVICE [<name in .jbi/services.json>]: <why>   (one line for each service that the task needs and does not have; "
         "JBI grants it, and it replaces a service on the same port. Never ask a person for a service)\n"
+        "FEATURES [<flag>,<flag>]: <why>   (feature flags that the test servers need and do not have; JBI adds them)\n"
         "GUIDANCE: <one cause, the file, the change, and the command that proves it>   (one line for each cause)\n"
         "Choose `fix` when the specification, the code and the repository rules decide the answer. Never tell the "
         "implementer to weaken, skip or delete a test, to widen a time limit without a measured cause, to bypass a "
@@ -246,7 +247,11 @@ def service_catalog_lines(services: list[str], catalog: dict[str, dict] | None) 
             continue
         env = ", ".join(info.get("env") or []) or f"JBI_SVC_{name.upper().replace('-', '_')}_URI"
         what = " ".join(x for x in (info.get("image"), info.get("build_context")) if x)
-        lines.append(f"- {name}" + (f" ({what})" if what else "") + f": address in env {env}")
+        flags = "".join(f"; started with {k}={v}" for k, v in (info.get("features") or {}).items())
+        lines.append(f"- {name}" + (f" ({what})" if what else "") + f": address in env {env}{flags}")
+    if any((catalog.get(name) or {}).get("features") for name in services):
+        lines.append("JBI reads these settings on the host. An edit to `.jbi/services.json` in this worktree does not "
+                     "change a running service. Report a missing feature flag; do not work around it.")
     return lines
 
 

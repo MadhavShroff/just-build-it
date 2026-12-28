@@ -709,6 +709,9 @@ _CREATABLE_SOURCE_SUFFIXES = (
 )
 
 
+_CODE_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py")
+
+
 def _is_protected_infra_path(rel: str) -> bool:
     """True when `rel` names a protected repository or CI infrastructure path that must never widen."""
     try:
@@ -720,10 +723,11 @@ def _is_protected_infra_path(rel: str) -> bool:
     parts = clean.split("/")
     if parts[-1] in ("package.json", "yarn.lock", "package-lock.json"):
         return True
-    for part in parts:
-        if part.startswith(".env") or fnmatch.fnmatchcase(part, "*.env*"):
-            return True
-    return False
+    if any(part.startswith(".env") or fnmatch.fnmatchcase(part, "*.env*") for part in parts[:-1]):
+        return True
+    # A source file such as `s03.spec.env.ts` holds code, not secrets (2026-12-28: S03-B6b stopped on it).
+    name = parts[-1]
+    return name.startswith(".env") or (".env" in name and not name.endswith(_CODE_SUFFIXES))
 
 
 def _is_shared_registry_path(rel: str) -> bool:
@@ -1624,13 +1628,14 @@ class Supervisor:
         self.store.commit("services.gate", Changes().set("gate_jobs", ids).set("service_jobs", jobs),
                           {"gate_jobs": len(ids)})
 
-    def _service_catalog(self) -> dict[str, dict]:
-        """Per service: its image, build context and the env names that carry its address."""
-        cfg = self.services_config
+    def _service_catalog(self, tid: str) -> dict[str, dict]:
+        """Per service of `tid`: its image, build context, address env names and feature flags."""
+        cfg = self._services_for(tid)
         if cfg is None:
             return {}
         return {name: {"image": spec.image, "build_context": spec.build_context,
-                       "env": [e for e, _t in spec.export]}
+                       "env": [e for e, _t in spec.export],
+                       "features": {k: v for k, v in spec.env if k.endswith("TG_FEATURES")}}
                 for name, spec in cfg.services.items()}
 
     def load_services_config(self) -> None:
@@ -1923,6 +1928,8 @@ class Supervisor:
             return
         self._grant_diagnosed_services(tid, [m.group(1).strip("` ") for line in lines
                                              if (m := re.match(r"SERVICE\s*\[([^\]]+)\]", line))])
+        self._add_diagnosed_features(tid, [m.group(1) for line in lines
+                                           if (m := re.match(r"FEATURES\s*\[([^\]]+)\]", line))])
         granted, held = self._widen_unleased_or_collect_conflicts(tid, files)
         if held and self._wait_for_sibling_leases(tid, held):
             granted, held = [*granted, *(p for p, _ in held)], []
@@ -1949,6 +1956,28 @@ class Supervisor:
         if names != held:
             self._task_update(tid, services=names)
             self.store.log("services", f"{tid}: a diagnosis changed the services: {', '.join(names)}", task=tid)
+
+    def _add_diagnosed_features(self, tid: str, wanted: list[str]) -> None:
+        """Add the feature flags that a diagnosis names to the services of this task. No flag is removed.
+
+        2026-12-28: S03-B6b needed `w03` next to its own flag. JBI reads service settings on the host, so
+        three attempts that edited `.jbi/services.json` changed nothing."""
+        flags = [f for text in wanted for f in re.split(r"[,\s`]+", text) if re.fullmatch(r"[a-z][a-z0-9-]{1,30}", f)]
+        config = self._services_for(tid) if flags else None
+        if config is None:
+            return
+        task = self.store.read(f"/plan/tasks/{tid}") or {}
+        overrides = {name: dict(change) for name, change in (task.get("service_overrides") or {}).items()}
+        for name, spec in config.services.items():
+            for key, value in spec.env:
+                if key.endswith("TG_FEATURES"):
+                    merged = ",".join(dict.fromkeys([*(v for v in value.split(",") if v), *flags]))
+                    if merged != value:
+                        change = overrides.setdefault(name, {})
+                        change["env"] = {**(change.get("env") or {}), key: merged}
+        if overrides != (task.get("service_overrides") or {}):
+            self._task_update(tid, service_overrides=overrides)
+            self.store.log("services", f"{tid}: a diagnosis added the feature flags: {', '.join(flags)}", task=tid)
 
     def _created_by_other_tasks(self, tid: str, worktree: Path, paths: Iterable[str]) -> dict[str, str]:
         """Each absent path that another unmerged task `creates`, with the id of that task.
@@ -5580,7 +5609,7 @@ class Supervisor:
                                       attempt=attempt, findings=findings if stage.role == "implement" or stage in (rigor.METHOD_REVIEW, rigor.DIAGNOSIS) else None,
                                       shared_helpers=shared, checkpoint_note=ckpt_note,
                                       base_branch=base_branch, delta_from=delta_from,
-                                      service_catalog=self._service_catalog(),
+                                      service_catalog=self._service_catalog(task["id"]),
                                       shared_diff=shared_diff,
                                       fold_methodology=fold_meth,
                                       prior_review_findings=prior_review_findings,

@@ -512,6 +512,12 @@ def test_shared_registry_paths_are_safe_widenable_and_protected_paths_refused() 
         assert _is_protected_infra_path(protected)
         assert not _is_safe_widenable_path(protected)
 
+    # 2026-12-28: S03-B6b stopped because a test source file had `.env` in its name.
+    for source in ("tangram-ui/e2e/s03/s03.spec.env.ts", "tangram-backend/nest-backend/test/a.env.mjs"):
+        assert not _is_protected_infra_path(source)
+    for secret in ("tangram-ui/.env.ts", "a/prod.env", "a/prod.env.local", "a/.env.d/x.ts", "a/x.env.json"):
+        assert _is_protected_infra_path(secret)
+
 
 def test_shared_registry_out_of_scope_gap_auto_widens_and_resolves_without_parking(tmp_path: Path) -> None:
     _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")

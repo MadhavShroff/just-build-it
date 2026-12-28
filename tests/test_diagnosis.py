@@ -97,6 +97,36 @@ class Diagnosis(RunFixture):
         self.diagnose(sup)
         self.assertEqual((self.doc()["services"], self.doc()["status"]), (["mongo", "ui-prod"], "ready"))
 
+    def flag_config(self):
+        from jbi import services
+        return services.parse_config({"version": 1, "services": {
+            "mongo": {"kind": "process", "start": "true", "port": 27017},
+            "backend": {"kind": "process", "start": "true", "port": 4517, "env": {"TG_FEATURES": "s03", "PORT": "4517"}},
+            "ui": {"kind": "process", "start": "true", "port": 3919,
+                   "env": {"TG_FEATURES": "s03", "NEXT_PUBLIC_TG_FEATURES": "s03"}}}})
+
+    def test_the_feature_flags_that_a_diagnosis_names_reach_the_services(self):
+        """2026-12-28: S03-B6b needed `w03`; three attempts edited a file that the host does not read."""
+        sup = self.start(FIX + "\nFEATURES [w03, d06]: the approval screens are behind w03")
+        sup.services_config = self.flag_config()
+        sup._task_update("a", services=["mongo", "backend", "ui"])
+        sup._open_request("a", 8, ["test b failed"])
+        self.diagnose(sup)
+        specs = sup._services_for("a").services
+        self.assertEqual(dict(specs["backend"].env), {"TG_FEATURES": "s03,w03,d06", "PORT": "4517"})
+        self.assertEqual(dict(specs["ui"].env)["NEXT_PUBLIC_TG_FEATURES"], "s03,w03,d06")
+        self.assertEqual(dict(specs["mongo"].env), {})
+        self.assertEqual(self.doc()["status"], "ready")
+
+    def test_the_brief_names_the_flags_of_the_task_and_no_other_setting(self):
+        sup = self.start(FIX)
+        sup.services_config = self.flag_config()
+        sup._task_update("a", service_overrides={"backend": {"env": {"TG_FEATURES": "s03,w03", "SECRET": "hidden"}}})
+        text = "\n".join(briefs.service_catalog_lines(["mongo", "backend"], sup._service_catalog("a")))
+        self.assertIn("started with TG_FEATURES=s03,w03", text)
+        self.assertIn("does not change a running service", text)
+        self.assertNotIn("hidden", text)
+
     def test_a_decision_goes_to_a_person(self):
         self.asks("ACTION: ask\nQUESTION: keep rows for 1 or 2 years?", "keep rows for 1 or 2 years?")
 
