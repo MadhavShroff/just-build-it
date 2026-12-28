@@ -6,7 +6,14 @@
       "runner": "node",
       "when": ["tangram-backend/nest-backend/src/"],
       "tests": ["scripts/e01-census.mjs"],
-      "timeout_sec": 90
+      "timeout_sec": 90,
+      "fixes": [
+        {
+          "test": "e01-census.mjs",
+          "file": "tangram-backend/nest-backend/scripts/e01-census.mjs",
+          "do": "Only the lines that start with `e01-census:` and are not WARN name the failure. `pinned store drifted` with extraFiles: your change put an access to that store in a file that the reviewed list does not name. First make sure that the access keeps its tenant and Project limits, and that it adds no lease, receipt, outbox or ledger. Then add only that file to the `files` list of that store in sorted order, and remove a file that no longer reads the store. If the access is not intended, remove the access. Do not move the access to one more new file without the same edit in the same commit. For an unreviewed site or a new second store, correct the source or report it. Do not change the checks."
+        }
+      ]
     },
     {
       "cwd": "tangram-backend/nest-backend",

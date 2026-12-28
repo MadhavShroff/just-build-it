@@ -35,6 +35,7 @@ _BASE_RED: dict[tuple[str, str], bool] = {}     # (base commit, test) -> red the
 # A log line of the code under test can end without a newline, directly before FAIL (2026-12-25: C01-FX1
 # got 12 red names for one red test).
 _FAIL_RE = re.compile(r"FAIL\s+(\S.*)$", re.M)
+_CENSUS_RE = re.compile(r"e01-census: (?:pinned store drifted|unreviewed )")
 _LOG_RE = re.compile(r"^(?:\x1b\[[0-9;]*m)*\[Nest\] ")
 
 
@@ -117,6 +118,10 @@ def _evidence(output: str, limit: int = 12000) -> str:
         hit = _FAIL_RE.search(line)
         if hit:
             blocks += [hit.group(0), *(x for x in lines[n + 1:n + 60] if not _LOG_RE.match(x) and "FAIL " not in x)]
+    if not blocks:
+        # The E01 census prints 70 rows of inventory and names the failure in one of the last lines. Four
+        # attempts of one task read the rows as the failure (2026-12-28: S04-B3c).
+        blocks = [x for x in lines if _CENSUS_RE.match(x)]
     tail = "\n".join(x for x in lines[-40:] if not _LOG_RE.match(x))
     return f"{chr(10).join(blocks)[:limit]}\n{tail}" if blocks else output[-limit:]
 

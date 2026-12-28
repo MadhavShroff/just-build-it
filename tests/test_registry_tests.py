@@ -187,4 +187,14 @@ def test_the_shipped_list_is_valid_and_names_the_most_frequent_red_test() -> Non
     assert registry_tests.fixes_for(None, "registry tests failed: src/r01-t20-scheduler-lease.integration.spec.ts")
 
 
+def test_a_red_e01_census_names_its_failure_first_and_gives_the_repair() -> None:
+    red = 'e01-census: pinned store drifted: {"collection":"bindings","extraFiles":["modules/a.pause.ts"]}'
+    rows = [f"second-store     store_{n}   lease   a/b{n}.entity.ts" for n in range(400)]
+    said = registry_tests._evidence("\n".join([*rows, "e01-census: WARN TO_MIGRATE store_1 owner=A", red]))
+    assert said.splitlines()[0] == red
+    notes = registry_tests.fixes_for(None, "registry tests failed (exit 1): scripts/e01-census.mjs")
+    assert [path for path, _do in notes] == [BACKEND + "/scripts/e01-census.mjs"]
+    assert "pinned store drifted" in notes[0][1]
+
+
 del RunFixture
