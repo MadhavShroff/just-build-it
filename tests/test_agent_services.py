@@ -823,6 +823,48 @@ class T7GateRefusal(Base):
             pass
         self.assertFalse(turn.exists())
 
+    def test_the_memory_of_a_late_server_is_held_in_gate_during_the_build(self):
+        # 2026-12-29: CI took the 12 GB of `ui-prod` while the backend of D06-B4h was built, four times in one day.
+        ports = [free_port(), free_port()]
+        doc = stub_services(ports[0], extra={"late": {"kind": "process", "start": "python3 -I server.py", "port": ports[1],
+                                                      "depends_on": ["api"], "memory_gb": 4, "cpus": 1}})
+        repo = make_repo(self.tmp, doc)
+        config = S.load_config(repo)
+        gate = LocalGate()
+        caps, real_run = {}, gate.run
+
+        def run(name, command, cap_gb, cpus):
+            if cap_gb > gate.free()[0]:
+                raise S.ServiceError(f"GATE refused {name}: rejected: cap {cap_gb:g}G exceeds free budget")
+            gid = real_run(name, command, cap_gb, cpus)
+            caps[gid] = cap_gb
+            return gid
+        gate.free = lambda: (5.0 - sum(caps[j] for j in gate.jobs), 10.0)      # exactly `api` and `late`
+        gate.run, gate.held_by_jbi = run, lambda: 0.0
+
+        def ci_asks():
+            with self.assertRaises(S.ServiceError):
+                run("ci-train", "true", 2, 1)
+        with mock.patch.dict(os.environ, {"JBI_SERVICE_STARTS_DIR": str(self.tmp / "starts")}):
+            mgr, _, _ = self.manager(gate=gate)
+        for rebuild in (False, True):
+            with mgr.room("t1", ["api", "late"], config=config, rebuild=rebuild):
+                if rebuild:
+                    mgr.stop_code_backed("t1", config=config)
+                mgr.up("t1", ["api"], "worktree", config=config, worktree=repo)
+                ci_asks()                                                      # the build of `api` is over; `late` is next
+                mgr.up("t1", ["late"], "worktree", config=config, worktree=repo)
+            self.assertEqual(sorted(j["service"] for j in mgr.jobs()), ["api", "late"])
+        mgr.end_task("t1")
+        with self.assertRaises(RuntimeError):
+            with mgr.room("t1", ["api", "late"], config=config):
+                raise RuntimeError("the start failed")
+        self.assertEqual((mgr.jobs(), dict(gate.jobs)), ([], {}))             # no hold stays behind
+        with mgr.room("t1", ["api", "late"], config=config):
+            self.assertEqual([j["service"] for j in mgr.jobs()], ["late-hold"])
+            mgr.stop_all()                                                     # a stop during the start
+            self.assertEqual((mgr.jobs(), dict(gate.jobs)), ([], {}))
+
     def test_the_real_gate_seam_reads_a_409_as_a_refusal(self):
         stub = self.tmp / "gatectl"
         stub.write_text("#!/bin/sh\necho '{\"id\": null, \"message\": \"rejected: cpus over budget\"}'\nexit 22\n")

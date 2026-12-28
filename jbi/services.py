@@ -1034,9 +1034,12 @@ class ServiceManager:
                                    f"{need['cpus']:g} CPUs exceeds free budget {max(gb, 0):.1f}G and {max(cpus, 0):.1f} CPUs")
             handle = open(path, "w+")
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self._starts[task] = {"handle": handle, **need}
+            late = [s for s in specs if any(config.services[d].kind == "process" for d in s.depends_on)]
+            self._starts[task] = {"handle": handle, **need, "late": late, "holds": {}}
             self._write_start(task)
         try:
+            if not again:                       # a rebuild first stops its servers: see stop_code_backed
+                self._take_holds(task)
             yield
         except ServiceError as error:
             if gate_is_full(str(error)):
@@ -1045,10 +1048,42 @@ class ServiceManager:
         else:
             turn.unlink(missing_ok=True)
         finally:
+            for name in list(self._starts[task]["holds"]):
+                self._release_hold(task, name)
             with self._lock:
                 self._starts.pop(task)
                 path.unlink(missing_ok=True)
                 handle.close()
+
+    def _take_holds(self, task: str) -> None:
+        """Hold the memory of each server that starts only after the build of another server, in GATE itself.
+
+        CI does not read the reservations of JBI. 2026-12-29: D06-B4h had room for 24 GB, CI took 16 GB while its
+        backend was built, and GATE then refused `ui-prod`: the whole start began again, four times in one day."""
+        start = getattr(self, "_starts", {}).get(task)
+        for spec in (start or {}).get("late", ()):
+            if spec.name in start["holds"]:
+                continue
+            safe = re.sub(r"[^A-Za-z0-9-]", "-", task)[:20]
+            gid = self._gate_run(f"jbi-svc-{self.run_id}-{safe}-{spec.name}-hold", "exec sleep 3600", spec.memory_gb, spec.cpus)
+            with self._lock:
+                start["holds"][spec.name] = (gid, spec)
+                self._jobs[gid] = {"task": task, "service": f"{spec.name}-hold", "lease": None, "container": None}
+                start["gb"], start["cpus"] = start["gb"] - spec.memory_gb, start["cpus"] - spec.cpus
+                self._write_start(task)
+                self._publish()
+
+    def _release_hold(self, task: str, name: str) -> None:
+        """Give the held memory back, directly before the server itself asks for it."""
+        with self._lock:
+            start = self._starts.get(task)
+            gid, spec = (start or {}).get("holds", {}).pop(name, (None, None))
+            if gid is None:
+                return
+            start["gb"], start["cpus"] = start["gb"] + spec.memory_gb, start["cpus"] + spec.cpus
+            self._write_start(task)
+        if self.gate.stop(gid)[0]:
+            self._unregister(gid)
 
     def _wait_in_line(self, turn: Path, gb: float) -> None:
         """Record that this start waits. The first time stays while the task asks again. The caller holds the lock."""
@@ -1261,6 +1296,7 @@ class ServiceManager:
             if stopped:
                 self._write_manifest(lease)
                 self._prune_unused_snapshots(lease)
+        self._take_holds(task)
         return stopped
 
     def release_after_acceptance(self, task: str, *, config: ServicesConfig | None = None) -> list[str]:
@@ -1316,6 +1352,9 @@ class ServiceManager:
 
     def stop_all(self) -> None:
         self._stopping.set()
+        for task, start in list(self._starts.items()):
+            for name in list(start["holds"]):
+                self._release_hold(task, name)
         for task in list(self.leases):
             try:
                 self.end_task(task, recycle=False)
@@ -1649,6 +1688,7 @@ class ServiceManager:
         argv += ["--chdir", str(snapshot), "--", "bash", str(script)]
         command = " ".join(shlex.quote(a) for a in argv) + f" > {shlex.quote(str(log))} 2>&1"
         beat(f"admit {spec.name}")
+        self._release_hold(lease.task, spec.name)
         gid = self._gate_run(job, command, spec.memory_gb, spec.cpus)
         self._register(gid, lease, spec, None)
         running = Running(spec, gid, log, public, uri, listen_dir=listen, snapshot=snapshot)
