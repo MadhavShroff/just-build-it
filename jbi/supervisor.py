@@ -5585,7 +5585,8 @@ class Supervisor:
                                       fold_methodology=fold_meth,
                                       prior_review_findings=prior_review_findings,
                                       reviewed_commit=review_head,
-                                      threat_model=self._threat_model(stage, worktree, base_branch))
+                                      threat_model=self._threat_model(stage, worktree, base_branch),
+                                      decisions=briefs.conductor_decisions(self.store.read("/requests"), tid))
         job = agents.AgentJob(choice.provider, choice.model, tid, stage.role, worktree, brief, receipt,
                               attempt, tuple(task.get("owns") or ()))
         if choice.provider != "simulator":

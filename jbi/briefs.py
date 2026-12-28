@@ -320,6 +320,30 @@ def threat_model_lines(text: str | None) -> list[str]:
             *lines[:MAX_THREAT_LINES], *cut, ""]
 
 
+# 2026-12-28: W05-B7. The answer to a request reached one implement attempt only. Two reviews refused the split
+# that the answer ordered, and a later implementer removed it.
+DECISIONS_HEADING = "## Decisions of the conductor on this task"
+DECISIONS_RULE = (
+    "These are the answers to the requests of this task, the newest last. A newer answer replaces an older one. "
+    "They settle the scope and the method, so do not report ordered scope as unapproved. They excuse no defect in "
+    "the code, the tests or the security. A commit or a test result that they name can be old."
+)
+MAX_DECISIONS = 4
+_CONTROL_WORDS = {"retry", "skip", "pause", "resume", "split", "change spec"}
+
+
+def conductor_decisions(requests: dict | None, task_id: str) -> list[str]:
+    """The written answers to the requests of one task, oldest first. A control word is not a decision."""
+    found: list[str] = []
+    for request in (requests or {}).values():
+        if not isinstance(request, dict) or request.get("task") != task_id or request.get("status") != "answered":
+            continue
+        answer = str(request.get("answer") or "").strip()
+        if answer and answer.lower() not in _CONTROL_WORDS and not answer.lower().startswith("grant-services:"):
+            found.append(answer)
+    return found[-MAX_DECISIONS:]
+
+
 def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
            findings: list[str] | None = None, goal: str | None = None,
            shared_helpers: list[str] | None = None,
@@ -332,7 +356,8 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
            fold_methodology: bool = False,
            prior_review_findings: list[str] | None = None,
            reviewed_commit: str | None = None,
-           threat_model: str | None = None) -> str:
+           threat_model: str | None = None,
+           decisions: list[str] | None = None) -> str:
     """The directive text for one step of one task, at most MAX_LINES when the task specification allows it.
 
     The common block is read once and the step block once, and the
@@ -369,6 +394,8 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
     header_blocks += ["## Goal", goal or task.get("goal", ""), ""]
     if step:
         header_blocks += [f"Step {step[0]}. {step[1]}", ""]
+    if decisions:
+        header_blocks += [DECISIONS_HEADING, DECISIONS_RULE, *(f"- {d}" for d in decisions), ""]
 
     middle_blocks: list[str] = []
     if task.get("done_criteria"):
@@ -536,7 +563,8 @@ def write(run_dir: Path, *, task: dict, role: str, stage: str, attempt: int,
           fold_methodology: bool = False,
           prior_review_findings: list[str] | None = None,
           reviewed_commit: str | None = None,
-          threat_model: str | None = None) -> tuple[Path, Path]:
+          threat_model: str | None = None,
+          decisions: list[str] | None = None) -> tuple[Path, Path]:
     """Write the brief for one stage. Returns (brief path, receipt path)."""
     path = brief_path(run_dir, task["id"], stage, attempt)
     receipt = receipt_path(run_dir, task["id"], stage, attempt)
@@ -550,7 +578,8 @@ def write(run_dir: Path, *, task: dict, role: str, stage: str, attempt: int,
                            shared_diff=shared_diff, worktree=worktree,
                            fold_methodology=fold_methodology,
                            prior_review_findings=prior_review_findings,
-                           reviewed_commit=reviewed_commit, threat_model=threat_model))
+                           reviewed_commit=reviewed_commit, threat_model=threat_model,
+                           decisions=decisions))
     return path, receipt
 
 
