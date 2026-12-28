@@ -1279,6 +1279,31 @@ class ServiceManager:
         killed = self.gate.memory_killed(jobs) | (self.gate.container_killed(containers) if containers else set())
         return sorted(jobs[j] for j in killed)
 
+    def problem_lines(self, task: str, limit: int = 8) -> list[str]:
+        """The last different WARN and ERROR lines of the servers that run the code of `task`.
+
+        The logs go away with the services. A test then showed only "503 infrastructure_failure", and nobody
+        could find the cause (2026-12-28: D09-B6)."""
+        with self._lock:
+            lease = self.leases.get(task)
+            logs = [(n, getattr(r, "log", None)) for n, r in lease.running.items()
+                    if not getattr(r, "container", None)] if lease else []
+        found: dict[str, str] = {}
+        for name, log in logs:
+            try:
+                with Path(log).open("rb") as f:
+                    f.seek(max(0, f.seek(0, 2) - 2_000_000))
+                    text = f.read().decode("utf-8", "replace")
+            except (OSError, TypeError):
+                continue
+            for line in re.sub(r"\x1b\[[0-9;]*m", "", text).splitlines():
+                hit = re.search(r"\b(?:WARN|ERROR|FATAL)\b.*", line)
+                if hit:
+                    said = f"{name}: {hit.group(0)[:300]}"
+                    found.pop(said, None)
+                    found[said] = said
+        return list(found)[-limit:]
+
     def running(self) -> dict[str, list[str]]:
         """Each task that holds a running service, with the names that run, in start order."""
         with self._lock:

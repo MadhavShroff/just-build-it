@@ -4804,7 +4804,10 @@ class Supervisor:
                     return False, "exit 1\nthe run stopped before acceptance started"
                 result = run_command(acc_argv, cwd=worktree, env=agents.child_env(None, extra=extra),
                                      timeout=acc_timeout, parent_pid=self.parent_pid, groups=self.groups)
+            problems: list[str] = []
             if names and result.returncode != 0:
+                said = self.services.problem_lines(tid)
+                problems = ["Last warnings of the test servers:", *said] if isinstance(said, list) and said else []
                 # A test cannot pass when its server is gone. This is not a failed attempt of the task
                 # (2026-12-25: the UI server of W03-B7b, killed after five of six cases passed).
                 killed = self.services.memory_killed(tid)
@@ -4833,7 +4836,7 @@ class Supervisor:
             return False, (f"exit timeout\nJBI stopped the acceptance command at its limit of {acc_timeout:g} s. The step "
                            "that ran at that moment did not finish. The lines below are the last output before the stop: "
                            f"they are not a failure by themselves.\n{_acceptance_output(out)}")
-        return code == 0, f"exit {code}\n{_acceptance_output(out)}"
+        return code == 0, "\n".join([f"exit {code}", *problems, _acceptance_output(out)])
 
     def _ci_refused_head(self, tid: str, worktree: Path) -> str | None:
         """Ask CI for the result of this exact head. Return the red record, or None.
