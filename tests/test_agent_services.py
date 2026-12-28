@@ -748,6 +748,48 @@ class T7GateRefusal(Base):
             pass
         self.assertEqual(list((self.tmp / "starts").glob("*.json")), [])
 
+    def test_the_start_that_waits_longest_gets_the_next_room(self):
+        # 2026-12-28: smaller starts took each free part, and D06-B4h was refused about 240 times in one day.
+        ports = [free_port(), free_port()]
+        doc = stub_services(ports[0], extra={"other": {"kind": "process", "start": "python3 -I server.py", "port": ports[1]}})
+        config = S.load_config(make_repo(self.tmp, doc))
+        small = config.services["api"].memory_gb
+        big = small + config.services["other"].memory_gb
+        free, jbi = [small], [big]
+
+        def gate():
+            stub = LocalGate()
+            stub.free, stub.held_by_jbi = lambda: (free[0], 10.0), lambda: jbi[0]
+            return stub
+        with mock.patch.dict(os.environ, {"JBI_SERVICE_STARTS_DIR": str(self.tmp / "starts")}):
+            one, _, _ = self.manager(gate=gate())
+            two, _, _ = self.manager(gate=gate())
+        two.run_id = "r-two"
+
+        def starts(mgr, task, names):
+            try:
+                with mgr.room(task, names, config=config):
+                    return True
+            except S.ServiceError as error:
+                self.assertTrue(S.gate_is_full(str(error)), str(error))
+                return False
+        self.assertFalse(starts(one, "big", ["api", "other"]))
+        self.assertTrue(starts(two, "small", ["api"]))          # a short wait holds nothing back
+        (turn,) = (self.tmp / "starts").glob("*.wait")
+        waited = {**json.loads(turn.read_text()), "since": time.time() - S.TURN_AFTER_S - 1}
+        turn.write_text(json.dumps(waited))
+        self.assertFalse(starts(two, "small", ["api"]))         # now the free part is kept for the first one
+        self.assertFalse(starts(one, "big", ["api", "other"]))  # it asks again and keeps its place
+        self.assertEqual(json.loads(turn.read_text())["since"], waited["since"])
+        jbi[0] = 0                                              # no end of a JBI service can give it enough
+        self.assertTrue(starts(two, "small", ["api"]))
+        jbi[0], late = big, time.time() - S.TURN_LIVE_S - 1
+        os.utime(turn, (late, late))                            # it does not ask any more
+        self.assertTrue(starts(two, "small", ["api"]))
+        free[0] = big
+        self.assertTrue(starts(one, "big", ["api", "other"]))
+        self.assertEqual(list((self.tmp / "starts").glob("*.wait")), [])
+
     def test_the_real_gate_seam_reads_a_409_as_a_refusal(self):
         stub = self.tmp / "gatectl"
         stub.write_text("#!/bin/sh\necho '{\"id\": null, \"message\": \"rejected: cpus over budget\"}'\nexit 22\n")

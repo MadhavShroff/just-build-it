@@ -460,6 +460,11 @@ def environment_reason(output: str, names: Iterable[str] = (), *, acceptance_out
 GATE_WAIT_MAX_S = 900.0
 
 
+TURN_AFTER_S = 600.0        # a start that waited so long gets the next room before all later starts
+TURN_LIVE_S = 90.0          # a start that did not ask again in this time does not hold the line
+TURN_KEEP_S = 3600.0        # but it keeps its place for this time (a wait for a model slot, a restart)
+
+
 def gate_is_full(detail: str) -> bool:
     """True when GATE refused a job only because the machine has no room at this time."""
     low = str(detail or "").lower()
@@ -774,6 +779,16 @@ class Gate:
         except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired):
             return None
 
+    def held_by_jbi(self) -> float:
+        """The memory (GB) of all JBI services in GATE: what can become free without an end of CI or a model."""
+        try:
+            proc = subprocess.run([self.binary, "status", "--json"], capture_output=True, text=True,
+                                  stdin=subprocess.DEVNULL, timeout=20)
+            return sum(float(job.get("mem_cap_gb") or 0) for job in json.loads(proc.stdout or "{}").get("jobs") or []
+                       if str(job.get("name") or "").startswith("jbi-svc-"))
+        except (OSError, ValueError, TypeError, AttributeError, subprocess.TimeoutExpired):
+            return 0.0
+
     def ci_waits(self) -> bool:
         """True when a CI job waits for capacity. An unreadable GATE says False: then nothing changes."""
         try:
@@ -997,9 +1012,17 @@ class ServiceManager:
                         doc = json.loads(held.read())
                         gb, cpus = gb - doc["gb"], cpus - doc["cpus"]
             need = {"gb": sum(s.memory_gb for s in specs), "cpus": sum(s.cpus for s in specs)}
+            turn = path.with_suffix(".wait")
+            first = None if have else self._first_in_line(turn, gb)
+            if first:
+                self._wait_in_line(turn, need["gb"])
+                raise ServiceError(f"GATE refused {', '.join(s.name for s in specs)} together: {need['gb']:g}G exceeds free "
+                                   f"budget 0G, because {gb:.1f}G is kept for {first}, which waits longer")
             if need["gb"] > gb + 1e-6 or need["cpus"] > cpus + 1e-6:
+                self._wait_in_line(turn, need["gb"])
                 raise ServiceError(f"GATE refused {', '.join(s.name for s in specs)} together: {need['gb']:g}G and "
                                    f"{need['cpus']:g} CPUs exceeds free budget {max(gb, 0):.1f}G and {max(cpus, 0):.1f} CPUs")
+            turn.unlink(missing_ok=True)
             handle = open(path, "w+")
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self._starts[task] = {"handle": handle, **need}
@@ -1011,6 +1034,39 @@ class ServiceManager:
                 self._starts.pop(task)
                 path.unlink(missing_ok=True)
                 handle.close()
+
+    def _wait_in_line(self, turn: Path, gb: float) -> None:
+        """Record that this start waits. The first time stays while the task asks again. The caller holds the lock."""
+        now, since = time.time(), None
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            if now - turn.stat().st_mtime < TURN_KEEP_S:
+                since = float(json.loads(turn.read_text())["since"])
+        turn.write_text(json.dumps({"since": since or now, "gb": gb}))
+
+    def _first_in_line(self, mine: Path, free_gb: float) -> str | None:
+        """The start that waited longest, when this one must leave the free room to it.
+
+        2026-12-28: D06-B4h needed 24 GB and was refused about 240 times in one day, because smaller starts took
+        each part that became free. A start keeps the room only after TURN_AFTER_S, while it still asks, and when
+        the end of other JBI services can give it enough. A task that already holds a service never waits here:
+        it could hold what the first one needs. The caller holds the lock."""
+        now, rows = time.time(), []
+        for path in self.starts_dir.glob("*.wait"):
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                doc, age = json.loads(path.read_text()), now - path.stat().st_mtime
+                if age > TURN_KEEP_S:
+                    path.unlink(missing_ok=True)
+                elif path == mine or age <= TURN_LIVE_S:
+                    rows.append((float(doc["since"]), path, float(doc["gb"])))
+        if not rows:
+            return None
+        reach = free_gb + self.gate.held_by_jbi()
+        for since, path, gb in sorted(rows, key=lambda row: (row[0], row[1].name)):
+            if path == mine or now - since < TURN_AFTER_S:
+                return None
+            if gb <= reach + 1e-6:
+                return path.stem
+        return None
 
     def _write_start(self, task: str) -> None:
         """Store what the start still needs. A shorter text is padded, so a reader never sees half a number."""
