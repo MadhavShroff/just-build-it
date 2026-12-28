@@ -157,6 +157,28 @@ class PeerCoordinationTests(unittest.TestCase):
             self.assertEqual(two.tracking.fleet()["leases"], [])
             self.assertEqual(two.store.read("/plan/tasks/B/status"), "ready")
 
+    def test_a_paused_task_keeps_its_claim_until_its_session_ends(self) -> None:
+        """2026-12-29: W05-B7 was paused and resumed while its session ran, and D06-B4h took its file."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = _init_git_repo(root / "repo")
+            run_dir = _make_peer_run(root / "runs", "r-one", repo, {"A": {"status": "running", "title": "A"}},
+                                     live_pid=os.getpid(), leases=[("A", ["src/core.ts"])])
+            store = Store(run_dir / "run.db")
+            self.addCleanup(store.close)
+            monitor = pc.PeerFleetMonitor(root / "runs", root / "runs" / "r-two", repo)
+
+            def write(status: str, session: str) -> list[str]:
+                changes = Changes()
+                changes.set("plan", "tasks", "A", "status", status)
+                changes.set("sessions", {"s1": {"task": "A", "role": "implement", "status": session}})
+                store.commit("test", changes)
+                return [x.task_id for x in monitor.snapshot(force=True).active_leases]
+
+            for status in ("paused", "ready"):
+                self.assertEqual(write(status, "running"), ["A"], status)
+                self.assertEqual(write(status, "ended"), [], status)
+
     def test_supervisor_reconcile_peer_holds_releases_only_satisfied_tasks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

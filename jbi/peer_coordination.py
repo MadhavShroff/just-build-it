@@ -248,9 +248,15 @@ class PeerFleetMonitor:
                 )
                 # Tasks parked in paused/waiting-model/request/ready hold no active worker
                 # session and must not cross-run deadlock active sibling waves.
+                # A pause waits for the end of the present session, so a task with a running session is
+                # not idle (2026-12-29: W05-B7, paused and resumed, shared a file with D06-B4h).
+                in_session = {
+                    str(x.get("task")) for x in (state.get("sessions") or {}).values()
+                    if isinstance(x, dict) and x.get("status") == "running"
+                }
                 peer_idle = frozenset(
                     str(tid) for tid, td in tasks.items()
-                    if isinstance(td, dict)
+                    if isinstance(td, dict) and str(tid) not in in_session
                     and td.get("status") in ("paused", "waiting-model", "request", "ready", "merged", "skipped")
                 )
                 peer_awaiting = frozenset(
