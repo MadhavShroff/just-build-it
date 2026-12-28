@@ -28,7 +28,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
 
 from . import (
     gc as gc_mod,
@@ -6085,6 +6085,42 @@ class Supervisor:
                     break
         return conflicts
 
+    @contextlib.contextmanager
+    def _lease_turn(self) -> Iterator[None]:
+        """One run at a time compares its paths with the peer runs and takes them. The end of a process frees it."""
+        monitor = getattr(self, "_peer_monitor", None)
+        if monitor is None:
+            yield
+            return
+        name = hashlib.sha256(monitor.repo_id.encode()).hexdigest()[:12]
+        with open(self.run_dir.parent / f".lease-turn-{name}.lock", "a+", encoding="utf-8") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
+
+    def _take_lease(self, tid: str, worktree: Path) -> bool:
+        """Take the lease of `tid`, unless a peer run took one of its paths since the scheduler looked.
+
+        A peer run ignores the lease of a `ready` task, so the task says `running` before the turn ends
+        (2026-12-29: D06-B4h held its lease for 4 minutes as `ready`, and S03-B6b took the same file)."""
+        with self._lease_turn():
+            task = self.store.read(f"/plan/tasks/{tid}") or {}
+            monitor = getattr(self, "_peer_monitor", None)
+            if monitor is not None and tid not in self._handovers:
+                hit = peer_coordination.find_peer_lease_conflict(
+                    task.get("owns") or [],
+                    peer_coordination.blocking_leases(
+                        monitor.snapshot(force=True).active_leases, run_name=self.run_dir.name, task_id=tid,
+                        awaiting_review=task.get("status") == "awaiting_review"),
+                    additive=self._additive_paths())
+                if hit is not None:
+                    self.store.log("peer", f"{tid}: does not start; {hit[0].run_name}:{hit[0].task_id} "
+                                   f"took {hit[2]!r} first", task=tid)
+                    return False
+            self._task_lease(tid, worktree)
+            if task.get("status") == "ready":
+                self._task_update(tid, status="running")
+        return True
+
     def _acquire_task_lease_or_wait(self, tid: str, worktree: Path) -> bool:
         """Acquire `tid`'s initial task lease, waiting cleanly if a sibling lease overlaps."""
         logged: set[tuple[str, str]] = set()
@@ -6095,7 +6131,8 @@ class Supervisor:
                 if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
                     return False
                 try:
-                    self._task_lease(tid, worktree)
+                    if not self._take_lease(tid, worktree):
+                        return False                # the scheduler starts it when the peer run is done
                     if wait_t0 is not None and last_conflict is not None:
                         try:
                             self.metrics.record_lease_wait(tid, last_conflict[1], last_conflict[0], time.monotonic() - wait_t0)

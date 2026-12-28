@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -53,6 +54,13 @@ def _make_peer_run(
             )
             tr.dispatch(tid, session_id=f"s-{tid}", owns=owns, branch=f"jbi/{tid}", worktree=wt)
     return run_dir
+
+
+def _hold(sup, tid: str, tree: Path) -> None:
+    tree.mkdir(exist_ok=True)
+    sup.tracking.create_task(task_id=tid, title=tid, owns=["src/core.ts"], branch=f"jbi/{tid}", worktree=tree,
+                             base_commit="0" * 40, node="t")
+    sup.tracking.dispatch(tid, session_id=f"s-{tid}", owns=["src/core.ts"], branch=f"jbi/{tid}", worktree=tree)
 
 
 class PeerCoordinationTests(unittest.TestCase):
@@ -116,6 +124,38 @@ class PeerCoordinationTests(unittest.TestCase):
             self.assertIsNotNone(hit)
             self.assertEqual(hit[0].task_id, "R01-B7")
             self.assertIsNone(pc.find_peer_lease_conflict(["src/config/features.ts"], snap.active_leases, additive=additive))
+
+    def test_two_runs_never_hold_the_same_path(self) -> None:
+        """2026-12-29: D06-B4h and S03-B6b of two live runs both held artifact-core.storage.ts."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = _init_git_repo(root / "repo")
+            runs, sups = root / "runs", {}
+            for name, tid in (("r-one", "A"), ("r-two", "B")):
+                run_dir = _make_peer_run(runs, name, repo, {
+                    tid: {"status": "ready", "title": tid, "owns": ["src/core.ts"]}}, live_pid=os.getpid())
+                sup = object.__new__(sup_mod.Supervisor)
+                sup.store, sup.run_dir = Store(run_dir / "run.db"), run_dir
+                sup.tracking = tracking.Tracking(run_dir / "fleet.db")
+                sup._lock, sup._handovers, sup._stopping = threading.RLock(), {}, None
+                sup._waiting_for_lease, sup.base_branch = set(), "develop"
+                sup._peer_monitor = pc.PeerFleetMonitor(runs, run_dir, repo)
+                self.addCleanup(sup.store.close)
+                self.addCleanup(sup.tracking.close)
+                sups[tid] = sup
+            one, two = sups["A"], sups["B"]
+            for sup in (one, two):
+                sup._additive_paths = lambda: ()
+                sup.dag_name = lambda: "t"
+                sup._task_lease = lambda tid, tree, sup=sup: _hold(sup, tid, tree)
+            self.assertEqual(two._peer_monitor.snapshot(force=True).active_leases, ())     # B sees A as `ready`
+            self.assertTrue(one._acquire_task_lease_or_wait("A", root / "a"))
+            self.assertEqual(one.store.read("/plan/tasks/A/status"), "running")
+            # The commit of A is only in the WAL of run one, and B must see it.
+            self.assertEqual([x.task_id for x in two._peer_monitor.snapshot(force=True).active_leases], ["A"])
+            self.assertFalse(two._acquire_task_lease_or_wait("B", root / "b"))
+            self.assertEqual(two.tracking.fleet()["leases"], [])
+            self.assertEqual(two.store.read("/plan/tasks/B/status"), "ready")
 
     def test_supervisor_reconcile_peer_holds_releases_only_satisfied_tasks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

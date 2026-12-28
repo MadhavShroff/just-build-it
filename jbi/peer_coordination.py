@@ -222,6 +222,13 @@ class PeerFleetMonitor:
             try:
                 st = run_db.stat()
                 sig = (st.st_mtime_ns, st.st_size)
+                # A commit goes to the WAL first. `run.db` itself can stay the same for an hour, and this
+                # run then read an old status of the peer (2026-12-29: D06-B4h and S03-B6b held one file).
+                try:
+                    wal = run_db.with_name("run.db-wal").stat()
+                    sig = (st.st_mtime_ns + wal.st_mtime_ns, st.st_size + wal.st_size)
+                except FileNotFoundError:
+                    pass
             except OSError:
                 continue
 
