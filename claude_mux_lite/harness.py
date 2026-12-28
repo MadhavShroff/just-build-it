@@ -11,6 +11,7 @@ one services tool. Every write needs a lease through the injected tracking objec
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import fnmatch
 import hashlib
@@ -976,6 +977,24 @@ def parse_status(raw: bytes) -> list[tuple[str, str, str | None]]:
     return out
 
 
+# Jest writes this folder again when it is absent. The guard keeps a copy of each ignored file in memory and
+# reads each one after every command (2026-12-28: a cache of 5.9 GB took 5.5 GB and 60 s for each command).
+CACHE_DIRS = (".jest-cache",)
+CACHE_LIMIT_BYTES = 400_000_000
+
+
+def _tree_bytes(top: Path, limit: int) -> int:
+    """The size of the files under `top`. The count stops when it is over `limit`."""
+    total = 0
+    for base, _dirs, names in os.walk(top, followlinks=False):
+        for name in names:
+            with contextlib.suppress(OSError):
+                total += os.lstat(os.path.join(base, name)).st_size
+        if total > limit:
+            break
+    return total
+
+
 class BashGuard:
     """Conservative fence for shell commands: a parsed pre-check and a git-based post-check."""
 
@@ -996,8 +1015,20 @@ class BashGuard:
         self.git_dir, self.common_dir = discover_git(self.root)
         self.head = self._rev()
         self.branch = self._git("symbolic-ref", "-q", "HEAD")[1].decode().strip()
+        self._drop_large_caches()
         self.baseline: dict[str, tuple[str, str]] = {}
         self.baseline = self.snapshot()
+
+    def _drop_large_caches(self) -> None:
+        """Remove an ignored test cache that is over the limit. The next test run writes a new one."""
+        rc, raw = self._git("ls-files", "-o", "-i", "--exclude-standard", "--directory", "-z")
+        for item in raw.split(b"\0") if rc == 0 else ():
+            rel = item.decode("utf-8", "surrogateescape")
+            if not rel.endswith("/") or rel.rstrip("/").rsplit("/", 1)[-1] not in CACHE_DIRS:
+                continue
+            top = self._safe(rel.rstrip("/"))
+            if top and top.is_dir() and not top.is_symlink() and _tree_bytes(top, CACHE_LIMIT_BYTES) > CACHE_LIMIT_BYTES:
+                shutil.rmtree(top, ignore_errors=True)
 
     # -- git helpers --
     def _git(self, *args: str) -> tuple[int, bytes]:

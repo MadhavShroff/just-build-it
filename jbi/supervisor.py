@@ -188,6 +188,26 @@ _AGENT_AT_FAULT_RE = re.compile(r"unproductive read-only spin|max_turns \d+ reac
 
 
 SERVICE_MEMORY_KILL = "a service ended at its memory limit during acceptance"
+HOST_MEMORY_KILL = "the memory guard of the host stopped a test process during this run"
+HOST_GUARD_LOG = Path(os.environ.get("JBI_HOST_GUARD_LOG") or Path.home() / ".tangram-dev" / "memguard.log")
+_GUARD_KILL_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) .*\bshedding .*? pid=\d+ .*?\bcwd=(.*?) :: ")
+
+
+def _host_memory_kills(worktree: Path, since: float) -> int:
+    """How many processes of `worktree` the memory guard stopped after `since`.
+
+    Only the host writes this log. The words of a test runner prove nothing, because the task can print them."""
+    try:
+        with open(HOST_GUARD_LOG, "rb") as log:
+            log.seek(max(0, os.fstat(log.fileno()).st_size - 400_000))
+            lines = log.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return 0
+    root, count = os.path.realpath(worktree), 0
+    for hit in filter(None, map(_GUARD_KILL_RE.match, lines)):
+        at = time.mktime(time.strptime(hit.group(1), "%Y-%m-%d %H:%M:%S"))
+        count += at >= int(since) and (hit.group(2) + "/").startswith(root + "/")
+    return count
 
 
 def _no_receipt_note(code: object, reason: str | None, excerpt: str) -> str:
@@ -217,6 +237,8 @@ def _infra_fault(role: str, detail: str, gates: dict[str, tuple[bool, str]] | No
     if role == "acceptance":
         # Only the host writes line 2. The same words in test output do not count.
         second = (text.splitlines() + ["", ""])[1]
+        if second.startswith(HOST_MEMORY_KILL):
+            return "host memory limit"
         return "service memory limit" if second.startswith(SERVICE_MEMORY_KILL) else None
     failed = [d for ok, d in (gates or {}).values() if not ok] or [text]
     if any(_AGENT_AT_FAULT_RE.search(d) for d in failed):
@@ -4812,15 +4834,23 @@ class Supervisor:
                 self.store.log("ci", f"{tid}: CI already refused this head; {stage.name} does not run", task=tid)
                 return False, red, None
         if stage.role == "acceptance":
+            began = time.time()
+
+            def judged(detail: str) -> str:
+                # A test that the host stopped is no failed attempt (2026-12-28: S03-B6a, W04-FX4 and W05-B7).
+                stopped = _host_memory_kills(worktree, began)
+                first, _, rest = detail.partition("\n")
+                return f"{first}\n{HOST_MEMORY_KILL} ({stopped})\n{rest}" if stopped else detail
+
             ok, detail = self._run_acceptance_command(task, worktree)
             if ok:
                 tested = wt.head(worktree, "HEAD")
                 ok, notes = self._run_registry_tests(tid, worktree, self._sync_base_branch(level))
                 if not ok:
-                    return False, "\n".join(notes), None
+                    return False, judged("\n".join(notes)), None
                 if wt.head(worktree, "HEAD") != tested:      # a refreshed pin moved the head
                     ok, detail = self._run_acceptance_command(self.store.read(f"/plan/tasks/{tid}") or task, worktree)
-            return ok, detail, None
+            return ok, detail if ok else judged(detail), None
         if stage.role == "merge":
             ok = self._merge(tid, level, worktree)
             notes = self._merge_notes.pop(tid, None)
