@@ -629,6 +629,9 @@ class Engine:
 
     def _check_service_overrides(self, overrides: dict) -> None:
         from . import services as services_mod
+        reload_cfg = getattr(self.runtime, "_reload_services_config", None) if self.runtime else None
+        if callable(reload_cfg):
+            reload_cfg()
         config = getattr(self.runtime, "services_config", None) if self.runtime else None
         try:
             if config is None and getattr(self.runtime, "repo", None) is not None:
@@ -641,6 +644,9 @@ class Engine:
         """Validate a `services` override against the run's services config. The new list
         applies to the next session of the task; a running session keeps its grants."""
         from . import services as services_mod
+        reload_cfg = getattr(self.runtime, "_reload_services_config", None) if self.runtime else None
+        if callable(reload_cfg):
+            reload_cfg()
         config = getattr(self.runtime, "services_config", None) if self.runtime else None
         repo = getattr(self.runtime, "repo", None) if self.runtime else None
         try:

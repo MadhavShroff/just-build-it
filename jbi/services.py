@@ -44,6 +44,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from . import policy_files
+
 SERVICES_FILE = ".jbi/services.json"
 NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,30}\Z")
 ENV_NAME_RE = re.compile(r"[A-Z_][A-Z0-9_]{0,63}\Z")
@@ -332,19 +334,36 @@ def parse_config(doc: Any) -> ServicesConfig:
     return ServicesConfig(specs, allow, ttl)
 
 
-def load_config(repo: Path | str) -> ServicesConfig | None:
-    """Read `.jbi/services.json` from `repo`. None when the file is absent; an error when bad."""
-    path = Path(repo) / SERVICES_FILE
-    if not path.is_file():
-        return None
+def _parse_services_text(text: str) -> ServicesConfig:
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
+        doc = json.loads(text)
+    except ValueError as error:
         raise ServicesConfigError(f"{SERVICES_FILE} is not valid JSON: {error}") from None
     try:
         return parse_config(doc)
     except ServicesConfigError as error:
         raise ServicesConfigError(f"{SERVICES_FILE}: {error}") from None
+
+
+def load_config(repo: Path | str) -> ServicesConfig | None:
+    """Read `.jbi/services.json` from `repo`. None when the file is absent; an error when bad."""
+    path = Path(repo) / SERVICES_FILE
+    if not path.is_file():
+        policy_files.DEFAULT.clear(path)
+        return None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ServicesConfigError(f"{SERVICES_FILE} is not valid JSON: {error}") from None
+    config = _parse_services_text(text)
+    policy_files.DEFAULT.seed(path, config, key="services")
+    return config
+
+
+def reload_config(repo: Path | str, *, warn: Callable[[str], None] | None = None) -> ServicesConfig | None:
+    """Reload `.jbi/services.json` when changed on disk; keep the last valid config on error."""
+    path = Path(repo) / SERVICES_FILE
+    return policy_files.DEFAULT.load(path, _parse_services_text, None, key="services", warn=warn)
 
 
 OVERRIDE_FIELDS = {"env", "depends_on"}

@@ -14,11 +14,10 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
-from . import rigor
+from . import policy_files, rigor
 
 CATALOG_PATH = Path(__file__).parent / "data" / "models.json"
 # The providers a stage can actually dispatch on: agents.command builds an argument
@@ -643,9 +642,25 @@ class ProviderPool:
             return _choice(provider, resolved, tier)
 
 
-@lru_cache(maxsize=1)
-def catalog() -> dict:
-    return json.loads(CATALOG_PATH.read_text())
+def _parse_catalog(text: str) -> dict:
+    doc = json.loads(text)
+    if not isinstance(doc, dict) or not isinstance(doc.get("providers"), dict):
+        raise ValueError("models.json must contain a JSON object with a 'providers' map")
+    return doc
+
+
+def catalog(*, warn: Callable[[str], None] | None = None) -> dict:
+    """Read `jbi/data/models.json`, reloading on mtime or size change and keeping the last valid catalog."""
+    return policy_files.DEFAULT.load(
+        CATALOG_PATH,
+        _parse_catalog,
+        lambda: {"tiers": {}, "providers": {}, "reviewers": {}},
+        key="models-catalog",
+        warn=warn,
+    )
+
+
+catalog.cache_clear = lambda: policy_files.DEFAULT.clear(CATALOG_PATH)  # type: ignore[attr-defined]
 
 
 def reviewer_overrides() -> dict[str, tuple[str, str]]:

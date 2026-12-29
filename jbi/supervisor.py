@@ -1489,12 +1489,12 @@ class Supervisor:
         self.sibling_lease_poll_interval = 1.0
         self._ci_lock = threading.Lock()
         self.session_dispatches: dict[str, int] = {}
-        # On-demand services (jbi.services). The config is read and validated at run start.
+        # On-demand services (jbi.services). Validated at run start and reloaded on file change.
         self.services_config: services_mod.ServicesConfig | None = None
+        self._loaded_services_config: services_mod.ServicesConfig | None = None
         self.services = services_mod.ServiceManager(self.run_dir, run_id=str(run_id or "run"),
                                                     record=self._record_gate_jobs)
         self._service_channels: dict[str, services_mod.ControlServer] = {}
-        self._additive_cache: tuple[float | None, tuple[str, ...]] = (None, ())
         self.metrics = metrics_mod.RunMetrics(self.run_dir)
         self._last_gate_results: dict[str, dict[str, tuple[bool, str]]] = {}
         self._merge_retry_backoffs: tuple[float, ...] = MERGE_TRANSIENT_BACKOFFS
@@ -1554,21 +1554,53 @@ class Supervisor:
                        + ", ".join(f"{path} with {holder}" for path, holder in loop.items()), task=tid)
         return True
 
-    def _configured_additive_paths(self) -> tuple[str, ...]:
-        """Return mtime-cached additive shared-hub paths from `<repo>/.jbi/additive-paths.json`."""
-        cfg = self.repo / ".jbi" / "additive-paths.json"
+    def _warn_policy(self, message: str) -> None:
+        """Record one policy reload warning in run.db, or on stderr when no store exists."""
+        store = getattr(self, "store", None)
+        if store is not None:
+            store.log("policy", message)
+        else:
+            print(f"[jbi.policy] {message}", file=sys.stderr, flush=True)
+
+    def _reload_services_config(self) -> services_mod.ServicesConfig | None:
+        """Reload `.jbi/services.json` when changed on disk; leave manually injected configs alone."""
+        loaded = getattr(self, "_loaded_services_config", None)
+        current = getattr(self, "services_config", None)
+        if current is not loaded:
+            return current
         try:
-            mtime = cfg.stat().st_mtime
-        except OSError:
-            if self._additive_cache[0] is not None:
-                self._additive_cache = (None, ())
-            return ()
-        cached_mtime, cached_paths = self._additive_cache
-        if cached_mtime == mtime:
-            return cached_paths
-        loaded = tracking_mod.load_additive_paths(self.repo)
-        self._additive_cache = (mtime, loaded)
-        return loaded
+            repo = self.repo
+        except Exception:
+            return current
+        if repo is None:
+            return current
+        updated = services_mod.reload_config(repo, warn=self._warn_policy)
+        if updated is not current:
+            self.services_config = updated
+            self._loaded_services_config = updated
+            svc_mgr = getattr(self, "services", None)
+            if updated is not None and svc_mgr is not None and hasattr(svc_mgr, "home_allow"):
+                svc_mgr.home_allow = updated.home_allow
+        return self.services_config
+
+    def _reload_policies(self) -> None:
+        """Ask the policy loader to refresh changed policy files on each scheduler pass."""
+        self._configured_additive_paths()
+        self._reload_services_config()
+        try:
+            repo = self.repo
+        except Exception:
+            repo = None
+        if repo is not None:
+            registry_tests.load(repo, warn=self._warn_policy)
+        models.catalog(warn=self._warn_policy)
+        slots = getattr(self, "model_slots", None)
+        if slots is not None and callable(getattr(slots, "reload", None)):
+            slots.reload(warn=self._warn_policy)
+
+    def _configured_additive_paths(self) -> tuple[str, ...]:
+        """Return cached additive shared-hub paths from `<repo>/.jbi/additive-paths.json`."""
+        return tracking_mod.load_additive_paths(self.repo, warn=self._warn_policy)
 
     def _needs_llm_dry_run(self, task: dict) -> bool:
         """True when a task requires an LLM dry-run stage (UI/browser service or explicit opt-in)."""
@@ -1682,6 +1714,7 @@ class Supervisor:
             elif names:
                 config.order(names)
         self.services_config = config
+        self._loaded_services_config = config
         if config is not None:
             self.services.home_allow = config.home_allow
             self.store.log("run", f"Services: {', '.join(sorted(config.services))} "
@@ -1705,6 +1738,7 @@ class Supervisor:
 
     def _services_for(self, tid: str) -> services_mod.ServicesConfig | None:
         """The services config of one task: the shared file, then the run's changes, then the task's."""
+        self._reload_services_config()
         if self.services_config is None or getattr(self, "store", None) is None:
             return self.services_config
         task = self.store.read(f"/plan/tasks/{tid}") or {}
@@ -3554,7 +3588,7 @@ class Supervisor:
         and paid for one more resolver (2026-12-25: #1391, #1399 and #1400 all claimed version 39).
         The lock is a file lock that all runs of the repository share; the end of a process frees it.
         False says that a stop or a pause ended the wait: the caller does no more work."""
-        paths = tracking_mod.load_turn_paths(self.repo)
+        paths = tracking_mod.load_turn_paths(self.repo, warn=self._warn_policy)
         if tid in self._turns or not paths or not (worktree / ".git").exists():
             return True
         if not wt.git(worktree, "diff", "--name-only", f"origin/{base_branch}...HEAD", "--", *paths,
@@ -3681,6 +3715,7 @@ class Supervisor:
         if self._stopping or self._operator_paused:
             return
         with self._lock:
+            self._reload_policies()
             quota_paused = self._reconcile_quota_pause()
             plan, config = self.store.read("/plan"), self.store.read("/config")
             peer_snap = self._reconcile_peer_holds(plan)
@@ -7499,7 +7534,7 @@ class Supervisor:
 
         def key() -> tuple[str, str, str]:
             tree = wt.git(worktree, "rev-parse", "HEAD^{tree}", check=False)
-            return tree, base_sha, repr(registry_tests.load(Path(self.repo)))
+            return tree, base_sha, repr(registry_tests.load(Path(self.repo), warn=self._warn_policy))
 
         def log(m: str) -> None:
             if "without a result" in m:
@@ -7543,7 +7578,7 @@ class Supervisor:
         Three tasks each used an attempt or a request to ask for the same file (2026-12-25: C01-B2a, C01-B2d,
         CAL-B1)."""
         notes = []
-        for path, do in registry_tests.fixes_for(Path(self.repo), detail):
+        for path, do in registry_tests.fixes_for(Path(self.repo), detail, warn=self._warn_policy):
             held = self._widen_unleased_or_collect_conflicts(tid, [path], name_owned=True)[1]
             notes.append(f"{do} File: {path} ({'held by ' + held[0][1] if held else 'you own it'}).")
         return notes
