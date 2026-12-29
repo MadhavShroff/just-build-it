@@ -35,6 +35,52 @@ from . import tracking
 
 _HOLD_RE = re.compile(r"^\s*waits\s+for\s+(.+?)\s+to\s+merge\s*$", re.IGNORECASE)
 _TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+_HOLDS_RE = re.compile(r"(\S+)\s+holds\s+(.+)$")
+
+
+def extract_lease_wait(
+    task: dict,
+    tasks: dict[str, dict] | None = None,
+    *,
+    additive: Iterable[str] | None = None,
+) -> tuple[str, tuple[str, ...]] | None:
+    """Return `(holder_ref, waited_paths)` when `task` records a file-lease wait, else None."""
+    if not isinstance(task, dict):
+        return None
+    if task.get("status") not in ("ready", "awaiting_review", "waiting-model", "running"):
+        return None
+    owns = tuple(str(p).strip() for p in (task.get("owns") or ()) if str(p).strip())
+    not_started = task.get("not_started")
+    ns_reason = str(not_started.get("reason") or "").strip() if isinstance(not_started, dict) else ""
+    waiting_reason = str(task.get("waiting_reason") or "").strip()
+    waits_for = str(task.get("waits_for") or "").strip()
+
+    for text in (ns_reason, waiting_reason, waits_for):
+        if not text:
+            continue
+        match = _HOLDS_RE.search(text)
+        if match:
+            holder = match.group(1).strip()
+            tail = match.group(2).strip().strip("'\"")
+            if tail == "a path that this task owns":
+                holder_owns = tuple(
+                    str(p).strip()
+                    for p in ((tasks or {}).get(holder) or {}).get("owns") or ()
+                    if str(p).strip()
+                )
+                if holder_owns and owns:
+                    overlap = tuple(
+                        p for p in owns if any(tracking.paths_conflict(p, h, additive=additive) for h in holder_owns)
+                    )
+                    return holder, overlap or owns
+                return holder, owns
+            return holder, (tail,)
+        if "lease" in text.lower():
+            return "", owns
+
+    if waits_for and tasks and waits_for in tasks:
+        return waits_for, owns
+    return None
 
 
 def parse_hold_deps(hold: object) -> list[str]:
@@ -159,9 +205,18 @@ class PeerLease:
 
 
 @dataclass(frozen=True)
+class PeerWaiter:
+    run_name: str
+    task_id: str
+    paths: tuple[str, ...]
+    holder: str = ""
+
+
+@dataclass(frozen=True)
 class PeerSnapshot:
     merged_ids: frozenset[str] = field(default_factory=frozenset)
     active_leases: tuple[PeerLease, ...] = field(default_factory=tuple)
+    waiting_tasks: tuple[PeerWaiter, ...] = field(default_factory=tuple)
 
 
 class PeerFleetMonitor:
@@ -182,7 +237,10 @@ class PeerFleetMonitor:
         self._last_scan = 0.0
         self._cached = PeerSnapshot()
         self._repo_cache: dict[str, str] = {}
-        self._run_cache: dict[Path, tuple[int, int, str, frozenset[str], frozenset[str], frozenset[str]]] = {}
+        self._run_cache: dict[
+            Path,
+            tuple[int, int, str, frozenset[str], frozenset[str], frozenset[str], tuple[PeerWaiter, ...]],
+        ] = {}
 
     def _same_repo(self, raw_repo: str) -> bool:
         if not raw_repo:
@@ -202,6 +260,7 @@ class PeerFleetMonitor:
 
         merged: set[str] = set()
         leases: list[PeerLease] = []
+        waiters: list[PeerWaiter] = []
         try:
             entries = sorted(self.runs_root.iterdir())
         except OSError:
@@ -234,7 +293,7 @@ class PeerFleetMonitor:
 
             cached_entry = self._run_cache.get(resolved)
             if cached_entry and cached_entry[0] == sig[0] and cached_entry[1] == sig[1]:
-                peer_repo, peer_merged, peer_idle, peer_awaiting = cached_entry[2:6]
+                peer_repo, peer_merged, peer_idle, peer_awaiting, peer_waiters = cached_entry[2:7]
             else:
                 state = _read_run_state_ro(run_db)
                 if not state:
@@ -263,7 +322,19 @@ class PeerFleetMonitor:
                     str(tid) for tid, td in tasks.items()
                     if isinstance(td, dict) and td.get("status") == "awaiting_review"
                 )
-                self._run_cache[resolved] = (sig[0], sig[1], peer_repo, peer_merged, peer_idle, peer_awaiting)
+                extracted_waiters: list[PeerWaiter] = []
+                for tid, td in tasks.items():
+                    wait_info = extract_lease_wait(td, tasks)
+                    if wait_info is not None:
+                        holder_ref, wait_paths = wait_info
+                        if holder_ref or wait_paths:
+                            extracted_waiters.append(
+                                PeerWaiter(run_name=resolved.name, task_id=str(tid), paths=wait_paths, holder=holder_ref)
+                            )
+                peer_waiters = tuple(extracted_waiters)
+                self._run_cache[resolved] = (
+                    sig[0], sig[1], peer_repo, peer_merged, peer_idle, peer_awaiting, peer_waiters,
+                )
 
             if not self._same_repo(peer_repo):
                 continue
@@ -275,8 +346,13 @@ class PeerFleetMonitor:
                     if owns and tid not in peer_idle:
                         leases.append(PeerLease(run_name=resolved.name, task_id=tid, owns=tuple(owns),
                                                 awaiting_review=tid in peer_awaiting))
+                waiters.extend(peer_waiters)
 
-        self._cached = PeerSnapshot(merged_ids=frozenset(merged), active_leases=tuple(leases))
+        self._cached = PeerSnapshot(
+            merged_ids=frozenset(merged),
+            active_leases=tuple(leases),
+            waiting_tasks=tuple(waiters),
+        )
         return self._cached
 
 
