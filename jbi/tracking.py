@@ -252,7 +252,8 @@ def paths_conflict(a: str, b: str, additive: Iterable[str] | None = None) -> boo
         bases = [base for part, base in ((a, b), (b, a)) if _companion_owned(part, (base,))]
         # Many tasks hold a shared file at one time, so it reserves none of its part files. A part that
         # two tasks name still conflicts (2026-12-25: four tasks waited hours for a part of a shared file).
-        if not bases or any(is_additive_path(base, additive) for base in bases):
+        # A shared part is free too, whoever holds its base (2026-12-29: PST-B2 waited in a loop for a shared spec).
+        if not bases or any(is_additive_path(x, additive) for x in (a, b)):
             return False
     if additive:
         if is_additive_path(a, additive) and is_additive_path(b, additive):

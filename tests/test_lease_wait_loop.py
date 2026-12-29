@@ -52,3 +52,44 @@ def test_a_wait_without_a_loop_shares_nothing(tmp_path: Path) -> None:
     finally:
         sup._stopping = True
         store.close()
+
+
+def _loop_with(tmp_path: Path, held_by_b: str, wanted_by_a: str, held_by_a: str = "src/a.ts", wanted_by_b: str = "src/a.ts"):
+    """B waits for a path of A. A then asks for a path of B."""
+    sup, store = _sup(tmp_path)
+    sup._task_update("A", owns=[held_by_a])
+    sup._task_update("B", owns=[held_by_b])
+    _lease(sup, "A", "B")
+    out: dict = {}
+    _start(sup, "B", wanted_by_b, "A", out)
+    assert _wait_for(lambda: sup.services.end_task.called)
+    _start(sup, "A", wanted_by_a, "B", out)
+    return sup, store, out
+
+
+def _ends(store) -> int:
+    return sum("ends a wait loop" in e.get("text", "") for e in store.read("/timeline") or [])
+
+
+def test_the_spec_of_a_held_file_ends_a_wait_loop(tmp_path: Path) -> None:
+    """2026-12-29: PST-B2 asked for the spec of a file of PST-B3. The share did not free it, and PST-B2 never ran."""
+    spec = "src/__tests__/tools.service.integration.spec.ts"
+    sup, store, out = _loop_with(tmp_path, "src/tools.service.ts", spec)
+    try:
+        assert _wait_for(lambda: out.get("A")), "A still waits"
+        assert spec in store.read("/plan/tasks/A/owns")
+        assert _ends(store) == 1
+        assert sup._widen_unleased_or_collect_conflicts("A", ["src/tools.service.ts"])[1] == [("src/tools.service.ts", "B")]
+    finally:
+        sup._stopping = True
+        store.close()
+
+
+def test_a_share_that_frees_nothing_does_not_spin(tmp_path: Path) -> None:
+    sup, store, out = _loop_with(tmp_path, "src/two/**", "src/two/x.ts", "src/one/**", "src/one/x.ts")
+    try:
+        assert not _wait_for(lambda: out, 0.5)
+        assert _ends(store) == 0 and not (sup.run_dir / "shared-files.json").exists()
+    finally:
+        sup._stopping = True
+        store.close()

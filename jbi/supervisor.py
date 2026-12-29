@@ -1522,6 +1522,13 @@ class Supervisor:
                     leads_back(h, seen | {task}) for h in self._lease_waits.get(task, {}).values()))
 
             loop = {path: holder for path, holder in holders.items() if leads_back(holder, set())}
+            # Share only a file that the share makes free. A holder of the whole directory still blocks it, and
+            # the caller tried again at once, 10,000 times in 16 minutes (2026-12-29: PST-B2).
+            additive = (*self._additive_paths(), *loop)
+            held = [own for row in self.tracking.fleet()["leases"]
+                    if row.get("released_at") is None and row.get("task_id") != tid for own in row.get("owns") or []]
+            loop = {path: holder for path, holder in loop.items()
+                    if not any(tracking_mod.paths_conflict(path, own, additive) for own in held)}
             if not loop:
                 return False
             record = self.run_dir / "shared-files.json"
