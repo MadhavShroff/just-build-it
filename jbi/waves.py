@@ -47,7 +47,7 @@ OPTIONAL_TASK_META = (
     # not edit, and the just-in-time steps file. The brief and the verifier read them.
     "owns_spec", "creates", "distinct_from", "behaviours", "read_only", "steps", "tier2",
     "tier", "size", "epic", "kind",
-    "hold", "needs_env", "notes", "ci_machinery", "size_reason",
+    "hold", "needs_env", "notes", "ci_machinery", "size_reason", "allow_conflict_reason", "split_plan",
 )
 
 
@@ -360,17 +360,23 @@ def owns_conflict(plan: dict, tid: str, running: Iterable[str],
     return None
 
 
-def detect_wave_owns_conflicts(plan: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return every pair of parallel tasks in the same wave whose `owns` paths overlap."""
+def detect_wave_owns_conflicts(plan: dict[str, Any], *,
+                               additive: Iterable[str] | None = None) -> list[dict[str, Any]]:
+    """Return every pair of parallel tasks in the same wave whose non-additive `owns` paths overlap
+    and neither task carries `allow_conflict_reason`."""
     tasks = plan.get("tasks") or {}
     conflicts: list[dict[str, Any]] = []
     for wave_num, wave_ids in enumerate(plan.get("waves") or (), start=1):
         valid = [tid for tid in wave_ids if tid in tasks]
         for i, a in enumerate(valid):
             owns_a = tasks[a].get("owns") or ()
+            reason_a = str(tasks[a].get("allow_conflict_reason") or "").strip()
             for b in valid[i + 1:]:
                 owns_b = tasks[b].get("owns") or ()
-                if _owns_overlap(owns_a, owns_b):
+                reason_b = str(tasks[b].get("allow_conflict_reason") or "").strip()
+                if reason_a or reason_b:
+                    continue
+                if _owns_overlap(owns_a, owns_b, additive=additive):
                     conflicts.append({"wave": wave_num, "task_a": a, "task_b": b})
     return conflicts
 

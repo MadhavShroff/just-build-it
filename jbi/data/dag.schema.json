@@ -279,7 +279,11 @@
         "ci_machinery": {"type": "boolean",
                          "description": "True when the task owns CI gate machinery: scripts/ci, scripts/lib/ci-*, .github/** or jest projects (L024)."},
         "size_reason": {"$ref": "#/$defs/text",
-                        "description": "Why a task with more than 12 owned paths cannot be split (L033)."}
+                        "description": "Why a task with more than 12 owned paths, more than 4 top-level subsystems, or backend + ui + more than 2 other services cannot be split (L033, L038)."},
+        "allow_conflict_reason": {"$ref": "#/$defs/text",
+                                  "description": "Why a task may overlap a non-additive owned path with an unordered task (L002)."},
+        "split_plan": {"$ref": "#/$defs/text",
+                       "description": "How a task splits an owned file of more than 4,000 lines that carries a line-count pin (L038)."}
       }
     }
   }

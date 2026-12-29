@@ -1943,7 +1943,7 @@ def main(argv: list[str] | None = None) -> int:
         return group_mod.group_command(args)
     if args.command == "recover":
         return recover_command(args)
-    if args.command == "dag-lint":
+    if args.command in ("dag-lint", "lint"):
         from . import dag_lint
         return dag_lint.run(args)
     if args.command == "spec":

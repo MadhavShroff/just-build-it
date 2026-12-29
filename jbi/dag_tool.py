@@ -113,7 +113,7 @@ def _serialize_doc(doc: dict[str, Any], is_yaml: bool) -> str:
 def _lint_keys(text: str, *, ignore_codes: set[str] | None = None) -> set[tuple[str, str, str]]:
     """The (rule, task, path) of each dag-lint ERROR in a DAG text; empty when there is no tree."""
     skip = ignore_codes or set()
-    errors, _ = dag_loader.lint_document(dag_loader.load_document(text))
+    errors, _ = dag_loader.lint_document(dag_loader.load_document(text), new_plan=True)
     return {(f.code, f.task, f.path) for f in errors if f.code not in skip}
 
 

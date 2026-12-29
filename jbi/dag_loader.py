@@ -507,7 +507,10 @@ def load(source: str | Path, *, revision: int = 1, strict_spec: bool = False,
     if "completed_deps" in doc:
         plan["completed_deps"] = list(doc["completed_deps"])
     if forbid_wave_owns_conflicts:
-        conflicts = waves.detect_wave_owns_conflicts(plan)
+        from . import tracking
+        target = Path(doc.get("repo") or ".").expanduser()
+        additive = tracking.load_additive_paths(target) if target.is_dir() else ()
+        conflicts = waves.detect_wave_owns_conflicts(plan, additive=additive)
         if conflicts:
             first = conflicts[0]
             raise Invalid(
@@ -521,7 +524,7 @@ load_plan = load
 
 
 def lint_document(doc: dict[str, Any], *, repo: str | Path | None = None, base: str | None = None,
-                  version: int | None = None) -> tuple[list, list]:
+                  version: int | None = None, new_plan: bool = False) -> tuple[list, list]:
     """Run dag-lint on a loaded document against its repo and base (docs/DAG-WRITER-REQUIREMENTS.md R2).
 
     Returns (errors, warnings). A document whose repo is not a git repository, or that names no
@@ -554,17 +557,31 @@ def lint_document(doc: dict[str, Any], *, repo: str | Path | None = None, base: 
             features=features,
             completed_deps=completed_deps,
             pending_deps=pending_deps,
+            new_plan=new_plan,
         )
     except dag_lint.TreeUnavailable as exc:
         raise Invalid(str(exc)) from exc
 
 
 def refuse_lint_errors(doc: dict[str, Any], **kwargs: Any) -> list:
-    """Raise `Invalid` naming each lint ERROR (rule id and path); return the warnings."""
-    from . import dag_lint
-    errors, warnings = lint_document(doc, **kwargs)
-    for finding in dag_lint.task_size(doc["tasks"]):
-        (errors if dag_lint.severity(finding, 1) == dag_lint.ERROR else warnings).append(finding)
+    """Raise `Invalid` naming each lint ERROR (rule id and path); return the warnings.
+
+    Always runs in new-plan mode so L002, L033 and L038 refuse a new DAG before execution starts."""
+    from . import dag_lint, tracking
+    target = Path(kwargs.get("repo") or doc.get("repo") or ".").expanduser()
+    commit = kwargs.get("base") or doc.get("base")
+    has_tree = bool(commit and (target / ".git").exists())
+    errors, warnings = lint_document(doc, new_plan=True, **kwargs)
+    if not has_tree:
+        ver = int(kwargs.get("version") or doc.get("schemaVersion") or 1)
+        additive = tracking.load_additive_paths(target) if target.is_dir() else ()
+        extra = [
+            *dag_lint.owns_conflicts(doc["tasks"], additive=additive),
+            *dag_lint.task_size(doc["tasks"]),
+            *dag_lint.task_oversized_risk(doc["tasks"], tree=None),
+        ]
+        for finding in extra:
+            (errors if dag_lint.severity(finding, ver, new_plan=True) == dag_lint.ERROR else warnings).append(finding)
     if errors:
         raise Invalid(dag_lint.describe(errors), lint=[f.line() for f in errors])
     return warnings

@@ -176,6 +176,26 @@ def load_turn_paths(repo: Path | str | None) -> tuple[str, ...]:
     return load_additive_paths(repo, keys=("one_at_a_time",))
 
 
+def parse_additive_paths(raw: Any, keys: tuple[str, ...] = ("paths", "lease_only")) -> tuple[str, ...]:
+    """Parse a decoded `.jbi/additive-paths.json` object into normalized shared-hub paths."""
+    lists = [raw.get(k) for k in keys] if isinstance(raw, dict) else [raw]
+    items = [item for one in lists if isinstance(one, list) for item in one]
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        try:
+            clean = normalize_path(item.strip())
+        except InvalidInput:
+            continue
+        if clean == "*" or clean in seen:
+            continue
+        seen.add(clean)
+        out.append(clean)
+    return tuple(out)
+
+
 def load_additive_paths(repo: Path | str | None, keys: tuple[str, ...] = ("paths", "lease_only")) -> tuple[str, ...]:
     """Read `.jbi/additive-paths.json` from `repo` and return normalized shared-hub paths.
 
@@ -195,22 +215,7 @@ def load_additive_paths(repo: Path | str | None, keys: tuple[str, ...] = ("paths
         raw = json.loads(cfg.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return ()
-    lists = [raw.get(k) for k in keys] if isinstance(raw, dict) else [raw]
-    items = [item for one in lists if isinstance(one, list) for item in one]
-    out: list[str] = []
-    seen: set[str] = set()
-    for item in items:
-        if not isinstance(item, str) or not item.strip():
-            continue
-        try:
-            clean = normalize_path(item.strip())
-        except InvalidInput:
-            continue
-        if clean == "*" or clean in seen:
-            continue
-        seen.add(clean)
-        out.append(clean)
-    return tuple(out)
+    return parse_additive_paths(raw, keys=keys)
 
 
 def is_additive_path(path: str, additive: Iterable[str] | None) -> bool:

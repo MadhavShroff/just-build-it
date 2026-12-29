@@ -183,6 +183,8 @@ export interface Task {
   needs_env?: Array<Text>;
   ci_machinery?: boolean;
   size_reason?: Text;
+  allow_conflict_reason?: Text;
+  split_plan?: Text;
 }
 
 export interface Dag {

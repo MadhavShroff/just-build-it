@@ -7,8 +7,11 @@ deterministic: it reads git objects at one commit and the DAG, and nothing else.
 Checks (each finding carries its code):
   L001 owns-missing      An owned path that is not a glob does not exist at the base
                          commit, and no earlier task (by deps) creates it.
-  L002 owns-unordered    Two tasks own an overlapping path, and neither task reaches
-                         the other through deps. Same wave or not, the order is undefined.
+  L002 owns-unordered    Two tasks own an overlapping non-additive path, neither task reaches
+                         the other through deps, and neither carries `allow_conflict_reason`.
+                         ERROR on a NEW plan (DAG load or `task.add`); WARNING on a stored plan
+                         that resumes. Also reported in cross-run mode (`--against-active-runs`)
+                         when a task overlaps a live claim of a run in flight.
   L003 acceptance-path   A repo-relative path in the acceptance command does not exist
                          at the base commit, no task up to this one owns it, and the task
                          does not list it in `read_only` (a v2 test file that the test-writer
@@ -52,17 +55,23 @@ Checks (each finding carries its code):
   L030 feature-external-dep    A task depends on an external task id not listed in completed_deps.
   L031 prereq-missing          A declared founder prerequisite (key, env var, or console setup) is not ready.
   L033 task-too-large          A NEW task owns more than 12 paths and gives no `size_reason`.
-  L034 task-large              (warning) A NEW task owns more than 8 paths. L033 and L034 never run on a
-                         stored plan (`task_size`), so a plan that already runs still resumes.
+  L034 task-large              (warning) A NEW task owns more than 8 paths. L033, L034 and L038 never
+                         run on a stored plan (`task_size`, `task_oversized_risk`), so a plan that
+                         already runs still resumes.
+  L038 task-oversized-risk     A NEW task is oversized when it owns paths in more than 4 top-level
+                         subsystems (escape: `size_reason`), lists `backend` and `ui` (or `ui-prod`)
+                         with more than 2 other services (escape: `size_reason`), or owns a file of
+                         more than 4,000 lines that carries a line-count pin without `split_plan`.
   R15 (docs/DAG-WRITER-REQUIREMENTS.md): L019, L020, L022, L023, L024 are errors on v2 and warnings on v1;
   L021 and L025 are warnings on both. `jbi dag-lint --questions` turns L020 to L023 into founder questions.
 
 Severity (`severity`): an ERROR stops a load or an edit; a WARNING is reported.
-A v1 DAG cannot declare a created file, so on v1 only L005 is an error: it matched R01-B4a and none
-of the 37 same-name hits in waves 5 to 7 (measured 2026-11-30 against origin/develop). On v2 every
-rule except L002 is an error. L002 is a warning in both: the scheduler's file lease already keeps two
-such tasks from running at once, and the finding reports the merge-order risk. L016 is an error in
-both: a task that reads a service's variable and does not list the service cannot pass its acceptance.
+A v1 DAG cannot declare a created file, so on v1 only L005 is an error among path rules: it matched
+R01-B4a and none of the 37 same-name hits in waves 5 to 7 (measured 2026-11-30 against origin/develop).
+On a stored plan that resumes (`new_plan=False`), L002 stays a warning on v1 and v2, and L033/L034/L038
+never run. On a new plan (`new_plan=True`: DAG load, `task.add`, default `jbi dag-lint`), L002, L033 and
+L038 are errors on both v1 and v2. L016 is an error in both: a task that reads a service's variable and
+does not list the service cannot pass its acceptance.
 
 An owned path that does not exist is legal only when an ancestor task owns it,
 or when the task declares it in `creates` (the task makes the file itself).
@@ -110,13 +119,28 @@ class Finding:
 
 ERROR, WARNING = "error", "warning"
 _V2_ERRORS = {"L001", "L003", "L004", "L005", "L006", "L016", "L017", "L018",
-              "L019", "L020", "L022", "L023", "L024", "L027", "L028", "L029", "L030", "L031", "L033"}
-_V1_ERRORS = {"L005", "L016", "L018", "L027", "L028", "L029", "L030", "L031", "L033"}
+              "L019", "L020", "L022", "L023", "L024", "L027", "L028", "L029", "L030", "L031", "L033", "L038"}
+_V1_ERRORS = {"L005", "L016", "L018", "L027", "L028", "L029", "L030", "L031", "L033", "L038"}
+_NEW_PLAN_ERRORS = frozenset({"L002", "L033", "L038"})
 OWNS_WARN, OWNS_MAX = 8, 12
+MAX_SUBSYSTEMS = 4
+MAX_EXTRA_SERVICES = 2
+GOD_FILE_LINES = 4000
 _FORBIDDEN_ACCEPTANCE_ENV_RE = re.compile(
     r"(?:^|[\s;&|(])(NODE_OPTIONS|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_INSERT_LIBRARIES)\s*=",
 )
 SERVICES_FILE = ".jbi/services.json"
+ADDITIVE_FILE = ".jbi/additive-paths.json"
+REGISTRY_TESTS_FILE = ".jbi/registry-tests.json"
+_LINE_PIN_HINT_RE = re.compile(r"line[-_ ]?(?:count|limit)|recorded limit", re.I)
+_LINE_PIN_MEASURE_RE = re.compile(
+    r"lineCount|line_count|line-count|split\(['\"/\\r?n]+\)\.length|splitlines\(\)|MAX_LINES|LINE_LIMIT",
+    re.I,
+)
+_LINE_PIN_BOUND_RE = re.compile(
+    r"toBeLessThanOrEqual|toBeLessThan|<=|MAX_LINES|LINE_LIMIT|recorded limit|line[-_ ]?limit",
+    re.I,
+)
 
 _TEST_DIR_SEGMENTS = frozenset({"test", "tests", "__tests__", "e2e", "__mocks__", "fixtures"})
 _TEST_FILE_SUFFIXES = (
@@ -130,7 +154,10 @@ _DOC_SUFFIXES = (".md", ".html", ".txt")
 _INLINE_PATH_RE = re.compile(r"[`\"'(]*([A-Za-z0-9_.@-][A-Za-z0-9_./@-]*/[A-Za-z0-9_.@-]+\.[A-Za-z0-9]+)[`\"').,:;]*")
 
 
-def severity(finding: "Finding", version: int) -> str:
+def severity(finding: "Finding", version: int, *, new_plan: bool = False) -> str:
+    """Return ERROR or WARNING for `finding`. On a new plan (`new_plan=True`), L002 is also an ERROR."""
+    if new_plan and finding.code in _NEW_PLAN_ERRORS:
+        return ERROR
     return ERROR if finding.code in (_V2_ERRORS if version >= 2 else _V1_ERRORS) else WARNING
 
 
@@ -139,15 +166,34 @@ class Tree:
 
     def __init__(self, repo: Path, commit: str):
         self.repo, self.commit = repo, commit
-        out = subprocess.run(["git", "-C", str(repo), "ls-tree", "-r", "--name-only", "-z", commit],
+        out = subprocess.run(["git", "-C", str(repo), "ls-tree", "-r", "-l", "-z", commit],
                              capture_output=True, check=True).stdout
-        self.files = {p.decode() for p in out.split(b"\0") if p}
+        self.files: set[str] = set()
+        self.sizes: dict[str, int] = {}
+        for rec in out.split(b"\0"):
+            if not rec:
+                continue
+            meta, sep, path_b = rec.partition(b"\t")
+            if not sep:
+                continue
+            path_s = path_b.decode()
+            self.files.add(path_s)
+            parts = meta.split()
+            if len(parts) >= 4 and parts[3] != b"-":
+                try:
+                    self.sizes[path_s] = int(parts[3])
+                except ValueError:
+                    pass
         self.dirs = {str(Path(f).parent) for f in self.files}
         for d in list(self.dirs):
             parts = Path(d).parts
             self.dirs.update(str(Path(*parts[:i])) for i in range(1, len(parts)))
         self._by_name: dict[str, list[str]] | None = None
         self._text: dict[str, str | None] = {}
+        self._additive: tuple[str, ...] | None = None
+        self._pinned: dict[str, bool] = {}
+        self._registry_pin_files: set[str] | None = None
+        self._pin_tests: list[tuple[str, str]] | None = None
 
     def read(self, path: str) -> str | None:
         """The text of `path` at the commit, or None when it is absent or not text."""
@@ -177,17 +223,119 @@ class Tree:
                     out.setdefault(key, str(name))
         return out
 
+    def additive_paths(self) -> tuple[str, ...]:
+        """Normalized additive shared-hub paths from `.jbi/additive-paths.json` at this commit."""
+        if self._additive is None:
+            from . import tracking
+            raw_text = self.read(ADDITIVE_FILE)
+            if not raw_text:
+                self._additive = ()
+            else:
+                try:
+                    self._additive = tracking.parse_additive_paths(json.loads(raw_text))
+                except ValueError:
+                    self._additive = ()
+        return self._additive
+
+    def blob_size(self, path: str) -> int | None:
+        """The byte size of `path` at this commit, or None when unknown."""
+        return self.sizes.get(path.strip().lstrip("./"))
+
+    def line_count(self, path: str) -> int:
+        """The number of lines in `path` at this commit, or 0 when absent or unreadable."""
+        text = self.read(path)
+        return len(text.splitlines()) if text else 0
+
+    def _pin_test_texts(self) -> list[tuple[str, str]]:
+        """Test files at this commit that contain both a line-count measure and an upper bound."""
+        if self._pin_tests is not None:
+            return self._pin_tests
+        found: list[tuple[str, str]] = []
+        candidates: list[str] = []
+        if getattr(self, "commit", "(memory)") != "(memory)":
+            proc = subprocess.run(
+                ["git", "-C", str(self.repo), "grep", "-l", "--all-match", "-E", "-i",
+                 "-e", r"lineCount|line_count|line-count|splitlines\(\)|MAX_LINES|LINE_LIMIT|split\([^)]*n[^)]*\)\.length",
+                 "-e", r"toBeLessThanOrEqual|toBeLessThan|<=|MAX_LINES|LINE_LIMIT|recorded limit|line[-_ ]?limit",
+                 self.commit, "--", ":(icase)*spec*", ":(icase)*test*", ":(icase)*e2e*"],
+                capture_output=True, text=True,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    rel = line.split(":", 1)[1] if ":" in line else line
+                    if rel and _is_test_path(rel) and not _is_doc_path(rel):
+                        candidates.append(rel)
+        else:
+            candidates = [f for f in self.files if _is_test_path(f) and not _is_doc_path(f)]
+        for rel in candidates:
+            text = self.read(rel) or ""
+            if _LINE_PIN_MEASURE_RE.search(text) and _LINE_PIN_BOUND_RE.search(text):
+                found.append((rel, text))
+        self._pin_tests = found
+        return found
+
+    def _registry_pins(self) -> set[str]:
+        """Repo-relative file paths whose registry-test fix notes describe a line-count pin."""
+        if self._registry_pin_files is not None:
+            return self._registry_pin_files
+        from . import registry_tests
+        pinned: set[str] = set()
+        raw_text = self.read(REGISTRY_TESTS_FILE)
+        if raw_text is None and getattr(self, "commit", "(memory)") != "(memory)":
+            try:
+                raw_text = registry_tests.DEFAULT_FILE.read_text(encoding="utf-8")
+            except OSError:
+                raw_text = None
+        if raw_text:
+            try:
+                doc = json.loads(raw_text)
+            except ValueError:
+                doc = None
+            if isinstance(doc, dict):
+                for group in doc.get("groups") or ():
+                    if not isinstance(group, dict):
+                        continue
+                    for fix in group.get("fixes") or ():
+                        if not isinstance(fix, dict):
+                            continue
+                        target = str(fix.get("file") or "").strip().lstrip("./")
+                        if target and _LINE_PIN_HINT_RE.search(str(fix.get("do") or "")):
+                            pinned.add(target)
+        self._registry_pin_files = pinned
+        return pinned
+
+    def has_line_count_pin(self, path: str) -> bool:
+        """Return True when a registry test or test file at this commit pins the line count of `path`."""
+        clean = path.strip().lstrip("./")
+        if clean in self._pinned:
+            return self._pinned[clean]
+        found = clean in self._registry_pins()
+        if not found:
+            basename = Path(clean).name
+            if basename:
+                for rel, text in self._pin_test_texts():
+                    if rel != clean and basename in text:
+                        found = True
+                        break
+        self._pinned[clean] = found
+        return found
+
     @classmethod
-    def from_files(cls, files: Iterable[str]) -> "Tree":
+    def from_files(cls, files: Iterable[str], texts: dict[str, str] | None = None) -> "Tree":
         tree = cls.__new__(cls)
         tree.repo, tree.commit = Path("."), "(memory)"
-        tree.files = set(files)
+        tree._text = dict(texts or {})
+        tree.files = set(files) | set(tree._text)
+        tree.sizes = {k: len(v.encode("utf-8")) for k, v in tree._text.items()}
         tree.dirs = set()
         for f in tree.files:
             parts = Path(f).parts
             tree.dirs.update(str(Path(*parts[:i])) for i in range(1, len(parts)))
         tree._by_name = None
-        tree._text = {}
+        tree._additive = None
+        tree._pinned = {}
+        tree._registry_pin_files = None
+        tree._pin_tests = None
         return tree
 
     def same_name(self, path: str) -> list[str]:
@@ -1013,6 +1161,62 @@ def god_file_warnings(task: dict[str, Any]) -> list[Finding]:
     return findings
 
 
+def _has_reason(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _top_level_subsystems(owns: Iterable[Any]) -> list[str]:
+    """Distinct top-level subsystem directories named by a task's owned paths."""
+    found: set[str] = set()
+    for raw in owns:
+        if not isinstance(raw, str):
+            continue
+        clean = raw.strip().lstrip("./").rstrip("/")
+        if not clean or _is_glob(clean.split("/", 1)[0]):
+            continue
+        if "/" in clean:
+            found.add(clean.split("/", 1)[0])
+        elif "." not in clean:
+            found.add(clean)
+    return sorted(found)
+
+
+def owns_conflicts(
+    tasks_list: list[dict[str, Any]],
+    *,
+    additive: Iterable[str] = (),
+) -> list[Finding]:
+    """L002: unordered tasks whose non-additive owned paths overlap and lack `allow_conflict_reason`."""
+    tasks = {t["id"]: t for t in tasks_list}
+    anc = _ancestors(tasks)
+    ids = list(tasks)
+    add = tuple(additive)
+    findings: list[Finding] = []
+    for i, a in enumerate(ids):
+        owns_a = tasks[a].get("owns") or ()
+        reason_a = _has_reason(tasks[a].get("allow_conflict_reason"))
+        for b in ids[i + 1:]:
+            if b in anc[a] or a in anc[b]:
+                continue
+            if reason_a or _has_reason(tasks[b].get("allow_conflict_reason")):
+                continue
+            owns_b = tasks[b].get("owns") or ()
+            if _owns_overlap(owns_a, owns_b, additive=add):
+                shared = sorted({
+                    x for x in owns_a for y in owns_b
+                    if _owns_overlap([x], [y], additive=add)
+                })
+                shown = ", ".join(shared[:3]) + (f" and {len(shared) - 3} more" if len(shared) > 3 else "")
+                findings.append(Finding(
+                    "L002",
+                    a,
+                    f"owns overlap with '{b}' on {shown}, and deps do not order the two tasks; "
+                    "add a dep edge, mark the path additive, or set `allow_conflict_reason`",
+                    b,
+                ))
+    return findings
+
+
 def task_size(tasks: Iterable[dict[str, Any]]) -> list[Finding]:
     """L033 and L034: the number of owned paths of each NEW task. A large task fails more often (audit Q6)."""
     findings: list[Finding] = []
@@ -1028,6 +1232,136 @@ def task_size(tasks: Iterable[dict[str, Any]]) -> list[Finding]:
     return findings
 
 
+def task_oversized_risk(
+    tasks: Iterable[dict[str, Any]],
+    tree: Tree | None = None,
+) -> list[Finding]:
+    """L038: high-attempt risk checks for each NEW task. Never runs on a stored plan that resumes.
+
+    A task is oversized when:
+      (b) it owns paths in more than 4 top-level subsystems (escape: `size_reason`),
+      (c) it lists `backend` and `ui` (or `ui-prod`) and more than 2 other services (escape: `size_reason`), or
+      (d) it owns a file of more than 4,000 lines that has a line-count pin without `split_plan`.
+    """
+    findings: list[Finding] = []
+    for task in tasks:
+        tid = str(task["id"])
+        size_reason = _has_reason(task.get("size_reason"))
+        split_plan = _has_reason(task.get("split_plan"))
+        owns = task.get("owns") or ()
+
+        subsystems = _top_level_subsystems(owns)
+        if len(subsystems) > MAX_SUBSYSTEMS and not size_reason:
+            shown = ", ".join(subsystems[:5]) + (f" and {len(subsystems) - 5} more" if len(subsystems) > 5 else "")
+            findings.append(Finding(
+                "L038",
+                tid,
+                f"the task owns paths in {len(subsystems)} top-level subsystems (limit {MAX_SUBSYSTEMS}: {shown}); "
+                "split it, or write why it cannot be split in `size_reason`",
+            ))
+
+        svcs = {str(s).strip() for s in (task.get("services") or ()) if isinstance(s, str) and s.strip()}
+        if "backend" in svcs and (svcs & {"ui", "ui-prod"}):
+            others = sorted(svcs - {"backend", "ui", "ui-prod"})
+            if len(others) > MAX_EXTRA_SERVICES and not size_reason:
+                findings.append(Finding(
+                    "L038",
+                    tid,
+                    f"the task lists backend, ui and {len(others)} other services "
+                    f"(limit {MAX_EXTRA_SERVICES}: {', '.join(others)}); "
+                    "split it, or write why it cannot be split in `size_reason`",
+                ))
+
+        if tree is not None and not split_plan:
+            for raw in owns:
+                if not isinstance(raw, str) or _is_glob(raw):
+                    continue
+                clean = raw.strip().lstrip("./")
+                if not clean or clean not in tree.files:
+                    continue
+                size = tree.blob_size(clean)
+                if size is not None and size <= GOD_FILE_LINES:
+                    continue
+                lines = tree.line_count(clean)
+                if lines > GOD_FILE_LINES and tree.has_line_count_pin(clean):
+                    findings.append(Finding(
+                        "L038",
+                        tid,
+                        f"owns '{clean}' ({lines} lines, limit {GOD_FILE_LINES}) which carries a line-count pin; "
+                        "add `split_plan` explaining how the task splits this file",
+                        clean,
+                    ))
+    return findings
+
+
+def active_run_conflicts(
+    tasks_list: Iterable[dict[str, Any]],
+    *,
+    repo: Path | str,
+    additive: Iterable[str] | None = None,
+    runs_root: Path | None = None,
+    fleet_db: Path | None = None,
+) -> list[Finding]:
+    """L002 against live claims of runs in flight, read strictly read-only via `peer_coordination`."""
+    from . import peer_coordination, tracking
+
+    home = Path(os.environ.get("JBI_HOME", Path.home() / ".just-build-it"))
+    root = Path(runs_root) if runs_root is not None else (home / "runs")
+    repo_path = Path(repo).expanduser()
+    add = tuple(additive) if additive is not None else tracking.load_additive_paths(repo_path)
+
+    monitor = peer_coordination.PeerFleetMonitor(
+        root,
+        Path("/nonexistent-jbi-lint-self"),
+        repo_path,
+        ttl_s=0.0,
+    )
+    leases: list[peer_coordination.PeerLease] = list(monitor.snapshot(force=True).active_leases)
+
+    top_db = Path(fleet_db) if fleet_db is not None else (home / "fleet.db" if runs_root is None else None)
+    if top_db is not None and top_db.is_file():
+        try:
+            if top_db.stat().st_size > 0:
+                seen = {(lease.task_id, lease.owns) for lease in leases}
+                for tid, owns in peer_coordination._read_active_leases_ro(top_db):
+                    key = (tid, tuple(owns))
+                    if owns and key not in seen:
+                        leases.append(peer_coordination.PeerLease(
+                            run_name=top_db.stem,
+                            task_id=tid,
+                            owns=tuple(owns),
+                        ))
+                        seen.add(key)
+        except OSError:
+            pass
+
+    if not leases:
+        return []
+
+    findings: list[Finding] = []
+    for task in tasks_list:
+        if _has_reason(task.get("allow_conflict_reason")):
+            continue
+        tid = str(task.get("id") or "")
+        owns = [str(p).strip() for p in (task.get("owns") or ()) if isinstance(p, str) and p.strip()]
+        if not owns:
+            continue
+        for lease in leases:
+            shared = sorted({
+                w for w in owns for h in lease.owns
+                if tracking.paths_conflict(w, h, additive=add)
+            })
+            if shared:
+                shown = ", ".join(shared[:3]) + (f" and {len(shared) - 3} more" if len(shared) > 3 else "")
+                findings.append(Finding(
+                    "L002",
+                    tid,
+                    f"owns overlap with active run '{lease.run_name}' task '{lease.task_id}' on {shown}",
+                    f"{lease.run_name}/{lease.task_id}",
+                ))
+    return findings
+
+
 def lint_tasks(
     tasks_list: list[dict[str, Any]],
     tree: Tree,
@@ -1035,6 +1369,7 @@ def lint_tasks(
     features: Any = _UNSET,
     completed_deps: Iterable[str] | None = None,
     pending_deps: Iterable[str] | None = None,
+    additive: Iterable[str] | None = None,
 ) -> list[Finding]:
     tasks = {t["id"]: t for t in tasks_list}
     anc = _ancestors(tasks)
@@ -1099,16 +1434,8 @@ def lint_tasks(
         findings.extend(owns_pairing_warnings(task))
         findings.extend(god_file_warnings(task))
 
-    for i, a in enumerate(ids):
-        for b in ids[i + 1:]:
-            if b in anc[a] or a in anc[b]:
-                continue
-            if _owns_overlap(tasks[a].get("owns") or (), tasks[b].get("owns") or ()):
-                shared = sorted({x for x in tasks[a].get("owns") or () for y in tasks[b].get("owns") or ()
-                                 if _paths_overlap(x, y)})
-                shown = ", ".join(shared[:3]) + (f" and {len(shared) - 3} more" if len(shared) > 3 else "")
-                findings.append(Finding("L002", a, f"owns overlap with '{b}' on {shown}, and deps do not "
-                                        "order the two tasks", b))
+    add = tuple(additive) if additive is not None else tree.additive_paths()
+    findings.extend(owns_conflicts(tasks_list, additive=add))
     findings.extend(lint_features(
         tasks_list,
         features,
@@ -1127,14 +1454,22 @@ def check(
     features: Any = _UNSET,
     completed_deps: Iterable[str] | None = None,
     pending_deps: Iterable[str] | None = None,
+    new_plan: bool = False,
+    against_active_runs: bool = False,
+    runs_root: Path | None = None,
 ) -> tuple[list[Finding], list[Finding]]:
     """The one lint entry point for JBI's pipeline. Returns (errors, warnings).
 
     `repo` must be a git repository that holds `base`; a caller with no tree passes a
     `Tree.from_files` result to `lint_tasks` instead. Raises `TreeUnavailable` when the base
-    commit cannot be read, so a caller decides whether that stops it."""
+    commit cannot be read, so a caller decides whether that stops it.
+
+    With `new_plan=False` (default, used on resume), L002 stays a warning and L033/L034/L038
+    do not run so a stored plan still resumes. With `new_plan=True`, L002, L033 and L038 are
+    enforced as errors."""
+    repo_path = Path(repo).expanduser()
     try:
-        tree = Tree(Path(repo).expanduser(), base)
+        tree = Tree(repo_path, base)
     except (OSError, subprocess.CalledProcessError) as exc:
         detail = exc.stderr.decode().strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
         raise TreeUnavailable(f"cannot read base '{base}' in {repo}: {detail}") from exc
@@ -1145,7 +1480,19 @@ def check(
         completed_deps=completed_deps,
         pending_deps=pending_deps,
     )
-    errors = [f for f in findings if severity(f, version) == ERROR]
+    if new_plan:
+        findings.extend(task_size(tasks))
+        findings.extend(task_oversized_risk(tasks, tree=tree))
+    if against_active_runs:
+        from . import tracking
+        live_add = tuple(dict.fromkeys([*tree.additive_paths(), *tracking.load_additive_paths(repo_path)]))
+        findings.extend(active_run_conflicts(
+            tasks,
+            repo=repo_path,
+            additive=live_add,
+            runs_root=runs_root,
+        ))
+    errors = [f for f in findings if severity(f, version, new_plan=new_plan) == ERROR]
     return errors, [f for f in findings if f not in errors]
 
 
@@ -1277,9 +1624,16 @@ def lint_prereqs(source: str | Path) -> list[Finding]:
     return findings
 
 
-def lint_document_findings(source: str | Path, *, repo: Path | None = None,
-                           base: str | None = None) -> tuple[int, list[Finding]]:
-    """(schema version, findings) of a DAG file. The version decides which findings are errors."""
+def lint_document_findings(
+    source: str | Path,
+    *,
+    repo: Path | None = None,
+    base: str | None = None,
+    new_plan: bool = True,
+    against_active_runs: bool = False,
+    runs_root: Path | None = None,
+) -> tuple[int, list[Finding]]:
+    """(schema version, findings) of a DAG file. The version and `new_plan` decide severities."""
     from . import dag_loader
     try:
         doc = dag_loader.load_document(source)
@@ -1288,18 +1642,30 @@ def lint_document_findings(source: str | Path, *, repo: Path | None = None,
         if fallback is not None:
             return fallback
         raise
-    repo = Path(repo or doc.get("repo") or ".").expanduser()
-    base = base or str(doc.get("base") or "HEAD")
+    repo_path = Path(repo or doc.get("repo") or ".").expanduser()
+    base_ref = base or str(doc.get("base") or "HEAD")
     features = doc["features"] if "features" in doc else OMITTED
+    tree = Tree(repo_path, base_ref)
     findings = lint_tasks(
         doc["tasks"],
-        Tree(repo, base),
+        tree,
         features=features,
         completed_deps=doc.get("completed_deps"),
         pending_deps=doc.get("pending_deps"),
     )
     findings.extend(lint_prereqs(source))
-    findings.extend(task_size(doc["tasks"]))
+    if new_plan:
+        findings.extend(task_size(doc["tasks"]))
+        findings.extend(task_oversized_risk(doc["tasks"], tree=tree))
+    if against_active_runs:
+        from . import tracking
+        live_add = tuple(dict.fromkeys([*tree.additive_paths(), *tracking.load_additive_paths(repo_path)]))
+        findings.extend(active_run_conflicts(
+            doc["tasks"],
+            repo=repo_path,
+            additive=live_add,
+            runs_root=runs_root,
+        ))
     return int(doc.get("schemaVersion") or 1), findings
 
 
@@ -1308,8 +1674,12 @@ def lint(source: str | Path, *, repo: Path | None = None, base: str | None = Non
 
 
 def add_parser(subparsers: Any) -> Any:
-    """Register `jbi dag-lint` on the main CLI."""
-    p = subparsers.add_parser("dag-lint", help="check a DAG against its base commit (rules L001 to L034)")
+    """Register `jbi dag-lint` (alias `jbi lint`) on the main CLI."""
+    p = subparsers.add_parser(
+        "dag-lint",
+        aliases=["lint"],
+        help="check a DAG against its base commit (rules L001 to L038)",
+    )
     _arguments(p)
     return p
 
@@ -1321,14 +1691,28 @@ def _arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--questions", action="store_true",
                     help="print each L020 to L023 finding as a numbered founder question (R15)")
+    ap.add_argument("--resume", action="store_true",
+                    help="check as a stored plan that resumes (L002 stays warning; L033, L034 and L038 skip)")
+    ap.add_argument("--against-active-runs", action="store_true",
+                    help="also report L002 when a task overlaps a live claim of a run in flight (read-only)")
+    ap.add_argument("--runs-root", type=Path, default=None,
+                    help="runs directory for --against-active-runs (default: ~/.just-build-it/runs)")
 
 
 def run(args: argparse.Namespace) -> int:
     """Exit 0 when clean, 1 when any finding exists (an error or a warning), 2 when the DAG cannot be checked.
     Every ERROR gives exit 1; `--questions` also gives exit 1 while a question is open."""
     from . import dag_loader                      # the loader imports this module
+    new_plan = not bool(getattr(args, "resume", False))
     try:
-        version, findings = lint_document_findings(args.dag, repo=args.repo, base=args.base)
+        version, findings = lint_document_findings(
+            args.dag,
+            repo=args.repo,
+            base=args.base,
+            new_plan=new_plan,
+            against_active_runs=bool(getattr(args, "against_active_runs", False)),
+            runs_root=getattr(args, "runs_root", None),
+        )
     except dag_loader.Invalid as exc:
         print(f"dag-lint: the DAG is invalid before content checks: {exc}", file=sys.stderr)
         return 2
@@ -1338,14 +1722,17 @@ def run(args: argparse.Namespace) -> int:
     if args.questions:
         qs = questions(findings)
         print("\n".join(qs) if qs else "dag-lint: no open founder question")
-        errors = [f for f in findings if severity(f, version) == ERROR]
+        errors = [f for f in findings if severity(f, version, new_plan=new_plan) == ERROR]
         print(f"dag-lint: {len(qs)} open question(s), {len(errors)} error(s)")
         return 1 if qs or errors else 0
     if args.json:
-        print(json.dumps([dict(asdict(f), severity=severity(f, version)) for f in findings], indent=1))
+        print(json.dumps(
+            [dict(asdict(f), severity=severity(f, version, new_plan=new_plan)) for f in findings],
+            indent=1,
+        ))
     else:
         for f in findings:
-            print(f"{severity(f, version).upper()} {f.line()}")
+            print(f"{severity(f, version, new_plan=new_plan).upper()} {f.line()}")
         print(f"dag-lint: {len(findings)} finding(s)" if findings else "dag-lint: clean")
     return 1 if findings else 0
 

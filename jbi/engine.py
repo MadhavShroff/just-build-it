@@ -553,6 +553,22 @@ class Engine:
                     f"New {k}: {json.dumps(payload[k], ensure_ascii=False)}" for k in fields))
             self.runtime.wake()
 
+    def _lint_tree_and_additive(self) -> tuple[dag_lint.Tree | None, tuple[str, ...]]:
+        """Read the base commit tree and additive paths for `task.add` lint checks, or fall back cleanly."""
+        from . import tracking
+        repo = self.store.read("/run/target")
+        if not repo:
+            return None, ()
+        repo_path = Path(repo).expanduser()
+        base = self.store.read("/bootstrap/base_branch") or "HEAD"
+        if (repo_path / ".git").exists():
+            try:
+                tree = dag_lint.Tree(repo_path, base)
+                return tree, tree.additive_paths()
+            except Exception:
+                pass
+        return None, tracking.load_additive_paths(repo_path)
+
     def _task_add(self, ctype: str, payload: dict) -> None:
         """Add one task to the live plan. The merged plan passes the same validation as a loaded plan."""
         spec, reason = dict(payload["spec"]), str(payload["reason"]).strip()
@@ -570,10 +586,18 @@ class Engine:
         try:
             dag_loader.validate_strict_spec([spec])
             size = dag_lint.task_size([spec])
-            if any(f.code == "L033" for f in size):
-                raise ValueError(dag_lint.describe(size))
+            tree, additive = self._lint_tree_and_additive()
+            oversized = dag_lint.task_oversized_risk([spec], tree=tree)
             merged = [{**t, "deps": [*t["deps"], tid]} if t["id"] in dependents else t for t in tasks.values()]
             waves.validate([*merged, spec])
+            closed = {t["id"] for t in merged if t.get("status") in ("merged", "done", "skipped")}
+            conflicts = [
+                f for f in dag_lint.owns_conflicts([*merged, spec], additive=additive)
+                if (f.task == tid and f.path not in closed) or (f.path == tid and f.task not in closed)
+            ]
+            lint_errors = [*[f for f in size if f.code == "L033"], *oversized, *conflicts]
+            if lint_errors:
+                raise ValueError(dag_lint.describe(lint_errors))
             new = waves.normalize(spec)
         except ValueError as exc:
             raise ProtocolError("payload_invalid", str(exc)) from exc
