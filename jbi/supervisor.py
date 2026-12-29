@@ -1463,6 +1463,7 @@ class Supervisor:
         self._running: dict[str, threading.Thread] = {}
         self._waiting_for_lease: set[str] = set()
         self._lease_waits: dict[str, dict[str, str]] = {}   # waiting task -> {wanted path: holder}
+        self._lease_keep_logged: dict[str, str] = {}        # task -> last logged kept-lease reason
         self._merge_done: dict[str, threading.Event] = {}
         self._merge_ok: dict[str, bool] = {}
         self._merge_notes: dict[str, list[str]] = {}
@@ -3370,8 +3371,8 @@ class Supervisor:
                 continue
             if task.get("status") == "ready" and task.get("infra_retry_at"):
                 self._task_update(tid, infra_retry_at=None)     # a start tries at once; the fault count stays
-            if task.get("status") in ("paused", "request"):
-                self._release_paused_lease(tid)   # a restart leaves no session behind a pause or a request
+            if task.get("status") in ("paused", "request", "ready"):
+                self._release_paused_lease(tid)   # a restart leaves no session behind a paused, request, or ready task
             elif task.get("status") == "awaiting_review" and (self.repo / ".git").exists():
                 self._ensure_awaiting_review_lease(tid, task)
         self._diagnose_open_requests()
@@ -3611,6 +3612,16 @@ class Supervisor:
                 for row in self.tracking.fleet()["leases"]
                 if row.get("released_at") is None and str(row.get("task_id") or "") in plan["tasks"]
             ]
+            active_merge_handovers = [tid for tid in self._handovers if tid in plan["tasks"]]
+            live_session_tasks = {
+                s.task for s in (getattr(self, "sessions", None) or {}).values()
+                if not s.done()
+            }
+            active_lease_owners = set(running) | set(active_merge_handovers) | live_session_tasks
+            for tid in list(live_lease_tasks):
+                if (plan["tasks"].get(tid) or {}).get("status") == "ready" and tid not in active_lease_owners:
+                    if self._release_paused_lease(tid):
+                        live_lease_tasks.remove(tid)
             awaiting_all = [
                 tid for tid, td in (plan.get("tasks") or {}).items()
                 if isinstance(td, dict) and td.get("status") == "awaiting_review"
@@ -3623,7 +3634,7 @@ class Supervisor:
                         for row in self.tracking.fleet()["leases"]
                     ):
                         live_lease_tasks.append(aw_tid)
-            active_holders = list(dict.fromkeys([*running, *live_lease_tasks, *awaiting_all]))
+            active_holders = list(dict.fromkeys([*running, *active_merge_handovers, *live_lease_tasks, *awaiting_all]))
             additive = self._additive_paths()
             implement_ahead = self._implement_ahead_enabled(config)
             awaiting_candidates = waves.prioritize_ready(
@@ -3762,7 +3773,7 @@ class Supervisor:
         if state is not None and state != "request":
             self._close_stale_requests(tid, f"task is now {state}")
         if state not in ("skipped", "waiting-model"):
-            target = {"request": "blocked", "ready": "running"}.get(state, state)
+            target = {"request": "blocked", "ready": "queued"}.get(state, state)
             states = {r["id"]: r for r in self.tracking.fleet()["tasks"]}
             if tid in states and target in ("running", "verifying", "awaiting_review", "queued", "merging", "failed", "paused", "blocked", "abandoned"):
                 if not (states[tid]["state"] == "merged" and target != "merged"):
@@ -7722,6 +7733,7 @@ class Supervisor:
     def ci_notice(self, tid: str, notice: dict) -> None:
         self._merge_done.setdefault(tid, threading.Event())
         self._merge_ok.pop(tid, None)
+        release_after = False
         # A notice cannot bypass the current-base handover lock of a concurrent poll.
         with self._handover_lock, self._ci_lock:
             existing = self.tracking.get_task(tid)
@@ -7798,8 +7810,13 @@ class Supervisor:
                     fresh = self._merge_notes.get(tid) or notes
                     old = [f for f in doc.get("findings") or [] if f not in fresh]
                     self._task_update(tid, findings=[*fresh, *old][:100])
+                if bound is not None and doc.get("paused_from") == "merging":
+                    self._task_update(tid, paused_from=None)
+                release_after = True
             else:
                 self._finish_verified_merge(job, handover, evidence["squash_sha"])
+        if release_after:
+            self._release_paused_lease(tid)
 
     def _block_dependents(self, skipped: str) -> None:
         plan = self.store.read("/plan")
@@ -8186,31 +8203,59 @@ class Supervisor:
             return
         self._end_task_services(tid)
 
-    def _release_paused_lease(self, tid: str, *, include_skipped: bool = False, model_wait: bool = False) -> bool:
-        """Release the live lease of a paused task, or a task that waits on a request, that has no running session.
+    def _log_kept_lease(self, tid: str, status: str, reason: str) -> None:
+        """Log once per unchanged reason why an idle-status task keeps its live lease."""
+        logged = getattr(self, "_lease_keep_logged", None)
+        if logged is None:
+            logged = self._lease_keep_logged = {}
+        key = f"{status}:{reason}"
+        if logged.get(tid) != key:
+            logged[tid] = key
+            self.store.log("lease", f"{tid}: {status}, lease kept ({reason})", task=tid)
 
-        A paused lease blocks every sibling that needs one of its paths, and nothing
-        resumes the paused task by itself, so the sibling waits forever (2026-11-30:
-        W02-B4, R01-B4a twice). A task with a live session thread keeps its lease; the
-        thread calls this again when it ends. A task that was merging, or that holds a
-        CI handover, keeps its lease. A dirty worktree keeps its lease, and the refusal
-        is logged. Return True when a lease was released."""
+    def _release_paused_lease(self, tid: str, *, include_skipped: bool = False, model_wait: bool = False) -> bool:
+        """Release the live lease of a paused, request, or ready task with no live session or merge job.
+
+        A paused, request, or ready task with no live session blocks every sibling that needs one of
+        its paths (2026-11-30: W02-B4, R01-B4a; 2026-12-29: I05-B4c2). A task with a live session
+        thread or running session keeps its lease; the thread calls this again when it ends. A task
+        paused from merging, or holding a live CI handover or pending CI job, keeps its lease. A
+        dirty worktree keeps its lease. Each kept lease logs its reason in one line. Return True
+        when a lease was released."""
         with self._lock:
             task = self.store.read(f"/plan/tasks/{tid}") or {}
-            allowed = ("paused", "request", "skipped") if include_skipped else ("paused", "request")
+            status = task.get("status")
+            allowed = ("paused", "request", "ready", "skipped") if include_skipped else ("paused", "request", "ready")
             if model_wait:
                 allowed = ("waiting-model",)
-            if task.get("status") not in allowed or task.get("paused_from") == "merging":
-                return False
-            thread = self._running.get(tid)
-            if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-                return False
-            if tid in self._handovers:
-                return False
-            if (self.tracking.get_task(tid) or {}).get("state") in ("merging", "merged"):
+            if status not in allowed:
                 return False
             if not any(row["task_id"] == tid and row["released_at"] is None
                        for row in self.tracking.fleet()["leases"]):
+                if hasattr(self, "_lease_keep_logged"):
+                    self._lease_keep_logged.pop(tid, None)
+                return False
+            if status == "paused" and task.get("paused_from") == "merging":
+                self._log_kept_lease(tid, str(status), "paused from merging")
+                return False
+            thread = self._running.get(tid)
+            live_thread = thread is not None and thread.is_alive() and thread is not threading.current_thread()
+            live_session = any(
+                s.task == tid and not s.done()
+                for s in (getattr(self, "sessions", None) or {}).values()
+            )
+            if live_thread or live_session:
+                self._log_kept_lease(tid, str(status), "live session")
+                return False
+            if tid in self._handovers:
+                self._log_kept_lease(tid, str(status), "active CI handover")
+                return False
+            fleet_state = (self.tracking.get_task(tid) or {}).get("state")
+            if fleet_state == "merged":
+                self._log_kept_lease(tid, str(status), "task is merged")
+                return False
+            if fleet_state == "merging" and hasattr(self.tracking, "pending_ci") and self.tracking.pending_ci(tid):
+                self._log_kept_lease(tid, str(status), "pending CI job")
                 return False
             worktree = self.run_dir / "worktrees" / tid
             # A detached worktree is at the base, not at the work (2026-12-25: a stop at the start of
@@ -8222,9 +8267,11 @@ class Supervisor:
                     self.tracking.record_commit(tid, head)
                 self.tracking.release(tid, reason="abandon", abandon=True, repository=self.repo)
             except Exception as error:
-                self.store.log("lease", f"{tid}: paused, but its lease stays: {error}", task=tid)
+                self._log_kept_lease(tid, str(status), str(error))
                 return False
-            self.store.log("lease", f"{tid}: {task.get('status')} with no session; lease released", task=tid)
+            if hasattr(self, "_lease_keep_logged"):
+                self._lease_keep_logged.pop(tid, None)
+            self.store.log("lease", f"{tid}: {status} with no session; lease released", task=tid)
         self.wake()
         return True
 
