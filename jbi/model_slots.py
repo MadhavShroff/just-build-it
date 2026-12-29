@@ -16,7 +16,9 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
+
+from . import policy_files
 
 DEFAULT_SLOTS_DIR = Path.home() / ".just-build-it" / "model-slots"
 DEFAULT_CAPS_FILE = Path.home() / ".just-build-it" / "model-caps.json"
@@ -37,22 +39,32 @@ def _safe_key(name: str) -> str:
     return _SAFE_RE.sub("_", str(name or "").strip().lower()).strip("_") or "model"
 
 
-def load_model_caps(caps_file: Path | None = None) -> dict[str, int]:
-    """Load per-model concurrency caps from JBI_MODEL_CAPS env, model-caps.json, or defaults."""
-    caps = dict(DEFAULT_MODEL_CAPS)
+def _parse_caps_doc(text: str) -> dict:
+    raw = json.loads(text)
+    if not isinstance(raw, dict):
+        raise ValueError("model-caps.json must contain a JSON object")
+    return raw
+
+
+def _read_caps_file(caps_file: Path | None = None, *, warn: Callable[[str], None] | None = None) -> dict | None:
     path = caps_file or Path(os.environ.get("JBI_MODEL_CAPS_FILE") or DEFAULT_CAPS_FILE)
-    if path.is_file():
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                for k, v in raw.items():
-                    if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool):
-                        if v <= 0:
-                            caps.pop(k.strip().lower(), None)
-                        else:
-                            caps[k.strip().lower()] = v
-        except (OSError, ValueError):
-            pass
+    return policy_files.DEFAULT.load(path, _parse_caps_doc, None, key="model-caps", warn=warn)
+
+
+def load_model_caps(caps_file: Path | None = None, *, warn: Callable[[str], None] | None = None) -> dict[str, int]:
+    """Load per-model concurrency caps from JBI_MODEL_CAPS env, model-caps.json, or defaults.
+
+    Reloads model-caps.json when its modification time or size changes and keeps the last
+    valid file on parse failure with one warning."""
+    caps = dict(DEFAULT_MODEL_CAPS)
+    raw = _read_caps_file(caps_file, warn=warn)
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool):
+                if v <= 0:
+                    caps.pop(k.strip().lower(), None)
+                else:
+                    caps[k.strip().lower()] = v
     env_raw = (os.environ.get("JBI_MODEL_CAPS") or "").strip()
     if env_raw:
         try:
@@ -69,13 +81,10 @@ def load_model_caps(caps_file: Path | None = None) -> dict[str, int]:
     return caps
 
 
-def load_blocked(caps_file: Path | None = None) -> frozenset[str]:
+def load_blocked(caps_file: Path | None = None, *, warn: Callable[[str], None] | None = None) -> frozenset[str]:
     """The `role:provider/model` lanes in the `blocked` list of model-caps.json. A cap of 0 means "no limit"."""
-    path = caps_file or Path(os.environ.get("JBI_MODEL_CAPS_FILE") or DEFAULT_CAPS_FILE)
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8")).get("blocked")
-    except (OSError, ValueError, AttributeError):
-        return frozenset()
+    doc = _read_caps_file(caps_file, warn=warn)
+    raw = doc.get("blocked") if isinstance(doc, dict) else None
     return frozenset(k.strip().lower() for k in raw if isinstance(k, str)) if isinstance(raw, list) else frozenset()
 
 
@@ -153,13 +162,18 @@ class ModelSlotPool:
         self.caps_file = Path(caps_file) if caps_file is not None else None
         self.caps_override = {k.strip().lower(): int(v) for k, v in caps_override.items()} if caps_override is not None else None
 
-    def caps(self) -> dict[str, int]:
+    def caps(self, *, warn: Callable[[str], None] | None = None) -> dict[str, int]:
         if self.caps_override is not None:
             return dict(self.caps_override)
-        return load_model_caps(self.caps_file)
+        return load_model_caps(self.caps_file, warn=warn)
 
-    def blocked(self) -> frozenset[str]:
-        return load_blocked(self.caps_file)
+    def blocked(self, *, warn: Callable[[str], None] | None = None) -> frozenset[str]:
+        return load_blocked(self.caps_file, warn=warn)
+
+    def reload(self, *, warn: Callable[[str], None] | None = None) -> None:
+        """Refresh `model-caps.json` through the reload cache so warnings emit once per broken edit."""
+        if self.caps_override is None:
+            load_model_caps(self.caps_file, warn=warn)
 
     def cap_for(self, provider: str, model: str, role: str = "") -> tuple[str, int] | None:
         """Return (canonical_key, cap) when `provider`/`model` is capped, else None.

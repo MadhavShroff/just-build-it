@@ -121,6 +121,9 @@ TRANSIENT_MERGE_INFRA_TOKENS: tuple[str, ...] = (
 )
 
 MERGE_TRANSIENT_BACKOFFS: tuple[float, ...] = (5.0, 15.0, 30.0)
+GATE_RETRY_BACKOFFS: tuple[float, ...] = (20.0, 40.0, 60.0, 120.0)
+GATE_RELEASE_AFTER_S: float = 120.0
+GATE_LOG_INTERVAL_S: float = 300.0
 # The host makes these files from the other code. A branch with only these files carries no work of its task.
 HOST_WRITTEN_PATHS = frozenset({
     "scripts/lib/ci-tier2-paths",
@@ -1451,6 +1454,12 @@ class Supervisor:
         self._peer_lease_logged: set[tuple[str, str, str]] = set()
         self._service_up_lock = threading.Lock()
         self._gate_retry_interval: float = 20.0
+        self._gate_retry_backoffs: tuple[float, ...] = GATE_RETRY_BACKOFFS
+        self._gate_release_after: float = GATE_RELEASE_AFTER_S
+        self._gate_log_interval: float = GATE_LOG_INTERVAL_S
+        self._gate_wait_logs: dict[str, tuple[str, float]] = {}
+        self._gate_deferred: dict[str, str] = {}
+        self._gate_paused: set[str] = set()
         self._wake = threading.Event()
         self._stopping: str | None = None
         saved_op_pause = store.read("/run/operator_pause")
@@ -1481,12 +1490,12 @@ class Supervisor:
         self.sibling_lease_poll_interval = 1.0
         self._ci_lock = threading.Lock()
         self.session_dispatches: dict[str, int] = {}
-        # On-demand services (jbi.services). The config is read and validated at run start.
+        # On-demand services (jbi.services). Validated at run start and reloaded on file change.
         self.services_config: services_mod.ServicesConfig | None = None
+        self._loaded_services_config: services_mod.ServicesConfig | None = None
         self.services = services_mod.ServiceManager(self.run_dir, run_id=str(run_id or "run"),
                                                     record=self._record_gate_jobs)
         self._service_channels: dict[str, services_mod.ControlServer] = {}
-        self._additive_cache: tuple[float | None, tuple[str, ...]] = (None, ())
         self.metrics = metrics_mod.RunMetrics(self.run_dir)
         self._last_gate_results: dict[str, dict[str, tuple[bool, str]]] = {}
         self._merge_retry_backoffs: tuple[float, ...] = MERGE_TRANSIENT_BACKOFFS
@@ -1546,21 +1555,53 @@ class Supervisor:
                        + ", ".join(f"{path} with {holder}" for path, holder in loop.items()), task=tid)
         return True
 
-    def _configured_additive_paths(self) -> tuple[str, ...]:
-        """Return mtime-cached additive shared-hub paths from `<repo>/.jbi/additive-paths.json`."""
-        cfg = self.repo / ".jbi" / "additive-paths.json"
+    def _warn_policy(self, message: str) -> None:
+        """Record one policy reload warning in run.db, or on stderr when no store exists."""
+        store = getattr(self, "store", None)
+        if store is not None:
+            store.log("policy", message)
+        else:
+            print(f"[jbi.policy] {message}", file=sys.stderr, flush=True)
+
+    def _reload_services_config(self) -> services_mod.ServicesConfig | None:
+        """Reload `.jbi/services.json` when changed on disk; leave manually injected configs alone."""
+        loaded = getattr(self, "_loaded_services_config", None)
+        current = getattr(self, "services_config", None)
+        if current is not loaded:
+            return current
         try:
-            mtime = cfg.stat().st_mtime
-        except OSError:
-            if self._additive_cache[0] is not None:
-                self._additive_cache = (None, ())
-            return ()
-        cached_mtime, cached_paths = self._additive_cache
-        if cached_mtime == mtime:
-            return cached_paths
-        loaded = tracking_mod.load_additive_paths(self.repo)
-        self._additive_cache = (mtime, loaded)
-        return loaded
+            repo = self.repo
+        except Exception:
+            return current
+        if repo is None:
+            return current
+        updated = services_mod.reload_config(repo, warn=self._warn_policy)
+        if updated is not current:
+            self.services_config = updated
+            self._loaded_services_config = updated
+            svc_mgr = getattr(self, "services", None)
+            if updated is not None and svc_mgr is not None and hasattr(svc_mgr, "home_allow"):
+                svc_mgr.home_allow = updated.home_allow
+        return self.services_config
+
+    def _reload_policies(self) -> None:
+        """Ask the policy loader to refresh changed policy files on each scheduler pass."""
+        self._configured_additive_paths()
+        self._reload_services_config()
+        try:
+            repo = self.repo
+        except Exception:
+            repo = None
+        if repo is not None:
+            registry_tests.load(repo, warn=self._warn_policy)
+        models.catalog(warn=self._warn_policy)
+        slots = getattr(self, "model_slots", None)
+        if slots is not None and callable(getattr(slots, "reload", None)):
+            slots.reload(warn=self._warn_policy)
+
+    def _configured_additive_paths(self) -> tuple[str, ...]:
+        """Return cached additive shared-hub paths from `<repo>/.jbi/additive-paths.json`."""
+        return tracking_mod.load_additive_paths(self.repo, warn=self._warn_policy)
 
     def _needs_llm_dry_run(self, task: dict) -> bool:
         """True when a task requires an LLM dry-run stage (UI/browser service or explicit opt-in)."""
@@ -1674,6 +1715,7 @@ class Supervisor:
             elif names:
                 config.order(names)
         self.services_config = config
+        self._loaded_services_config = config
         if config is not None:
             self.services.home_allow = config.home_allow
             self.store.log("run", f"Services: {', '.join(sorted(config.services))} "
@@ -1697,6 +1739,7 @@ class Supervisor:
 
     def _services_for(self, tid: str) -> services_mod.ServicesConfig | None:
         """The services config of one task: the shared file, then the run's changes, then the task's."""
+        self._reload_services_config()
         if self.services_config is None or getattr(self, "store", None) is None:
             return self.services_config
         task = self.store.read(f"/plan/tasks/{tid}") or {}
@@ -1791,6 +1834,94 @@ class Supervisor:
         if started:
             self.store.log("services", f"{tid}: services up: {', '.join(started)}", task=tid)
         return failed
+
+    def _gate_backoff(self, retry_index: int) -> float:
+        """Return the wait before the next GATE capacity retry: 20 s, 40 s, 60 s, then 120 s.
+
+        Tests that lower `_gate_retry_interval` without replacing `_gate_retry_backoffs`
+        receive the same progression scaled from `_gate_retry_interval`."""
+        backoffs = tuple(getattr(self, "_gate_retry_backoffs", GATE_RETRY_BACKOFFS))
+        interval = float(getattr(self, "_gate_retry_interval", 20.0))
+        if not backoffs:
+            backoffs = (interval,)
+        elif backoffs == GATE_RETRY_BACKOFFS and interval != 20.0:
+            scale = interval / 20.0
+            backoffs = tuple(step * scale for step in backoffs)
+        return float(backoffs[min(max(retry_index, 0), len(backoffs) - 1)])
+
+    def _gate_free(self) -> tuple[float, float] | None:
+        """Read free memory (GB) and free CPUs from GATE, or None when GATE is unreadable."""
+        gate = getattr(getattr(self, "services", None), "gate", None)
+        if gate is None or not callable(getattr(gate, "free", None)):
+            return None
+        free = gate.free()
+        if not (isinstance(free, tuple) and len(free) == 2
+                and isinstance(free[0], (int, float)) and isinstance(free[1], (int, float))):
+            return None
+        return float(free[0]), float(free[1])
+
+    def _task_service_needs(self, tid: str, task: dict) -> tuple[float, float]:
+        """Return `(memory_gb, cpus)` required by the services of `tid` from `.jbi/services.json`."""
+        names = self._task_services(task)
+        config = self._services_for(tid)
+        if not names or config is None:
+            return 0.0, 0.0
+        try:
+            ordered = config.order(names)
+        except services_mod.ServicesConfigError:
+            return 0.0, 0.0
+        specs = [config.services[n] for n in ordered]
+        warm = getattr(getattr(self, "services", None), "_warm_pool", None)
+        if isinstance(warm, dict):
+            specs = [s for s in specs if not (services_mod._is_poolable(s) and warm.get(s.name))]
+        return sum(s.memory_gb for s in specs), sum(s.cpus for s in specs)
+
+    def _log_gate_wait(self, tid: str, detail: str, *, prefix: str = "waiting for GATE capacity",
+                       periodic_only: bool = False) -> bool:
+        """Log a GATE wait line only when the refusal text changes or 5 minutes passed."""
+        reason = " ".join(str(detail or "").split())[:160]
+        logs = self.__dict__.setdefault("_gate_wait_logs", {})
+        interval = float(getattr(self, "_gate_log_interval", GATE_LOG_INTERVAL_S))
+        now_m = time.monotonic()
+        prev = logs.get(tid)
+        if prev is not None:
+            elapsed = now_m - prev[1]
+            if periodic_only:
+                if elapsed < interval:
+                    return False
+            elif prev[0] == reason and elapsed < interval:
+                return False
+        logs[tid] = (reason, now_m)
+        self.store.log("services", f"{tid}: {prefix} ({reason})", task=tid)
+        return True
+
+    def _sleep_gate_backoff(self, tid: str, delay: float) -> float:
+        """Sleep up to `delay` seconds between GATE retries; stop at once on run stop or task pause."""
+        waited = 0.0
+        while waited < delay and not self._stopping and not self._paused_before_agent(tid):
+            step = min(0.25, delay - waited)
+            time.sleep(step)
+            waited += step
+        return waited
+
+    def _defer_for_gate_capacity(self, tid: str, stage_name: str | None, detail: str, worktree: Path) -> None:
+        """Release services and claim after a prolonged GATE refusal while keeping the worktree and commits."""
+        self._end_task_services(tid)
+        head = (wt.head(worktree, "HEAD") if (worktree / ".git").exists()
+                and wt.current_branch_or_none(worktree) == f"jbi/{tid}" else None)
+        updates: dict[str, Any] = {"status": "ready", "resume_after": stage_name, "gate_wait": True}
+        if head:
+            updates["commit"] = head
+        self._task_update(tid, **updates)
+        released = self._release_paused_lease(tid, gate_wait=True, log=False)
+        reason = " ".join(str(detail or "").split())[:160]
+        self.__dict__.setdefault("_gate_wait_logs", {})[tid] = (reason, time.monotonic())
+        if released:
+            self.store.log(
+                "services",
+                f"{tid}: waiting for GATE capacity; lease released, resumes after {stage_name or 'start'}",
+                task=tid,
+            )
 
     def _reserve_model_slot(self, tid: str, stage: rigor.Stage) -> None:
         """Take the model slot of the next agent stage BEFORE its services start.
@@ -3458,7 +3589,7 @@ class Supervisor:
         and paid for one more resolver (2026-12-25: #1391, #1399 and #1400 all claimed version 39).
         The lock is a file lock that all runs of the repository share; the end of a process frees it.
         False says that a stop or a pause ended the wait: the caller does no more work."""
-        paths = tracking_mod.load_turn_paths(self.repo)
+        paths = tracking_mod.load_turn_paths(self.repo, warn=self._warn_policy)
         if tid in self._turns or not paths or not (worktree / ".git").exists():
             return True
         if not wt.git(worktree, "diff", "--name-only", f"origin/{base_branch}...HEAD", "--", *paths,
@@ -3585,6 +3716,7 @@ class Supervisor:
         if self._stopping or self._operator_paused:
             return
         with self._lock:
+            self._reload_policies()
             quota_paused = self._reconcile_quota_pause()
             plan, config = self.store.read("/plan"), self.store.read("/config")
             peer_snap = self._reconcile_peer_holds(plan)
@@ -3658,6 +3790,8 @@ class Supervisor:
             for tid in ready_ids:
                 if tid not in candidates:
                     waits[tid] = "an earlier wave is not finished"
+            gate_free: list[float] | None = None
+            gate_checked = False
             for tid in candidates:
                 if tid in running:
                     continue
@@ -3737,6 +3871,25 @@ class Supervisor:
                         if task_doc["status"] == "waiting-model" and self._review_blocked(state, task_doc, config):
                             waits[tid] = "no review model is free"
                             continue
+                if not merge_only and not is_awaiting_review and task_doc.get("gate_wait"):
+                    need_gb, need_cpus = self._task_service_needs(tid, task_doc)
+                    if need_gb > 0 or need_cpus > 0:
+                        if not gate_checked:
+                            gate_checked = True
+                            free_now = self._gate_free()
+                            gate_free = [free_now[0], free_now[1]] if free_now is not None else None
+                        if gate_free is not None:
+                            if need_gb > max(gate_free[0], 0.0) + 1e-6 or need_cpus > max(gate_free[1], 0.0) + 1e-6:
+                                reason = (f"needs {need_gb:g}G and {need_cpus:g} CPUs, GATE has "
+                                          f"{max(gate_free[0], 0.0):.1f}G and {max(gate_free[1], 0.0):.1f} CPUs free")
+                                self._log_gate_wait(tid, reason, periodic_only=True)
+                                waits[tid] = "waiting for GATE capacity"
+                                continue
+                            gate_free[0] -= need_gb
+                            gate_free[1] -= need_cpus
+                if task_doc.get("gate_wait"):
+                    self._task_update(tid, gate_wait=None)
+                    self.__dict__.setdefault("_gate_wait_logs", {}).pop(tid, None)
                 thread = threading.Thread(target=self._run_task, args=(tid,), name=f"jbi-{tid}", daemon=True)
                 self._running[tid] = thread
                 running.append(tid)
@@ -4247,21 +4400,42 @@ class Supervisor:
                         self._task_update(tid, resume_after=stage_name)
                         return
                     failed = self._start_task_services(tid, worktree)
-                    while failed and self._is_transient_gate_refusal(failed) and not self._stopping and not self._is_task_interrupted_by_pause(tid):
+                    gate_retry = 0
+                    gate_waited = 0.0
+                    gate_t0: float | None = None
+                    while failed and self._is_transient_gate_refusal(failed) and not self._stopping and not self._paused_before_agent(tid):
                         self._drop_reserved_slot(tid)       # another task can use the model during this wait
-                        self.store.log("services", f"{tid}: waiting for GATE capacity ({failed[:160]})", task=tid)
-                        waited = 0.0
-                        while waited < self._gate_retry_interval and not self._stopping and not self._is_task_interrupted_by_pause(tid):
-                            step = min(0.25, self._gate_retry_interval - waited)
-                            time.sleep(step)
-                            waited += step
+                        now_m = time.monotonic()
+                        if gate_t0 is None:
+                            gate_t0 = now_m
+                        release_after = float(getattr(self, "_gate_release_after", GATE_RELEASE_AFTER_S))
+                        if gate_retry > 0 and max(gate_waited, now_m - gate_t0) >= release_after:
+                            self._defer_for_gate_capacity(tid, stage_name, failed, worktree)
+                            return
+                        self._log_gate_wait(tid, failed)
+                        delay = self._gate_backoff(gate_retry)
+                        gate_retry += 1
+                        gate_waited += self._sleep_gate_backoff(tid, delay)
                         if self._stopping:
                             return
-                        if self._is_task_interrupted_by_pause(tid) or self.store.read(f"/plan/tasks/{tid}/status") == "paused":
+                        if self._paused_before_agent(tid):
                             self._task_update(tid, resume_after=stage_name)
                             return
                         self._reserve_model_slot(tid, stage)
+                        if self._stopping:
+                            self._drop_reserved_slot(tid)
+                            return
+                        if self._paused_before_agent(tid):
+                            self._drop_reserved_slot(tid)
+                            self._task_update(tid, resume_after=stage_name)
+                            return
                         failed = self._start_task_services(tid, worktree)
+                    if not failed:
+                        self.__dict__.setdefault("_gate_wait_logs", {}).pop(tid, None)
+                    if failed and self._paused_before_agent(tid):
+                        self._drop_reserved_slot(tid)
+                        self._task_update(tid, resume_after=stage_name)
+                        return
                     if failed and (self._stopping or "the run is stopping" in failed):
                         self._drop_reserved_slot(tid)
                         return      # the stop refused the service, not the host; the next start runs the stage again
@@ -4280,6 +4454,14 @@ class Supervisor:
                     ok, detail, model = self._run_stage(task, stage, level, worktree, findings)
                 finally:
                     self._drop_reserved_slot(tid)           # a stage that ran no agent did not take it
+            deferred_gate = getattr(self, "_gate_deferred", {}).pop(tid, None)
+            if deferred_gate is not None:
+                self._defer_for_gate_capacity(tid, stage_name, deferred_gate, worktree)
+                return
+            if tid in getattr(self, "_gate_paused", ()):
+                self._gate_paused.discard(tid)
+                self._task_update(tid, resume_after=stage_name)
+                return
             if tid in self._base_conflict:
                 self._base_conflict.discard(tid)
                 if not ok and not self._stopping:       # no failed attempt: the base moved, not the work
@@ -4919,6 +5101,9 @@ class Supervisor:
                 if not head:
                     return False, "exit 1\nacceptance needs a committed head to build services from"
                 lock = getattr(self, "_service_up_lock", None)
+                gate_retry = 0
+                gate_waited = 0.0
+                gate_t0: float | None = None
                 while True:
                     try:
                         # Acceptance tests the committed head, never the agent's live files: stop
@@ -4934,6 +5119,7 @@ class Supervisor:
                                     self.services.end_task(tid)
                                 lease = self.services.up(tid, names, f"commit:{head}",
                                                          config=self._services_for(tid), worktree=worktree)
+                        self.__dict__.setdefault("_gate_wait_logs", {}).pop(tid, None)
                         break
                     except (services_mod.ServiceError, services_mod.ServicesConfigError) as error:
                         # Release any partial containers and idle pooled containers immediately
@@ -4951,13 +5137,24 @@ class Supervisor:
                         msg = str(error)
                         if not self._is_transient_gate_refusal(msg) or self._stopping:
                             return False, f"exit 1\nservices did not start: {msg}"
-                        self.store.log("services", f"{tid}: acceptance waiting for GATE capacity ({msg[:160]})", task=tid)
-                        waited = 0.0
-                        while waited < self._gate_retry_interval and not self._stopping:
-                            step = min(0.25, self._gate_retry_interval - waited)
-                            time.sleep(step)
-                            waited += step
-                        if self._stopping or self.store.read(f"/plan/tasks/{tid}/status") == "paused":
+                        if self._paused_before_agent(tid):
+                            self.__dict__.setdefault("_gate_paused", set()).add(tid)
+                            return False, f"exit 1\nservices did not start: {msg}"
+                        now_m = time.monotonic()
+                        if gate_t0 is None:
+                            gate_t0 = now_m
+                        release_after = float(getattr(self, "_gate_release_after", GATE_RELEASE_AFTER_S))
+                        if gate_retry > 0 and max(gate_waited, now_m - gate_t0) >= release_after:
+                            self.__dict__.setdefault("_gate_deferred", {})[tid] = msg
+                            return False, f"exit 1\nwaiting for GATE capacity: {msg}"
+                        self._log_gate_wait(tid, msg, prefix="acceptance waiting for GATE capacity")
+                        delay = self._gate_backoff(gate_retry)
+                        gate_retry += 1
+                        gate_waited += self._sleep_gate_backoff(tid, delay)
+                        if self._stopping:
+                            return False, f"exit 1\nservices did not start: {msg}"
+                        if self._paused_before_agent(tid):
+                            self.__dict__.setdefault("_gate_paused", set()).add(tid)
                             return False, f"exit 1\nservices did not start: {msg}"
                 lease.in_use = True
                 services_dir, extra = lease.sock_dir, lease.env()
@@ -5057,6 +5254,8 @@ class Supervisor:
                     ok, detail = self._run_acceptance_command(self.store.read(f"/plan/tasks/{tid}") or task, worktree)
             if ok:
                 return ok, detail, None
+            if tid in getattr(self, "_gate_deferred", ()) or tid in getattr(self, "_gate_paused", ()):
+                return False, detail, None
             detail = judged(detail)
             if not self._stopping and _infra_fault("acceptance", detail) is None:
                 clean, notes = self._run_registry_tests(tid, worktree, self._sync_base_branch(level))
@@ -7441,7 +7640,7 @@ class Supervisor:
 
         def key() -> tuple[str, str, str]:
             tree = wt.git(worktree, "rev-parse", "HEAD^{tree}", check=False)
-            return tree, base_sha, repr(registry_tests.load(Path(self.repo)))
+            return tree, base_sha, repr(registry_tests.load(Path(self.repo), warn=self._warn_policy))
 
         def log(m: str) -> None:
             if "without a result" in m:
@@ -7485,7 +7684,7 @@ class Supervisor:
         Three tasks each used an attempt or a request to ask for the same file (2026-12-25: C01-B2a, C01-B2d,
         CAL-B1)."""
         notes = []
-        for path, do in registry_tests.fixes_for(Path(self.repo), detail):
+        for path, do in registry_tests.fixes_for(Path(self.repo), detail, warn=self._warn_policy):
             held = self._widen_unleased_or_collect_conflicts(tid, [path], name_owned=True)[1]
             notes.append(f"{do} File: {path} ({'held by ' + held[0][1] if held else 'you own it'}).")
         return notes
@@ -8201,11 +8400,12 @@ class Supervisor:
         return resumed
 
     def control(self, task: str, action: str) -> None:
+        self.__dict__.setdefault("_gate_wait_logs", {}).pop(task, None)
         if action == "pause":
             # `paused_by` keeps a user pause across a restart (F3); `paused_from` keeps the
             # lease of a task that was merging (F2).
             prior = self.store.read(f"/plan/tasks/{task}/status")
-            self._task_update(task, status="paused", paused_by="user", paused_from=prior)
+            self._task_update(task, status="paused", paused_by="user", paused_from=prior, gate_wait=None)
             self._release_paused_lease(task)
             self._end_idle_task_services(task)
         elif action == "skip":
@@ -8214,6 +8414,7 @@ class Supervisor:
                 status="skipped",
                 awaiting_review_commit=None,
                 awaiting_review_since=None,
+                gate_wait=None,
             )
             self._block_dependents(task)
             self._end_idle_task_services(task)
@@ -8230,12 +8431,14 @@ class Supervisor:
             if deps_met and (
                 task_doc.get("paused_from") == "awaiting_review" or task_doc.get("awaiting_review_commit")
             ):
-                self._task_update(task, status="awaiting_review", paused_by=None, paused_from=None, hold=None)
+                self._task_update(task, status="awaiting_review", paused_by=None, paused_from=None, hold=None,
+                                  gate_wait=None)
                 if (self.repo / ".git").exists():
                     self._ensure_awaiting_review_lease(task, self.store.read(f"/plan/tasks/{task}") or task_doc)
             else:
                 next_status = "ready" if deps_met else "blocked"
-                self._task_update(task, status=next_status, paused_by=None, paused_from=None, hold=None)
+                self._task_update(task, status=next_status, paused_by=None, paused_from=None, hold=None,
+                                  gate_wait=None)
         else:
             task_doc = self.store.read(f"/plan/tasks/{task}") or {}
             cur_attempts = int(task_doc.get("attempts", 0) or 0)
@@ -8256,6 +8459,7 @@ class Supervisor:
                     paused_by=None,
                     paused_from=None,
                     hold=None,
+                    gate_wait=None,
                 )
             else:
                 # Retry: back to implement. Attempts and attempt_history stay for escalation;
@@ -8287,6 +8491,7 @@ class Supervisor:
                     paused_by=None,
                     paused_from=None,
                     hold=None,
+                    gate_wait=None,
                 )
         self.wake()
 
@@ -8308,21 +8513,29 @@ class Supervisor:
             logged[tid] = key
             self.store.log("lease", f"{tid}: {status}, lease kept ({reason})", task=tid)
 
-    def _release_paused_lease(self, tid: str, *, include_skipped: bool = False, model_wait: bool = False) -> bool:
-        """Release the live lease of a paused, request, or ready task with no live session or merge job.
+    def _release_paused_lease(self, tid: str, *, include_skipped: bool = False, model_wait: bool = False,
+                              gate_wait: bool = False, log: bool = True) -> bool:
+        """Release the live lease of a task with no running session: paused, request, ready,
+        model wait, or GATE wait.
 
         A paused, request, or ready task with no live session blocks every sibling that needs one of
         its paths (2026-11-30: W02-B4, R01-B4a; 2026-12-29: I05-B4c2). A task with a live session
         thread or running session keeps its lease; the thread calls this again when it ends. A task
         paused from merging, or holding a live CI handover or pending CI job, keeps its lease. A
-        dirty worktree keeps its lease. Each kept lease logs its reason in one line. Return True
-        when a lease was released."""
+        dirty worktree keeps its lease. Each kept lease logs its reason in one line. With
+        `gate_wait`, a ready task that gives its lease up for GATE capacity writes no "released"
+        line when `log` is false (the caller writes its own). Return True when a lease was released."""
         with self._lock:
             task = self.store.read(f"/plan/tasks/{tid}") or {}
             status = task.get("status")
-            allowed = ("paused", "request", "ready", "skipped") if include_skipped else ("paused", "request", "ready")
-            if model_wait:
+            if gate_wait:
+                allowed = ("ready",)
+            elif model_wait:
                 allowed = ("waiting-model",)
+            elif include_skipped:
+                allowed = ("paused", "request", "ready", "skipped")
+            else:
+                allowed = ("paused", "request", "ready")
             if status not in allowed:
                 return False
             if not any(row["task_id"] == tid and row["released_at"] is None
@@ -8362,11 +8575,15 @@ class Supervisor:
                     self.tracking.record_commit(tid, head)
                 self.tracking.release(tid, reason="abandon", abandon=True, repository=self.repo)
             except Exception as error:
-                self._log_kept_lease(tid, str(status), str(error))
+                label = "waiting for GATE capacity: " if gate_wait else ""
+                self._log_kept_lease(tid, str(status), f"{label}{error}")
                 return False
             if hasattr(self, "_lease_keep_logged"):
                 self._lease_keep_logged.pop(tid, None)
-            self.store.log("lease", f"{tid}: {status} with no session; lease released", task=tid)
+            if log:
+                self.store.log("lease", f"{tid}: {status} with no session; lease released", task=tid)
+        self.wake()
+        return True
         self.wake()
         return True
 

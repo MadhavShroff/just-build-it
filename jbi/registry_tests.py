@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
-from . import agents, worktrees as wt
+from . import agents, policy_files, worktrees as wt
 from .shim import run_command
 
 DEFAULT_FILE = Path(__file__).resolve().parent / "data" / "registry-tests.json"
@@ -50,20 +50,40 @@ class Group:
     fixes: tuple[tuple[str, str, str], ...] = ()      # (test, the file that repairs it, what to do there)
 
 
-def load(repo: Path | None) -> list[Group]:
-    """The groups of the target repository (its own checkout, never the agent's worktree)."""
-    path = Path(repo) / REPO_FILE if repo is not None else DEFAULT_FILE
-    doc = json.loads((path if path.is_file() else DEFAULT_FILE).read_text(encoding="utf-8"))
+def _parse_groups(text: str) -> list[Group]:
+    doc = json.loads(text)
+    if not isinstance(doc, dict) or not isinstance(doc.get("groups"), list):
+        raise ValueError("registry-tests.json must contain an object with a 'groups' list")
     return [Group(str(g["cwd"]), str(g["runner"]), tuple(g["when"]), tuple(g["tests"]),
                   float(g.get("timeout_sec") or 600.0),
                   tuple((str(f["test"]), str(f["file"]), str(f["do"])) for f in g.get("fixes") or ()))
             for g in doc["groups"]]
 
 
-def fixes_for(repo: Path | None, detail: str) -> list[tuple[str, str]]:
+def _load_default(*, warn: Callable[[str], None] | None = None) -> list[Group]:
+    return policy_files.DEFAULT.load(DEFAULT_FILE, _parse_groups, list, key="registry-tests", warn=warn)
+
+
+def load(repo: Path | None, *, warn: Callable[[str], None] | None = None) -> list[Group]:
+    """The groups of the target repository (its own checkout, never the agent's worktree).
+
+    Reloads when the file's modification time or size changes and keeps the last valid
+    groups with one warning on parse failure."""
+    if repo is not None:
+        repo_path = Path(repo) / REPO_FILE
+        if repo_path.is_file():
+            return policy_files.DEFAULT.load(
+                repo_path, _parse_groups, lambda: _load_default(warn=warn),
+                key="registry-tests", warn=warn,
+            )
+        policy_files.DEFAULT.clear(repo_path)
+    return _load_default(warn=warn)
+
+
+def fixes_for(repo: Path | None, detail: str, *, warn: Callable[[str], None] | None = None) -> list[tuple[str, str]]:
     """(file, what to do there) for each red test in the first line of `detail` that has a known repair."""
     first = detail.split("\n", 1)[0]
-    return [(path, do) for group in load(repo) for test, path, do in group.fixes if test in first]
+    return [(path, do) for group in load(repo, warn=warn) for test, path, do in group.fixes if test in first]
 
 
 @contextlib.contextmanager

@@ -19,8 +19,9 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
+from . import policy_files
 from .worktrees import (
     GitError, _companion_owned, branch_rename_lock, git, pin_git_metadata, trusted_git, unpin_git_metadata,
 )
@@ -166,14 +167,21 @@ def paths_overlap(a: str, b: str) -> bool:
     return True
 
 
-def load_union_paths(repo: Path | str | None) -> tuple[str, ...]:
+def _parse_additive_doc(text: str) -> dict | list:
+    raw = json.loads(text)
+    if not isinstance(raw, (dict, list)):
+        raise ValueError(".jbi/additive-paths.json must contain a JSON object or list")
+    return raw
+
+
+def load_union_paths(repo: Path | str | None, *, warn: Callable[[str], None] | None = None) -> tuple[str, ...]:
     """The shared paths whose merge conflicts the host may solve as a plain union of both sides."""
-    return load_additive_paths(repo, keys=("paths",))
+    return load_additive_paths(repo, keys=("paths",), warn=warn)
 
 
-def load_turn_paths(repo: Path | str | None) -> tuple[str, ...]:
+def load_turn_paths(repo: Path | str | None, *, warn: Callable[[str], None] | None = None) -> tuple[str, ...]:
     """The files that give out one next number. Two approved tasks that change one of them land in turn."""
-    return load_additive_paths(repo, keys=("one_at_a_time",))
+    return load_additive_paths(repo, keys=("one_at_a_time",), warn=warn)
 
 
 def parse_additive_paths(raw: Any, keys: tuple[str, ...] = ("paths", "lease_only")) -> tuple[str, ...]:
@@ -196,8 +204,16 @@ def parse_additive_paths(raw: Any, keys: tuple[str, ...] = ("paths", "lease_only
     return tuple(out)
 
 
-def load_additive_paths(repo: Path | str | None, keys: tuple[str, ...] = ("paths", "lease_only")) -> tuple[str, ...]:
+def load_additive_paths(
+    repo: Path | str | None,
+    keys: tuple[str, ...] = ("paths", "lease_only"),
+    *,
+    warn: Callable[[str], None] | None = None,
+) -> tuple[str, ...]:
     """Read `.jbi/additive-paths.json` from `repo` and return normalized shared-hub paths.
+
+    Reloads when the file's modification time or size changes, keeps the last valid
+    parsed value on parse failure with one warning, and returns `()` when absent.
 
     Additive paths are shared append-only registries, barrels, and audit allowlists
     where parallel tasks merge cleanly via git 3-way merge instead of serializing
@@ -209,11 +225,8 @@ def load_additive_paths(repo: Path | str | None, keys: tuple[str, ...] = ("paths
     if not repo:
         return ()
     cfg = Path(repo) / ".jbi" / "additive-paths.json"
-    if not cfg.is_file():
-        return ()
-    try:
-        raw = json.loads(cfg.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    raw = policy_files.DEFAULT.load(cfg, _parse_additive_doc, None, key="additive-paths", warn=warn)
+    if raw is None:
         return ()
     return parse_additive_paths(raw, keys=keys)
 
