@@ -43,6 +43,11 @@
       ],
       "fixes": [
         {
+          "test": "pipeline-executor-delegation.w02-b2.spec.ts",
+          "file": "tangram-backend/nest-backend/src/modules/tp-agent/pipeline-executor.service.ts",
+          "do": "If the red case is the line count, pipeline-executor.service.ts is longer than its recorded limit. Move your new logic into a companion file (pipeline-executor.service.<part>.ts) and leave one call here. Delete no comment or blank line that is not yours, and join no lines to make the number fit: a review refuses that. Restore each one that an earlier attempt removed. If another case is red, correct the source. Do not change the limit or the test."
+        },
+        {
           "test": "r01-t20-scheduler-lease.integration.spec.ts",
           "file": "tangram-backend/nest-backend/src/bootstrap/startup-assertions.service.ts",
           "do": "SCHEDULED_SITE_CENSUS does not match the timers in the source. If your change moved a timer, correct the line number of its row. If your change added a timer, add one row with its site, kind, jobId and true coordination. If your change did neither, the census is red on develop: report that and change nothing. Do not change the test."

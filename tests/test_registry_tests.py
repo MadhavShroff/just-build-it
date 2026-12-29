@@ -208,6 +208,14 @@ def test_the_shipped_list_is_valid_and_names_the_most_frequent_red_test() -> Non
     assert registry_tests.fixes_for(None, "registry tests failed: src/r01-t20-scheduler-lease.integration.spec.ts")
 
 
+def test_a_red_executor_line_limit_gives_the_repair() -> None:
+    """2026-12-29: C01-B3b and I05-B4c2 passed the limit, and C01-B3b then deleted comments to fit."""
+    notes = registry_tests.fixes_for(None, "registry tests failed (exit 1): src/modules/workflow-runtime/__tests__/"
+                                           "pipeline-executor-delegation.w02-b2.spec.ts")
+    assert [path for path, _do in notes] == [BACKEND + "/src/modules/tp-agent/pipeline-executor.service.ts"]
+    assert "companion file" in notes[0][1] and "Delete no comment" in notes[0][1]
+
+
 def test_a_red_e01_census_names_its_failure_first_and_gives_the_repair() -> None:
     red = 'e01-census: pinned store drifted: {"collection":"bindings","extraFiles":["modules/a.pause.ts"]}'
     rows = [f"second-store     store_{n}   lease   a/b{n}.entity.ts" for n in range(400)]
