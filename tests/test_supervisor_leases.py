@@ -260,3 +260,65 @@ def test_red_ci_on_request_task_releases_lease(tmp_path: Path) -> None:
     finally:
         sup.tracking.close()
         store.close()
+
+
+def test_admit_passes_lease_waiters_map_from_in_run_and_peer_runs(tmp_path: Path, monkeypatch) -> None:
+    """_admit counts in-run and peer lease waiters and passes the map to waves.prioritize_ready."""
+    tasks = [
+        {"id": "A", "title": "Task A", "goal": "Change A", "deps": [], "owns": ["src/a.ts"], "acceptance": "true"},
+        {"id": "B", "title": "Task B", "goal": "Change B", "deps": [], "owns": ["src/shared.ts"], "acceptance": "true"},
+        {"id": "W1", "title": "Waiter 1", "goal": "Wait on shared", "deps": [], "owns": ["src/shared.ts"], "acceptance": "true"},
+    ]
+    sup, store, runs_root, _base = _make_sup(tmp_path, tasks, max_sessions=1)
+    try:
+        ts_now = now()
+        # W1 waits in this run on src/shared.ts.
+        sup._task_update(
+            "W1",
+            status="waiting-model",
+            not_started={"reason": "B holds src/shared.ts", "since": ts_now},
+        )
+        # Two peer tasks in a live peer run also wait on src/shared.ts.
+        _make_peer_run(
+            runs_root,
+            "r-peer",
+            sup.repo,
+            {
+                "P1": {
+                    "id": "P1", "status": "ready", "owns": ["src/shared.ts"],
+                    "not_started": {"reason": "r-main:B holds src/shared.ts", "since": ts_now},
+                },
+                "P2": {
+                    "id": "P2", "status": "ready", "owns": ["src/shared.ts"],
+                    "not_started": {"reason": "other:X holds src/shared.ts", "since": ts_now},
+                },
+            },
+        )
+
+        seen_maps: list[dict[str, int] | None] = []
+        orig_prioritize = waves.prioritize_ready
+
+        def spy_prioritize(*args, **kwargs):
+            seen_maps.append(kwargs.get("lease_waiters"))
+            return orig_prioritize(*args, **kwargs)
+
+        monkeypatch.setattr(waves, "prioritize_ready", spy_prioritize)
+
+        started: list[str] = []
+        done = threading.Event()
+
+        def fake_run(tid: str) -> None:
+            started.append(tid)
+            done.set()
+
+        sup._run_task = fake_run
+        sup._admit()
+        assert done.wait(2.0), "candidate B did not start"
+        for th in list(sup._running.values()):
+            th.join(timeout=2.0)
+
+        assert any(isinstance(m, dict) and m.get("A") == 0 and m.get("B") == 3 for m in seen_maps), seen_maps
+        assert started == ["B"]
+    finally:
+        sup.tracking.close()
+        store.close()

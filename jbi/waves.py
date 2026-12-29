@@ -11,6 +11,8 @@ from __future__ import annotations
 import fnmatch
 import re
 import shutil
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -403,9 +405,73 @@ def transitive_dependents(plan: dict[str, Any]) -> dict[str, int]:
     return counts
 
 
+READY_AGE_WINDOW_S = 2 * 3600
+
+
+def _parse_iso_epoch(raw: object) -> float | None:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw)
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _ready_age_points(task: dict[str, Any], now_epoch: float) -> int:
+    """Return one aging point for each full 2 hours that `task` has waited as ready."""
+    not_started = task.get("not_started")
+    raw = (
+        task.get("ready_since")
+        or (not_started.get("since") if isinstance(not_started, dict) else None)
+        or task.get("awaiting_review_since")
+    )
+    since = _parse_iso_epoch(raw)
+    if since is None:
+        return 0
+    return max(0, int((now_epoch - since) // READY_AGE_WINDOW_S))
+
+
+def _stage_progress(task: dict[str, Any], config: dict[str, Any] | None) -> int:
+    """Count completed pipeline stages so tasks nearer to merge rank ahead."""
+    override = task.get("override") or {}
+    if config and "rigor" in config and "profile" in config:
+        level, _ = rigor.effective(task, config)
+    else:
+        level = str(override.get("rigor") or (config or {}).get("rigor") or "high")
+    if level not in rigor.PIPELINES:
+        level = "high"
+    if "resume_after" in task:
+        resume_after = task.get("resume_after")
+        if not resume_after:
+            return 0
+        aliases = getattr(rigor, "_LEGACY_STAGE_ALIASES", {})
+        name = aliases.get(str(resume_after), str(resume_after))
+        idx = rigor.stage_index(level, name)
+        return idx + 1 if idx >= 0 else 1
+    stages = task.get("stages") or {}
+    if isinstance(stages, dict):
+        return sum(1 for v in stages.values() if isinstance(v, dict) and v.get("status") == "passed")
+    return 0
+
+
 def prioritize_ready(plan: dict[str, Any], ready_ids: Iterable[str] | None = None,
-                     config: dict[str, Any] | None = None) -> list[str]:
-    """Order ready tasks by HOL blocker tier, finish-first boost, critical path, descendants, then plan order.
+                     config: dict[str, Any] | None = None,
+                     lease_waiters: dict[str, int] | None = None,
+                     *, now_ts: float | None = None) -> list[str]:
+    """Order ready tasks by blocked waiters and DAG descendants, or legacy HOL order when `lease_waiters` is None.
+
+    When `lease_waiters` is provided, each task ranks by `(-blocked_total, -dag_descendants, -stage_progress, index)`
+    where `blocked_total = lease_waiters[id] + (dag_descendants if dag_descendants >= 3 else 0) + age_points`
+    and `age_points` adds one point per 2 hours ready so tasks with no waiters do not starve. When `lease_waiters`
+    is None, the order stays unchanged from the HOL/finish-first/critical-path/node-grouped order.
 
     With `wave_gate` set, a task waits until every task of every earlier wave has
     finished or was skipped: the DAG author's wave_groups become a hard barrier
@@ -424,26 +490,39 @@ def prioritize_ready(plan: dict[str, Any], ready_ids: Iterable[str] | None = Non
                 candidates.remove(tid)
     if len(candidates) <= 1:
         return candidates
-    cp = set(critical_path(plan, config=config).get("path") or ())
     desc = transitive_dependents(plan)
+    if lease_waiters is not None:
+        now_epoch = time.time() if now_ts is None else float(now_ts)
 
-    def sort_key(tid: str) -> tuple[int, int, int, int, int]:
-        task = tasks.get(tid) or {}
-        d = desc.get(tid, 0)
-        hol_tier = -d if d >= 3 else 0
-        finish_boost = 0 if int(task.get("attempts") or 0) > 0 else 1
-        on_cp = 0 if tid in cp else 1
-        return (hol_tier, finish_boost, on_cp, -d, index_map.get(tid, 0))
+        def waiter_key(tid: str) -> tuple[int, int, int, int]:
+            task = tasks.get(tid) or {}
+            d = desc.get(tid, 0)
+            waiters = max(0, int(lease_waiters.get(tid) or 0))
+            blocked_total = waiters + (d if d >= 3 else 0) + _ready_age_points(task, now_epoch)
+            progress = _stage_progress(task, config)
+            return (-blocked_total, -d, -progress, index_map.get(tid, 0))
 
-    ranked = sorted(candidates, key=sort_key)
-    front = [tid for tid in ranked if desc.get(tid, 0) >= 3]
-    rest_grouped: dict[str, list[str]] = {}
-    for tid in ranked:
-        if desc.get(tid, 0) < 3:
-            node = str((tasks.get(tid) or {}).get("node") or tid)
-            rest_grouped.setdefault(node, []).append(tid)
-    # Only `< 3`-descendant tasks group by node so a sibling never jumps ahead of a `>= 3` blocker.
-    out = [*front, *(tid for group in rest_grouped.values() for tid in group)]
+        out = sorted(candidates, key=waiter_key)
+    else:
+        cp = set(critical_path(plan, config=config).get("path") or ())
+
+        def sort_key(tid: str) -> tuple[int, int, int, int, int]:
+            task = tasks.get(tid) or {}
+            d = desc.get(tid, 0)
+            hol_tier = -d if d >= 3 else 0
+            finish_boost = 0 if int(task.get("attempts") or 0) > 0 else 1
+            on_cp = 0 if tid in cp else 1
+            return (hol_tier, finish_boost, on_cp, -d, index_map.get(tid, 0))
+
+        ranked = sorted(candidates, key=sort_key)
+        front = [tid for tid in ranked if desc.get(tid, 0) >= 3]
+        rest_grouped: dict[str, list[str]] = {}
+        for tid in ranked:
+            if desc.get(tid, 0) < 3:
+                node = str((tasks.get(tid) or {}).get("node") or tid)
+                rest_grouped.setdefault(node, []).append(tid)
+        # Only `< 3`-descendant tasks group by node so a sibling never jumps ahead of a `>= 3` blocker.
+        out = [*front, *(tid for group in rest_grouped.values() for tid in group)]
     # A stop took these from the merge step. They go first, or a task that has only started takes a path
     # that they own and an approved PR waits for it (2026-12-25: S01-FX1 behind D09-B3b).
     out.sort(key=lambda tid: not _stopped_at_merge(tasks.get(tid) or {}))

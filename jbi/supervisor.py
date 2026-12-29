@@ -3607,9 +3607,10 @@ class Supervisor:
                 if t not in self._waiting_for_lease
                 and (plan["tasks"].get(t) or {}).get("status") not in ("merging", "queued")
             ]
+            fleet_leases = self.tracking.fleet()["leases"]
             live_lease_tasks = [
                 str(row["task_id"])
-                for row in self.tracking.fleet()["leases"]
+                for row in fleet_leases
                 if row.get("released_at") is None and str(row.get("task_id") or "") in plan["tasks"]
             ]
             active_merge_handovers = [tid for tid in self._handovers if tid in plan["tasks"]]
@@ -3618,10 +3619,12 @@ class Supervisor:
                 if not s.done()
             }
             active_lease_owners = set(running) | set(active_merge_handovers) | live_session_tasks
+            released_any = False
             for tid in list(live_lease_tasks):
                 if (plan["tasks"].get(tid) or {}).get("status") == "ready" and tid not in active_lease_owners:
                     if self._release_paused_lease(tid):
                         live_lease_tasks.remove(tid)
+                        released_any = True
             awaiting_all = [
                 tid for tid, td in (plan.get("tasks") or {}).items()
                 if isinstance(td, dict) and td.get("status") == "awaiting_review"
@@ -3629,20 +3632,30 @@ class Supervisor:
             for aw_tid in awaiting_all:
                 if aw_tid not in live_lease_tasks and (self.repo / ".git").exists():
                     self._ensure_awaiting_review_lease(aw_tid, plan["tasks"][aw_tid])
+                    released_any = True
                     if any(
                         row.get("released_at") is None and str(row.get("task_id") or "") == aw_tid
                         for row in self.tracking.fleet()["leases"]
                     ):
                         live_lease_tasks.append(aw_tid)
+            if released_any:
+                fleet_leases = self.tracking.fleet()["leases"]
             active_holders = list(dict.fromkeys([*running, *active_merge_handovers, *live_lease_tasks, *awaiting_all]))
             additive = self._additive_paths()
             implement_ahead = self._implement_ahead_enabled(config)
-            awaiting_candidates = waves.prioritize_ready(
-                plan, waves.awaiting_review_tasks(plan), config=config
+            awaiting_ids = waves.awaiting_review_tasks(plan)
+            ready_ids = waves.ready_tasks(plan)
+            lease_waiters = self._count_lease_waiters(
+                plan, [*awaiting_ids, *ready_ids], peer_snap, additive=additive, live_leases=fleet_leases
             )
-            ready_candidates = waves.prioritize_ready(plan, config=config)
+            awaiting_candidates = waves.prioritize_ready(
+                plan, awaiting_ids, config=config, lease_waiters=lease_waiters
+            )
+            ready_candidates = waves.prioritize_ready(
+                plan, ready_ids, config=config, lease_waiters=lease_waiters
+            )
             candidates = list(dict.fromkeys([*awaiting_candidates, *ready_candidates]))
-            for tid in waves.ready_tasks(plan):
+            for tid in ready_ids:
                 if tid not in candidates:
                     waits[tid] = "an earlier wave is not finished"
             for tid in candidates:
@@ -3734,16 +3747,98 @@ class Supervisor:
                 thread.start()
             self._record_not_started(plan, waits)
 
+    def _count_lease_waiters(
+        self,
+        plan: dict,
+        candidates: Iterable[str],
+        peer_snap: peer_coordination.PeerSnapshot | None,
+        *,
+        additive: Iterable[str] = (),
+        live_leases: Iterable[dict] | None = None,
+    ) -> dict[str, int]:
+        """Count distinct in-run and peer tasks that wait for a path owned by each candidate."""
+        tasks = plan.get("tasks") or {}
+        cand_list = list(dict.fromkeys(candidates))
+        if not cand_list:
+            return {}
+        this_run = self.run_dir.name if getattr(self, "run_dir", None) else ""
+        additive_t = tuple(additive)
+        lease_waits = getattr(self, "_lease_waits", None) or {}
+        waiting_for_lease = getattr(self, "_waiting_for_lease", None) or set()
+
+        live_owns_by_task: dict[str, list[str]] = {}
+        for row in live_leases or ():
+            if row.get("released_at") is None:
+                tid_l = str(row.get("task_id") or "")
+                if tid_l:
+                    live_owns_by_task.setdefault(tid_l, []).extend(
+                        str(p).strip() for p in (row.get("owns") or ()) if str(p).strip()
+                    )
+
+        in_run_waiters: list[tuple[str, set[str], tuple[str, ...]]] = []
+        for other_id, other_doc in tasks.items():
+            if not isinstance(other_doc, dict):
+                continue
+            holders: set[str] = set()
+            paths: list[str] = []
+            live_wait = lease_waits.get(other_id)
+            if isinstance(live_wait, dict) and live_wait:
+                paths.extend(str(p).strip() for p in live_wait if str(p).strip())
+                holders.update(str(h).strip() for h in live_wait.values() if str(h).strip())
+            if other_id in waiting_for_lease:
+                paths.extend(str(p).strip() for p in (other_doc.get("owns") or ()) if str(p).strip())
+            extracted = peer_coordination.extract_lease_wait(other_doc, tasks, additive=additive_t)
+            if extracted is not None:
+                holder_ref, wait_paths = extracted
+                if holder_ref:
+                    holders.add(holder_ref)
+                paths.extend(wait_paths)
+            if holders or paths:
+                in_run_waiters.append((other_id, holders, tuple(dict.fromkeys(paths))))
+
+        peer_waiters = getattr(peer_snap, "waiting_tasks", ()) if peer_snap is not None else ()
+        counts: dict[str, int] = {}
+        for tid in cand_list:
+            cand_owns = tuple(dict.fromkeys([
+                *(str(p).strip() for p in ((tasks.get(tid) or {}).get("owns") or ()) if str(p).strip()),
+                *live_owns_by_task.get(tid, ()),
+            ]))
+            seen: set[tuple[str, str]] = set()
+            qualified = f"{this_run}:{tid}" if this_run else ""
+            for other_id, holders, wait_paths in in_run_waiters:
+                if other_id == tid:
+                    continue
+                named_holder = tid in holders or (bool(qualified) and qualified in holders)
+                if named_holder and (not wait_paths or any(not tracking_mod.is_additive_path(w, additive_t) for w in wait_paths)):
+                    seen.add((this_run, other_id))
+                elif cand_owns and wait_paths and any(
+                    tracking_mod.paths_conflict(w, c, additive_t) for w in wait_paths for c in cand_owns
+                ):
+                    seen.add((this_run, other_id))
+            for pw in peer_waiters:
+                named_holder = bool(qualified) and pw.holder == qualified
+                if named_holder and (not pw.paths or any(not tracking_mod.is_additive_path(w, additive_t) for w in pw.paths)):
+                    seen.add((pw.run_name, pw.task_id))
+                elif cand_owns and pw.paths and any(
+                    tracking_mod.paths_conflict(w, c, additive_t) for w in pw.paths for c in cand_owns
+                ):
+                    seen.add((pw.run_name, pw.task_id))
+            counts[tid] = len(seen)
+        return counts
+
     def _record_not_started(self, plan: dict, waits: dict[str, str]) -> None:
         """Write why each ready task did not start (audit R9 d). A write wakes the scheduler, so only a
-        changed reason is written, and a reason holds no number that changes by itself."""
+        changed reason is written, and a reason holds no number that changes by itself. Keep the first
+        wait timestamp across reason changes so ready aging never resets."""
         changes, new = Changes(), {}
         for tid, task in (plan.get("tasks") or {}).items():
-            before = (task.get("not_started") or {}).get("reason")
+            existing = task.get("not_started")
+            before = existing.get("reason") if isinstance(existing, dict) else None
             if waits.get(tid) != before:
                 new[tid] = waits.get(tid)
+                since = (existing.get("since") if isinstance(existing, dict) else None) or now()
                 changes.set("plan", "tasks", tid, "not_started",
-                            {"reason": waits[tid], "since": now()} if tid in waits else None)
+                            {"reason": waits[tid], "since": since} if tid in waits else None)
         if new:
             self.store.commit("task.not_started", changes, {"reasons": new})
 
