@@ -209,12 +209,31 @@ class Diagnosis(RunFixture):
         sup.control("a", "retry")
         self.assertIsNone(self.doc()["diagnosis"])
 
+    def test_a_red_result_drops_the_handover_and_frees_the_files_of_a_stopped_task(self):
+        """2026-12-29: I05-B4c2 was `ready`, held 65 paths for 9 hours, and blocked two tasks."""
+        sup = self.start(FIX)
+        wt.commit_all(self.tree, "work")                 # a clean worktree, as after a stop that parks the work
+        sup._task_lease("a", self.tree)                  # the task holds its files from its last run
+        sup.ci_adapter = MagicMock()
+        sup.ci_adapter.confirm_merge.side_effect = ci_mod.CIAdapterError("the job is red")
+        head = wt.head(self.repo, "main")
+        sup._handovers["a"] = ci_mod.HandoverResult(task="a", branch="jbi/a", pr_number=1473, head_sha=head,
+                                                    reply={"job": "2"}, base_commit=head)
+        sup.ci_notice("a", {"verdict": "red", "job": "2", "first_failure_excerpt": "FAIL erase.e2e-spec.ts"})
+        self.assertNotIn("a", sup._handovers)
+        sup.control("a", "pause")                        # a stop must free the files of a task with no session
+        self.assertFalse(any(row["task_id"] == "a" and row["released_at"] is None
+                             for row in sup.tracking.fleet()["leases"]),
+                         [e["text"] for e in self.store.read("/timeline") if "lease" in e.get("text", "")])
+
     def test_a_ci_result_that_comes_after_the_stop_reaches_the_diagnosis(self):
         sup = self.start(FIX)
         sup._open_request("a", 7, ["CI void (job 1)"], reason="31 model sessions (limit 25)")
         sup.ci_adapter = MagicMock()
         sup.ci_adapter.confirm_merge.side_effect = ci_mod.CIAdapterError("the job is red")
-        sup._handovers["a"] = MagicMock()
+        head = wt.head(self.repo, "main")
+        sup._handovers["a"] = ci_mod.HandoverResult(task="a", branch="jbi/a", pr_number=1473, head_sha=head,
+                                                    reply={"job": "2"}, base_commit=head)
         sup.ci_notice("a", {"verdict": "red", "job": "2", "first_failure_excerpt": "FAIL erase.e2e-spec.ts"})
         self.diagnose(sup)
         self.assertIn("FAIL erase.e2e-spec.ts", self.evidence[0])

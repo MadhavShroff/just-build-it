@@ -7783,6 +7783,13 @@ class Supervisor:
                             notes.append(stripped)
                             if len(notes) >= 100:
                                 break
+                # Close the handover as the merge thread does on its own red result. A handover that
+                # stays here keeps `_release_paused_lease` from freeing the files of a stopped task
+                # (2026-12-29: I05-B4c2 was `ready`, held 65 paths for 9 hours, and blocked two tasks).
+                bound = self._handovers.pop(tid, None)
+                known = self.tracking.get_task(tid)
+                if bound is not None and known is not None and known.get("state") != "merged":
+                    self._record_ci_failure(bound, "\n".join(notes))
                 self._merge_failed(job, notes)
                 # A stopped task has no merge step that waits, and its diagnosis reads the findings only
                 # (2026-12-25: I04-B5d got a red result three minutes after a void one stopped it).
