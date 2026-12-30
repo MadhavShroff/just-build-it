@@ -1694,3 +1694,34 @@ def test_folded_methodology_on_same_commit_reruns_review_cascade_instead_of_reus
     finally:
         store.close()
         sup.tracking.close()
+
+
+def test_trimmed_stage_error_notice_counts_omitted_errors_without_blank_line(tmp_path: Path) -> None:
+    """Finding 4: trimming error_block excludes the trailing blank line from the omitted stage error count."""
+    task = {"id": "T1", "title": "T1", "goal": "Fix app", "owns": ["src/**"], "acceptance": "true"}
+    open_two_95 = {
+        rigor.REVIEW_CASCADE_STAGE: [f"HIGH: rev-{i:02d}" for i in range(95)],
+        rigor.SECURITY_STAGE: [f"HIGH: sec-{i:02d}" for i in range(95)],
+    }
+
+    for total_errors, expected_kept, expected_cut in ((100, 77, 23), (85, 77, 8)):
+        stage_errors = [f"stage error {i:02d}" for i in range(total_errors)]
+        rendered = briefs.render(
+            task=task,
+            role="implement",
+            stage="implement",
+            attempt=2,
+            receipt=tmp_path / f"r-{total_errors}.txt",
+            findings=stage_errors,
+            open_review_findings=open_two_95,
+        )
+        lines = rendered.splitlines()
+        start = lines.index("## Stage error") + 1
+        end = lines.index("", start)
+        section = lines[start:end]
+        kept_bullets = [ln for ln in section if ln.startswith("- stage error ")]
+        assert len(kept_bullets) == expected_kept
+        assert kept_bullets[0] == "- stage error 00"
+        assert kept_bullets[-1] == f"- stage error {expected_kept - 1:02d}"
+        assert section[-1] == f"... ({expected_cut} more stage error lines left out)"
+        assert len(kept_bullets) + expected_cut == total_errors

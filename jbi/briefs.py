@@ -705,8 +705,10 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
                 review_block = _render_open_review_block(ordered_open, budget=rev_budget)
                 rem = MAX_FINDING_LINES - len(review_block)
                 if len(error_block) > rem:
-                    cut = len(error_block) - rem + 2
-                    error_block = [*error_block[:max(2, rem - 2)], f"... ({cut} more stage error lines left out)", ""]
+                    keep = max(2, rem - 2)
+                    error_body = error_block[:-1] if error_block[-1] == "" else error_block
+                    cut = len(error_body) - keep
+                    error_block = [*error_body[:keep], f"... ({cut} more stage error lines left out)", ""]
                 finding_lines = [*review_block, *error_block]
             elif review_block:
                 review_block = _render_open_review_block(ordered_open, budget=MAX_FINDING_LINES)
