@@ -2008,6 +2008,7 @@ class ToolExecutor:
         self._quality_checks = 0
         self._quality_checked: dict[str, bytes] = {}
         self._quality_errors = 0
+        self._quality_skipped = 0
         self._quality_last_error = ""
         self._quality_summary_emitted = False
 
@@ -2072,12 +2073,19 @@ class ToolExecutor:
         self._emit_quality_diagnostic(line)
 
     def _emit_quality_error_summary(self) -> None:
-        """Emit one session-end summary line to progress or stderr when inline quality errors exceeded the cap."""
-        if getattr(self, "_quality_errors", 0) <= INLINE_QUALITY_MAX_ERROR_LINES:
+        """Emit one redacted session-end summary line when inline quality stopped checking edits."""
+        if (
+            getattr(self, "_quality_skipped", 0) <= 0
+            and getattr(self, "_quality_errors", 0) <= INLINE_QUALITY_MAX_ERROR_LINES
+        ):
             return
         with self._get_quality_lock():
             count = getattr(self, "_quality_errors", 0)
-            if count <= INLINE_QUALITY_MAX_ERROR_LINES or getattr(self, "_quality_summary_emitted", False):
+            skipped = getattr(self, "_quality_skipped", 0)
+            if (
+                (skipped <= 0 and count <= INLINE_QUALITY_MAX_ERROR_LINES)
+                or getattr(self, "_quality_summary_emitted", False)
+            ):
                 return
             self._quality_summary_emitted = True
             last_error = str(getattr(self, "_quality_last_error", "") or "Exception")
@@ -2085,10 +2093,10 @@ class ToolExecutor:
         task_raw = str(getattr(self, "task_id", "") or "?")
         clean_task = " ".join(re.sub(r"[\x00-\x1f\x7f\x85\u2028\u2029]+", " ", redact(task_raw, secrets)).split()) or "?"
         clean_err = " ".join(re.sub(r"[\x00-\x1f\x7f\x85\u2028\u2029]+", " ", redact(last_error, secrets)).split()) or "Exception"
-        suppressed = count - INLINE_QUALITY_MAX_ERROR_LINES
+        unchecked = skipped + max(0, count - INLINE_QUALITY_MAX_ERROR_LINES)
         line = (
             f"[jbi.lite] task={clean_task} inline_quality "
-            f"errors={count} suppressed={suppressed} last_error={clean_err[:80]}"
+            f"errors={count} unchecked={unchecked} last_error={clean_err[:80]}"
         )
         self._emit_quality_diagnostic(line)
 
@@ -2203,11 +2211,15 @@ class ToolExecutor:
         return bound
 
     def _inline_quality_note(self, raw_path: Any) -> str:
-        """Run bounded, locked inline quality checks; report errors to progress or stderr without burning budget."""
+        """Run bounded, locked inline quality checks; stop checks for the session after 3 errors."""
         error_path: Any = raw_path
         try:
             with self._get_quality_lock():
                 if getattr(self, "_quality_checks", 0) >= INLINE_QUALITY_MAX_CHECKS:
+                    return ""
+                if getattr(self, "_quality_errors", 0) >= INLINE_QUALITY_MAX_ERROR_LINES:
+                    if isinstance(raw_path, (str, os.PathLike)) and Path(raw_path).suffix.lower() in INLINE_QUALITY_SUFFIXES:
+                        self._quality_skipped = getattr(self, "_quality_skipped", 0) + 1
                     return ""
                 resolved = self._quality_target(raw_path)
                 if resolved is None:

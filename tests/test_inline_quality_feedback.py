@@ -1521,8 +1521,8 @@ class InlineQualityFeedbackTests(unittest.TestCase):
     def test_persistent_quality_errors_cap_progress_and_dedupe_by_digest(self) -> None:
         import importlib as _importlib
 
-        # Case 1: 45 distinct edits with persistent errors emit 3 progress lines during the session
-        # and 1 summary line at session end with total count 45 and last error class RuntimeError.
+        # Case 1: 45 distinct edits with persistent errors stop checking after 3 errors, emit 3 progress lines,
+        # and emit 1 summary line at session end with errors=3, unchecked=42, and last error class RuntimeError.
         progress1: list[str] = []
         mid_session_lines: list[str] = []
         turns1 = [
@@ -1552,23 +1552,25 @@ class InlineQualityFeedbackTests(unittest.TestCase):
 
         def _always_fail(worktree, changed_paths, **kwargs):
             calls1[0] += 1
-            if calls1[0] <= 3:
+            if calls1[0] <= 2:
                 raise FileNotFoundError("git missing")
             raise RuntimeError("persistent guard failure")
 
         with mock.patch.object(guards, "check_code_quality", side_effect=_always_fail):
             res1 = harness1.run("45 persistent errors")
         self.assertEqual(res1.exit_code, 0, res1.final_text)
-        self.assertEqual(calls1[0], 45)
+        self.assertEqual(calls1[0], 3)
         self.assertEqual(harness1._quality_checks, 0)
         self.assertEqual(len(mid_session_lines), 3, mid_session_lines)
-        self.assertTrue(all("FileNotFoundError" in ln for ln in mid_session_lines), mid_session_lines)
+        self.assertIn("FileNotFoundError", mid_session_lines[0])
+        self.assertIn("FileNotFoundError", mid_session_lines[1])
+        self.assertIn("RuntimeError", mid_session_lines[2])
         end_lines = [ln for ln in progress1 if "inline_quality" in ln]
         self.assertEqual(len(end_lines), 4, end_lines)
         summary = end_lines[3]
         self.assertEqual(len(summary.splitlines()), 1, summary)
-        self.assertIn("errors=45", summary)
-        self.assertIn("suppressed=42", summary)
+        self.assertIn("errors=3", summary)
+        self.assertIn("unchecked=42", summary)
         self.assertIn("last_error=RuntimeError", summary)
         for i in range(45):
             body = f"x = {i}\n"
@@ -1674,7 +1676,7 @@ class InlineQualityFeedbackTests(unittest.TestCase):
 
         def _failing_check(worktree, changed_paths, **kwargs):
             calls[0] += 1
-            if calls[0] == 5:
+            if calls[0] == 3:
                 raise FileNotFoundError("git missing")
             raise RuntimeError("mcp check boom")
 
@@ -1694,7 +1696,7 @@ class InlineQualityFeedbackTests(unittest.TestCase):
             self.assertFalse(rep["result"]["isError"], rep)
             self.assertEqual(rep["result"]["content"][0]["text"], f"OK: wrote {len(body)} chars to {path}")
         self.assertNotIn("inline_quality", stdout.getvalue())
-        self.assertEqual(calls[0], 5)
+        self.assertEqual(calls[0], 3)
         self.assertEqual(executor._quality_checks, 0)
 
         self.assertEqual(len(mid_lines), 3, mid_lines)
@@ -1705,8 +1707,8 @@ class InlineQualityFeedbackTests(unittest.TestCase):
         end_lines = stderr.getvalue().splitlines()
         self.assertEqual(len(end_lines), 4, end_lines)
         self.assertIn("task=mcp-t1", end_lines[3])
-        self.assertIn("errors=5", end_lines[3])
-        self.assertIn("suppressed=2", end_lines[3])
+        self.assertIn("errors=3", end_lines[3])
+        self.assertIn("unchecked=2", end_lines[3])
         self.assertIn("last_error=FileNotFoundError", end_lines[3])
 
         # When on_progress IS set, errors go to on_progress and never to stderr.
@@ -1731,6 +1733,88 @@ class InlineQualityFeedbackTests(unittest.TestCase):
         self.assertEqual(res_cb.exit_code, 0, res_cb.final_text)
         self.assertEqual(stderr_with_progress.getvalue(), "")
         self.assertEqual(len([ln for ln in progress_out if "inline_quality" in ln]), 1)
+
+    def test_persistent_errors_stop_checks_after_three_and_redact_summary(self) -> None:
+        # Part 1: missing git stops inline checks after 3 errors with 0 further check or git calls.
+        progress1: list[str] = []
+        turns1 = [reply(use(f"g{i}", "write_file", path="src/a.py", content=f"x = {i}\n")) for i in range(10)]
+        turns1.append(reply(use("g_md", "write_file", path="src/notes.md", content="plain\n")))
+        turns1.append(reply(text("BRIEF t1 | uncommitted | PASS\nDID: stop after 3")))
+
+        orig_sub_run = subprocess.run
+        git_show_calls = [0]
+        git_calls_after_3 = [0]
+
+        def _broken_git(cmd, *args, **kwargs):
+            if isinstance(cmd, (list, tuple)) and "show" in cmd:
+                git_show_calls[0] += 1
+                raise FileNotFoundError("git missing")
+            return orig_sub_run(cmd, *args, **kwargs)
+
+        class _SnapshotAt3Script(Script):
+            def __call__(self, payload: dict) -> dict:
+                if len(self.payloads) == 3:
+                    git_calls_after_3[0] = git_show_calls[0]
+                return super().__call__(payload)
+
+        transport1 = _SnapshotAt3Script(*turns1)
+        harness1 = _FakeToolsHarness(
+            workdir=self.repo,
+            model="m",
+            task_id="t1",
+            tracking=self.tr,
+            owns=("src",),
+            transport=transport1,
+            on_progress=progress1.append,
+            sleep=lambda _: None,
+        )
+        with mock.patch.object(subprocess, "run", side_effect=_broken_git), \
+             mock.patch.object(guards, "check_code_quality", wraps=guards.check_code_quality) as quality_spy:
+            res1 = harness1.run("stop after three git errors")
+        self.assertEqual(res1.exit_code, 0, res1.final_text)
+        self.assertEqual(quality_spy.call_count, 3)
+        self.assertEqual(git_calls_after_3[0], 3)
+        self.assertEqual(git_show_calls[0], 3)
+        self.assertEqual(harness1._quality_checks, 0)
+        iq_lines1 = [ln for ln in progress1 if "inline_quality" in ln]
+        self.assertEqual(len(iq_lines1), 4, iq_lines1)
+        self.assertIn("errors=3", iq_lines1[3])
+        self.assertIn("unchecked=7", iq_lines1[3])
+        self.assertIn("last_error=FileNotFoundError", iq_lines1[3])
+
+        # Part 2: session-end summary redacts secrets in both task_id and last_error.
+        class ErrTok8888Error(RuntimeError):
+            pass
+
+        progress2: list[str] = []
+        env = {"CLAUDE_MUX_API_KEY": "sumtok_9999", "CLAUDE_MUX_HEADERS": '{"X-H": "ErrTok8888"}'}
+        turns2 = [reply(use(f"r{i}", "write_file", path="src/a.py", content=f"y = {i}\n")) for i in range(5)]
+        turns2.append(reply(text("BRIEF t-sumtok_9999 | uncommitted | PASS\nDID: summary redact")))
+        with mock.patch.dict(os.environ, env, clear=False):
+            harness2 = _FakeToolsHarness(
+                workdir=self.repo,
+                model="m",
+                task_id="t-sumtok_9999",
+                tracking=self.tr,
+                owns=("src",),
+                transport=Script(*turns2),
+                on_progress=progress2.append,
+                sleep=lambda _: None,
+            )
+            with mock.patch.object(guards, "check_code_quality", side_effect=ErrTok8888Error("boom")) as err_spy:
+                res2 = harness2.run("redact summary")
+        self.assertEqual(res2.exit_code, 0, res2.final_text)
+        self.assertEqual(err_spy.call_count, 3)
+        iq_lines2 = [ln for ln in progress2 if "inline_quality" in ln]
+        self.assertEqual(len(iq_lines2), 4, iq_lines2)
+        summary2 = iq_lines2[3]
+        self.assertEqual(len(summary2.splitlines()), 1, summary2)
+        self.assertIn("errors=3", summary2)
+        self.assertIn("unchecked=2", summary2)
+        self.assertIn("task=t-[redacted]", summary2)
+        self.assertIn("last_error=[redacted]Error", summary2)
+        self.assertNotIn("sumtok_9999", summary2)
+        self.assertNotIn("ErrTok8888", summary2)
 
     def test_inline_quality_helpers_pass_complexity_and_length_guards(self) -> None:
         from claude_mux_lite import harness as harness_mod
