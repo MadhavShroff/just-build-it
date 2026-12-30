@@ -1467,6 +1467,129 @@ class InlineQualityFeedbackTests(unittest.TestCase):
             self._appended_block(turn2["content"], f"OK: wrote {len(bad_async)} chars to src/race_after.py"),
         )
 
+    def test_persistent_quality_errors_cap_progress_and_dedupe_by_digest(self) -> None:
+        import importlib as _importlib
+
+        # Case 1: 45 distinct edits with persistent errors emit 3 progress lines during the session
+        # and 1 summary line at session end with total count 45 and last error class RuntimeError.
+        progress1: list[str] = []
+        mid_session_lines: list[str] = []
+        turns1 = [
+            reply(use(f"e{i}", "write_file", path="src/a.py", content=f"x = {i}\n"))
+            for i in range(45)
+        ]
+        turns1.append(reply(text("BRIEF t1 | uncommitted | PASS\nDID: 45 errors")))
+
+        class _SnapshotBeforeFinishScript(Script):
+            def __call__(self, payload: dict) -> dict:
+                if len(self.payloads) == 45:
+                    mid_session_lines.extend(ln for ln in progress1 if "inline_quality" in ln)
+                return super().__call__(payload)
+
+        transport1 = _SnapshotBeforeFinishScript(*turns1)
+        harness1 = _FakeToolsHarness(
+            workdir=self.repo,
+            model="m",
+            task_id="t1",
+            tracking=self.tr,
+            owns=("src",),
+            transport=transport1,
+            on_progress=progress1.append,
+            sleep=lambda _: None,
+        )
+        calls1 = [0]
+
+        def _always_fail(worktree, changed_paths, **kwargs):
+            calls1[0] += 1
+            if calls1[0] <= 3:
+                raise FileNotFoundError("git missing")
+            raise RuntimeError("persistent guard failure")
+
+        with mock.patch.object(guards, "check_code_quality", side_effect=_always_fail):
+            res1 = harness1.run("45 persistent errors")
+        self.assertEqual(res1.exit_code, 0, res1.final_text)
+        self.assertEqual(calls1[0], 45)
+        self.assertEqual(harness1._quality_checks, 0)
+        self.assertEqual(len(mid_session_lines), 3, mid_session_lines)
+        self.assertTrue(all("FileNotFoundError" in ln for ln in mid_session_lines), mid_session_lines)
+        end_lines = [ln for ln in progress1 if "inline_quality" in ln]
+        self.assertEqual(len(end_lines), 4, end_lines)
+        summary = end_lines[3]
+        self.assertEqual(len(summary.splitlines()), 1, summary)
+        self.assertIn("errors=45", summary)
+        self.assertIn("suppressed=42", summary)
+        self.assertIn("last_error=RuntimeError", summary)
+        for i in range(45):
+            body = f"x = {i}\n"
+            self.assertEqual(self._turn_results(transport1, i + 1)[0]["content"], f"OK: wrote {len(body)} chars to src/a.py")
+
+        # Case 2: identical content with a broken check costs at most one attempt; changed content retries once.
+        progress2: list[str] = []
+        same_v1 = "async def same(xs):\n    for x in xs:\n        await go(x, 1)\n"
+        new_v2 = "async def same(xs):\n    for x in xs:\n        await go(x, 2)\n"
+        turns2 = [reply(use(f"s{i}", "write_file", path="src/a.py", content=same_v1)) for i in range(10)]
+        turns2.append(reply(use("s_new", "write_file", path="src/a.py", content=new_v2)))
+        turns2.append(reply(text("BRIEF t1 | uncommitted | PASS\nDID: same content error")))
+        transport2 = Script(*turns2)
+        harness2 = _FakeToolsHarness(
+            workdir=self.repo,
+            model="m",
+            task_id="t1",
+            tracking=self.tr,
+            owns=("src",),
+            transport=transport2,
+            on_progress=progress2.append,
+            sleep=lambda _: None,
+        )
+        with mock.patch.object(guards, "check_code_quality", side_effect=FileNotFoundError("git missing")) as fail_spy:
+            res2 = harness2.run("same content error")
+        self.assertEqual(res2.exit_code, 0, res2.final_text)
+        self.assertEqual(fail_spy.call_count, 2)
+        self.assertEqual(harness2._quality_checks, 0)
+        err_lines2 = [ln for ln in progress2 if "inline_quality" in ln]
+        self.assertEqual(len(err_lines2), 2, err_lines2)
+
+        # Case 3: broken jbi.guards import also obeys the digest rule on identical content.
+        progress3: list[str] = []
+        turns3 = [reply(use(f"m{i}", "write_file", path="src/a.py", content=same_v1)) for i in range(5)]
+        turns3.append(reply(text("BRIEF t1 | uncommitted | PASS\nDID: broken import dedupe")))
+        orig_import = _importlib.import_module
+        guard_imports = [0]
+        imports_after_first = [0]
+
+        def _broken_guards(name: str, package=None):
+            if name == "jbi.guards":
+                guard_imports[0] += 1
+                raise ModuleNotFoundError("no jbi.guards")
+            return orig_import(name, package)
+
+        class _CountAfterFirstScript(Script):
+            def __call__(self, payload: dict) -> dict:
+                if len(self.payloads) == 1:
+                    imports_after_first[0] = guard_imports[0]
+                return super().__call__(payload)
+
+        transport3 = _CountAfterFirstScript(*turns3)
+        harness3 = _FakeToolsHarness(
+            workdir=self.repo,
+            model="m",
+            task_id="t1",
+            tracking=self.tr,
+            owns=("src",),
+            transport=transport3,
+            on_progress=progress3.append,
+            sleep=lambda _: None,
+        )
+        with mock.patch.object(_importlib, "import_module", side_effect=_broken_guards):
+            res3 = harness3.run("broken import dedupe")
+        self.assertEqual(res3.exit_code, 0, res3.final_text)
+        self.assertEqual(harness3._quality_checks, 0)
+        self.assertGreater(imports_after_first[0], 0)
+        self.assertEqual(guard_imports[0], imports_after_first[0])
+        err_lines3 = [ln for ln in progress3 if "inline_quality" in ln]
+        self.assertEqual(len(err_lines3), 1, err_lines3)
+        self.assertIn("ModuleNotFoundError", err_lines3[0])
+
 
 if __name__ == "__main__":
     unittest.main()

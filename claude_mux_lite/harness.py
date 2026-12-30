@@ -83,6 +83,7 @@ INLINE_QUALITY_MAX_LINES = 4000
 INLINE_QUALITY_MAX_CHECKS = 40
 INLINE_QUALITY_MAX_FINDING_LINES = 8
 INLINE_QUALITY_MAX_FINDING_CHARS = 1200
+INLINE_QUALITY_MAX_ERROR_LINES = 3
 COMPACT_PROMPT = (
     "Create a factual technical checkpoint of the work completed in the turns above so execution can continue "
     "cleanly after context compaction without re-reading unchanged files.\n"
@@ -2005,6 +2006,9 @@ class ToolExecutor:
         self._quality_lock = threading.RLock()
         self._quality_checks = 0
         self._quality_checked: dict[str, bytes] = {}
+        self._quality_errors = 0
+        self._quality_last_error = ""
+        self._quality_summary_emitted = False
 
     def _finish(self, result: HarnessResult) -> HarnessResult:
         """Accept only valid owned private commits. Destroy all other private Git operations."""
@@ -2016,6 +2020,7 @@ class ToolExecutor:
         except Exception as exc:
             error = f"ERROR: private Git publication refused: {redact(str(exc), self._secrets)}"
         finally:
+            self._emit_quality_error_summary()
             self._private_git.__exit__()
             self._finalized = True
             shutil.rmtree(self._shell_root, ignore_errors=True)
@@ -2037,7 +2042,14 @@ class ToolExecutor:
         return lock
 
     def _report_quality_error(self, raw_path: Any, exc: Exception) -> None:
-        """Write one clean, redacted progress line when an inline quality check fails."""
+        """Count inline quality errors and emit at most `INLINE_QUALITY_MAX_ERROR_LINES` lines per session."""
+        err_name = type(exc).__name__
+        with self._get_quality_lock():
+            count = getattr(self, "_quality_errors", 0) + 1
+            self._quality_errors = count
+            self._quality_last_error = err_name
+            if count > INLINE_QUALITY_MAX_ERROR_LINES:
+                return
         progress = getattr(self, "on_progress", None)
         if progress is None:
             return
@@ -2046,7 +2058,35 @@ class ToolExecutor:
         file_raw = str(raw_path if raw_path is not None else "?")
         clean_task = " ".join(re.sub(r"[\x00-\x1f\x7f\x85\u2028\u2029]+", " ", redact(task_raw, secrets)).split()) or "?"
         clean_file = " ".join(re.sub(r"[\x00-\x1f\x7f\x85\u2028\u2029]+", " ", redact(file_raw, secrets)).split()) or "?"
-        line = f"[jbi.lite] task={clean_task} inline_quality error={type(exc).__name__} file={clean_file[:200]}"
+        clean_err = " ".join(re.sub(r"[\x00-\x1f\x7f\x85\u2028\u2029]+", " ", redact(err_name, secrets)).split()) or "Exception"
+        line = f"[jbi.lite] task={clean_task} inline_quality error={clean_err[:80]} file={clean_file[:200]}"
+        try:
+            progress(line)
+        except Exception:
+            pass
+
+    def _emit_quality_error_summary(self) -> None:
+        """Emit one session-end summary line when inline quality errors exceeded the line cap."""
+        if getattr(self, "_quality_errors", 0) <= INLINE_QUALITY_MAX_ERROR_LINES:
+            return
+        with self._get_quality_lock():
+            count = getattr(self, "_quality_errors", 0)
+            if count <= INLINE_QUALITY_MAX_ERROR_LINES or getattr(self, "_quality_summary_emitted", False):
+                return
+            self._quality_summary_emitted = True
+            last_error = str(getattr(self, "_quality_last_error", "") or "Exception")
+        progress = getattr(self, "on_progress", None)
+        if progress is None:
+            return
+        secrets = getattr(self, "_secrets", ())
+        task_raw = str(getattr(self, "task_id", "") or "?")
+        clean_task = " ".join(re.sub(r"[\x00-\x1f\x7f\x85\u2028\u2029]+", " ", redact(task_raw, secrets)).split()) or "?"
+        clean_err = " ".join(re.sub(r"[\x00-\x1f\x7f\x85\u2028\u2029]+", " ", redact(last_error, secrets)).split()) or "Exception"
+        suppressed = count - INLINE_QUALITY_MAX_ERROR_LINES
+        line = (
+            f"[jbi.lite] task={clean_task} inline_quality "
+            f"errors={count} suppressed={suppressed} last_error={clean_err[:80]}"
+        )
         try:
             progress(line)
         except Exception:
@@ -2097,8 +2137,13 @@ class ToolExecutor:
             return None
         if not (_path_declared(rel, owns) or path_matches(rel, owns)):
             return None
-        if importlib.import_module("jbi.guards")._is_test_source(rel):
-            return None
+        checked = self.__dict__.get("_quality_checked")
+        if not (checked and rel in checked):
+            try:
+                if importlib.import_module("jbi.guards")._is_test_source(rel):
+                    return None
+            except Exception:
+                return (target, rel)
         return (target, rel)
 
     def _store_quality_digest(self, target: Path, rel: str, digest: bytes, checked: dict[str, bytes]) -> None:
@@ -2122,29 +2167,35 @@ class ToolExecutor:
         digest = hashlib.sha256(text.encode("utf-8")).digest()
         if checked.get(rel) == digest:
             return ""
-        guards = importlib.import_module("jbi.guards")
-        secrets = getattr(self, "_secrets", ())
-        used_redact = False
+        try:
+            guards = importlib.import_module("jbi.guards")
+            if guards._is_test_source(rel):
+                return ""
+            secrets = getattr(self, "_secrets", ())
+            used_redact = False
 
-        def _redact(value: str) -> str:
-            nonlocal used_redact
-            used_redact = True
-            return redact(value, secrets)
+            def _redact(value: str) -> str:
+                nonlocal used_redact
+                used_redact = True
+                return redact(value, secrets)
 
-        note = guards.check_file_quality_block(
-            self.root,
-            rel,
-            max_lines=INLINE_QUALITY_MAX_FINDING_LINES,
-            max_chars=INLINE_QUALITY_MAX_FINDING_CHARS,
-            redact_fn=_redact if secrets else None,
-        )
-        if note and secrets and not used_redact:
-            note = redact(note, secrets)
-        bound = _bound_inline_quality_block(
-            note,
-            INLINE_QUALITY_MAX_FINDING_LINES,
-            INLINE_QUALITY_MAX_FINDING_CHARS,
-        ) if note else ""
+            note = guards.check_file_quality_block(
+                self.root,
+                rel,
+                max_lines=INLINE_QUALITY_MAX_FINDING_LINES,
+                max_chars=INLINE_QUALITY_MAX_FINDING_CHARS,
+                redact_fn=_redact if secrets else None,
+            )
+            if note and secrets and not used_redact:
+                note = redact(note, secrets)
+            bound = _bound_inline_quality_block(
+                note,
+                INLINE_QUALITY_MAX_FINDING_LINES,
+                INLINE_QUALITY_MAX_FINDING_CHARS,
+            ) if note else ""
+        except Exception:
+            self._store_quality_digest(target, rel, digest, checked)
+            raise
         self._store_quality_digest(target, rel, digest, checked)
         self._quality_checks = getattr(self, "_quality_checks", 0) + 1
         return bound
