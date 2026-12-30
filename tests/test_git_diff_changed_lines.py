@@ -162,6 +162,22 @@ class GitDiffChangedLinesTest(unittest.TestCase):
             ],
         )
 
+    def test_build_shared_diff_block_ignores_repo_external_diff(self) -> None:
+        from jbi import briefs
+
+        base_sha = _git(self.repo, "rev-parse", "HEAD").strip()
+        self._edit("def f():\n    return 2\n")
+        _git(self.repo, "add", "app.py")
+        _git(self.repo, "commit", "-q", "-m", "edit")
+        _git(self.repo, "config", "diff.external", "/bin/false")
+        try:
+            block = briefs.build_shared_diff_block(self.repo, base_sha)
+        finally:
+            _git(self.repo, "config", "--unset", "diff.external")
+        self.assertIn("### Diff Stat", block)
+        self.assertIn("### Diff\n", block)
+        self.assertIn("+    return 2", block)
+
 
 if __name__ == "__main__":
     unittest.main()

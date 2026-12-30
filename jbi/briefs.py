@@ -15,12 +15,11 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import guards
+from . import guards, worktrees as wt
 
 # A task stores at most 100 findings. A cut one never gets a repair, so the next review fails on it again
 # (2026-12-25: S03-B4a and S04-B3b lost attempts to findings that a brief had cut).
@@ -261,17 +260,16 @@ def build_shared_diff_block(
     *,
     max_chars: int = SHARED_DIFF_MAX_CHARS,
 ) -> str:
-    """Compute a deterministic, task-shared diff block (stat + compact diff, capped at max_chars)."""
+    """Compute a deterministic, task-shared diff block through `wt.git` (stat + compact diff, capped at max_chars)."""
     if worktree is None or not base_ref or not (Path(worktree) / ".git").exists():
         return ""
     wt_path = Path(worktree)
 
     def _git(*args: str) -> str:
-        proc = subprocess.run(
-            ["git", "-C", str(wt_path), *args],
-            capture_output=True, text=True, stdin=subprocess.DEVNULL, check=False,
-        )
-        return proc.stdout if proc.returncode == 0 else ""
+        try:
+            return wt.git(wt_path, *args)
+        except wt.GitError:
+            return ""
 
     stat = _git("diff", "--stat", f"{base_ref}..HEAD").strip()
     diff = _git("diff", "--no-color", "-U3", f"{base_ref}..HEAD").strip()
