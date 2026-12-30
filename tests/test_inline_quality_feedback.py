@@ -409,6 +409,52 @@ class InlineQualityFeedbackTests(unittest.TestCase):
         with mock.patch.object(guards, "check_code_quality", side_effect=RuntimeError("guard boom")):
             self.assertEqual(guards.check_file_quality_block(self.repo, "src/a.py"), "")
 
+    def test_redacted_block_never_exceeds_8_lines_and_1200_chars(self) -> None:
+        one_huge = _complex_py_func("huge_" + ("z" * 1300), branches=17)
+        eight_near_cap = "\n".join(
+            _complex_py_func(f"fn_{i}_" + ("x" * 11), branches=17)
+            for i in range(8)
+        )
+        env = {"CLAUDE_MUX_API_KEY": "zzzz", "CLAUDE_MUX_HEADERS": '{"X-H": "Hint"}'}
+        with mock.patch.dict(os.environ, env, clear=False):
+            result, transport = self._run(
+                reply(use("u1", "write_file", path="src/red_huge.py", content=one_huge)),
+                reply(use("u2", "write_file", path="src/red_eight.py", content=eight_near_cap)),
+                reply(text("BRIEF t1 | uncommitted | PASS\nDID: redacted")),
+            )
+        self.assertEqual(result.exit_code, 0, result.final_text)
+
+        res1 = self._turn_results(transport, 1)[0]
+        block1 = self._appended_block(res1["content"], f"OK: wrote {len(one_huge)} chars to src/red_huge.py")
+        self.assertEqual(len(block1.splitlines()), 1, block1)
+        self.assertLessEqual(len(block1), 1200)
+        self.assertIn("[redacted]", block1)
+        self.assertNotIn("zzzz", block1)
+        self.assertNotIn("Hint", block1)
+
+        res2 = self._turn_results(transport, 2)[0]
+        block2 = self._appended_block(res2["content"], f"OK: wrote {len(eight_near_cap)} chars to src/red_eight.py")
+        lines2 = block2.splitlines()
+        self.assertTrue(1 <= len(lines2) <= 8, block2)
+        self.assertLessEqual(len(block2), 1200)
+        self.assertIn("[redacted]", block2)
+        self.assertNotIn("Hint", block2)
+        for ln in lines2:
+            self.assertTrue(ln.startswith("[quality:max-cyclomatic-complexity] src/red_eight.py:"), ln)
+
+        fake_lines = "\n".join(f"[quality:code-quality] src/a.py:{i}: zzzz" for i in range(1, 10))
+        with mock.patch.dict(os.environ, env, clear=False):
+            with mock.patch.object(guards, "check_file_quality_block", return_value=fake_lines):
+                result3, transport3 = self._run(
+                    reply(use("u3", "write_file", path="src/a.py", content="x = 1\n")),
+                    reply(text("BRIEF t1 | uncommitted | PASS\nDID: mocked")),
+                )
+        self.assertEqual(result3.exit_code, 0)
+        block3 = self._appended_block(self._turn_results(transport3, 1)[0]["content"], "OK: wrote 6 chars to src/a.py")
+        self.assertEqual(len(block3.splitlines()), 8, block3)
+        self.assertLessEqual(len(block3), 1200)
+        self.assertNotIn("zzzz", block3)
+
 
 if __name__ == "__main__":
     unittest.main()

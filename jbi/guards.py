@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 from . import worktrees as wt
 
@@ -677,14 +677,35 @@ def check_code_quality(
     return findings
 
 
+def _cap_inline_line(
+    line: str,
+    raw_prefix: str,
+    raw_tail: str,
+    max_chars: int,
+    redact_fn: Callable[[str], str] | None,
+) -> str:
+    """Trim one already-redacted finding line to at most `max_chars` characters."""
+    try:
+        red_prefix = redact_fn(raw_prefix) if redact_fn is not None else raw_prefix
+        red_tail = redact_fn(raw_tail) if redact_fn is not None else raw_tail
+        keep_tail = f"...{red_tail}"
+        head_len = max_chars - len(keep_tail)
+        if line.startswith(red_prefix) and line.endswith(red_tail) and head_len > len(red_prefix):
+            return line[:head_len] + keep_tail
+        return line[:max_chars]
+    except Exception:
+        return line[:max_chars]
+
+
 def check_file_quality_block(
     worktree: Path,
     rel: str,
     *,
     max_lines: int = 8,
     max_chars: int = 1200,
+    redact_fn: Callable[[str], str] | None = None,
 ) -> str:
-    """Run `check_code_quality` on one file and format bounded inline finding lines, returning '' on any error."""
+    """Run `check_code_quality` on one file, redact before capping, and return '' on any error."""
     try:
         if max_lines <= 0 or max_chars <= 0:
             return ""
@@ -714,14 +735,16 @@ def check_file_quality_block(
                 ((r, h) for pat, r, h in rules if re.search(pat, detail)),
                 ("code-quality", "fix this quality guard finding"),
             )
-            line = f"[quality:{rule}] {loc}: {detail}. Hint: {hint}."
+            raw_prefix = f"[quality:{rule}] {loc}: "
+            raw_tail = f" Hint: {hint}."
+            line = f"{raw_prefix}{detail}.{raw_tail}"
+            if redact_fn is not None:
+                line = redact_fn(line)
             sep = 1 if lines else 0
             if used + sep + len(line) > max_chars:
                 if lines:
                     break
-                prefix, suffix = f"[quality:{rule}] {loc}: ", f"... Hint: {hint}."
-                room = max_chars - len(prefix) - len(suffix)
-                line = (prefix + detail[:room] + suffix) if room >= 1 else line[:max_chars]
+                line = _cap_inline_line(line, raw_prefix, raw_tail, max_chars, redact_fn)
             lines.append(line)
             used += sep + len(line)
         return "\n".join(lines)

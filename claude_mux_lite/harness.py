@@ -162,6 +162,28 @@ def _format_fence_detail(
     return detail
 
 
+def _bound_inline_quality_block(note: str, max_lines: int, max_chars: int) -> str:
+    """Cap a formatted inline quality block at `max_lines` lines and `max_chars` characters."""
+    try:
+        if not note or max_lines <= 0 or max_chars <= 0:
+            return ""
+        kept: list[str] = []
+        used = 0
+        for line in note.splitlines():
+            if len(kept) >= max_lines:
+                break
+            sep = 1 if kept else 0
+            if used + sep + len(line) > max_chars:
+                if kept:
+                    break
+                line = line[:max_chars]
+            kept.append(line)
+            used += sep + len(line)
+        return "\n".join(kept)
+    except Exception:
+        return ""
+
+
 def _value_chars(obj: Any) -> int:
     if isinstance(obj, str):
         return len(obj)
@@ -2079,13 +2101,30 @@ class ToolExecutor:
             checked[rel] = digest
             self._quality_checks = checks + 1
             guards = importlib.import_module("jbi.guards")
+            secrets = getattr(self, "_secrets", ())
+            used_redact = False
+
+            def _redact(value: str) -> str:
+                nonlocal used_redact
+                used_redact = True
+                return redact(value, secrets)
+
             note = guards.check_file_quality_block(
                 self.root,
                 rel,
                 max_lines=INLINE_QUALITY_MAX_FINDING_LINES,
                 max_chars=INLINE_QUALITY_MAX_FINDING_CHARS,
+                redact_fn=_redact if secrets else None,
             )
-            return redact(note, getattr(self, "_secrets", ())) if note else ""
+            if not note:
+                return ""
+            if secrets and not used_redact:
+                note = redact(note, secrets)
+            return _bound_inline_quality_block(
+                note,
+                INLINE_QUALITY_MAX_FINDING_LINES,
+                INLINE_QUALITY_MAX_FINDING_CHARS,
+            )
         except Exception:
             return ""
 
