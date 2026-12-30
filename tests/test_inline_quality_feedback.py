@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from claude_mux_lite.harness import LiteHarness
+from claude_mux_lite.harness import BashGuard, LiteHarness
 from jbi import guards
 from tests.test_claude_mux_lite import FakeTracking, Script, reply, text, use
 
@@ -298,27 +298,44 @@ class InlineQualityFeedbackTests(unittest.TestCase):
 
     def test_unowned_file_reads_file_and_bash_get_no_block(self) -> None:
         bad = _long_py_func("too_long", 199)
+        owns = ("src/alpha.py", "src/from_bash.py")
+        reads = ("src/alpha.helpers.py",)
         with mock.patch.object(guards, "check_code_quality", wraps=guards.check_code_quality) as spy:
             result, transport = self._run(
-                reply(use("u1", "write_file", path="src/a.py", content=bad)),
+                reply(use("u1", "write_file", path="src/alpha.py", content=bad)),
                 reply(use("u2", "write_file", path="other/outside.py", content=bad)),
-                reply(use("u3", "write_file", path="src/readonly.py", content=bad)),
+                reply(use("u3", "write_file", path="src/alpha.helpers.py", content=bad)),
                 reply(use("u4", "bash", command="WRITE:src/from_bash.py:1")),
                 reply(text("BRIEF t1 | uncommitted | PASS\nDID: scope")),
-                owns=("src/a.py", "src/from_bash.py"),
-                reads=("src/readonly.py",),
+                owns=owns,
+                reads=reads,
             )
         self.assertEqual(result.exit_code, 0)
         self.assertEqual(spy.call_count, 1)
-        self.assertEqual(list(spy.call_args_list[0].args[1]), ["src/a.py"])
+        self.assertEqual(list(spy.call_args_list[0].args[1]), ["src/alpha.py"])
         res1 = self._turn_results(transport, 1)[0]
-        self.assertIn("[quality:max-function-lines]", self._appended_block(res1["content"], f"OK: wrote {len(bad)} chars to src/a.py"))
+        self.assertIn("[quality:max-function-lines]", self._appended_block(res1["content"], f"OK: wrote {len(bad)} chars to src/alpha.py"))
         res2 = self._turn_results(transport, 2)[0]
         self.assertEqual(res2["content"], f"OK: wrote {len(bad)} chars to other/outside.py")
         res3 = self._turn_results(transport, 3)[0]
-        self.assertEqual(res3["content"], f"OK: wrote {len(bad)} chars to src/readonly.py")
+        self.assertEqual(res3["content"], f"OK: wrote {len(bad)} chars to src/alpha.helpers.py")
         res4 = self._turn_results(transport, 4)[0]
         self.assertEqual(res4["content"], "[exit_code=0]\nok")
+
+        # Confirm the reads path really depends on BashGuard.is_read_only: turning it off checks the companion.
+        with mock.patch.object(BashGuard, "is_read_only", return_value=False):
+            with mock.patch.object(guards, "check_code_quality", wraps=guards.check_code_quality) as off_spy:
+                off_result, off_transport = self._run(
+                    reply(use("u5", "write_file", path="src/alpha.helpers.py", content=bad)),
+                    reply(text("BRIEF t1 | uncommitted | PASS\nDID: guard off")),
+                    owns=owns,
+                    reads=reads,
+                )
+        self.assertEqual(off_result.exit_code, 0)
+        self.assertEqual(off_spy.call_count, 1)
+        self.assertEqual(list(off_spy.call_args_list[0].args[1]), ["src/alpha.helpers.py"])
+        res5 = self._turn_results(off_transport, 1)[0]
+        self.assertIn("[quality:max-function-lines]", self._appended_block(res5["content"], f"OK: wrote {len(bad)} chars to src/alpha.helpers.py"))
 
     def test_block_names_rule_file_line_and_hint_across_rules(self) -> None:
         ts_bad = (
