@@ -5650,7 +5650,9 @@ class Supervisor:
         is reused unless it failed previously (or is `security` and the fix delta
         touched tier-2 paths, or is `test-audit` and the fix delta touched test files).
         `review-cascade` runs in delta mode against `gate_base_commit..HEAD` when it
-        already passed at `gate_base_commit`.
+        already passed at `gate_base_commit`, and re-runs on the same commit when
+        `methodology-audit` folds into it while an earlier methodology failure or open
+        finding remains unresolved.
 
         The `task.stage` commit writes `stages`, `passed_gates`, `failed_gates`, and
         `open_review_findings` atomically, or skips all of them together when the task
@@ -5743,6 +5745,17 @@ class Supervisor:
             if self._delta_changed_files(worktree, gate_base) is None:
                 delta_touches_tier2 = True
 
+        folded_needs_review = False
+        if folded_methodology and smart_retry and head_rev and head_rev == gate_base:
+            if rigor.METHODOLOGY_AUDIT_STAGE in prev_failed:
+                folded_needs_review = True
+            else:
+                raw_open_pre = self.store.read(f"/plan/tasks/{tid}/open_review_findings")
+                prior_open_pre = _read_open_review_findings(
+                    raw_open_pre if isinstance(raw_open_pre, Mapping) else task.get("open_review_findings")
+                )
+                folded_needs_review = rigor.METHODOLOGY_AUDIT_STAGE in prior_open_pre
+
         run_stages: list[rigor.Stage] = []
         delta_for: dict[str, str | None] = {}
         prior_for: dict[str, list[str] | None] = {}
@@ -5750,7 +5763,12 @@ class Supervisor:
         for stage in stages:
             if stage.name in host_results:
                 continue
-            if smart_retry and stage.name not in prev_failed and prev_passed.get(stage.name) == gate_base:
+            if (
+                smart_retry
+                and stage.name not in prev_failed
+                and prev_passed.get(stage.name) == gate_base
+                and not (folded_needs_review and stage.name == rigor.REVIEW_CASCADE_STAGE)
+            ):
                 if head_rev and head_rev == gate_base:
                     reused[stage.name] = f"reused from {gate_base[:9]} (same commit)"
                 elif stage.name == rigor.REVIEW_CASCADE_STAGE:
@@ -5895,10 +5913,11 @@ class Supervisor:
                 )
                 gate_outcomes[s.name] = ("verdict" if is_real else "non_verdict", s_detail)
         if folded_methodology and not mech_failed:
+            rev_ran = rigor.REVIEW_CASCADE_STAGE in results
             rev_status = (gate_outcomes.get(rigor.REVIEW_CASCADE_STAGE) or ("non_verdict", ""))[0]
             gate_outcomes[rigor.METHODOLOGY_AUDIT_STAGE] = (
                 ("passed", "")
-                if (passed or rev_status in ("passed", "verdict"))
+                if (rev_ran and (passed or rev_status in ("passed", "verdict")))
                 else ("non_verdict", "")
             )
 

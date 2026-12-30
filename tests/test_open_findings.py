@@ -1616,3 +1616,81 @@ def test_pause_after_gate_join_never_commits_split_open_findings(tmp_path: Path)
     finally:
         store.close()
         sup.tracking.close()
+
+
+def test_folded_methodology_on_same_commit_reruns_review_cascade_instead_of_reusing_pre_fold_pass(tmp_path: Path) -> None:
+    """Finding 3: clearing tier-2 metadata on an unchanged HEAD reruns folded review-cascade instead of clearing M1 with 0 calls."""
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    task_doc = {
+        "id": "T1",
+        "title": "T1",
+        "goal": "Fix app",
+        "deps": [],
+        "owns": ["src/**"],
+        "acceptance": "true",
+        "tier": 2,
+    }
+    sup, store = _make_supervisor(tmp_path, repo, [task_doc], rigor_level="high", name="fold-same-head")
+    try:
+        tree = wt.create_worktree(repo, "T1", "develop", sup.run_dir / "worktrees")
+        (tree / "src").mkdir(parents=True, exist_ok=True)
+        (tree / "src" / "app.ts").write_text("export const v = 1;\n", encoding="utf-8")
+        (tree / "src" / "app.spec.ts").write_text("export const s = 1;\n", encoding="utf-8")
+        head1 = wt.commit_all(tree, "round 1 commit")
+        assert head1
+        sup._task_update("T1", commit=head1)
+
+        m1 = "HIGH: M1 missing contract check in src/app.ts:4"
+
+        def round1_gates(_task, stage, _wt, _findings, **kw):
+            if stage.name == rigor.METHODOLOGY_AUDIT_STAGE:
+                return False, m1, "m-meth"
+            return True, "ok", "m-other"
+
+        sup._agent_stage = round1_gates
+        ok1, _d1, _m1 = sup._parallel_gate_fanout(store.read("/plan/tasks/T1"), "high", tree, [])
+        assert ok1 is False
+        assert store.read("/plan/tasks/T1/gate_base_commit") == head1
+        assert store.read("/plan/tasks/T1/passed_gates")[rigor.REVIEW_CASCADE_STAGE] == head1
+        assert store.read("/plan/tasks/T1/failed_gates") == [rigor.METHODOLOGY_AUDIT_STAGE]
+        assert store.read("/plan/tasks/T1/open_review_findings") == {rigor.METHODOLOGY_AUDIT_STAGE: [m1]}
+        round1_snap = dict(store.read("/plan/tasks/T1"))
+
+        # Clear tier-2 metadata on unchanged HEAD == gate_base: methodology-audit now folds into review-cascade.
+        sup._task_update("T1", tier=None)
+        called_outage: list[tuple[str, bool]] = []
+
+        def round2_outage(_task, stage, _wt, _findings, **kw):
+            called_outage.append((stage.name, bool(sup._folded_methodology.get("T1"))))
+            return False, "no valid receipt (exit 1, timeout)", "m-rev"
+
+        sup._agent_stage = round2_outage
+        ok2, _d2, _m2 = sup._parallel_gate_fanout(store.read("/plan/tasks/T1"), "high", tree, [])
+        assert ok2 is False
+        assert called_outage == [(rigor.REVIEW_CASCADE_STAGE, True)]
+        assert store.read("/plan/tasks/T1/open_review_findings") == {rigor.METHODOLOGY_AUDIT_STAGE: [m1]}
+
+        # Restore Round 1 state with tier=None on unchanged HEAD: when folded review-cascade runs and passes, M1 clears.
+        sup._task_update(
+            "T1",
+            tier=None,
+            gate_base_commit=round1_snap["gate_base_commit"],
+            passed_gates=round1_snap["passed_gates"],
+            failed_gates=round1_snap["failed_gates"],
+            stages=round1_snap["stages"],
+            open_review_findings=round1_snap["open_review_findings"],
+        )
+        called_pass: list[tuple[str, bool]] = []
+
+        def round2_pass(_task, stage, _wt, _findings, **kw):
+            called_pass.append((stage.name, bool(sup._folded_methodology.get("T1"))))
+            return True, "ok", "m-rev"
+
+        sup._agent_stage = round2_pass
+        ok3, _d3, _m3 = sup._parallel_gate_fanout(store.read("/plan/tasks/T1"), "high", tree, [])
+        assert ok3 is True
+        assert called_pass == [(rigor.REVIEW_CASCADE_STAGE, True)]
+        assert store.read("/plan/tasks/T1/open_review_findings") == {}
+    finally:
+        store.close()
+        sup.tracking.close()
