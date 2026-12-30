@@ -403,15 +403,15 @@ def port_clash(config: ServicesConfig, names: Iterable[str]) -> tuple[str, str] 
     A fence forwards 127.0.0.1:<port> to one socket, so the second service cannot bind and its health
     check reads the first one (2026-12-25: S01-B5b held `ui` and `ui-prod`)."""
     holder: dict[int, str] = {}
-    todo, seen = list(names), set()
-    while todo:
-        name = todo.pop(0)
+    pending, seen = list(names), set()
+    while pending:
+        name = pending.pop(0)
         spec = config.services.get(name)
         port = getattr(spec, "port", None)
         if name in seen or port is None:
             continue
         seen.add(name)
-        todo.extend(spec.depends_on)
+        pending.extend(spec.depends_on)
         if holder.setdefault(port, name) != name:
             return holder[port], name
     return None

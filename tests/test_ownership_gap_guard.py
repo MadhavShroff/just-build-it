@@ -266,11 +266,14 @@ class OwnershipGapSupervisorTest(RunFixture):
         self.assertEqual(conflicts, [("src/Held.tsx", "r-peer:P1")])
 
     def test_parallel_gate_out_of_scope_pauses_without_retrying_implement(self):
-        sup = self.make([make_task("a", owns=["tests/**"])], rigor="high")
+        # Commits 4652af6/662ef8a run methodology-audit as a separate LLM gate for tier-2 tasks,
+        # and commit f957345 runs diagnosis first unless diagnoses are used up (as in line 194).
+        sup = self.make([{**make_task("a", owns=["tests/**"]), "tier": 2}], rigor="high")
+        sup._task_update("a", diagnosis={"count": 99})
         calls: list[str] = []
         original = sup._agent_stage
 
-        def fake_agent_stage(task_, stage, worktree, findings, *, discard=True, forced_choice=None, delta_from=None):
+        def fake_agent_stage(task_, stage, worktree, findings, *, discard=True, forced_choice=None, delta_from=None, **kw):
             calls.append(stage.name)
             if stage.name == "methodology-audit":
                 return (
@@ -279,7 +282,7 @@ class OwnershipGapSupervisorTest(RunFixture):
                     "test-model",
                 )
             return original(task_, stage, worktree, findings, discard=discard,
-                            forced_choice=forced_choice, delta_from=delta_from)
+                            forced_choice=forced_choice, delta_from=delta_from, **kw)
 
         sup._agent_stage = fake_agent_stage
         sup.start_execution()

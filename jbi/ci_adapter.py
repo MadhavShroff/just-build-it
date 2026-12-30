@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from . import worktrees as wt
+from . import host_paths, worktrees as wt
 from .protocol import ProtocolError
 
 Runner = Callable[..., subprocess.CompletedProcess]
@@ -572,7 +572,7 @@ def _resolve_evidence_run_log(evidence_ref: Any, *, job_id: Any = None) -> Path 
     if isinstance(job_id, str) and job_id.strip() and job_id.strip().lower() != "unknown":
         clean_job = job_id.strip()
         folder = clean_job if clean_job.startswith("ci-conductor-") else f"ci-conductor-{clean_job}"
-        candidate = Path.home() / ".tangram-dev" / "evidence" / folder / "run.log"
+        candidate = host_paths.ci_evidence_run_log(folder)
         try:
             if candidate.is_file():
                 return candidate

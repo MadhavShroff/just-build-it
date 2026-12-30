@@ -109,7 +109,7 @@ def test_dag_lint_owns_pairing_warnings() -> None:
     }
     findings = dag_lint.owns_pairing_warnings(pii_missing)
     assert len(findings) == 1
-    assert findings[0].code == "L031"
+    assert findings[0].code == "L035"
     assert "deletion-attestation.registry.ts" in findings[0].message
     assert dag_lint.severity(findings[0], 1) == dag_lint.WARNING
     assert dag_lint.severity(findings[0], 2) == dag_lint.WARNING
@@ -129,7 +129,7 @@ def test_dag_lint_owns_pairing_warnings() -> None:
     }
     p02_findings = dag_lint.owns_pairing_warnings(p02_missing)
     assert len(p02_findings) == 1
-    assert p02_findings[0].code == "L031"
+    assert p02_findings[0].code == "L035"
     assert "p02-snapshot-promotion.spec.ts" in p02_findings[0].message
 
     p02_paired = {

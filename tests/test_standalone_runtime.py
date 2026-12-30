@@ -318,10 +318,18 @@ class NeutralDispatch(unittest.TestCase):
         receipt = self.run_dir / "receipt.txt"
         text = briefs.render(task=self.store.read("/plan/tasks/t1"), role="implement", stage="implement",
                              attempt=0, receipt=receipt)
+        # Commits c8f0ca4 and fafb697 keep up to 100 findings / MAX_FINDING_LINES without cutting spec lines.
         changed = briefs.render(task=self.store.read("/plan/tasks/t1"), role="implement", stage="implement",
                                 attempt=1, receipt=receipt, findings=[f"finding {i}" for i in range(120)])
         self.assertTrue(changed.startswith(text.split("# Brief ", 1)[0]))
-        self.assertLessEqual(len(changed.splitlines()), briefs.MAX_LINES)
+        self.assertIn("- finding 99", changed)
+        self.assertNotIn("- finding 100", changed)
+        overflow = briefs.render(
+            task=self.store.read("/plan/tasks/t1"), role="implement", stage="implement",
+            attempt=1, receipt=receipt, findings=[f"finding {i}\ndetail {i}" for i in range(100)],
+        )
+        self.assertTrue(overflow.startswith(text.split("# Brief ", 1)[0]))
+        self.assertIn("more finding lines left out", overflow)
 
     def test_supervisor_lease_is_live_before_real_neutral_execution_and_usage_survives(self):
         from tests.test_lite_process import FakeEndpoint, SECRET, final, write_call

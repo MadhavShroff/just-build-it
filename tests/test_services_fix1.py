@@ -200,11 +200,22 @@ class F1aPreLinkedWorktree(F1Base):
         (repo / "node_modules" / ".jbi-linked-deps").write_text("")
         os.symlink(source / "node_modules" / "pkg", repo / "node_modules" / "pkg")
         os.symlink(os.path.realpath("/var/run/docker.sock"), repo / "node_modules" / "evil")
+        self.assertFalse(wt._prelinked_under_root(repo / "node_modules", source, repo))
+        # With a real file present (not a stale symlink-only dir), link_ignored_deps leaves it unrecorded.
+        (repo / "node_modules" / "real.txt").write_text("x\n")
         with mock.patch.dict(os.environ, {"JBI_DEPS_SOURCE": str(source)}):
             wt.link_ignored_deps(repo, repo)
         doc = sandbox.read_deps_record(repo) or {}
         self.assertEqual(doc.get("marker_dirs", []), [])
         self.assertEqual(sandbox.dependency_bind_args(repo), [])
+        # Commit 37bdb85 self-heals a symlink-only dir by removing the tampered dir (and evil link)
+        # and linking only under the deps source root.
+        (repo / "node_modules" / "real.txt").unlink()
+        with mock.patch.dict(os.environ, {"JBI_DEPS_SOURCE": str(source)}):
+            wt.link_ignored_deps(repo, repo)
+        self.assertFalse(os.path.lexists(repo / "node_modules" / "evil"))
+        nm = str(source / "node_modules")
+        self.assertEqual(sandbox.dependency_bind_args(repo), ["--ro-bind", nm, nm])
 
     def test_a_pre_linked_dir_with_a_link_into_the_worktree_is_recorded(self):
         source, repo = self._setup()
@@ -226,6 +237,9 @@ class F1aPreLinkedWorktree(F1Base):
         source, repo = self._setup()
         (repo / "node_modules").mkdir()
         os.symlink(source / "node_modules" / "pkg", repo / "node_modules" / "pkg")
+        self.assertFalse(wt._prelinked_under_root(repo / "node_modules", source, repo))
+        # Commit 37bdb85 self-heals unmarked symlink-only dirs but never records or deletes a real install.
+        (repo / "node_modules" / "real.txt").write_text("installed\n")
         with mock.patch.dict(os.environ, {"JBI_DEPS_SOURCE": str(source)}):
             wt.link_ignored_deps(repo, repo)
         self.assertEqual(sandbox.dependency_bind_args(repo), [])

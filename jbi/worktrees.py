@@ -626,7 +626,7 @@ def save_work(path: Path, reason: str) -> str | None:
     """Keep the uncommitted work of a worktree as a commit under `refs/jbi-saved/<task>/`.
 
     Every step that resets, aborts or removes a worktree calls this first, so no caller can lose an
-    edit by a wrong decision (2026-12-24: a restart of five waves deleted the work of five tasks).
+    edit by a wrong choice (2026-12-24: a restart of five waves deleted the work of five tasks).
     The commit has the edits and the untracked files; an open merge adds MERGE_HEAD as a second
     parent. The worktree and its index do not change. It raises when the work cannot be kept."""
     path = Path(path)

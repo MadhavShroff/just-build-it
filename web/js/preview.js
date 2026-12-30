@@ -19,22 +19,23 @@ const OWNS_FILE_ETA_SECONDS = 15;
 
 const PIPELINES_BY_RIGOR = {
   vibe: [['implement', 'implement'], ['merge', 'merge']],
-  fast: [['implement', 'implement'], ['merge', 'merge']],
+  'wave-epic': [['implement', 'implement'], ['acceptance', 'acceptance'], ['merge', 'merge']],
+  fast: [['implement', 'implement'], ['acceptance', 'acceptance'], ['review-1', 'review'], ['merge', 'merge']],
   medium: [
     ['implement', 'implement'], ['acceptance', 'acceptance'],
-    ['review-cascade', 'review'], ['review-ds-1', 'review'], ['review-ds-2', 'review'], ['review-ds-3', 'review'],
+    ['review-cascade', 'review'],
     ['merge', 'merge'],
   ],
   high: [
-    ['implement', 'implement'], ['acceptance', 'acceptance'], ['verify', 'verify'],
-    ['review-cascade', 'review'], ['review-ds-1', 'review'], ['review-ds-2', 'review'], ['review-ds-3', 'review'],
-    ['security', 'security'], ['test-audit', 'review'], ['methodology-audit', 'review'], ['dry-run', 'review'],
+    ['implement', 'implement'], ['acceptance', 'acceptance'],
+    ['review-cascade', 'review'], ['security', 'security'],
+    ['test-audit', 'review'], ['methodology-audit', 'review'], ['dry-run', 'review'],
     ['merge', 'merge'],
   ],
   xhigh: [
-    ['implement', 'implement'], ['acceptance', 'acceptance'], ['verify', 'verify'],
-    ['review-cascade', 'review'], ['review-ds-1', 'review'], ['review-ds-2', 'review'], ['review-ds-3', 'review'],
-    ['security', 'security'], ['test-audit', 'review'], ['methodology-audit', 'review'], ['dry-run', 'review'],
+    ['implement', 'implement'], ['acceptance', 'acceptance'],
+    ['review-cascade', 'review'], ['security', 'security'],
+    ['test-audit', 'review'], ['methodology-audit', 'review'], ['dry-run', 'review'],
     ['merge', 'merge'],
   ],
 };

@@ -366,7 +366,8 @@ class Resume(Base):
         self.assertNotIn("resume", start)
         parsed = cli.parse_args(argv[3:])                  # drop: python -m jbi
         self.assertEqual(parsed.command, "resume")
-        self.assertEqual(parsed.run_dir, Path(member["run_dir"]))
+        # Commit 24db8f7 parses resume run_dir as str so `jbi resume all` works.
+        self.assertEqual(parsed.run_dir, member["run_dir"])
         self.assertEqual(parsed.base_path, "/jbi/g/a")
 
     def test_execute_resume_launches_resume_for_every_member(self):

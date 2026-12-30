@@ -201,12 +201,15 @@ class HoldSurvivesRestart(unittest.TestCase):
         tree = wt.restore_worktree(repo, "A", _base, sup.run_dir / "worktrees")
         wt.pin_git_metadata(tree, repo)
         sup._task_lease("A", tree)
+        # Commit f957345 routes to diagnosis first until diagnoses are exhausted.
+        sup._task_update("A", diagnosis={"count": 99})
         sup._open_request("A", 1, ["details"])
         self.assertEqual(store.read("/plan/tasks/A/status"), "request")
         sup._stand_down_task("A")
         self.assertEqual(store.read("/plan/tasks/A/status"), "request")
-        # Even if an older daemon wrote status=paused during stand-down, prepare_resume restores request.
-        sup._task_update("A", status="paused")
+        # Even if an older daemon wrote status=paused during stand-down without closing the open request,
+        # prepare_resume restores request (commit 2026-12-04 made _task_update close stale requests).
+        store.commit("old.standdown", Changes().set("plan", "tasks", "A", "status", "paused"))
         cli.prepare_resume(store, offline=True)
         self.assertEqual(store.read("/plan/tasks/A/status"), "request")
 

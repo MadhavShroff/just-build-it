@@ -42,14 +42,22 @@ def process_start(pid: int) -> str | None:
 
 
 def alive(pid: int, start: str | None = None) -> bool:
-    """True when `pid` exists and, when `start` is known, is the same process as before."""
+    """True when `pid` is live (not a zombie) and, when `start` is known, is the same process as before."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         pass
-    return start is None or process_start(pid) in (None, start)
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    except FileNotFoundError:
+        return False if Path("/proc").is_dir() else True
+    except OSError:
+        return True
+    if fields and fields[0] in ("Z", "X"):
+        return False
+    return start is None or (len(fields) > 19 and fields[19] == start)
 
 
 def _stored_key_env(provider: str | None) -> dict[str, str]:

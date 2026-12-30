@@ -28,6 +28,35 @@ DECISION_RE = re.compile(r"(?<![\w/])decision(?![\w.])", re.IGNORECASE)
 PROVIDER_CLIS = ("claude", "codex", "agy")
 LOCAL_LAND_CALLS = ("fast_forward_main", "squash_merge_tree", "commit_tree")
 
+# The single contracted production constant that names the external host helper directory
+# (ci-conductor evidence logs, cross-run provenance ledger, and external host memguard kill log).
+CONTRACTED_HOST_DIR_CONSTANT = ("jbi/host_paths.py", "HOST_HELPER_DIR", "tangram-dev")
+
+# External helper scripts run in a separate interpreter, never imported by jbi (commit 3516b2d).
+# Only the declared third-party top-level packages are allowed by name, never a whole file or line.
+ALLOWED_HELPER_IMPORTS: dict[str, frozenset[str]] = {
+    "jbi/data/tts_kokoro.py": frozenset({"numpy", "soundfile", "torch", "kokoro"}),
+}
+
+
+def _contracted_constant_line(path: Path, const_name: str) -> int | None:
+    """Return the sole top-level `CONST = <str>` single-line assignment line, or None."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except SyntaxError:
+        return None
+    lines = [
+        node.lineno for node in tree.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == const_name
+        and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+        and node.lineno == node.end_lineno
+    ]
+    return lines[0] if len(lines) == 1 else None
+
 
 def package_files(root: Path) -> list[Path]:
     return sorted((root / "jbi").rglob("*.py"))
@@ -36,12 +65,17 @@ def package_files(root: Path) -> list[Path]:
 def forbidden_references(root: Path) -> list[dict]:
     """Every forbidden text in every package file, comments included."""
     found = []
+    contract_rel, contract_const, contract_term = CONTRACTED_HOST_DIR_CONSTANT
     for path in package_files(root):
         rel = str(path.relative_to(root))
+        allowed_line = _contracted_constant_line(path, contract_const) if rel == contract_rel else None
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             hits = [m.group(0) for m in LITERAL_RE.finditer(line)]
             hits += [m.group(1) for m in WORD_RE.finditer(line)]
             hits += [m.group(0) for m in DECISION_RE.finditer(line)]
+            if number == allowed_line and contract_term in hits:
+                # Exempt only one hit on the named constant assignment; any extra term on that line still fails.
+                hits.remove(contract_term)
             for hit in hits:
                 found.append({"file": rel, "line": number, "term": hit})
     return found
@@ -52,6 +86,7 @@ def scan_imports(root: Path) -> dict:
     imports, third_party = [], []
     for path in package_files(root):
         rel = path.relative_to(root)
+        allowed_third_party = ALLOWED_HELPER_IMPORTS.get(str(rel), frozenset())
         package = list(rel.parts[:-1])
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(rel))
         for node in ast.walk(tree):
@@ -69,7 +104,11 @@ def scan_imports(root: Path) -> dict:
                 record = {"file": str(rel), "line": node.lineno, "module": module}
                 imports.append(record)
                 top = module.split(".")[0]
-                if top not in {"jbi", "claude_mux_lite"} and top not in sys.stdlib_module_names:
+                if (
+                    top not in {"jbi", "claude_mux_lite"}
+                    and top not in sys.stdlib_module_names
+                    and top not in allowed_third_party
+                ):
                     third_party.append(record)
     return {"imports": imports, "third_party": third_party}
 
@@ -170,6 +209,44 @@ class TestStandaloneGuards(unittest.TestCase):
             package.mkdir()
             (package / "a.py").write_text("x = 'decision.answer'\ny = f'/decisions/{n}'\n")
             self.assertEqual(run_scanner("--forbidden", Path(tmp)).returncode, 0)
+
+    def test_contracted_host_dir_rejects_extra_terms_and_other_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "jbi"
+            package.mkdir()
+            (package / "host_paths.py").write_text('HOST_HELPER_DIR = ".tangram-dev"  # board.db\n')
+            run = run_scanner("--forbidden", Path(tmp))
+            self.assertNotEqual(run.returncode, 0)
+            self.assertEqual(json.loads(run.stdout)["forbidden"],
+                             [{"file": "jbi/host_paths.py", "line": 1, "term": "board.db"}])
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "jbi"
+            package.mkdir()
+            (package / "ci_adapter.py").write_text('P = ".tangram-dev"\n')
+            run = run_scanner("--forbidden", Path(tmp))
+            self.assertNotEqual(run.returncode, 0)
+            self.assertEqual(json.loads(run.stdout)["forbidden"],
+                             [{"file": "jbi/ci_adapter.py", "line": 1, "term": "tangram-dev"}])
+
+    def test_helper_import_allowlist_checks_each_package_by_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "jbi" / "data"
+            data.mkdir(parents=True)
+            (data / "tts_kokoro.py").write_text(
+                "import numpy, requests\nimport soundfile\nimport torch\nfrom kokoro import KPipeline\n"
+            )
+            run = run_scanner("--imports", Path(tmp))
+            self.assertNotEqual(run.returncode, 0)
+            self.assertEqual(json.loads(run.stdout)["third_party"],
+                             [{"file": "jbi/data/tts_kokoro.py", "line": 1, "module": "requests"}])
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "jbi"
+            package.mkdir()
+            (package / "other.py").write_text("import numpy\n")
+            run = run_scanner("--imports", Path(tmp))
+            self.assertNotEqual(run.returncode, 0)
+            self.assertEqual(json.loads(run.stdout)["third_party"],
+                             [{"file": "jbi/other.py", "line": 1, "module": "numpy"}])
 
     def test_lanes_has_no_direct_landing_and_supervisor_has_no_local_merge(self):
         # Required missing behavior: ci-conductor lands every merge (SPEC.md).

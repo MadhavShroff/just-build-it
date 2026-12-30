@@ -318,6 +318,7 @@ class Run(unittest.TestCase):
         hooks = Hooks()
         service = FakeCI(self.repo, run_dir / "fake-ci")
         sup = Supervisor(store, hooks, run_dir, self.repo, use_tmux=False, ci_adapter=service.adapter)
+        sup.ci_poll_interval = 0.05
         self.addCleanup(sup.tracking.close)
         self.addCleanup(lambda: (sup.stop("kill"), hooks.stopped_event.wait(20)))
         return sup, store, hooks
@@ -350,9 +351,16 @@ class Run(unittest.TestCase):
         wt.git(self.repo, "update-ref", "-d", f"refs/heads/jbi/{tid}", check=False)
         refs = wt.git(self.repo, "for-each-ref", "--format=%(refname)", "refs/heads/jbi-parked/", check=False)
         matches = [ref for ref in refs.splitlines() if ref.startswith(f"refs/heads/jbi-parked/{tid}-")]
-        self.assertEqual(len(matches), 1, matches)
-        wt.git(self.repo, "update-ref", f"refs/heads/jbi/{tid}", matches[0])
-        wt.git(self.repo, "update-ref", "-d", matches[0])
+        # Commit e042259 deletes parked branches after merge; pin cached commits under a test ref so
+        # later hit arms keep them reachable until an unknown-input arm explicitly prunes them.
+        self.assertEqual(matches, [], matches)
+        cache_path = run_dir / taskkey.CACHE_NAME
+        if cache_path.exists():
+            entries = json.loads(cache_path.read_text())
+            for idx, entry in enumerate(entries.values()):
+                commit = entry.get("commit")
+                if commit and wt.git(self.repo, "cat-file", "-t", commit, check=False) == "commit":
+                    wt.git(self.repo, "update-ref", f"refs/jbi-test-keep/{tid}-{idx}", commit)
 
 
 class HitStillGates(Run):
@@ -365,17 +373,34 @@ class HitStillGates(Run):
     """
 
     def test_6_1_and_6_5_a_hit_reuses_the_work_and_runs_every_gate(self):
-        log = self.tmp / "accept.log"
-        acceptance = f"echo ran >> {log}; true"
+        # Commit 5416174 isolates acceptance inside bwrap (--tmpfs /tmp), so prove real execution
+        # through a unique stdout token captured by the real runner plus a pass-through call counter.
+        acceptance = "echo ACCEPT_RAN_PROOF; true"
+        accept_outputs: list[str] = []
+
+        def observe_acceptance(sup):
+            real = sup._run_acceptance_command
+
+            def wrapped(task_doc, worktree):
+                ok, detail = real(task_doc, worktree)
+                accept_outputs.append(detail)
+                return ok, detail
+
+            sup._run_acceptance_command = wrapped
+
         sup, store, hooks = self.supervisor([task("a", acceptance=acceptance)], rigor_name="medium")
+        observe_acceptance(sup)
         self.merged(sup, hooks, store)
-        self.assertEqual(log.read_text().count("ran"), 1, "the first run skipped acceptance")
+        self.assertEqual(len(accept_outputs), 1, "the first run skipped acceptance")
+        self.assertIn("ACCEPT_RAN_PROOF", accept_outputs[0])
+        self.assertIn("ACCEPT_RAN_PROOF", store.read("/plan/tasks/a/stages")["acceptance"]["detail"])
         first_sha = wt.head(self.repo, "main")
         self.drop_worktree(self.tmp / "run-1")
 
         warm = self.tmp / "run-1"
         sup2, store2, hooks2 = self.supervisor([task("b", acceptance=acceptance)], rigor_name="medium",
                                                share=warm)
+        observe_acceptance(sup2)
         self.merged(sup2, hooks2, store2, "b")
         # The implement stage read the cache: no agent session ran for it.
         self.assertIsNone(store2.read("/sessions/s-b-implement-1/status"),
@@ -392,8 +417,10 @@ class HitStillGates(Run):
         self.assertIn(key[:12], hits[0], "the hit record does not name its key (4.3)")
         self.assertIn(entry[key]["run"], hits[0], "the hit record does not name the reused run (4.3)")
         # 4.2 and 6.5: the acceptance command ran a second time, and the merge landed.
-        self.assertEqual(log.read_text().count("ran"), 2,
+        self.assertEqual(len(accept_outputs), 2,
                          "a cache hit skipped the acceptance command")
+        self.assertIn("ACCEPT_RAN_PROOF", accept_outputs[1])
+        self.assertIn("ACCEPT_RAN_PROOF", store2.read("/plan/tasks/b/stages")["acceptance"]["detail"])
         self.assertEqual(store2.read("/plan/tasks/b/stages")["acceptance"]["status"], "passed")
         self.assertEqual(store2.read("/plan/tasks/b/stages")["merge"]["status"], "passed")
         self.assertNotEqual(wt.head(self.repo, "main"), first_sha, "a cache hit skipped the merge")

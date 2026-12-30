@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import time
 from unittest.mock import MagicMock
 
 import pytest
@@ -105,7 +106,7 @@ def test_provider_pause_stacks_awaiting_review_skips_agy_and_auto_resumes(tmp_pa
 
     store = Store(run_dir / "run.db", state)
     mono = [100.0]
-    wall = [1_798_000_000.0]
+    wall = [float(int(time.time()))]
     sup = Supervisor(store, _NoopHooks(), run_dir, repo, use_tmux=False)
     sup.cooldowns = models.ProviderCooldowns(clock=lambda: mono[0], wall_clock=lambda: wall[0])
     sup.model_slots = model_slots.ModelSlotPool(slots_dir=run_dir / "slots", caps_override={})

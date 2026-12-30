@@ -287,8 +287,13 @@ class TestRigorAndBriefs(unittest.TestCase):
         self.assertEqual([s.name for s in rigor.pipeline("wave-epic")], ["implement", "acceptance", "merge"])
         self.assertEqual(rigor.effort_for("implement", attempts=0), "medium")
         self.assertEqual(rigor.effort_for("implement", attempts=2), "high")
-        self.assertLess(rigor.task_timeouts({"effort": "XS"})["max_turns"],
-                        rigor.task_timeouts({"effort": "XL"})["max_turns"])
+        # Commit 5b41fab removed max_turns and agent_timeout_s limits (0); idle and acceptance still scale.
+        self.assertEqual(rigor.task_timeouts({"effort": "XS"})["max_turns"], 0)
+        self.assertEqual(rigor.task_timeouts({"effort": "XL"})["max_turns"], 0)
+        self.assertLess(rigor.task_timeouts({"effort": "XS"})["idle_timeout_s"],
+                        rigor.task_timeouts({"effort": "XL"})["idle_timeout_s"])
+        self.assertLess(rigor.task_timeouts({"effort": "XS"})["acceptance_timeout_s"],
+                        rigor.task_timeouts({"effort": "XL"})["acceptance_timeout_s"])
 
     def test_discover_shared_helpers_and_brief_render(self) -> None:
         with tempfile.TemporaryDirectory() as td:

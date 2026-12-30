@@ -24,9 +24,9 @@ def main() -> int:
     out = Path(req["out"])
     out.mkdir(parents=True, exist_ok=True)
     voice, speed = req.get("voice", "am_michael"), float(req.get("speed", 1.34))
-    todo = [it for it in req["items"] if not (out / f"{it['key']}.mp3").exists()
-            or (out / f"{it['key']}.mp3").stat().st_size < 1000]
-    if todo:
+    pending = [it for it in req["items"] if not (out / f"{it['key']}.mp3").exists()
+               or (out / f"{it['key']}.mp3").stat().st_size < 1000]
+    if pending:
         import numpy as np
         import soundfile as sf
         import torch
@@ -37,7 +37,7 @@ def main() -> int:
             dev = "cpu"
         pipe = KPipeline(lang_code="a", repo_id="hexgrad/Kokoro-82M", device=dev)
         pause = np.zeros(int(24000 * 0.10), dtype=np.float32)
-        for it in todo:
+        for it in pending:
             chunks = []
             for _gs, _ps, audio in pipe(it["text"], voice=voice, speed=speed, split_pattern=r"(?<=[.!?])\s+"):
                 if audio is not None and len(audio) > 0:

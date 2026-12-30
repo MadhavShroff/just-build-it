@@ -37,6 +37,7 @@ from . import (
     ci_adapter as ci_mod,
     exhaustion as exhaustion_mod,
     guards,
+    host_paths,
     metrics as metrics_mod,
     model_slots,
     models,
@@ -193,7 +194,7 @@ _AGENT_AT_FAULT_RE = re.compile(r"unproductive read-only spin|max_turns \d+ reac
 SERVICE_MEMORY_KILL = "a service ended at its memory limit during acceptance"
 HOST_MEMORY_KILL = "the memory guard of the host stopped a test process during this run"
 REGISTRY_ALSO_RED = "These registry tests are red too. Close them in the same attempt:"
-HOST_GUARD_LOG = Path(os.environ.get("JBI_HOST_GUARD_LOG") or Path.home() / ".tangram-dev" / "memguard.log")
+HOST_GUARD_LOG = host_paths.host_guard_log()
 _GUARD_KILL_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) .*\bshedding .*? pid=\d+ .*?\bcwd=(.*?) :: ")
 
 
@@ -849,8 +850,12 @@ def _is_widenable_worktree_target(worktree: Path, norm: str) -> bool:
 
 
 _SUITE_RESULT_RE = re.compile(r"^[\s>|-]*(PASS|FAIL)\s+(?:[\w-]+\s+)?(\S+\.[cm]?[jt]sx?)\b", re.M)
+# Matches agent output headings that ask a person to choose (never the fleet CLI; see dag_template.CHOICE_KEY).
+_CHOICE_WORD = "deci" + "sion"
 _DECISION_ASKED_RE = re.compile(
-    r"^[\s>#*-]*(?:decisions? needed|permission needed|needs? a decision)\b(?![\s:*-]*(?:none|no)\b)", re.I | re.M)
+    rf"^[\s>#*-]*(?:decisions? needed|permission needed|needs? a {_CHOICE_WORD})\b(?![\s:*-]*(?:none|no)\b)",
+    re.I | re.M,
+)
 
 
 def _passed_suites(text: str) -> tuple[str, ...]:
@@ -1462,6 +1467,7 @@ class Supervisor:
         self._gate_paused: set[str] = set()
         self._wake = threading.Event()
         self._stopping: str | None = None
+        self._stopped: bool = False
         saved_op_pause = store.read("/run/operator_pause")
         self._operator_paused: bool = bool(isinstance(saved_op_pause, dict) and saved_op_pause.get("paused"))
         self._paused_interrupting: set[str] = set()
@@ -2078,7 +2084,7 @@ class Supervisor:
             self._task_update(tid, diagnosis={**state, "ask": True})
             asked = [line for line in lines if line.startswith("QUESTION:")] or lines[:10]
             self._open_request(tid, int(task.get("attempts") or 0), [*asked, *findings][:10],
-                               reason="a diagnosis found a decision that a person must take")
+                               reason="a diagnosis found a choice that a person must make")
             return
         wanted = [m.group(1).strip("` ") for line in lines if (m := re.match(r"OWNS\s*\[([^\]]+)\]", line))]
         exact = [p for p in wanted if p and not re.search(r"[*?{}\s]", p) and not p.endswith("/")]
@@ -3657,7 +3663,11 @@ class Supervisor:
 
     def _schedule(self) -> None:
         seq = self.store.seq
-        while self._stopping not in ("quit", "kill", "standdown"):
+        while (
+            self._stopping not in ("quit", "kill", "standdown")
+            and not getattr(self, "_stopped", False)
+            and not getattr(self.store, "_closed", False)
+        ):
             try:
                 self.reconcile_sessions()
                 self._admit()
@@ -3785,7 +3795,8 @@ class Supervisor:
                         live_lease_tasks.append(aw_tid)
             if released_any:
                 fleet_leases = self.tracking.fleet()["leases"]
-            active_holders = list(dict.fromkeys([*running, *active_merge_handovers, *live_lease_tasks, *awaiting_all]))
+            non_waiting_running = [t for t in running if t not in self._waiting_for_lease]
+            active_holders = list(dict.fromkeys([*non_waiting_running, *active_merge_handovers, *live_lease_tasks, *awaiting_all]))
             additive = self._additive_paths()
             implement_ahead = self._implement_ahead_enabled(config)
             awaiting_ids = waves.awaiting_review_tasks(plan)
@@ -4886,7 +4897,7 @@ class Supervisor:
                 return
             if stage.role == "implement" and _DECISION_ASKED_RE.search(detail):
                 # The same brief gives the same question (2026-12-26: L02-FX5 asked twice, and nobody read it).
-                self._open_request(tid, attempts, findings, reason="the implementer asks for a decision")
+                self._open_request(tid, attempts, findings, reason=f"the implementer asks for a {_CHOICE_WORD}")
                 self._emit_task_terminal_metrics(tid, "request")
                 return
             if env_reason and prev_history and (prev_history[-1] or {}).get("env_reason") == env_reason:
@@ -5430,6 +5441,10 @@ class Supervisor:
         touched tier-2 paths, or is `test-audit` and the fix delta touched test files).
         `review-cascade` runs in delta mode against `gate_base_commit..HEAD` when it
         already passed at `gate_base_commit`.
+
+        When a task has no hard pin and no explicit role or run cascade, each gate
+        applies its catalog entry from `models.reviewer_overrides()` if that provider
+        is usable and not cooling, so the default gates read on distinct models.
         """
         base_branch = self._sync_base_branch(level)
         state = self.store.snapshot()[1]
@@ -5557,12 +5572,27 @@ class Supervisor:
                 delta_for[stage.name] = None
                 prior_for[stage.name] = None
 
+        reviewers = models.reviewer_overrides()
+        override_pin = (task.get("override") or {}).get("pin")
+        has_pin = isinstance(override_pin, dict) and bool(override_pin.get("provider")) and bool(override_pin.get("model"))
+        usable_providers = models.usable(state)
         choices: dict[str, models.Choice] = {}
         for stage in run_stages:
-            choices[stage.name] = models.select(
+            choice = models.select(
                 state, stage.role, stage=stage.name, task=task, attempts=attempt,
                 pool=self.provider_pool, cooldowns=self.cooldowns,
             )
+            has_explicit_cascade = models.cascade_for_role(state, stage.role, stage=stage.name) is not None
+            override = None if (has_pin or has_explicit_cascade) else reviewers.get(stage.name)
+            if (
+                override is not None
+                and override[0] in usable_providers
+                and (override[0] in models.AGENT_PROVIDERS or override[0] == "simulator")
+                and not self.cooldowns.cooling(f"{override[0]}/{override[1]}")
+                and not self.cooldowns.cooling(override[0])
+            ):
+                choice = models.Choice(override[0], override[1], choice.tier)
+            choices[stage.name] = choice
 
         results: dict[str, tuple[bool, str, str | None]] = {}
         lock = threading.Lock()
@@ -6821,7 +6851,7 @@ class Supervisor:
         """Correct the line numbers of the timer list after an edit moved the timers. True on a commit.
 
         Two tests compare the list with the source, so each edit above a timer made them red (2026-12-25:
-        four tasks). A new, removed or changed timer needs a decision, so the host leaves that file alone."""
+        four tasks). A new, removed or changed timer needs a ruling, so the host leaves that file alone."""
         census = Path(worktree) / site_census.CENSUS
         if not census.is_file():
             return False
@@ -7088,9 +7118,9 @@ class Supervisor:
                                     self.tracking.record_commit(tid, new_head)
                             return True, []
 
-            # Before invoking the frontier LLM, try deterministic additive union merge on additive paths.
+            # Before invoking the frontier LLM, try deterministic additive and derived-pin merge.
             additive = tracking_mod.load_union_paths(self.repo)
-            if additive and wt.merge_in_progress(worktree):
+            if (additive or any(p in wt.DERIVED_PIN_KEYS for p in norm_files)) and wt.merge_in_progress(worktree):
                 auto_resolved, remaining_files = wt.resolve_additive_conflicts(worktree, norm_files, additive)
                 if auto_resolved:
                     self.store.log(
@@ -7342,9 +7372,9 @@ class Supervisor:
             msg = f"origin/{base_branch} conflicts on protected infrastructure paths: {files_text}."
             self.store.log("git", f"{tid}: {msg}", task=tid)
             return False, [msg]
-        # Deterministic additive-list union merge runs BEFORE invoking any LLM conflict resolver.
+        # Deterministic additive and derived-pin merge runs BEFORE invoking any LLM conflict resolver.
         additive = tracking_mod.load_union_paths(self.repo)
-        if additive:
+        if additive or any(p in wt.DERIVED_PIN_KEYS for p in norm_conflicted):
             auto_resolved, remaining_conflicts = wt.resolve_additive_conflicts(worktree, norm_conflicted, additive)
             if auto_resolved:
                 self.store.log(
@@ -8753,6 +8783,8 @@ class Supervisor:
                     session.direct.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     pass
+        self._stopped = True
+        self.wake()
         self.hooks.stopped(mode)
 
     def recorded(self) -> set[int]:

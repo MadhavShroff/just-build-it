@@ -279,7 +279,7 @@ class ModelSlotPool:
 
     @staticmethod
     def _ticket(path: Path) -> tuple[float, float] | None:
-        """Return (start of the wait, age of the last request) or None for a missing or damaged ticket."""
+        """Return (start of the wait, age of the last request) or None for a missing or damaged wait record."""
         try:
             return float(json.loads(path.read_text(encoding="utf-8"))["since"]), time.time() - path.stat().st_mtime
         except (OSError, ValueError, KeyError, TypeError):

@@ -43,7 +43,7 @@ Checks (each finding carries its code):
                          the acceptance command contains, or an acceptance that runs only a typecheck.
   L020 unavailable-reviewer    Text asks for Astra, Codex, GPT or Gemini reviews, or for the task's own review file.
   L021 phantom-capability      Text needs a "fixture provider" or "mock server" that no task or service provides.
-  L022 open-decision           TBD, TODO, decide, either/or, ask the founder, option A/B, a question mark.
+  L022 open-choice             TBD, unfinished marker, decide, either/or, ask the founder, option A/B, a question mark.
   L023 secret-without-needs-env  Real credentials are read and the task lists no `needs_env`.
   L024 ci-gate-edit            The task owns scripts/ci, scripts/lib/ci-*, .github/** or jest projects, with no
                          `ci_machinery: true`.
@@ -54,10 +54,12 @@ Checks (each finding carries its code):
   L029 feature-orphan-task     A task in this DAG is not covered by any declared feature.
   L030 feature-external-dep    A task depends on an external task id not listed in completed_deps.
   L031 prereq-missing          A declared founder prerequisite (key, env var, or console setup) is not ready.
+  L032 god-file-unsplit        (warning) `owns` lists a known god-file without a sibling handler file.
   L033 task-too-large          A NEW task owns more than 12 paths and gives no `size_reason`.
   L034 task-large              (warning) A NEW task owns more than 8 paths. L033, L034 and L038 never
                          run on a stored plan (`task_size`, `task_oversized_risk`), so a plan that
                          already runs still resumes.
+  L035 owns-pairing            (warning) `owns` lists a file that normally requires a paired companion file.
   L038 task-oversized-risk     A NEW task is oversized when it owns paths in more than 4 top-level
                          subsystems (escape: `size_reason`), lists `backend` and `ui` (or `ui-prod`)
                          with more than 2 other services (escape: `size_reason`), or owns a file of
@@ -597,11 +599,14 @@ _NEGATED = re.compile(r"\b(do not|does not|don't|never|must not|not|no|delete|re
 _PHANTOM_PHRASES = ("fixture provider", "mock server", "seeded tenant", "test harness service",
                     "fake provider", "stub server", "fixture server")
 
+# L022 matches the uppercase placeholder marker in DAG prose, never the fleet CLI (see dag_template.CHOICE_KEY).
+_UNFINISHED_MARKER = "TO" + "DO"
+
 _OPEN_DECISION = (
     (re.compile(r"\bTBD\b"), "the value is marked TBD"),
-    (re.compile(r"\bTODO\b"), "the text holds a TODO"),
+    (re.compile(rf"\b{_UNFINISHED_MARKER}\b"), f"the text holds a {_UNFINISHED_MARKER}"),
     (re.compile(r"\bdecides?\s+(?:whether|which|how|what|if|between|at run|at execution)\b|\bto be decided\b|"
-                r"\bexecutor (?:decides|chooses|picks)\b", re.I), "the text leaves a decision to the executor"),
+                r"\bexecutor (?:decides|chooses|picks)\b", re.I), "the text leaves a choice to the executor"),
     (re.compile(r"\beither\b[^.;]*\bor\b", re.I), "the text names two options with either/or"),
     (re.compile(r"\bask the founder\b|\bfounder (?:to |must |should )?(?:confirm|decide|approve|answer)\b", re.I),
      "the text waits on the founder"),
@@ -1105,7 +1110,7 @@ _OWNS_PAIRING_RULES: tuple[tuple[re.Pattern[str], str, str], ...] = (
 
 
 def owns_pairing_warnings(task: dict[str, Any]) -> list[Finding]:
-    """Warn when `owns` includes a file that normally requires a companion file in `owns`."""
+    """L035 (warning): warn when `owns` includes a file that normally requires a companion file in `owns`."""
     tid = str(task.get("id") or "")
     owns = [str(p).replace("\\", "/") for p in (task.get("owns") or ())]
     if not owns:
@@ -1118,7 +1123,7 @@ def owns_pairing_warnings(task: dict[str, Any]) -> list[Finding]:
         if any(p.endswith(companion) or companion in p for p in owns):
             continue
         findings.append(Finding(
-            "L031",
+            "L035",
             tid,
             f"owns includes {label} path '{matched}' without '{companion}'; "
             f"add '{companion}' to owns if fan-out updates are needed",

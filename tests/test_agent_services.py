@@ -340,9 +340,9 @@ class T4ConfigValidation(unittest.TestCase):
             ({"services": {"a": {"kind": "process", "start": "x", "port": 1, "surprise": 1}}}, "unknown field"),
             ({"services": {"a": {"kind": "process", "start": "x", "port": 1}}, "sandbox": {"home_allow": ["/etc"]}},
              "HOME-relative"),
-            # fix1 F4: a container service with depends_on fails at load, not at up().
+            # Commit f69c479 allows container->container depends_on and rejects container->process depends_on.
             ({"services": {"db": {"kind": "container", "image": "mongo:7", "port": 27017, "depends_on": ["b"]},
-                           "b": {"kind": "process", "start": "y", "port": 2}}}, "cannot depend on another service"),
+                           "b": {"kind": "process", "start": "y", "port": 2}}}, "cannot depend on process service"),
             # fix1 L3: a cmd health check on a process service fails at load.
             ({"services": {"a": {"kind": "process", "start": "x", "port": 1,
                                  "health": {"kind": "cmd", "command": "true"}}}}, "cmd health check runs only inside"),
