@@ -5441,10 +5441,6 @@ class Supervisor:
         touched tier-2 paths, or is `test-audit` and the fix delta touched test files).
         `review-cascade` runs in delta mode against `gate_base_commit..HEAD` when it
         already passed at `gate_base_commit`.
-
-        When a task has no hard pin and no explicit role or run cascade, each gate
-        applies its catalog entry from `models.reviewer_overrides()` if that provider
-        is usable and not cooling, so the default gates read on distinct models.
         """
         base_branch = self._sync_base_branch(level)
         state = self.store.snapshot()[1]
@@ -5572,27 +5568,12 @@ class Supervisor:
                 delta_for[stage.name] = None
                 prior_for[stage.name] = None
 
-        reviewers = models.reviewer_overrides()
-        override_pin = (task.get("override") or {}).get("pin")
-        has_pin = isinstance(override_pin, dict) and bool(override_pin.get("provider")) and bool(override_pin.get("model"))
-        usable_providers = models.usable(state)
         choices: dict[str, models.Choice] = {}
         for stage in run_stages:
-            choice = models.select(
+            choices[stage.name] = models.select(
                 state, stage.role, stage=stage.name, task=task, attempts=attempt,
                 pool=self.provider_pool, cooldowns=self.cooldowns,
             )
-            has_explicit_cascade = models.cascade_for_role(state, stage.role, stage=stage.name) is not None
-            override = None if (has_pin or has_explicit_cascade) else reviewers.get(stage.name)
-            if (
-                override is not None
-                and override[0] in usable_providers
-                and (override[0] in models.AGENT_PROVIDERS or override[0] == "simulator")
-                and not self.cooldowns.cooling(f"{override[0]}/{override[1]}")
-                and not self.cooldowns.cooling(override[0])
-            ):
-                choice = models.Choice(override[0], override[1], choice.tier)
-            choices[stage.name] = choice
 
         results: dict[str, tuple[bool, str, str | None]] = {}
         lock = threading.Lock()
