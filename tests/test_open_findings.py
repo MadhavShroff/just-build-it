@@ -1516,3 +1516,103 @@ def test_gate_verdict_lines_keeps_cap_with_truncation_notice_and_no_stage_error_
     finally:
         store.close()
         sup.tracking.close()
+
+
+def test_pause_after_gate_join_never_commits_split_open_findings(tmp_path: Path) -> None:
+    """Finding 2: pausing after gate threads join never commits passing gates beside stale open_review_findings."""
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    task_doc = {"id": "T1", "title": "T1", "goal": "Fix app", "deps": [], "owns": ["src/**"], "acceptance": "true"}
+    sup, store = _make_supervisor(tmp_path, repo, [task_doc], rigor_level="high", name="pause-split")
+    try:
+        tree = wt.create_worktree(repo, "T1", "develop", sup.run_dir / "worktrees")
+        (tree / "src").mkdir(parents=True, exist_ok=True)
+        (tree / "src" / "app.ts").write_text("export const v = 1;\n", encoding="utf-8")
+        (tree / "src" / "app.spec.ts").write_text("export const s = 1;\n", encoding="utf-8")
+        head1 = wt.commit_all(tree, "round 1")
+        (tree / "src" / "app.ts").write_text("export const v = 2;\n", encoding="utf-8")
+        head2 = wt.commit_all(tree, "round 2")
+        assert head1 and head2
+
+        round1_stages = {
+            rigor.REVIEW_CASCADE_STAGE: {"status": "failed", "detail": F1_TEXT, "reviewed_commit": head1},
+            rigor.SECURITY_STAGE: {"status": "failed", "detail": F2_TEXT, "reviewed_commit": head1},
+            rigor.TEST_AUDIT_STAGE: {"status": "passed", "detail": "ok", "reviewed_commit": head1},
+        }
+        sup._task_update(
+            "T1",
+            commit=head2,
+            resume_after="acceptance",
+            gate_base_commit=head1,
+            passed_gates={rigor.TEST_AUDIT_STAGE: head1},
+            failed_gates=[rigor.REVIEW_CASCADE_STAGE, rigor.SECURITY_STAGE],
+            stages=round1_stages,
+            review_rounds=1,
+            open_review_findings=TWO_FINDINGS,
+        )
+        sup._agent_stage = mock.Mock(return_value=(True, "ok", "m-gate"))
+        sup._sync_with_origin_base = mock.Mock(return_value=(True, []))
+        sup._review_blocked = mock.Mock(return_value=None)
+
+        # Case 1: pause_all() fires right after thread.join() (during wt.discard_changes), before the commit block.
+        orig_discard = wt.discard_changes
+        paused_once = {"done": False}
+
+        def discard_and_pause(path):
+            orig_discard(path)
+            if not paused_once["done"]:
+                paused_once["done"] = True
+                sup.pause_all()
+
+        with mock.patch.object(wt, "discard_changes", side_effect=discard_and_pause):
+            sup._run_task_body("T1")
+
+        assert paused_once["done"] is True
+        # No split commit: stages, failed_gates, and open_review_findings stay on Round 1's state.
+        assert store.read("/plan/tasks/T1/failed_gates") == [rigor.REVIEW_CASCADE_STAGE, rigor.SECURITY_STAGE]
+        assert store.read("/plan/tasks/T1/stages/review-cascade/status") == "failed"
+        assert store.read("/plan/tasks/T1/open_review_findings") == TWO_FINDINGS
+        assert "T1" not in sup._last_gate_results
+
+        # After resume_all(), Round 2 runs and clears open_review_findings atomically with failed_gates=[].
+        sup.resume_all()
+        ok_after, _d_after, _m_after = sup._parallel_gate_fanout(store.read("/plan/tasks/T1"), "high", tree, [])
+        assert ok_after is True
+        assert store.read("/plan/tasks/T1/failed_gates") == []
+        assert store.read("/plan/tasks/T1/stages/review-cascade/status") == "passed"
+        assert store.read("/plan/tasks/T1/open_review_findings") == {}
+
+        # Case 2: pause_all() races inside the commit block right before open_review_findings is applied.
+        sup._task_update(
+            "T1",
+            commit=head2,
+            gate_base_commit=head1,
+            passed_gates={rigor.TEST_AUDIT_STAGE: head1},
+            failed_gates=[rigor.REVIEW_CASCADE_STAGE, rigor.SECURITY_STAGE],
+            stages=round1_stages,
+            review_rounds=1,
+            open_review_findings=TWO_FINDINGS,
+        )
+        orig_read = store.read
+        raced = {"done": False}
+
+        def read_and_pause(path):
+            val = orig_read(path)
+            if path == "/plan/tasks/T1/open_review_findings" and not raced["done"]:
+                raced["done"] = True
+                sup.pause_all()
+            return val
+
+        store.read = read_and_pause
+        try:
+            ok_race, _d_race, _m_race = sup._parallel_gate_fanout(store.read("/plan/tasks/T1"), "high", tree, [])
+        finally:
+            store.read = orig_read
+        assert ok_race is True
+        assert raced["done"] is True
+        # Atomic commit: failed_gates and open_review_findings clear together, with no stale _last_gate_results.
+        assert store.read("/plan/tasks/T1/failed_gates") == []
+        assert store.read("/plan/tasks/T1/open_review_findings") == {}
+        assert "T1" not in sup._last_gate_results
+    finally:
+        store.close()
+        sup.tracking.close()

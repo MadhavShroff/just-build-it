@@ -5651,6 +5651,10 @@ class Supervisor:
         touched tier-2 paths, or is `test-audit` and the fix delta touched test files).
         `review-cascade` runs in delta mode against `gate_base_commit..HEAD` when it
         already passed at `gate_base_commit`.
+
+        The `task.stage` commit writes `stages`, `passed_gates`, `failed_gates`, and
+        `open_review_findings` atomically, or skips all of them together when the task
+        is interrupted by a pause.
         """
         base_branch = self._sync_base_branch(level)
         state = self.store.snapshot()[1]
@@ -5898,7 +5902,8 @@ class Supervisor:
                 else ("non_verdict", "")
             )
 
-        if self._stopping not in ("quit", "kill", "standdown"):
+        paused = self._is_task_interrupted_by_pause(tid)
+        if self._stopping not in ("quit", "kill", "standdown") and not paused:
             recorded = dict(self.store.read(f"/plan/tasks/{tid}/stages") or {})
             for s, (s_ok, s_detail, s_model) in zip(stages, ordered):
                 effective_ok = s_ok or advisory_capped
@@ -5915,7 +5920,7 @@ class Supervisor:
                 }
                 stage_reported = (s.name in results) and (s.name not in host_results) and (s.name not in reused)
                 stage_outage = (not s_ok) and _is_stage_outage(s_detail, s_model)
-                if head_rev and stage_reported and not stage_outage and not self._is_task_interrupted_by_pause(tid):
+                if head_rev and stage_reported and not stage_outage:
                     stage_entry["reviewed_commit"] = head_rev
                 recorded[s.name] = stage_entry
             if folded_methodology:
@@ -5948,10 +5953,9 @@ class Supervisor:
                   .set("plan", "tasks", tid, "review_rounds", review_rounds))
             if head_rev:
                 ch.set("plan", "tasks", tid, "gate_base_commit", head_rev)
-            if not self._is_task_interrupted_by_pause(tid):
-                next_open = _apply_gate_outcomes(prior_open, gate_outcomes)
-                if next_open != prior_open:
-                    ch.set("plan", "tasks", tid, "open_review_findings", next_open)
+            next_open = _apply_gate_outcomes(prior_open, gate_outcomes)
+            if next_open != prior_open:
+                ch.set("plan", "tasks", tid, "open_review_findings", next_open)
             self.store.commit("task.stage", ch, {"task": tid})
             if not self._is_task_interrupted_by_pause(tid):
                 self.__dict__.setdefault("_last_gate_results", {})[tid] = gate_result_map
