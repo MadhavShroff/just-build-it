@@ -624,6 +624,41 @@ class InlineQualityFeedbackTests(unittest.TestCase):
         self.assertEqual(harness2._quality_checks, 2)
         self.assertTrue(all("[quality:no-await-in-loop]" in r["content"] for r in pair2), pair2)
 
+    def test_finding_split_holds_for_colon_digits_and_newline_paths(self) -> None:
+        bad = _long_py_func("too_long", 199)
+        colon_path = "src/a:1:b.py"
+        spaces_path = "src/two  spaces.py"
+        newline_path = "src/a\nb.py"
+        result, transport = self._run(
+            reply(use("u1", "write_file", path=colon_path, content=bad)),
+            reply(use("u2", "write_file", path=spaces_path, content=bad)),
+            reply(use("u3", "write_file", path=newline_path, content=bad)),
+            reply(text("BRIEF t1 | uncommitted | PASS\nDID: special paths")),
+        )
+        self.assertEqual(result.exit_code, 0, result.final_text)
+
+        b1 = self._appended_block(self._turn_results(transport, 1)[0]["content"], f"OK: wrote {len(bad)} chars to {colon_path}")
+        self.assertEqual(len(b1.splitlines()), 1, b1)
+        self.assertTrue(b1.startswith("[quality:max-function-lines] src/a:1:b.py:1: function 'too_long' is 201 lines"), b1)
+
+        b2 = self._appended_block(self._turn_results(transport, 2)[0]["content"], f"OK: wrote {len(bad)} chars to {spaces_path}")
+        self.assertEqual(len(b2.splitlines()), 1, b2)
+        self.assertTrue(b2.startswith("[quality:max-function-lines] src/two  spaces.py:1: "), b2)
+
+        b3 = self._appended_block(self._turn_results(transport, 3)[0]["content"], f"OK: wrote {len(bad)} chars to {newline_path}")
+        self.assertEqual(len(b3.splitlines()), 1, b3)
+        self.assertTrue(b3.startswith("[quality:max-function-lines] src/a b.py:1: "), b3)
+
+        with mock.patch.object(guards, "check_code_quality", return_value=["unmatched\ndetail"]):
+            result2, transport2 = self._run(
+                reply(use("u4", "write_file", path=newline_path, content="x = 1\n")),
+                reply(text("BRIEF t1 | uncommitted | PASS\nDID: unmatched newline")),
+            )
+        self.assertEqual(result2.exit_code, 0, result2.final_text)
+        b4 = self._appended_block(self._turn_results(transport2, 1)[0]["content"], f"OK: wrote 6 chars to {newline_path}")
+        self.assertEqual(len(b4.splitlines()), 1, b4)
+        self.assertTrue(b4.startswith("[quality:code-quality] src/a b.py:1: unmatched detail."), b4)
+
 
 if __name__ == "__main__":
     unittest.main()

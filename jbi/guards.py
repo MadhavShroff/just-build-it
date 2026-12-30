@@ -677,6 +677,54 @@ def check_code_quality(
     return findings
 
 
+_INLINE_CTRL_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]+")
+_INLINE_QUALITY_RULES = (
+    (r"^new file has ", "max-new-file-lines", "split into smaller modules"),
+    (r"^appended ", "max-append-to-large-file", "extract new code to a helper module"),
+    (r"^function '[^']+' has cyclomatic complexity ", "max-cyclomatic-complexity", "simplify branches or extract helpers"),
+    (r"^function '[^']+' is \d+ lines \(max ", "max-function-lines", "split into smaller helpers"),
+    (r"^await inside loop", "no-await-in-loop", "batch awaits or add sequential-ok:"),
+    (r"^Mongoose \.find\(\)", "mongoose-find-limit", "add .limit() or a limit option"),
+    (r"^duplicated ", "no-copy-paste", "extract a shared helper"),
+)
+
+
+def _clean_inline_name(text: str) -> str:
+    """Sanitize a path or symbol name to one clean single-line string without control characters."""
+    return _INLINE_CTRL_RE.sub(" ", text).strip()
+
+
+def _clean_inline_text(text: str) -> str:
+    """Collapse control characters and runs of whitespace into one clean single-line string."""
+    return " ".join(_INLINE_CTRL_RE.sub(" ", text).split())
+
+
+def _match_inline_rule(detail: str) -> tuple[str, str] | None:
+    """Return `(rule, hint)` for `detail`, or None when no quality rule matches."""
+    for pat, rule, hint in _INLINE_QUALITY_RULES:
+        if re.search(pat, detail):
+            return (rule, hint)
+    return None
+
+
+def _split_quality_finding(raw: str, rel: str) -> tuple[str, str, str]:
+    """Split a raw quality finding into clean single-line `(file, line, detail)` fields."""
+    text = str(raw)
+    if rel and text.startswith(rel + ":"):
+        match = re.match(r"^(\d+):\s*(.*)$", text[len(rel) + 1:], re.DOTALL)
+        if match:
+            return (_clean_inline_name(rel) or "?", match.group(1), _clean_inline_text(match.group(2)))
+    matches = [m for m in re.finditer(r":(\d+):\s*", text) if text[:m.start()]]
+    if matches:
+        chosen = next((m for m in matches if _match_inline_rule(_clean_inline_text(text[m.end():]))), matches[-1])
+        return (
+            _clean_inline_name(text[:chosen.start()]) or "?",
+            chosen.group(1),
+            _clean_inline_text(text[chosen.end():]),
+        )
+    return (_clean_inline_name(rel) or "?", "1", _clean_inline_text(text))
+
+
 def _cap_inline_line(
     line: str,
     raw_prefix: str,
@@ -686,8 +734,8 @@ def _cap_inline_line(
 ) -> str:
     """Trim one already-redacted finding line to at most `max_chars` characters."""
     try:
-        red_prefix = redact_fn(raw_prefix) if redact_fn is not None else raw_prefix
-        red_tail = redact_fn(raw_tail) if redact_fn is not None else raw_tail
+        red_prefix = _INLINE_CTRL_RE.sub(" ", redact_fn(raw_prefix)) if redact_fn is not None else raw_prefix
+        red_tail = _INLINE_CTRL_RE.sub(" ", redact_fn(raw_tail)) if redact_fn is not None else raw_tail
         keep_tail = f"...{red_tail}"
         head_len = max_chars - len(keep_tail)
         if line.startswith(red_prefix) and line.endswith(red_tail) and head_len > len(red_prefix):
@@ -705,41 +753,27 @@ def check_file_quality_block(
     max_chars: int = 1200,
     redact_fn: Callable[[str], str] | None = None,
 ) -> str:
-    """Run `check_code_quality` on one non-test file, redact before capping, and return '' on any error."""
+    """Run `check_code_quality` on one non-test file, format clean single-line redacted entries, and return '' on any error."""
     try:
         if max_lines <= 0 or max_chars <= 0 or _is_test_source(rel):
             return ""
         findings = check_code_quality(worktree, [rel])
         if not findings:
             return ""
-        rules = (
-            (r"^new file has ", "max-new-file-lines", "split into smaller modules"),
-            (r"^appended ", "max-append-to-large-file", "extract new code to a helper module"),
-            (r"^function '[^']+' has cyclomatic complexity ", "max-cyclomatic-complexity", "simplify branches or extract helpers"),
-            (r"^function '[^']+' is \d+ lines \(max ", "max-function-lines", "split into smaller helpers"),
-            (r"^await inside loop", "no-await-in-loop", "batch awaits or add sequential-ok:"),
-            (r"^Mongoose \.find\(\)", "mongoose-find-limit", "add .limit() or a limit option"),
-            (r"^duplicated ", "no-copy-paste", "extract a shared helper"),
-        )
         lines: list[str] = []
         used = 0
         for raw in findings:
             if len(lines) >= max_lines:
                 break
-            clean = " ".join(str(raw).split())
-            if not clean:
+            file_name, lineno, detail = _split_quality_finding(str(raw), rel)
+            if not detail:
                 continue
-            match = re.match(r"^(.+?:\d+):\s*(.*)$", clean)
-            loc, detail = (match.group(1), match.group(2)) if match else (f"{rel}:1", clean)
-            rule, hint = next(
-                ((r, h) for pat, r, h in rules if re.search(pat, detail)),
-                ("code-quality", "fix this quality guard finding"),
-            )
-            raw_prefix = f"[quality:{rule}] {loc}: "
+            rule, hint = _match_inline_rule(detail) or ("code-quality", "fix this quality guard finding")
+            raw_prefix = f"[quality:{rule}] {file_name}:{lineno}: "
             raw_tail = f" Hint: {hint}."
             line = f"{raw_prefix}{detail}.{raw_tail}"
             if redact_fn is not None:
-                line = redact_fn(line)
+                line = _INLINE_CTRL_RE.sub(" ", redact_fn(line))
             sep = 1 if lines else 0
             if used + sep + len(line) > max_chars:
                 if lines:
