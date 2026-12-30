@@ -1017,8 +1017,57 @@ def _passed_suites(text: str) -> tuple[str, ...]:
     return tuple({path.removeprefix("./") for verdict, path in rows if verdict == "PASS" and path not in failed})
 
 
+def _candidate_hits_reads(norm: str, owns_list: list[str], reads_list: list[str]) -> bool:
+    """True when `norm` is declared read-only or covers any read-only path in `reads_list`."""
+    if not reads_list:
+        return False
+    if wt.is_read_only_path(norm, owns_list, reads_list):
+        return True
+    if norm.endswith("/**"):
+        prefix = norm[:-3].rstrip("/")
+        if prefix and wt.is_read_only_path(prefix, owns_list, reads_list):
+            return True
+    norm_clean = wt._strip_dot_slash(norm.replace("\\", "/")).rstrip("/")
+    for read_pat in reads_list:
+        read_clean = wt._strip_dot_slash(read_pat.replace("\\", "/")).rstrip("/")
+        if not read_clean:
+            continue
+        read_probe = read_clean[:-3].rstrip("/") if read_clean.endswith("/**") else read_clean
+        if not wt.is_read_only_path(read_clean, owns_list, reads_list) and not (
+            read_probe and wt.is_read_only_path(read_probe, owns_list, reads_list)
+        ):
+            continue
+        if wt._path_declared(read_clean, [norm]) or (
+            read_probe and wt._path_declared(read_probe, [norm])
+        ):
+            return True
+        if norm_clean and tracking_mod.paths_overlap(norm_clean, read_clean):
+            return True
+    return False
+
+
+def _unowned_or_read_only(
+    paths: Iterable[str],
+    owns: Iterable[str],
+    reads: Iterable[str] = (),
+    *,
+    require_owns: bool = False,
+) -> list[str]:
+    """Return paths outside `owns` or declared read-only in `reads`."""
+    owns_list = [p for p in owns if isinstance(p, str) and p.strip()]
+    reads_list = [p for p in reads if isinstance(p, str) and p.strip()]
+    out: list[str] = []
+    for rel in paths:
+        not_owned = (not wt.path_owned(rel, owns_list)) if (require_owns or owns_list) else False
+        read_only = bool(reads_list and wt.is_read_only_path(rel, owns_list, reads_list))
+        if not_owned or read_only:
+            out.append(rel)
+    return out
+
+
 def _extract_widenable_paths(detail: str, worktree: Path, current_owns: Iterable[str], *,
-                             repo: Path | None = None) -> list[str]:
+                             repo: Path | None = None,
+                             reads: Iterable[str] = ()) -> list[str]:
     """Extract unowned, safe-widenable repo-relative file paths mentioned in `detail`."""
     text = str(detail or "")
     if not text or not worktree.is_dir():
@@ -1029,6 +1078,7 @@ def _extract_widenable_paths(detail: str, worktree: Path, current_owns: Iterable
         repo_prefix = str(Path(repo).resolve()) + "/"
         text = text.replace(repo_prefix, "")
     owns_list = list(current_owns)
+    reads_list = [str(p).strip() for p in reads if isinstance(p, str) and str(p).strip()]
     found: list[str] = []
     seen: set[str] = set()
     # A suite that passed can print the stack trace of an error that it provokes (2026-12-26: I04-B5d and
@@ -1053,8 +1103,7 @@ def _extract_widenable_paths(detail: str, worktree: Path, current_owns: Iterable
                     cleaned = cleaned[:-1].rstrip(".,;:")
                 while cleaned.startswith("(") and cleaned.count("(") > cleaned.count(")"):
                     cleaned = cleaned[1:]
-                while cleaned.startswith("./"):
-                    cleaned = cleaned[2:]
+                cleaned = wt._strip_dot_slash(cleaned)
                 if not cleaned:
                     continue
                 try:
@@ -1063,9 +1112,13 @@ def _extract_widenable_paths(detail: str, worktree: Path, current_owns: Iterable
                     continue
                 if norm in seen or _is_protected_infra_path(norm):
                     continue
+                if reads_list and _candidate_hits_reads(norm, owns_list, reads_list):
+                    continue
                 out_glob = _evidence_out_glob(worktree, norm)
                 if out_glob is not None:
                     if out_glob in seen or _path_or_dir_owned(out_glob[:-3], owns_list):
+                        continue
+                    if reads_list and _candidate_hits_reads(out_glob, owns_list, reads_list):
                         continue
                     seen.add(out_glob)
                     found.append(out_glob)
@@ -1109,7 +1162,13 @@ def _glob_gap_resolved(worktree: Path | None, pattern: str, owns_list: list[str]
     return True
 
 
-def _gap_path_patterns(detail: str, current_owns: Iterable[str], worktree: Path | None = None) -> list[str]:
+def _gap_path_patterns(
+    detail: str,
+    current_owns: Iterable[str],
+    worktree: Path | None = None,
+    *,
+    reads: Iterable[str] = (),
+) -> list[str]:
     """Return the path or glob tokens that out-of-scope gap lines name and `current_owns` lacks.
 
     Unlike `_extract_widenable_paths`, a token may hold glob characters such as
@@ -1117,8 +1176,9 @@ def _gap_path_patterns(detail: str, current_owns: Iterable[str], worktree: Path 
     `deletion-attestation.registry.ts`.
     """
     owns_list = list(current_owns)
+    reads_list = [str(p).strip() for p in reads if isinstance(p, str) and str(p).strip()]
     found: list[str] = []
-    for gap in _extract_ownership_gap_findings(detail, owns_list, worktree):
+    for gap in _extract_ownership_gap_findings(detail, owns_list, worktree, reads=reads_list):
         body = _STAGE_PREFIX_RE.sub("", gap, count=1).strip() if not gap.startswith(("OUT_OF_SCOPE", "BLOCKED")) else gap
         m = _OUT_OF_SCOPE_HEAD_RE.match(body)
         raw_tokens: list[str] = []
@@ -1142,7 +1202,10 @@ def _gap_path_patterns(detail: str, current_owns: Iterable[str], worktree: Path 
                 continue
             if worktree is not None:
                 norm = _anchor_gap_patterns(worktree, [norm], owns_list)[0]
-            if norm not in found and not _path_or_dir_owned(norm, owns_list):
+            owned_effective = _path_or_dir_owned(norm, owns_list) and not (
+                reads_list and _candidate_hits_reads(norm, owns_list, reads_list)
+            )
+            if norm not in found and not owned_effective:
                 found.append(norm)
     return found
 
@@ -1281,19 +1344,25 @@ def _resolve_gap_files(worktree: Path, patterns: Iterable[str], owns: Iterable[s
     return files, refused
 
 
-def _extract_ownership_gap_findings(detail: str, current_owns: Iterable[str], worktree: Path | None = None) -> list[str]:
+def _extract_ownership_gap_findings(
+    detail: str,
+    current_owns: Iterable[str],
+    worktree: Path | None = None,
+    *,
+    reads: Iterable[str] = (),
+) -> list[str]:
     """Return receipt/finding lines declaring an unresolved out-of-scope ownership gap.
 
     Matches structured `OUT_OF_SCOPE [<path>]: <reason>` lines and explicit
     `BLOCKED [...]: ... outside <task> owned paths` lines. If a line names specific
     repo-relative paths and every named path is already covered by `current_owns`
-    (for example after safe auto-widening), that line is considered resolved and
-    omitted.
+    (and not declared read-only in `reads`), that line is considered resolved and omitted.
     """
     text = str(detail or "")
     if not text:
         return []
     owns_list = list(current_owns)
+    reads_list = [str(p).strip() for p in reads if isinstance(p, str) and str(p).strip()]
     gaps: list[str] = []
     seen: set[str] = set()
     for raw_line in text.splitlines():
@@ -1332,8 +1401,17 @@ def _extract_ownership_gap_findings(detail: str, current_owns: Iterable[str], wo
         anchored = (_anchor_gap_patterns(worktree, named_paths, owns_list)
                     if worktree is not None and named_paths else list(named_paths))
         if named_paths and all(
-            _path_or_dir_owned(p, owns_list) or p.startswith((".github/workflows-parked/", ".planning/"))
-            or _glob_gap_resolved(worktree, p, owns_list)
+            (
+                (
+                    _path_or_dir_owned(p, owns_list)
+                    and not (reads_list and _candidate_hits_reads(p, owns_list, reads_list))
+                )
+                or p.startswith((".github/workflows-parked/", ".planning/"))
+                or (
+                    _glob_gap_resolved(worktree, p, owns_list)
+                    and not (reads_list and _candidate_hits_reads(p, owns_list, reads_list))
+                )
+            )
             for p in anchored
         ):
             continue
@@ -1369,12 +1447,20 @@ def _gap_line_body(raw_line: str) -> str:
     return re.sub(r"^((?:OUT_OF_SCOPE|BLOCKED)\s*(?:\[[^\]]+\])?\s*)(?:\*\*\s*:|:\s*\*\*)", r"\1:", line)
 
 
-def _unlisted_owned_gap_paths(detail: str, current_owns: Iterable[str], worktree: Path) -> list[str]:
-    """Return `OUT_OF_SCOPE [<path>]` files that the task owns by the companion rule but that no owns entry names.
+def _unlisted_owned_gap_paths(
+    detail: str,
+    current_owns: Iterable[str],
+    worktree: Path,
+    *,
+    reads: Iterable[str] = (),
+) -> list[str]:
+    """Return `OUT_OF_SCOPE [<path>]` files owned by the companion rule and not in `owns` or `reads`.
 
     The agent reads the owns list, not the rule, so it stops for a file that it may edit. JBI saw no
-    gap and ran the same attempt again (2026-12-25: S03-B4a lost three attempts)."""
+    gap and ran the same attempt again (2026-12-25: S03-B4a lost three attempts). A companion
+    declared in `reads` stays read-only and is never returned here."""
     owns_list = list(current_owns)
+    reads_list = [str(p).strip() for p in reads if isinstance(p, str) and str(p).strip()]
     listed = {tracking_mod.normalize_path(o) for o in owns_list if o and not any(ch in o for ch in "*?[")}
     out: list[str] = []
     for raw_line in str(detail or "").splitlines():
@@ -1385,18 +1471,25 @@ def _unlisted_owned_gap_paths(detail: str, current_owns: Iterable[str], worktree
             except Exception:
                 continue
             if (rel not in listed and rel not in out and not any(ch in rel for ch in "*?[")
-                    and not _is_protected_infra_path(rel) and wt.path_owned(rel, owns_list)
+                    and not _is_protected_infra_path(rel)
+                    and not (reads_list and wt.is_read_only_path(rel, owns_list, reads_list))
+                    and wt.path_owned(rel, owns_list)
                     and (Path(worktree) / rel).is_file() and not (Path(worktree) / rel).is_symlink()):
                 out.append(rel)
     return out
 
 
 def _extract_shared_registry_oos_paths(
-    detail: str, worktree: Path, current_owns: Iterable[str]
+    detail: str,
+    worktree: Path,
+    current_owns: Iterable[str],
+    *,
+    reads: Iterable[str] = (),
 ) -> list[str]:
     """Return resolved shared-registry/paired file paths named in `OUT_OF_SCOPE` findings."""
     owns_list = list(current_owns)
-    patterns = _gap_path_patterns(detail, owns_list, worktree)
+    reads_list = [str(p).strip() for p in reads if isinstance(p, str) and str(p).strip()]
+    patterns = _gap_path_patterns(detail, owns_list, worktree, reads=reads_list)
     if not patterns:
         return []
     gap_files, _refused = _resolve_gap_files(worktree, patterns, owns_list)
@@ -1406,7 +1499,9 @@ def _extract_shared_registry_oos_paths(
         return []
     return [
         p for p in gap_files
-        if not wt.path_owned(p, owns_list) and (_is_shared_registry_path(p) or _is_safe_widenable_path(p))
+        if not wt.path_owned(p, owns_list)
+        and not (reads_list and _candidate_hits_reads(p, owns_list, reads_list))
+        and (_is_shared_registry_path(p) or _is_safe_widenable_path(p))
     ]
 
 
@@ -2241,13 +2336,19 @@ class Supervisor:
             return
         wanted = [m.group(1).strip("` ") for line in lines if (m := re.match(r"OWNS\s*\[([^\]]+)\]", line))]
         exact = [p for p in wanted if p and not re.search(r"[*?{}\s]", p) and not p.endswith("/")]
-        files, refused = _resolve_gap_files(worktree, exact, task.get("owns") or [])
+        task_owns = list(task.get("owns") or [])
+        task_reads = [str(p).strip() for p in (task.get("reads") or ()) if isinstance(p, str) and str(p).strip()]
+        files, refused = _resolve_gap_files(worktree, exact, task_owns)
         refused += [p for p in wanted if p not in exact]
         later = self._created_by_other_tasks(tid, worktree, refused)
         refused = [p for p in refused if p not in later]
         created = [p for p in refused if not _is_protected_infra_path(p) and "*" not in p
                    and _is_new_file_path(Path(worktree).resolve(), p)]
         files, refused = [*files, *created], [p for p in refused if p not in created]
+        reads_blocked = [p for p in files if task_reads and _candidate_hits_reads(p, task_owns, task_reads)]
+        if reads_blocked:
+            files = [p for p in files if p not in set(reads_blocked)]
+            refused = [*refused, *reads_blocked]
         guidance += [f"GUIDANCE: do not create {p}: task {other} creates it. Leave it out." for p, other in later.items()]
         if refused:
             # The request shows ten lines. The task keeps every guidance line for the next attempt.
@@ -2582,6 +2683,9 @@ class Supervisor:
                 "usage_path": str(base / "usage.json")}
         if provider:
             spec["provider"] = provider
+        task_reads = [str(p).strip() for p in (task.get("reads") or ()) if isinstance(p, str) and str(p).strip()]
+        if task_reads:
+            spec["reads"] = task_reads
         if role == "implement" and (cwd / ".git").exists():
             branch = self._sync_base_branch(rigor.effective(task, self.store.read("/config") or {})[0])
             # The implementer's own session runs the host rules on its receipt, against this commit.
@@ -3333,10 +3437,11 @@ class Supervisor:
         self._end_task_services(tid)
         task_doc = self.store.read(f"/plan/tasks/{tid}") or {}
         owns = task_doc.get("owns") or []
+        reads = task_doc.get("reads") or []
         if (worktree / ".git").exists():
             dirty = wt.dirty_paths(worktree)
             if dirty:
-                if all(wt.path_owned(p, owns) for p in dirty):
+                if not _unowned_or_read_only(dirty, owns, reads, require_owns=True):
                     wt.commit_all(worktree, f"{tid}: implement verified")
                 else:
                     wt.discard_changes(worktree)
@@ -3588,8 +3693,9 @@ class Supervisor:
                     worktree = self.run_dir / "worktrees" / tid
                     if (worktree / ".git").exists():
                         owns = td.get("owns") or []
+                        reads = td.get("reads") or []
                         dirty_all = wt.dirty_paths(worktree)
-                        unsafe = [rel for rel in dirty_all if owns and not wt.path_owned(rel, owns)]
+                        unsafe = _unowned_or_read_only(dirty_all, owns, reads)
                         if dirty_all and not unsafe:
                             try:
                                 sha = wt.commit_all(worktree, f"{tid}: work in progress ({reason})") or wt.head(worktree, "HEAD")
@@ -4890,10 +4996,14 @@ class Supervisor:
                 # Store the verdict before any wait for a sibling lease. A stop in that wait lost the review
                 # findings, and the next implementer changed nothing (2026-12-25: W04-FX1).
                 self._task_update(tid, findings=_summarize_findings(detail))
-            current_owns_pre = list(self.store.read(f"/plan/tasks/{tid}/owns") or [])
-            shared_oos_files = _extract_shared_registry_oos_paths(detail, worktree, current_owns_pre)
+            task_pre_snap = self.store.read(f"/plan/tasks/{tid}") or {}
+            current_owns_pre = list(task_pre_snap.get("owns") or [])
+            reads_pre = list(task_pre_snap.get("reads") or [])
+            shared_oos_files = _extract_shared_registry_oos_paths(
+                detail, worktree, current_owns_pre, reads=reads_pre
+            )
             if not shared_oos_files:
-                pre_gap_patterns = _gap_path_patterns(detail, current_owns_pre, worktree)
+                pre_gap_patterns = _gap_path_patterns(detail, current_owns_pre, worktree, reads=reads_pre)
                 if pre_gap_patterns and any(_is_shared_registry_path(p) for p in pre_gap_patterns):
                     _pre_files, pre_refused = _resolve_gap_files(worktree, pre_gap_patterns, current_owns_pre)
                     if pre_refused:
@@ -4901,7 +5011,9 @@ class Supervisor:
                             tid, worktree, self._sync_base_branch(level)
                         )
                         if synced:
-                            shared_oos_files = _extract_shared_registry_oos_paths(detail, worktree, current_owns_pre)
+                            shared_oos_files = _extract_shared_registry_oos_paths(
+                                detail, worktree, current_owns_pre, reads=reads_pre
+                            )
             if shared_oos_files and self._frontier_resolver_available():
                 res_ok, res_findings = self._run_conflict_resolver_subagent(
                     tid,
@@ -4917,28 +5029,37 @@ class Supervisor:
                     self._task_update(tid, resume_after=None)
                     return
                 if res_ok:
-                    pipe_names = [s.name for s in rigor.pipeline(level)]
-                    cur_t = self.store.read(f"/plan/tasks/{tid}") or task
-                    has_acc = "acceptance" in pipe_names and bool(str(cur_t.get("acceptance") or "").strip())
-                    stage_name = "acceptance" if has_acc else "implement"
-                    findings = []
-                    self._task_update(
-                        tid,
-                        findings=[],
-                        resume_after=stage_name,
-                        frontier_escalation_count=0,
-                        frontier_escalate=False,
-                        frontier_escalation_stage=None,
+                    updated_owns_res = list(self.store.read(f"/plan/tasks/{tid}/owns") or [])
+                    remaining_gaps = _extract_ownership_gap_findings(
+                        detail, updated_owns_res, worktree, reads=reads_pre
                     )
-                    continue
+                    if not remaining_gaps:
+                        pipe_names = [s.name for s in rigor.pipeline(level)]
+                        cur_t = self.store.read(f"/plan/tasks/{tid}") or task
+                        has_acc = "acceptance" in pipe_names and bool(str(cur_t.get("acceptance") or "").strip())
+                        stage_name = "acceptance" if has_acc else "implement"
+                        findings = []
+                        self._task_update(
+                            tid,
+                            findings=[],
+                            resume_after=stage_name,
+                            frontier_escalation_count=0,
+                            frontier_escalate=False,
+                            frontier_escalation_stage=None,
+                        )
+                        continue
+                    detail = "\n".join(remaining_gaps)
                 if res_findings:
                     detail = "\n".join([*res_findings, detail])
+            task_widen_snap = self.store.read(f"/plan/tasks/{tid}") or {}
+            current_owns_widen = list(task_widen_snap.get("owns") or [])
+            reads_widen = list(task_widen_snap.get("reads") or [])
             candidates = _extract_widenable_paths(
-                detail, worktree, (self.store.read(f"/plan/tasks/{tid}/owns") or []), repo=self.repo
+                detail, worktree, current_owns_widen, repo=self.repo, reads=reads_widen
             )
             widened_any = False
             unlisted = _unlisted_owned_gap_paths(
-                detail, self.store.read(f"/plan/tasks/{tid}/owns") or [], worktree
+                detail, current_owns_widen, worktree, reads=reads_widen
             )
             if unlisted:
                 named, _held = self._widen_unleased_or_collect_conflicts(tid, unlisted, name_owned=True)
@@ -4961,8 +5082,10 @@ class Supervisor:
                     continue
                 if _widened:
                     widened_any = True
-            current_owns_after = self.store.read(f"/plan/tasks/{tid}/owns") or []
-            gap_patterns = _gap_path_patterns(detail, current_owns_after, worktree)
+            task_gap_snap = self.store.read(f"/plan/tasks/{tid}") or {}
+            current_owns_after = list(task_gap_snap.get("owns") or [])
+            reads_after = list(task_gap_snap.get("reads") or [])
+            gap_patterns = _gap_path_patterns(detail, current_owns_after, worktree, reads=reads_after)
             if gap_patterns:
                 gap_files, gap_refused = _resolve_gap_files(worktree, gap_patterns, current_owns_after)
                 if gap_refused:
@@ -4973,8 +5096,10 @@ class Supervisor:
                         tid, worktree, self._sync_base_branch(level)
                     )
                     if synced:
-                        gap_patterns = _gap_path_patterns(detail, current_owns_after, worktree)
+                        gap_patterns = _gap_path_patterns(detail, current_owns_after, worktree, reads=reads_after)
                         gap_files, gap_refused = _resolve_gap_files(worktree, gap_patterns, current_owns_after)
+                if reads_after and gap_files:
+                    gap_files = [p for p in gap_files if not _candidate_hits_reads(p, current_owns_after, reads_after)]
                 if gap_files:
                     _granted, gap_conflicts = self._widen_unleased_or_collect_conflicts(tid, gap_files)
                     if gap_conflicts:
@@ -4990,7 +5115,7 @@ class Supervisor:
                     self.store.log("lease", f"{tid}: auto-granted ownership gap: {', '.join(gap_files[:8])}", task=tid)
                     widened_any = True
                     current_owns_after = self.store.read(f"/plan/tasks/{tid}/owns") or []
-            ownership_gaps = _extract_ownership_gap_findings(detail, current_owns_after, worktree)
+            ownership_gaps = _extract_ownership_gap_findings(detail, current_owns_after, worktree, reads=reads_after)
             granted_services: list[str] = []
             if self.services_config is not None:
                 cur_svcs = list((self.store.read(f"/plan/tasks/{tid}") or {}).get("services") or [])
@@ -6249,15 +6374,15 @@ class Supervisor:
         pre_merge_unowned_sigs: dict[str, bytes | None] = {}
         if merge_active:
             owns_pre = task.get("owns") or []
-            for rel in wt.dirty_paths(worktree):
-                if not owns_pre or not wt.path_owned(rel, owns_pre):
-                    target = worktree / rel
-                    try:
-                        pre_merge_unowned_sigs[rel] = (
-                            target.read_bytes() if target.is_file() and not target.is_symlink() else None
-                        )
-                    except OSError:
-                        pre_merge_unowned_sigs[rel] = None
+            reads_pre = task.get("reads") or []
+            for rel in _unowned_or_read_only(wt.dirty_paths(worktree), owns_pre, reads_pre, require_owns=True):
+                target = worktree / rel
+                try:
+                    pre_merge_unowned_sigs[rel] = (
+                        target.read_bytes() if target.is_file() and not target.is_symlink() else None
+                    )
+                except OSError:
+                    pre_merge_unowned_sigs[rel] = None
         limits = rigor.task_timeouts(task)
         use_watchdog = choice.provider != "simulator" or bool(state.get("config", {}).get("enforce_timeouts"))
         if use_watchdog:
@@ -6277,8 +6402,11 @@ class Supervisor:
             ckpt_reason = "live-model-switch" if is_model_switch else "operator-pause"
             if stage.role == "implement" and (worktree / ".git").exists():
                 owns = task.get("owns") or []
-                dirty = [p for p in wt.dirty_paths(worktree) if wt.path_owned(p, owns)] if owns else wt.dirty_paths(worktree)
-                unsafe = [p for p in wt.dirty_paths(worktree) if owns and not wt.path_owned(p, owns)]
+                reads = task.get("reads") or []
+                dirty_all = wt.dirty_paths(worktree)
+                unsafe = _unowned_or_read_only(dirty_all, owns, reads)
+                unsafe_set = set(unsafe)
+                dirty = [p for p in dirty_all if p not in unsafe_set]
                 wip = None
                 if not unsafe and not merge_active:
                     try:
@@ -6307,26 +6435,29 @@ class Supervisor:
         wip_sha: str | None = None
         if stage.role == "implement":
             owns = task.get("owns") or []
+            reads = task.get("reads") or []
             check_syntax = choice.provider != "simulator" or bool(state.get("config", {}).get("enforce_syntax_guards"))
             if merge_active:
+                dirty_after = wt.dirty_paths(worktree)
+                unowned_now = _unowned_or_read_only(dirty_after, owns, reads)
                 unowned_changed: list[str] = []
-                for rel in wt.dirty_paths(worktree):
-                    if owns and not wt.path_owned(rel, owns):
-                        if rel not in pre_merge_unowned_sigs:
+                for rel in unowned_now:
+                    if rel not in pre_merge_unowned_sigs:
+                        unowned_changed.append(rel)
+                    else:
+                        target = worktree / rel
+                        try:
+                            cur_bytes = (
+                                target.read_bytes() if target.is_file() and not target.is_symlink() else None
+                            )
+                        except OSError:
+                            cur_bytes = None
+                        if cur_bytes != pre_merge_unowned_sigs[rel]:
                             unowned_changed.append(rel)
-                        else:
-                            target = worktree / rel
-                            try:
-                                cur_bytes = (
-                                    target.read_bytes() if target.is_file() and not target.is_symlink() else None
-                                )
-                            except OSError:
-                                cur_bytes = None
-                            if cur_bytes != pre_merge_unowned_sigs[rel]:
-                                unowned_changed.append(rel)
                 guard_errors = [f"modified unowned path {', '.join(unowned_changed)}"] if unowned_changed else []
                 if not guard_errors and check_syntax:
-                    owned_dirty = [p for p in wt.dirty_paths(worktree) if not owns or wt.path_owned(p, owns)]
+                    unowned_set = set(unowned_now)
+                    owned_dirty = [p for p in dirty_after if p not in unowned_set]
                     for rel in wt.has_conflict_markers(worktree, owned_dirty):
                         guard_errors.append(f"unresolved conflict markers in {rel}")
                 if guard_errors:
@@ -6337,7 +6468,17 @@ class Supervisor:
                     if result is not None:
                         ckpt_path.unlink(missing_ok=True)
                 else:
-                    sha = wt.commit_all(worktree, f"{tid}: implement attempt {attempt + 1}")
+                    if reads:
+                        if owns:
+                            sha = wt.commit_owned(
+                                worktree, f"{tid}: implement attempt {attempt + 1}", owns, reads=reads
+                            )
+                        elif not _unowned_or_read_only(wt.dirty_paths(worktree), owns, reads):
+                            sha = wt.commit_all(worktree, f"{tid}: implement attempt {attempt + 1}")
+                        else:
+                            sha = None
+                    else:
+                        sha = wt.commit_all(worktree, f"{tid}: implement attempt {attempt + 1}")
                     sha = sha or wt.head(worktree, "HEAD")
                     wip_sha = sha
                     self._task_update(tid, commit=sha, receipt=str(receipt))
@@ -6352,6 +6493,7 @@ class Supervisor:
                         worktree,
                         dirty_for_fix,
                         owns,
+                        reads=reads,
                         source_root=wt.deps_source_root(self.repo),
                     )
                     if fixed_files:
@@ -6362,19 +6504,22 @@ class Supervisor:
                         )
                     plain = guards.undo_reformatting(
                         worktree, self._sync_base_branch(rigor.effective(task, state.get("config") or {})[0]), owns,
+                        reads=reads,
                         source_root=wt.deps_source_root(self.repo))
                     if plain:
                         self.store.log("task", f"{tid}: removed whole-file reformatting from {len(plain)} old "
                                        f"file(s): {', '.join(plain[:5])}", task=tid)
-                    guard_errors = guards.validate_worktree_edits(worktree, owns)
-                elif owns:
-                    unowned = [p for p in wt.dirty_paths(worktree) if not wt.path_owned(p, owns)]
+                    guard_errors = guards.validate_worktree_edits(worktree, owns, reads=reads)
+                elif owns or reads:
+                    unowned = _unowned_or_read_only(wt.dirty_paths(worktree), owns, reads)
                     guard_errors = [f"modified unowned path {', '.join(unowned)}"] if unowned else []
                 else:
                     guard_errors = []
                 if guard_errors:
                     if any(e.startswith("modified unowned path") for e in guard_errors):
-                        kept = wt.commit_owned(worktree, f"{tid}: implement draft attempt {attempt + 1}", owns)
+                        kept = wt.commit_owned(
+                            worktree, f"{tid}: implement draft attempt {attempt + 1}", owns, reads=reads
+                        )
                         if kept:
                             self._task_update(tid, commit=kept)
                             self.tracking.record_commit(tid, kept)
@@ -7954,7 +8099,16 @@ class Supervisor:
         Three tasks each used an attempt or a request to ask for the same file (2026-12-25: C01-B2a, C01-B2d,
         CAL-B1)."""
         notes = []
+        task_doc = self.store.read(f"/plan/tasks/{tid}") or {}
+        cur_owns = list(task_doc.get("owns") or [])
+        cur_reads = [
+            str(p).strip() for p in (task_doc.get("reads") or ())
+            if isinstance(p, str) and str(p).strip()
+        ]
         for path, do in registry_tests.fixes_for(Path(self.repo), detail, warn=getattr(self, "_warn_policy", None)):
+            if cur_reads and _candidate_hits_reads(path, cur_owns, cur_reads):
+                notes.append(f"{do} File: {path} (read-only; declared in reads).")
+                continue
             held = self._widen_unleased_or_collect_conflicts(tid, [path], name_owned=True)[1]
             notes.append(f"{do} File: {path} ({'held by ' + held[0][1] if held else 'you own it'}).")
         return notes
@@ -8647,7 +8801,8 @@ class Supervisor:
                 if (worktree / ".git").exists():
                     t_meta = self.tracking.get_task(tid) or (self.store.read(f"/plan/tasks/{tid}") or {})
                     owns = t_meta.get("owns") or []
-                    unsafe = [rel for rel in wt.dirty_paths(worktree) if owns and not wt.path_owned(rel, owns)]
+                    reads = self.store.read(f"/plan/tasks/{tid}/reads") or []
+                    unsafe = _unowned_or_read_only(wt.dirty_paths(worktree), owns, reads)
                     if not unsafe:
                         try:
                             sha = wt.commit_all(worktree, f"{tid}: work in progress (operator pause)") or wt.head(worktree, "HEAD")
@@ -8933,11 +9088,16 @@ class Supervisor:
             derived = [rel for rel in wt.dirty_paths(worktree) if rel.endswith(".yarn/install-state.gz")]
             if derived:
                 wt.git(worktree, "checkout", "--", *derived, check=False)
-            unsafe = [rel for rel in wt.dirty_paths(worktree)
-                      if not wt.path_owned(rel, task.get("owns") or [])]
+            task_reads = self.store.read(f"/plan/tasks/{tid}/reads") or []
+            unsafe = _unowned_or_read_only(wt.dirty_paths(worktree), task.get("owns") or [], task_reads, require_owns=True)
             if unsafe:
                 try:
-                    sha = wt.commit_owned(worktree, f"{tid}: work in progress (stand down)", task.get("owns") or [])
+                    sha = wt.commit_owned(
+                        worktree,
+                        f"{tid}: work in progress (stand down)",
+                        task.get("owns") or [],
+                        reads=task_reads,
+                    )
                     if sha:
                         self.tracking.record_commit(tid, sha)
                     wt.save_work(worktree, "stand down with unowned edits")

@@ -750,13 +750,15 @@ def autofix_worktree_edits(
     dirty_paths: Iterable[str],
     owns: Iterable[str] = (),
     *,
+    reads: Iterable[str] = (),
     timeout: int = 30,
     source_root: Path | None = None,
 ) -> list[str]:
     """Run local `eslint --fix` and `prettier --write` on owned dirty JS/TS/JSON files.
 
     Strictly scoped to owned dirty `.ts`/`.tsx`/`.js`/`.jsx`/`.json` regular non-protected
-    files. Fail-safe and non-blocking when a binary is absent, times out, or exits non-zero.
+    files that are not declared read-only in `reads`. Fail-safe and non-blocking when a
+    binary is absent, times out, or exits non-zero.
     Returns sorted repository-relative paths whose contents changed.
     """
     wt_root = Path(worktree).resolve()
@@ -764,10 +766,11 @@ def autofix_worktree_edits(
         return []
     is_git_wt = (wt_root / ".git").exists()
     owns_list = [p for p in owns if isinstance(p, str) and p.strip()]
+    reads_list = [p for p in reads if isinstance(p, str) and p.strip()]
     by_pkg: dict[Path, list[str]] = {}
     seen: set[str] = set()
     for raw in dirty_paths:
-        rel = str(raw or "").strip().replace("\\", "/").lstrip("./")
+        rel = wt._strip_dot_slash(str(raw or "").strip().replace("\\", "/"))
         if not rel or rel in seen:
             continue
         seen.add(rel)
@@ -777,6 +780,8 @@ def autofix_worktree_edits(
         if is_protected(rel):
             continue
         if owns_list and not wt.path_owned(rel, owns_list):
+            continue
+        if reads_list and is_read_only_path(rel, owns_list, reads_list):
             continue
         target = wt_root / rel
         if not target.is_file() or target.is_symlink():
@@ -888,7 +893,7 @@ def _format_text(prettier: str, pkg_dir: Path, name: Path, text: str) -> str | N
 
 
 def undo_reformatting(worktree: Path, base_ref: str, owns: Iterable[str] = (), *,
-                      source_root: Path | None = None) -> list[str]:
+                      reads: Iterable[str] = (), source_root: Path | None = None) -> list[str]:
     """Remove whole-file reformatting of old files and keep every real edit. Return the changed paths.
 
     Most old files do not follow the formatter. An agent that formats one adds hundreds of lines, and
@@ -900,13 +905,15 @@ def undo_reformatting(worktree: Path, base_ref: str, owns: Iterable[str] = (), *
     if not base:
         return []
     owns_list = [p for p in owns if isinstance(p, str) and p.strip()]
+    reads_list = [p for p in reads if isinstance(p, str) and p.strip()]
     done: list[str] = wt.drop_install_state(root, base, owns_list)
     for line in wt.git(root, "diff", "--numstat", "--no-renames", base, check=False).splitlines():
         added, rel = line.split("\t")[0], line.split("\t")[-1]
         path = root / rel
         if (not added.isdigit() or int(added) <= 40 or path.suffix.lower() not in {".ts", ".tsx"}
                 or is_protected(rel) or path.is_symlink() or not path.is_file()
-                or (owns_list and not wt.path_owned(rel, owns_list))):
+                or (owns_list and not wt.path_owned(rel, owns_list))
+                or (reads_list and is_read_only_path(rel, owns_list, reads_list))):
             continue
         pkg = _enclosing_package_dir(root, path)
         prettier = _find_autofix_bin(root, pkg, "prettier", source_root=source_root)
@@ -967,12 +974,23 @@ def _resolve_methodology_base(
     return None
 
 
+def _path_declared(path: str, patterns: Iterable[str]) -> bool:
+    """Return True when `path` directly matches an entry, directory prefix, or glob in `patterns`."""
+    return wt._path_declared(path, patterns)
+
+
+def is_read_only_path(path: str, owns: Iterable[str] = (), reads: Iterable[str] = ()) -> bool:
+    """Return True when `path` matches `reads` and is not explicitly declared in `owns`."""
+    return wt.is_read_only_path(path, owns, reads)
+
+
 def check_mechanical_methodology(
     worktree: Path,
     task: dict | None,
     owns: Iterable[str] = (),
     *,
     base_branch: str | None = None,
+    reads: Iterable[str] = (),
 ) -> list[str]:
     """Run deterministic host mechanical methodology checks on a committed task worktree.
 
@@ -981,7 +999,7 @@ def check_mechanical_methodology(
     2. Clean working tree and no unfinished merge.
     3. Zero git conflict markers across tracked and dirty files.
     4. Non-empty diff against base.
-    5. Only owned paths changed against base.
+    5. Only owned paths (and never read-only `reads` paths) changed against base.
     6. Static AST code quality gate (`check_code_quality`) clean on branch diff.
     7. Test coverage presence when non-test source files changed.
     """
@@ -1030,9 +1048,18 @@ def check_mechanical_methodology(
     owns_list = [p for p in owns if isinstance(p, str) and p.strip()]
     if not owns_list and isinstance(task, dict):
         owns_list = [p for p in (task.get("owns") or ()) if isinstance(p, str) and p.strip()]
+    reads_list = [p for p in reads if isinstance(p, str) and p.strip()]
+    if not reads_list and isinstance(task, dict):
+        reads_list = [p for p in (task.get("reads") or ()) if isinstance(p, str) and p.strip()]
 
-    if owns_list and changed_files:
-        unowned = [p for p in changed_files if not wt.path_owned(p, owns_list)]
+    if changed_files:
+        unowned: list[str] = []
+        if owns_list:
+            unowned = [p for p in changed_files if not wt.path_owned(p, owns_list)]
+        if reads_list:
+            for p in changed_files:
+                if p not in unowned and is_read_only_path(p, owns_list, reads_list):
+                    unowned.append(p)
         if unowned:
             findings.append(f"modified unowned path(s) vs {base_ref or 'base'}: {', '.join(unowned[:10])}")
 
@@ -1058,10 +1085,13 @@ def check_mechanical_methodology(
     return findings
 
 
-def validate_worktree_edits(worktree: Path, owns: Iterable[str] = ()) -> list[str]:
-    """Validate ownership, fast syntax, and static code quality across all dirty paths in `worktree`."""
+def validate_worktree_edits(
+    worktree: Path, owns: Iterable[str] = (), *, reads: Iterable[str] = (),
+) -> list[str]:
+    """Validate ownership (including read-only `reads` paths), fast syntax, and static code quality."""
     errors: list[str] = []
     owns_list = [p for p in owns if isinstance(p, str) and p.strip()]
+    reads_list = [p for p in reads if isinstance(p, str) and p.strip()]
     dirty = wt.dirty_paths(worktree)
     restored = False
     for rel in list(dirty):
@@ -1071,10 +1101,15 @@ def validate_worktree_edits(worktree: Path, owns: Iterable[str] = ()) -> list[st
             restored = True
     if restored:
         dirty = wt.dirty_paths(worktree)
+    unowned: list[str] = []
     if owns_list:
         unowned = [p for p in dirty if not wt.path_owned(p, owns_list)]
-        if unowned:
-            errors.append(f"modified unowned path {', '.join(unowned)}")
+    if reads_list:
+        for p in dirty:
+            if p not in unowned and is_read_only_path(p, owns_list, reads_list):
+                unowned.append(p)
+    if unowned:
+        errors.append(f"modified unowned path {', '.join(unowned)}")
     for rel in dirty:
         syntax_err = check_syntax(worktree / rel)
         if syntax_err:

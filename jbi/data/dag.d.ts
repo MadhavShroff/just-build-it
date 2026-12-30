@@ -167,6 +167,7 @@ export interface Task {
   deps: Array<Id>;
   behaviours: Array<string>;
   owns: Array<Owned>;
+  reads?: Array<Relpath>;
   read_only?: Array<Relpath>;
   services: Array<Text> | NoneList;
   acceptance: Text;

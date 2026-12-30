@@ -25,12 +25,15 @@ WAVE_COMPILER_PATH = Path(
 
 
 def _load_wave_compiler(path: Path = WAVE_COMPILER_PATH) -> ModuleType:
+    """Load `wave-compiler` and register the optional task `reads` list field on `KIND`."""
     loader = importlib.machinery.SourceFileLoader("wave_compiler", str(path))
     spec = importlib.util.spec_from_loader("wave_compiler", loader)
     if spec is None:
         raise RuntimeError(f"Cannot load wave-compiler from {path}")
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
+    if isinstance(getattr(module, "KIND", None), dict):
+        module.KIND.setdefault("reads", "list")
     return module
 
 
@@ -81,6 +84,16 @@ def validate(doc: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(acc, str) or not acc.strip():
             tid = task.get("id") or "?"
             raise Invalid(f"task '{tid}' field 'acceptance' must be a non-empty string")
+        if "reads" in task and task["reads"] is not None:
+            raw_reads = task["reads"]
+            if not isinstance(raw_reads, list):
+                raise Invalid(f"task '{task['id']}' field 'reads' must be a list of paths")
+            for path in raw_reads:
+                if (not isinstance(path, str) or not path.strip()
+                        or path.startswith("/") or "\\" in path or ".." in path.split("/")):
+                    raise Invalid(f"task '{task['id']}' reads invalid path '{path}'")
+            if len(set(raw_reads)) != len(raw_reads):
+                raise Invalid(f"task '{task['id']}' repeats a reads path")
         task.setdefault("components", [])
     return validated
 
@@ -257,6 +270,12 @@ def expand_node_subtasks(nodes: list[dict[str, Any]]) -> tuple[list[dict[str, An
                 "owns": list(sub.get("owns") if "owns" in sub else (norm_parent.get("owns") or ())),
                 "acceptance": child_acceptance,
             }
+            if "reads" in sub:
+                child_raw["reads"] = list(sub["reads"]) if isinstance(sub["reads"], list) else sub["reads"]
+            elif "reads" in norm_parent:
+                child_raw["reads"] = (
+                    list(norm_parent["reads"]) if isinstance(norm_parent["reads"], list) else norm_parent["reads"]
+                )
             if "goal" not in sub or not str(sub.get("goal") or "").strip():
                 child_raw["goal"] = str(sub.get("title") or norm_parent.get("goal") or full_id)
             children.append(_normalize_json_node(child_raw))

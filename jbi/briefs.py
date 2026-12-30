@@ -668,7 +668,14 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
         if task.get("services"):
             owns_bullets.append(f"- {ci_env_rule}")
     owns = _flatten(["## Owns", *owns_bullets, ""])
-    footer = [*owns, *tail]
+    reads_items = [str(p).strip() for p in (task.get("reads") or ()) if isinstance(p, str) and str(p).strip()]
+    reads = _flatten([
+        "## Reads",
+        "Read-only reference paths (readable in the sandbox; never leased and never editable):",
+        *(f"- {p}" for p in reads_items),
+        "",
+    ]) if reads_items else []
+    footer = [*owns, *reads, *tail]
 
     resolved_diff = ""
     if diff_only_stage:

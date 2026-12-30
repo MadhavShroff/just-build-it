@@ -1,0 +1,396 @@
+"""Real-function tests for Item (1): optional task `reads` paths."""
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+from claude_mux_lite.__main__ import parent_fence
+from claude_mux_lite.harness import BashGuard, ToolError
+from claude_mux_lite.mcp_tools import build_executor
+from jbi import briefs, dag_loader, guards, peer_coordination as pc, protocol, registry_tests, rigor, waves, worktrees as wt
+from jbi.store import Changes, Store, now
+from jbi.supervisor import (
+    Supervisor,
+    _extract_ownership_gap_findings,
+    _extract_shared_registry_oos_paths,
+    _extract_widenable_paths,
+    _unlisted_owned_gap_paths,
+)
+
+
+class _NoopHooks:
+    def bootstrap_finished(self, ok, detail, commit):
+        pass
+
+    def task_merged(self, task, commit, patch):
+        pass
+
+    def wave_completed(self, wave):
+        pass
+
+    def all_merged(self):
+        pass
+
+    def stopped(self, mode):
+        pass
+
+
+def _make_sup(tmp_path: Path, repo: Path, tasks: list[dict], *, name: str = "reads-run") -> tuple[Supervisor, Store]:
+    runs_root = tmp_path / "runs"
+    run_dir = runs_root / name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    state = protocol.initial_state(
+        name, now(), name=name, mode="feature", target=str(repo),
+        max_sessions=2, lanes=1, tmux="",
+    )
+    state["config"]["rigor"] = "high"
+    state["config"]["dry_run"] = False
+    store = Store(run_dir / "run.db", state)
+    plan = waves.compile_plan(tasks, 1)
+    store.commit(
+        "plan.updated",
+        Changes()
+        .replace("plan", plan)
+        .replace("run", "phase", "execute")
+        .set("bootstrap", "branch", "main")
+        .set("bootstrap", "base_branch", "main"),
+        {},
+    )
+    sup = Supervisor(store, _NoopHooks(), run_dir, repo=repo, use_tmux=False)
+    sup._reconcile_quota_pause = lambda: False
+    sup._peer_monitor = pc.PeerFleetMonitor(runs_root, run_dir, repo)
+    return sup, store
+
+
+def test_reads_schema_loader_yaml_subtasks_waves_and_brief(tmp_path: Path) -> None:
+    """DAG v2 JSON, subtasks, restricted YAML, waves, and briefs accept `reads` without blocking siblings."""
+    # 1. Restricted-YAML accepts `reads` and rejects unsafe or duplicate `reads`.
+    yaml_text = "\n".join([
+        'project: "demo"',
+        'repo: "demo"',
+        'mode: "existing"',
+        'waves: "auto"',
+        "tasks:",
+        '  - id: "T1"',
+        '    title: "Read context"',
+        '    goal: "Implement T1 using read-only reference files"',
+        "    deps: []",
+        '    owns: ["src/a.ts"]',
+        '    reads: ["src/ref/types.ts", "src/shared/contracts.ts"]',
+        '    acceptance: "true"',
+    ]) + "\n"
+    parsed = dag_loader.validate(dag_loader.parse(yaml_text))
+    assert parsed["tasks"][0]["reads"] == ["src/ref/types.ts", "src/shared/contracts.ts"]
+
+    for bad_reads in (["/etc/passwd"], ["../escape.ts"], ["a\\b.ts"], ["src/ref.ts", "src/ref.ts"], "not-a-list"):
+        bad_doc = {
+            "project": "demo", "repo": "demo", "mode": "existing", "waves": "auto",
+            "tasks": [{
+                "id": "T1", "title": "Bad", "goal": "Bad reads test", "deps": [],
+                "owns": ["src/a.ts"], "reads": bad_reads, "acceptance": "true",
+            }]
+        }
+        with pytest.raises(dag_loader.Invalid):
+            dag_loader.validate(bad_doc)
+
+    # 2. Subtasks inherit parent `reads` and allow child override.
+    expanded, did_expand = dag_loader.expand_node_subtasks([{
+        "id": "N1",
+        "title": "Node 1",
+        "goal": "Parent node goal with enough length",
+        "deps": [],
+        "owns": ["src/parent.ts"],
+        "reads": ["src/ref/parent.ts"],
+        "acceptance": "true",
+        "subtasks": [
+            {"id": "S1", "title": "Sub 1", "deps": [], "owns": ["src/s1.ts"]},
+            {"id": "S2", "title": "Sub 2", "deps": [], "owns": ["src/s2.ts"], "reads": ["src/ref/sub.ts"]},
+        ],
+    }])
+    assert did_expand is True
+    by_id = {t["id"]: t for t in expanded}
+    assert by_id["S1"]["reads"] == ["src/ref/parent.ts"]
+    assert by_id["S2"]["reads"] == ["src/ref/sub.ts"]
+
+    # 3. Schema v2 JSON accepts `reads` and preserves it through `dag_loader.parse_dag_json`.
+    v2_doc = json.loads((Path(__file__).parent / "fixtures" / "dag_v2_valid.json").read_text(encoding="utf-8"))
+    v2_doc["nodes"][0]["tasks"][0]["reads"] = ["src/ref/types.ts"]
+    loaded_v2 = dag_loader.parse_dag_json(json.dumps(v2_doc))
+    assert loaded_v2["tasks"][0]["reads"] == ["src/ref/types.ts"]
+
+    # 4. `waves.compile_plan` preserves `reads`, and `waves.owns_conflict` never blocks a sibling owning a read path.
+    plan = waves.compile_plan([
+        {
+            "id": "A", "title": "Task A", "goal": "Edit alpha", "deps": [],
+            "owns": ["src/alpha.ts"], "reads": ["src/shared/types.ts"], "acceptance": "true",
+        },
+        {
+            "id": "B", "title": "Task B", "goal": "Edit shared types", "deps": [],
+            "owns": ["src/shared/types.ts"], "acceptance": "true",
+        },
+    ], 1)
+    assert plan["tasks"]["A"]["reads"] == ["src/shared/types.ts"]
+    assert "reads" not in plan["tasks"]["B"]
+    assert waves.owns_conflict(plan, "A", ["B"]) is None
+    assert waves.owns_conflict(plan, "B", ["A"]) is None
+
+    # 5. Briefs render `## Reads` only when `reads` is present; plans without `reads` stay identical.
+    brief_with = briefs.render(
+        task=plan["tasks"]["A"], role="implement", stage="implement", attempt=0,
+        receipt=tmp_path / "r1.txt",
+    )
+    assert "## Reads" in brief_with
+    assert "- src/shared/types.ts" in brief_with
+    task_without_reads = {k: v for k, v in plan["tasks"]["A"].items() if k != "reads"}
+    brief_without = briefs.render(
+        task=task_without_reads, role="implement", stage="implement", attempt=0,
+        receipt=tmp_path / "r2.txt",
+    )
+    assert "## Reads" not in brief_without
+    brief_empty_reads = briefs.render(
+        task={**task_without_reads, "reads": []}, role="implement", stage="implement", attempt=0,
+        receipt=tmp_path / "r2.txt",
+    )
+    assert brief_empty_reads == brief_without
+
+
+def test_reads_is_readable_in_sandbox_never_leased_and_never_blocks_sibling(tmp_path: Path) -> None:
+    """Read paths stay readable in the sandbox, refuse writes (even companions & dot-dirs), and never lease."""
+    repo = tmp_path / "repo"
+    wt.init_repo(repo)
+    files = {
+        "src/alpha.ts": "export const alpha = 1;\n",
+        "src/alpha.helpers.ts": "export const helper = 2;\n",
+        "src/ref/types.ts": "export type Ref = string;\n",
+        ".jbi/alpha.ts": "export const jbiA = 1;\n",
+        ".jbi/alpha.helpers.ts": "export const jbiHelper = 2;\n",
+    }
+    for rel, body in files.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+    base = wt.commit_all(repo, "init")
+    assert base is not None
+
+    sup, store = _make_sup(tmp_path, repo, [
+        {
+            "id": "A", "title": "Task A", "goal": "Edit alpha", "deps": [],
+            "owns": ["src/alpha.ts", ".jbi/alpha.ts"],
+            "reads": ["src/ref/types.ts", "src/alpha.helpers.ts", ".jbi/alpha.helpers.ts"],
+            "acceptance": "true",
+        },
+        {
+            "id": "B", "title": "Task B", "goal": "Edit ref types", "deps": [],
+            "owns": ["src/ref/types.ts"],
+            "acceptance": "true",
+        },
+    ])
+    try:
+        wt_a = wt.create_worktree(repo, "A", base, sup.run_dir / "worktrees")
+        wt.pin_git_metadata(wt_a, repo)
+        wt_b = wt.create_worktree(repo, "B", base, sup.run_dir / "worktrees")
+        wt.pin_git_metadata(wt_b, repo)
+
+        lease_a = sup._task_lease("A", wt_a)
+        lease_b = sup._task_lease("B", wt_b)
+        assert "src/ref/types.ts" not in lease_a["owns"]
+        assert "src/alpha.helpers.ts" not in lease_a["owns"]
+        assert ".jbi/alpha.helpers.ts" not in lease_a["owns"]
+        assert "src/ref/types.ts" in lease_b["owns"]
+
+        brief_path = sup.run_dir / "brief-a.md"
+        brief_path.write_text("brief", encoding="utf-8")
+        spec_path = sup._store_lite_spec(
+            "A", "implement", wt_a, "sim-model", 0, brief_path, sup.run_dir / "rcpt-a.md",
+            sup.run_dir / "sessions" / "s-A", 60.0, provider="glm",
+        )
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        assert spec["reads"] == ["src/ref/types.ts", "src/alpha.helpers.ts", ".jbi/alpha.helpers.ts"]
+        assert "src/ref/types.ts" not in spec["owns"]
+
+        executor = build_executor(spec, sup.tracking)
+        try:
+            # Readable via tool in sandbox.
+            assert "export type Ref" in executor._t_read_file({"path": "src/ref/types.ts"}, 1e9)
+            assert "export const helper" in executor._t_read_file({"path": "src/alpha.helpers.ts"}, 1e9)
+            assert "export const jbiHelper" in executor._t_read_file({"path": ".jbi/alpha.helpers.ts"}, 1e9)
+
+            # Writable on owned path; refused on every reads path including companion and dot-directory.
+            ok_write = executor._t_write_file({"path": "src/alpha.ts", "content": "export const alpha = 9;\n"}, 1e9)
+            assert ok_write.startswith("OK:")
+            for ro in ("src/ref/types.ts", "src/alpha.helpers.ts", ".jbi/alpha.helpers.ts"):
+                with pytest.raises(ToolError, match="declared in reads"):
+                    executor._t_write_file({"path": ro, "content": "// forbidden\n"}, 1e9)
+                with pytest.raises(ToolError, match="declared in reads"):
+                    executor._t_edit_file({"path": ro, "old_text": "export", "new_text": "// bad"}, 1e9)
+
+            # BashGuard via parent_fence allows reads and reverts writes to reads paths (including dot-dir).
+            fence = parent_fence(spec, sup.tracking)
+            assert fence.is_read_only("src/ref/types.ts") is True
+            assert fence.is_read_only("src/alpha.helpers.ts") is True
+            assert fence.is_read_only(".jbi/alpha.helpers.ts") is True
+            assert fence.owned("src/alpha.ts") is True
+            assert fence.owned("src/alpha.helpers.ts") is False
+            assert fence.owned(".jbi/alpha.helpers.ts") is False
+            assert fence.check("cat src/ref/types.ts") is None
+            (wt_a / "src/alpha.helpers.ts").write_text("// tampered\n", encoding="utf-8")
+            (wt_a / ".jbi/alpha.helpers.ts").write_text("// tampered\n", encoding="utf-8")
+            reverted, fence_errors = fence.reconcile()
+            assert "src/alpha.helpers.ts" in reverted
+            assert ".jbi/alpha.helpers.ts" in reverted
+            assert (wt_a / "src/alpha.helpers.ts").read_text(encoding="utf-8") == "export const helper = 2;\n"
+            assert (wt_a / ".jbi/alpha.helpers.ts").read_text(encoding="utf-8") == "export const jbiHelper = 2;\n"
+        finally:
+            executor._private_git.__exit__()
+    finally:
+        sup.tracking.close()
+        store.close()
+
+
+def test_reads_companion_never_enters_any_commit_gate_or_methodology_pass(tmp_path: Path) -> None:
+    """Dirty `reads` companions are excluded from commit_owned, pause, park, stand-down, and methodology checks."""
+    repo = tmp_path / "repo"
+    wt.init_repo(repo)
+    (repo / "src").mkdir(parents=True)
+    (repo / "src/alpha.ts").write_text("export const alpha = 1;\n", encoding="utf-8")
+    (repo / "src/alpha.helpers.ts").write_text("export const helper = 1;\n", encoding="utf-8")
+    base = wt.commit_all(repo, "init")
+    assert base is not None
+
+    sup, store = _make_sup(tmp_path, repo, [{
+        "id": "A", "title": "Task A", "goal": "Edit alpha", "deps": [],
+        "owns": ["src/alpha.ts"],
+        "reads": ["src/alpha.helpers.ts"],
+        "acceptance": "true",
+    }])
+    try:
+        wt_a = wt.create_worktree(repo, "A", base, sup.run_dir / "worktrees")
+        wt.pin_git_metadata(wt_a, repo)
+        sup._task_lease("A", wt_a)
+
+        # 1. validate_worktree_edits rejects dirty reads companion, and commit_owned excludes it.
+        (wt_a / "src/alpha.ts").write_text("export const alpha = 2;\n", encoding="utf-8")
+        (wt_a / "src/alpha.helpers.ts").write_text("export const helper = 999;\n", encoding="utf-8")
+        errs = guards.validate_worktree_edits(wt_a, ["src/alpha.ts"], reads=["src/alpha.helpers.ts"])
+        assert any("src/alpha.helpers.ts" in e for e in errs)
+        sha = wt.commit_owned(wt_a, "draft", ["src/alpha.ts"], reads=["src/alpha.helpers.ts"])
+        assert sha is not None
+        committed_files = wt.git(wt_a, "show", "--name-only", "--pretty=format:", sha).splitlines()
+        assert "src/alpha.ts" in committed_files
+        assert "src/alpha.helpers.ts" not in committed_files
+        assert "src/alpha.helpers.ts" in wt.dirty_paths(wt_a)
+
+        # 2. _park_awaiting_review discards dirty reads companion instead of committing it.
+        head_before_park = wt.head(wt_a, "HEAD")
+        sup._park_awaiting_review("A", wt_a, "implement", "review-cascade", "review quota")
+        assert wt.head(wt_a, "HEAD") == head_before_park
+        assert wt.dirty_paths(wt_a) == []
+        assert (wt_a / "src/alpha.helpers.ts").read_text(encoding="utf-8") == "export const helper = 1;\n"
+
+        # 3. _stand_down_task never commits dirty reads companion.
+        sup._task_update("A", status="running")
+        (wt_a / "src/alpha.ts").write_text("export const alpha = 3;\n", encoding="utf-8")
+        (wt_a / "src/alpha.helpers.ts").write_text("export const helper = 888;\n", encoding="utf-8")
+        sup._stand_down_task("A")
+        head_after_sd = wt.head(wt_a, "HEAD")
+        changed_sd = wt.git(wt_a, "diff", "--name-only", f"{base}...{head_after_sd}").splitlines()
+        assert "src/alpha.ts" in changed_sd
+        assert "src/alpha.helpers.ts" not in changed_sd
+
+        # 4. pause_all never commits dirty reads companion onto jbi/A.
+        sup._task_update("A", status="running")
+        sup._task_lease("A", wt_a)
+        head_before_pause = wt.head(wt_a, "HEAD")
+        (wt_a / "src/alpha.ts").write_text("export const alpha = 4;\n", encoding="utf-8")
+        (wt_a / "src/alpha.helpers.ts").write_text("export const helper = 666;\n", encoding="utf-8")
+        sup._running["A"] = mock.Mock(is_alive=lambda: False, join=lambda timeout=None: None)
+        sup.pause_all(force=True)
+        assert wt.head(wt_a, "HEAD") == head_before_pause
+        wt.discard_changes(wt_a)
+
+        # 5. check_mechanical_methodology rejects a branch that committed a reads companion.
+        (wt_a / "src/alpha.helpers.ts").write_text("export const helper = 777;\n", encoding="utf-8")
+        wt.commit_all(wt_a, "sneak read-only companion")
+        mech = guards.check_mechanical_methodology(
+            wt_a, store.read("/plan/tasks/A"), ["src/alpha.ts"], base_branch="main",
+        )
+        assert any("src/alpha.helpers.ts" in f for f in mech)
+    finally:
+        sup.tracking.close()
+        store.close()
+
+
+def test_reads_paths_are_refused_by_widening_registry_notes_and_diagnosis(tmp_path: Path) -> None:
+    """Automatic widening, unlisted companion naming, registry fix notes, and `_diagnose` never lease `reads`."""
+    repo = tmp_path / "repo"
+    wt.init_repo(repo)
+    (repo / "src/ref").mkdir(parents=True)
+    (repo / "src/alpha.ts").write_text("export const a = 1;\n", encoding="utf-8")
+    (repo / "src/alpha.helpers.ts").write_text("export const h = 1;\n", encoding="utf-8")
+    (repo / "src/ref/types.spec.ts").write_text("export const t = 1;\n", encoding="utf-8")
+    (repo / "tangram-backend/nest-backend/src/shared/privacy").mkdir(parents=True)
+    reg = "tangram-backend/nest-backend/src/shared/privacy/deletion-attestation.registry.ts"
+    (repo / reg).write_text("export const REG = [];\n", encoding="utf-8")
+    (repo / ".jbi").mkdir(exist_ok=True)
+    (repo / ".jbi/registry-tests.json").write_text(json.dumps({"groups": [{
+        "cwd": "src", "runner": "true", "when": ["src/"], "tests": ["ref/types.spec.ts"],
+        "fixes": [{"test": "types.spec.ts", "file": "src/ref/types.spec.ts", "do": "Fix types."}],
+    }]}), encoding="utf-8")
+    base = wt.commit_all(repo, "init")
+    assert base is not None
+
+    owns = ["src/alpha.ts"]
+    reads = ["src/alpha.helpers.ts", "src/ref/types.spec.ts", reg]
+
+    # Direct helpers refuse exact, companion, directory/glob-covering, and shared-registry reads paths.
+    assert _extract_widenable_paths(
+        "OUT_OF_SCOPE [src/ref/types.spec.ts, src/alpha.helpers.ts]: need write", repo, owns, reads=reads
+    ) == []
+    assert _extract_widenable_paths(
+        "OUT_OF_SCOPE [src/ref, src/ref/*.ts]: need dir", repo, owns, reads=reads
+    ) == []
+    assert _unlisted_owned_gap_paths(
+        "OUT_OF_SCOPE [src/alpha.helpers.ts]: companion", owns, repo, reads=reads
+    ) == []
+    assert _extract_shared_registry_oos_paths(
+        f"OUT_OF_SCOPE [{reg}]: registry", repo, owns, reads=reads
+    ) == []
+    assert _extract_ownership_gap_findings(
+        "OUT_OF_SCOPE [src/alpha.helpers.ts]: companion is read-only", owns, repo, reads=reads
+    ) == ["OUT_OF_SCOPE [src/alpha.helpers.ts]: companion is read-only"]
+
+    sup, store = _make_sup(tmp_path, repo, [{
+        "id": "A", "title": "Task A", "goal": "Edit alpha", "deps": [],
+        "owns": owns, "reads": reads, "acceptance": "true",
+    }])
+    try:
+        wt_a = wt.create_worktree(repo, "A", base, sup.run_dir / "worktrees")
+        wt.pin_git_metadata(wt_a, repo)
+        sup._task_lease("A", wt_a)
+
+        # Registry fix notes refuse reads and never say `(you own it)`.
+        notes = sup._registry_fix_notes("A", "registry tests failed: src/ref/types.spec.ts")
+        assert notes and "read-only; declared in reads" in notes[0]
+        assert "you own it" not in notes[0]
+        assert "src/ref/types.spec.ts" not in store.read("/plan/tasks/A/owns")
+
+        # Real `_diagnose` refuses a `reads` path and opens a human request instead of leasing it.
+        sup._agent_stage = lambda *a, **k: (
+            True,
+            "ACTION: fix\nOWNS [src/ref/types.spec.ts]: need read-only file\nGUIDANCE: edit types",
+            "m",
+        )
+        sup._open_request("A", 8, ["FAIL src/ref/types.spec.ts"])
+        sup._diagnose("A", {**store.read("/plan/tasks/A"), "id": "A"}, wt_a)
+        assert "src/ref/types.spec.ts" not in store.read("/plan/tasks/A/owns")
+        assert store.read("/plan/tasks/A/status") == "request"
+        live = [r for r in sup.tracking.fleet()["leases"] if r["task_id"] == "A" and r["released_at"] is None]
+        for row in live:
+            assert "src/ref/types.spec.ts" not in row["owns"]
+    finally:
+        sup.tracking.close()
+        store.close()
