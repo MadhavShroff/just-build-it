@@ -674,7 +674,70 @@ class InlineQualityFeedbackTests(unittest.TestCase):
         self.assertEqual(result2.exit_code, 0, result2.final_text)
         b4 = self._appended_block(self._turn_results(transport2, 1)[0]["content"], f"OK: wrote 6 chars to {newline_path}")
         self.assertEqual(len(b4.splitlines()), 1, b4)
-        self.assertTrue(b4.startswith("[quality:code-quality] src/a b.py:1: unmatched detail."), b4)
+        self.assertTrue(b4.startswith("[quality:code-quality] src/a b.py: unmatched detail."), b4)
+        self.assertNotIn("src/a b.py:1:", b4)
+
+    def test_unprefixed_finding_split_keeps_detail_colons_and_never_invents_line(self) -> None:
+        raw_findings = [
+            "src/a.py:5: failed  at token:10: bad",
+            "src/a:1: b.py:7: function 'big' is 201 lines (max 200)",
+            "plain finding without line\nsecond line",
+            "src/other.py:3: duplicated 6+ consecutive lines also in src/b.py:1",
+            "src/a\rb.py:9: function 'bad\nname' is 201 lines (max 200)",
+        ]
+        long_colon_detail = f"src/a.py:5: {'w' * 1200} token:10: bad"
+        with mock.patch.object(guards, "check_code_quality", return_value=raw_findings):
+            result, transport = self._run(
+                reply(use("u1", "write_file", path="src/other.py", content="x = 1\n")),
+                reply(text("BRIEF t1 | uncommitted | PASS\nDID: split")),
+            )
+        self.assertEqual(result.exit_code, 0, result.final_text)
+        block = self._appended_block(self._turn_results(transport, 1)[0]["content"], "OK: wrote 6 chars to src/other.py")
+        lines = block.splitlines()
+        self.assertEqual(len(lines), 5, block)
+        self.assertTrue(lines[0].startswith("[quality:code-quality] src/a.py:5: failed at token:10: bad."), lines[0])
+        self.assertTrue(
+            lines[1].startswith("[quality:max-function-lines] src/a:1: b.py:7: function 'big' is 201 lines (max 200)."),
+            lines[1],
+        )
+        self.assertTrue(lines[2].startswith("[quality:code-quality] src/other.py: plain finding without line second line."), lines[2])
+        self.assertNotIn("src/other.py:1:", lines[2])
+        self.assertTrue(lines[3].startswith("[quality:code-quality] src/other.py:3: duplicated 6+ consecutive lines"), lines[3])
+        self.assertNotIn("no-copy-paste", lines[3])
+        self.assertTrue(
+            lines[4].startswith("[quality:max-function-lines] src/a b.py:9: function 'bad name' is 201 lines (max 200)."),
+            lines[4],
+        )
+
+        # Long unprefixed detail containing :10: must still split at :5: so capping keeps the hint tail.
+        with mock.patch.object(guards, "check_code_quality", return_value=[long_colon_detail]):
+            result2, transport2 = self._run(
+                reply(use("u2", "write_file", path="src/other.py", content="x = 2\n")),
+                reply(text("BRIEF t1 | uncommitted | PASS\nDID: long colon")),
+            )
+        self.assertEqual(result2.exit_code, 0, result2.final_text)
+        long_block = self._appended_block(self._turn_results(transport2, 1)[0]["content"], "OK: wrote 6 chars to src/other.py")
+        self.assertEqual(len(long_block.splitlines()), 1, long_block)
+        self.assertLessEqual(len(long_block), 1200)
+        self.assertTrue(long_block.startswith("[quality:code-quality] src/a.py:5: "), long_block)
+        self.assertTrue(long_block.endswith("... Hint: fix this quality guard finding."), long_block)
+        self.assertEqual(
+            guards._split_inline_finding("src/a.py:5: failed at token:10: bad", "other.py")[:3],
+            ("src/a.py", "5", "failed at token:10: bad"),
+        )
+
+        # guards.py adds at most one public function (check_file_quality_block) and keeps few used private helpers.
+        import ast as _ast
+        tree = _ast.parse(Path(guards.__file__).read_text(encoding="utf-8"))
+        funcs = [n for n in tree.body if isinstance(n, _ast.FunctionDef)]
+        public = [n.name for n in funcs if not n.name.startswith("_")]
+        self.assertEqual(len(public), 11, public)
+        self.assertIn("check_file_quality_block", public)
+        inline_priv = [n.name for n in funcs if n.name.startswith("_") and "inline" in n.name]
+        self.assertLessEqual(len(inline_priv), 2, inline_priv)
+        src_text = Path(guards.__file__).read_text(encoding="utf-8")
+        for helper in inline_priv:
+            self.assertGreaterEqual(src_text.count(helper), 2, helper)
 
 
 if __name__ == "__main__":

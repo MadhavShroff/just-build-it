@@ -685,44 +685,33 @@ _INLINE_QUALITY_RULES = (
     (r"^function '[^']+' is \d+ lines \(max ", "max-function-lines", "split into smaller helpers"),
     (r"^await inside loop", "no-await-in-loop", "batch awaits or add sequential-ok:"),
     (r"^Mongoose \.find\(\)", "mongoose-find-limit", "add .limit() or a limit option"),
-    (r"^duplicated ", "no-copy-paste", "extract a shared helper"),
 )
 
 
-def _clean_inline_name(text: str) -> str:
-    """Sanitize a path or symbol name to one clean single-line string without control characters."""
-    return _INLINE_CTRL_RE.sub(" ", text).strip()
-
-
-def _clean_inline_text(text: str) -> str:
-    """Collapse control characters and runs of whitespace into one clean single-line string."""
-    return " ".join(_INLINE_CTRL_RE.sub(" ", text).split())
-
-
-def _match_inline_rule(detail: str) -> tuple[str, str] | None:
-    """Return `(rule, hint)` for `detail`, or None when no quality rule matches."""
-    for pat, rule, hint in _INLINE_QUALITY_RULES:
-        if re.search(pat, detail):
-            return (rule, hint)
-    return None
-
-
-def _split_quality_finding(raw: str, rel: str) -> tuple[str, str, str]:
-    """Split a raw quality finding into clean single-line `(file, line, detail)` fields."""
+def _split_inline_finding(raw: str, rel: str) -> tuple[str, str, str, str, str]:
+    """Split one raw quality finding into clean single-line `(file, line, detail, rule, hint)` fields."""
     text = str(raw)
+    file_raw, lineno, detail_raw = rel, "", text
     if rel and text.startswith(rel + ":"):
-        match = re.match(r"^(\d+):\s*(.*)$", text[len(rel) + 1:], re.DOTALL)
-        if match:
-            return (_clean_inline_name(rel) or "?", match.group(1), _clean_inline_text(match.group(2)))
-    matches = [m for m in re.finditer(r":(\d+):\s*", text) if text[:m.start()]]
-    if matches:
-        chosen = next((m for m in matches if _match_inline_rule(_clean_inline_text(text[m.end():]))), matches[-1])
-        return (
-            _clean_inline_name(text[:chosen.start()]) or "?",
-            chosen.group(1),
-            _clean_inline_text(text[chosen.end():]),
-        )
-    return (_clean_inline_name(rel) or "?", "1", _clean_inline_text(text))
+        rest = text[len(rel) + 1:]
+        m = re.match(r"^(\d+):\s*(.*)$", rest, re.DOTALL)
+        lineno, detail_raw = (m.group(1), m.group(2)) if m else ("", rest)
+    else:
+        chosen = None
+        for m in re.finditer(r"(?<=[\s\S]):(\d+):\s*", text):
+            cand = " ".join(_INLINE_CTRL_RE.sub(" ", text[m.end():]).split())
+            if any(re.search(pat, cand) for pat, _, _ in _INLINE_QUALITY_RULES):
+                chosen = m
+        chosen = chosen or re.search(r"(?<=[\s\S]):(\d+):\s+", text)
+        if chosen is not None:
+            file_raw, lineno, detail_raw = text[:chosen.start()], chosen.group(1), text[chosen.end():]
+    detail = " ".join(_INLINE_CTRL_RE.sub(" ", detail_raw).split())
+    rule, hint = next(
+        ((r, h) for pat, r, h in _INLINE_QUALITY_RULES if re.search(pat, detail)),
+        ("code-quality", "fix this quality guard finding"),
+    )
+    file_name = _INLINE_CTRL_RE.sub(" ", file_raw).strip() or "?"
+    return (file_name, lineno, detail, rule, hint)
 
 
 def _cap_inline_line(
@@ -765,11 +754,11 @@ def check_file_quality_block(
         for raw in findings:
             if len(lines) >= max_lines:
                 break
-            file_name, lineno, detail = _split_quality_finding(str(raw), rel)
+            file_name, lineno, detail, rule, hint = _split_inline_finding(str(raw), rel)
             if not detail:
                 continue
-            rule, hint = _match_inline_rule(detail) or ("code-quality", "fix this quality guard finding")
-            raw_prefix = f"[quality:{rule}] {file_name}:{lineno}: "
+            loc = f"{file_name}:{lineno}" if lineno else file_name
+            raw_prefix = f"[quality:{rule}] {loc}: "
             raw_tail = f" Hint: {hint}."
             line = f"{raw_prefix}{detail}.{raw_tail}"
             if redact_fn is not None:
