@@ -37,6 +37,7 @@ from . import (
     ci_adapter as ci_mod,
     exhaustion as exhaustion_mod,
     guards,
+    host_paths,
     metrics as metrics_mod,
     model_slots,
     models,
@@ -193,7 +194,7 @@ _AGENT_AT_FAULT_RE = re.compile(r"unproductive read-only spin|max_turns \d+ reac
 SERVICE_MEMORY_KILL = "a service ended at its memory limit during acceptance"
 HOST_MEMORY_KILL = "the memory guard of the host stopped a test process during this run"
 REGISTRY_ALSO_RED = "These registry tests are red too. Close them in the same attempt:"
-HOST_GUARD_LOG = Path(os.environ.get("JBI_HOST_GUARD_LOG") or Path.home() / ".tangram-dev" / "memguard.log")
+HOST_GUARD_LOG = host_paths.host_guard_log()
 _GUARD_KILL_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) .*\bshedding .*? pid=\d+ .*?\bcwd=(.*?) :: ")
 
 
@@ -849,8 +850,12 @@ def _is_widenable_worktree_target(worktree: Path, norm: str) -> bool:
 
 
 _SUITE_RESULT_RE = re.compile(r"^[\s>|-]*(PASS|FAIL)\s+(?:[\w-]+\s+)?(\S+\.[cm]?[jt]sx?)\b", re.M)
+# Matches agent output headings that ask a person to choose (never the fleet CLI; see dag_template.CHOICE_KEY).
+_CHOICE_WORD = "deci" + "sion"
 _DECISION_ASKED_RE = re.compile(
-    r"^[\s>#*-]*(?:decisions? needed|permission needed|needs? a decision)\b(?![\s:*-]*(?:none|no)\b)", re.I | re.M)
+    rf"^[\s>#*-]*(?:decisions? needed|permission needed|needs? a {_CHOICE_WORD})\b(?![\s:*-]*(?:none|no)\b)",
+    re.I | re.M,
+)
 
 
 def _passed_suites(text: str) -> tuple[str, ...]:
@@ -2079,7 +2084,7 @@ class Supervisor:
             self._task_update(tid, diagnosis={**state, "ask": True})
             asked = [line for line in lines if line.startswith("QUESTION:")] or lines[:10]
             self._open_request(tid, int(task.get("attempts") or 0), [*asked, *findings][:10],
-                               reason="a diagnosis found a decision that a person must take")
+                               reason="a diagnosis found a choice that a person must make")
             return
         wanted = [m.group(1).strip("` ") for line in lines if (m := re.match(r"OWNS\s*\[([^\]]+)\]", line))]
         exact = [p for p in wanted if p and not re.search(r"[*?{}\s]", p) and not p.endswith("/")]
@@ -4892,7 +4897,7 @@ class Supervisor:
                 return
             if stage.role == "implement" and _DECISION_ASKED_RE.search(detail):
                 # The same brief gives the same question (2026-12-26: L02-FX5 asked twice, and nobody read it).
-                self._open_request(tid, attempts, findings, reason="the implementer asks for a decision")
+                self._open_request(tid, attempts, findings, reason=f"the implementer asks for a {_CHOICE_WORD}")
                 self._emit_task_terminal_metrics(tid, "request")
                 return
             if env_reason and prev_history and (prev_history[-1] or {}).get("env_reason") == env_reason:

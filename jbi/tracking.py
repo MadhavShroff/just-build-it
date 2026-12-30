@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
-from . import policy_files
+from . import host_paths, policy_files
 from .worktrees import (
     GitError, _companion_owned, branch_rename_lock, git, pin_git_metadata, trusted_git, unpin_git_metadata,
 )
@@ -913,8 +913,7 @@ class Tracking:
                                   squash_sha: str, green_run: str, merged_at: str,
                                   base_commit: str | None = None) -> None:
         """Append one permanent JSON line per merged task to the host provenance ledger."""
-        raw_path = os.environ.get("JBI_PROVENANCE_LEDGER")
-        ledger = Path(raw_path) if raw_path else (Path.home() / ".tangram-dev" / "evidence" / "model-provenance.jsonl")
+        ledger = host_paths.provenance_ledger()
         try:
             dispatches = self.task_model_lineage(task_id)
             record = {

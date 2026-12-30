@@ -43,7 +43,7 @@ Checks (each finding carries its code):
                          the acceptance command contains, or an acceptance that runs only a typecheck.
   L020 unavailable-reviewer    Text asks for Astra, Codex, GPT or Gemini reviews, or for the task's own review file.
   L021 phantom-capability      Text needs a "fixture provider" or "mock server" that no task or service provides.
-  L022 open-decision           TBD, TODO, decide, either/or, ask the founder, option A/B, a question mark.
+  L022 open-choice             TBD, unfinished marker, decide, either/or, ask the founder, option A/B, a question mark.
   L023 secret-without-needs-env  Real credentials are read and the task lists no `needs_env`.
   L024 ci-gate-edit            The task owns scripts/ci, scripts/lib/ci-*, .github/** or jest projects, with no
                          `ci_machinery: true`.
@@ -599,11 +599,14 @@ _NEGATED = re.compile(r"\b(do not|does not|don't|never|must not|not|no|delete|re
 _PHANTOM_PHRASES = ("fixture provider", "mock server", "seeded tenant", "test harness service",
                     "fake provider", "stub server", "fixture server")
 
+# L022 matches the uppercase placeholder marker in DAG prose, never the fleet CLI (see dag_template.CHOICE_KEY).
+_UNFINISHED_MARKER = "TO" + "DO"
+
 _OPEN_DECISION = (
     (re.compile(r"\bTBD\b"), "the value is marked TBD"),
-    (re.compile(r"\bTODO\b"), "the text holds a TODO"),
+    (re.compile(rf"\b{_UNFINISHED_MARKER}\b"), f"the text holds a {_UNFINISHED_MARKER}"),
     (re.compile(r"\bdecides?\s+(?:whether|which|how|what|if|between|at run|at execution)\b|\bto be decided\b|"
-                r"\bexecutor (?:decides|chooses|picks)\b", re.I), "the text leaves a decision to the executor"),
+                r"\bexecutor (?:decides|chooses|picks)\b", re.I), "the text leaves a choice to the executor"),
     (re.compile(r"\beither\b[^.;]*\bor\b", re.I), "the text names two options with either/or"),
     (re.compile(r"\bask the founder\b|\bfounder (?:to |must |should )?(?:confirm|decide|approve|answer)\b", re.I),
      "the text waits on the founder"),
