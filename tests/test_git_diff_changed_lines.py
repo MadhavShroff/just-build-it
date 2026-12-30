@@ -57,10 +57,15 @@ class GitDiffChangedLinesTest(unittest.TestCase):
     def test_a_rule_outside_the_changed_lines_stays_silent(self) -> None:
         from jbi import guards
 
-        self._edit("async def f(xs):\n    for x in xs:\n        await x\n")
+        self._edit(
+            "async def old_loop(xs):\n    for x in xs:\n        await x\n\ndef other():\n    return 1\n"
+        )
         _git(self.repo, "add", "app.py")
         _git(self.repo, "commit", "-q", "-m", "await")
-        self._edit("def g():\n    return 0\n")
+        self._edit(
+            "async def old_loop(xs):\n    for x in xs:\n        await x\n\ndef other():\n    return 2\n"
+        )
+        self.assertEqual(guards._git_changed_line_numbers(self.repo, "app.py"), {6})
         self.assertEqual(guards.check_code_quality(self.repo, ["app.py"]), [])
 
     def test_an_external_diff_setting_of_the_repository_never_runs(self) -> None:
@@ -242,6 +247,60 @@ class GitDiffChangedLinesTest(unittest.TestCase):
         self._edit("def f():\n    return 2\n")
         global_out = wt.git(self.repo, "-c", "color.ui=false", "diff", "-U0", "HEAD", "--", "app.py")
         self.assertIn("+    return 2", global_out)
+
+    def test_base_ref_other_than_head_reports_changed_lines_and_rules(self) -> None:
+        from jbi import guards
+
+        base_sha = _git(self.repo, "rev-parse", "HEAD").strip()
+        self._edit("async def f(xs):\n    for x in xs:\n        await x\n")
+        _git(self.repo, "add", "app.py")
+        _git(self.repo, "commit", "-q", "-m", "add-await")
+        self.assertEqual(guards._git_changed_line_numbers(self.repo, "app.py", base_ref=base_sha), {1, 2, 3})
+        self.assertEqual(
+            guards.check_code_quality(self.repo, ["app.py"], base_ref=base_sha),
+            ["app.py:3: await inside loop without 'sequential-ok:' comment"],
+        )
+
+    def test_duplication_across_two_tracked_files_fires(self) -> None:
+        from jbi import guards
+
+        pkg = self.repo / "pkg"
+        pkg.mkdir()
+        (pkg / "a.py").write_text("def run_a(raw):\n    return raw\n", encoding="utf-8")
+        (pkg / "b.py").write_text("def run_b(raw):\n    return raw\n", encoding="utf-8")
+        _git(self.repo, "add", "pkg/a.py", "pkg/b.py")
+        _git(self.repo, "commit", "-q", "-m", "seed-pkg")
+
+        dup_body = "\n".join([
+            "    normalized_tenant = str(raw['tenant']).strip().lower()",
+            "    normalized_project = str(raw['project']).strip().lower()",
+            "    cache_key = f'{normalized_tenant}:{normalized_project}:summary'",
+            "    cached_value = store.get(cache_key)",
+            "    if cached_value is not None and len(cached_value) > 0:",
+            "        return cached_value.strip()",
+        ])
+        (pkg / "a.py").write_text(f"def run_a(raw, store):\n{dup_body}\n    return ''\n", encoding="utf-8")
+        (pkg / "b.py").write_text(f"def run_b(raw, store):\n{dup_body}\n    return ''\n", encoding="utf-8")
+        findings = guards.check_code_quality(self.repo, ["pkg/a.py", "pkg/b.py"])
+        self.assertTrue(any("duplicated 6+ consecutive lines" in f for f in findings), findings)
+
+    def test_pinned_wt_git_returns_patch_and_changed_lines(self) -> None:
+        from jbi import guards, worktrees as wt
+
+        wt_root = Path(tempfile.mkdtemp(prefix="jbi-gitdiff-wt-"))
+        self.addCleanup(shutil.rmtree, wt_root, ignore_errors=True)
+        worktree = wt.create_worktree(self.repo, "t1", "main", wt_root)
+        wt.pin_git_metadata(worktree, self.repo)
+        self.addCleanup(wt.unpin_git_metadata, worktree)
+
+        (worktree / "app.py").write_text("async def f(xs):\n    for x in xs:\n        await x\n", encoding="utf-8")
+        patch = wt.git(worktree, "diff", "-U0", "HEAD", "--", "app.py")
+        self.assertIn("+        await x", patch)
+        self.assertEqual(guards._git_changed_line_numbers(worktree, "app.py"), {1, 2, 3})
+        self.assertEqual(
+            guards.check_code_quality(worktree, ["app.py"]),
+            ["app.py:3: await inside loop without 'sequential-ok:' comment"],
+        )
 
 
 if __name__ == "__main__":
