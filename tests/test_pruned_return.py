@@ -302,3 +302,123 @@ def test_pruned_file_returns_free_via_registry_fix_notes(tmp_path: Path) -> None
     finally:
         sup.tracking.close()
         store.close()
+
+
+def test_pruned_plain_file_in_acceptance_stack_trace_counts_and_reaches_diagnosis(tmp_path: Path) -> None:
+    """A pruned plain file named in an acceptance stack trace never causes a zero-attempt loop."""
+    repo = tmp_path / "repo"
+    wt.init_repo(repo)
+    (repo / "src").mkdir(parents=True)
+    (repo / "src/alpha.ts").write_text("export const a = 1;\n", encoding="utf-8")
+    (repo / "src/beta.ts").write_text("export const b = 1;\n", encoding="utf-8")
+    base = wt.commit_all(repo, "init")
+    assert base is not None
+
+    sup, store = _make_sup(
+        tmp_path / "runs", repo,
+        [{
+            "id": "A", "title": "Task A", "goal": "Edit alpha", "deps": [],
+            "owns": ["src/alpha.ts", "src/beta.ts"], "acceptance": "true",
+        }],
+        name="prune-trace-loop",
+        rigor_level="fast",
+    )
+    sup._sync_with_origin_base = lambda tid, worktree, base: (True, [])
+    sup._capability_preflight = lambda tid: True
+    sup._frontier_escalation_available = lambda: False
+    try:
+        counts = {"implement": 0, "acceptance": 0}
+
+        def fake_run_stage(task_doc, stage, level, worktree, findings):
+            if stage.name == "implement":
+                counts["implement"] += 1
+                if counts["implement"] > 8:
+                    sup._stopping = "quit"
+                    return False, "loop safety stop", "sim"
+                (worktree / "src/alpha.ts").write_text(
+                    f"export const a = {counts['implement'] + 1};\n", encoding="utf-8"
+                )
+                wt.commit_all(worktree, f"edit alpha {counts['implement']}")
+                return True, "BRIEF A | ok | PASS", "sim"
+            if stage.name == "acceptance":
+                counts["acceptance"] += 1
+                assert "src/beta.ts" in (store.read("/plan/tasks/A/pruned_owns") or [])
+                return False, "exit 1\nError: boom\n    at fn (src/beta.ts:1:1)\n", None
+            sup._stopping = "quit"
+            return False, "stop", None
+
+        sup._run_stage = fake_run_stage
+        sup._run_task_body("A")
+
+        task_after = store.read("/plan/tasks/A") or {}
+        assert counts["implement"] <= 3
+        assert counts["acceptance"] <= 3
+        assert int(task_after.get("attempts") or 0) == counts["acceptance"]
+        assert int(task_after.get("stage_stall_count") or 0) == counts["acceptance"]
+        assert (task_after.get("diagnosis") or {}).get("due") is True
+    finally:
+        sup.tracking.close()
+        store.close()
+
+
+def test_pruned_spec_restore_prune_cycle_counts_attempts_and_reaches_diagnosis(tmp_path: Path) -> None:
+    """Restoring a pruned file on repeated failure counts attempts and stalls until diagnosis."""
+    repo = tmp_path / "repo"
+    wt.init_repo(repo)
+    (repo / "src").mkdir(parents=True)
+    (repo / "src/alpha.ts").write_text("export const a = 1;\n", encoding="utf-8")
+    (repo / "src/beta.spec.ts").write_text("it('b', () => {});\n", encoding="utf-8")
+    base = wt.commit_all(repo, "init")
+    assert base is not None
+
+    sup, store = _make_sup(
+        tmp_path / "runs", repo,
+        [{
+            "id": "A", "title": "Task A", "goal": "Edit alpha", "deps": [],
+            "owns": ["src/alpha.ts", "src/beta.spec.ts"], "acceptance": "true",
+        }],
+        name="prune-spec-loop",
+        rigor_level="fast",
+    )
+    sup._sync_with_origin_base = lambda tid, worktree, base: (True, [])
+    sup._capability_preflight = lambda tid: True
+    sup._frontier_escalation_available = lambda: False
+    try:
+        counts = {"implement": 0, "acceptance": 0}
+        saw_restored_in_round2 = {"ok": False}
+
+        def fake_run_stage(task_doc, stage, level, worktree, findings):
+            if stage.name == "implement":
+                counts["implement"] += 1
+                if counts["implement"] == 2:
+                    saw_restored_in_round2["ok"] = "src/beta.spec.ts" in (task_doc.get("owns") or [])
+                if counts["implement"] > 8:
+                    sup._stopping = "quit"
+                    return False, "loop safety stop", "sim"
+                # Still edits only alpha.ts, so beta.spec.ts prunes again after implement passes.
+                (worktree / "src/alpha.ts").write_text(
+                    f"export const a = {counts['implement'] + 1};\n", encoding="utf-8"
+                )
+                wt.commit_all(worktree, f"edit alpha {counts['implement']}")
+                return True, "BRIEF A | ok | PASS", "sim"
+            if stage.name == "acceptance":
+                counts["acceptance"] += 1
+                assert "src/beta.spec.ts" in (store.read("/plan/tasks/A/pruned_owns") or [])
+                return False, f"exit 1\nFAIL src/beta.spec.ts\nAssertion {counts['acceptance']} failed\n", None
+            sup._stopping = "quit"
+            return False, "stop", None
+
+        sup._run_stage = fake_run_stage
+        sup._run_task_body("A")
+
+        task_after = store.read("/plan/tasks/A") or {}
+        assert saw_restored_in_round2["ok"] is True
+        assert counts["implement"] <= 3
+        assert counts["acceptance"] <= 3
+        assert int(task_after.get("attempts") or 0) == counts["acceptance"]
+        assert int(task_after.get("stage_stall_count") or 0) == counts["acceptance"]
+        assert not (task_after.get("auto_widened_owns") or [])
+        assert (task_after.get("diagnosis") or {}).get("due") is True
+    finally:
+        sup.tracking.close()
+        store.close()

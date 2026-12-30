@@ -1359,7 +1359,8 @@ def _extract_widenable_paths(
     """Extract unowned, safe-widenable repo-relative file paths mentioned in `detail`.
 
     Applies `_filter_auto_widen_candidates` (6-path cap, 2,500-line limit, same-module rule,
-    and `reads` refusal) without a diagnosis bypass; previously pruned plain files return free.
+    and `reads` refusal) without a diagnosis bypass; previously pruned plain files still require
+    an explicit lease gap or safe-widenable path, and return without cap-slot or line/module refusal.
     """
     text = str(detail or "")
     if not text or not worktree.is_dir():
@@ -1419,7 +1420,7 @@ def _extract_widenable_paths(
                     break
                 is_pruned = norm in pruned_set
                 if not explicit_lease_gap and (
-                    (not is_pruned and not _is_safe_widenable_path(norm))
+                    not _is_safe_widenable_path(norm)
                     or any(norm == p or norm.endswith(f"/{p}") for p in passed)
                 ):
                     continue
@@ -5432,6 +5433,7 @@ class Supervisor:
                 pruned_owns=pruned_owns_widen,
                 reads=reads_widen,
             )
+            pruned_set_widen = _normalize_pruned_set(pruned_owns_widen)
             widened_any = False
             unlisted = _unlisted_owned_gap_paths(
                 detail, current_owns_widen, worktree, reads=reads_widen
@@ -5445,6 +5447,7 @@ class Supervisor:
                 _widened, sibling_conflicts = self._widen_unleased_or_collect_conflicts(
                     tid, candidates, enforce_agent_cap=True, worktree=worktree
                 )
+                fresh_widened = [p for p in _widened if p not in pruned_set_widen]
                 if sibling_conflicts:
                     if not self._wait_for_sibling_leases(tid, sibling_conflicts):
                         if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
@@ -5459,17 +5462,22 @@ class Supervisor:
                     synced, sync_findings = self._sync_with_origin_base(
                         tid, worktree, self._sync_base_branch(level)
                     )
-                    findings = _summarize_findings(detail)
-                    if not synced:
-                        findings = [*sync_findings, *[f for f in findings if f not in sync_findings]][:100]
-                    self._task_update(tid, findings=findings, resume_after=None)
-                    stage_name = None
-                    continue
-                if _widened:
+                    fresh_conflicts = [p for p, _ in sibling_conflicts if p not in pruned_set_widen]
+                    if fresh_widened or fresh_conflicts:
+                        findings = _summarize_findings(detail)
+                        if not synced:
+                            findings = [*sync_findings, *[f for f in findings if f not in sync_findings]][:100]
+                        self._task_update(tid, findings=findings, resume_after=None)
+                        stage_name = None
+                        continue
+                    if not synced and sync_findings:
+                        detail = "\n".join([*sync_findings, detail])
+                elif fresh_widened:
                     widened_any = True
             task_gap_snap = self.store.read(f"/plan/tasks/{tid}") or {}
             current_owns_after = list(task_gap_snap.get("owns") or [])
             pruned_owns_after = list(task_gap_snap.get("pruned_owns") or [])
+            pruned_set_after = _normalize_pruned_set(pruned_owns_after)
             reads_after = list(task_gap_snap.get("reads") or [])
             gap_patterns = _gap_path_patterns(detail, current_owns_after, worktree, reads=reads_after)
             if gap_patterns:
@@ -5516,7 +5524,8 @@ class Supervisor:
                         self.store.log(
                             "lease", f"{tid}: auto-granted ownership gap: {', '.join(granted_all[:8])}", task=tid
                         )
-                        widened_any = True
+                        if any(p not in pruned_set_after for p in granted_all):
+                            widened_any = True
                     current_owns_after = self.store.read(f"/plan/tasks/{tid}/owns") or []
             ownership_gaps = _extract_ownership_gap_findings(detail, current_owns_after, worktree, reads=reads_after)
             granted_services: list[str] = []
