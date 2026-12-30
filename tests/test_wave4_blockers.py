@@ -671,14 +671,7 @@ class ReviewerDiversityTest(unittest.TestCase):
         self.task = self.store.read("/plan/tasks/T1")
 
     def test_configured_reviewers_force_distinct_models(self):
-        # Commit f48a8a0 replaced _review_fanout (review-ds-1..3) with _parallel_gate_fanout + role_cascades.
-        per_stage = {
-            "review-cascade": [{"provider": "agy", "model": "gemini-4-neon-high"}],
-            "security": [{"provider": "claude", "model": "claude-opus-5-5"}],
-            "test-audit": [{"provider": "glm", "model": "anthropic-glm-5-4"}],
-            "methodology-audit": [{"provider": "agy", "model": "gemini-4-hydrogen-high"}],
-        }
-        self.store.commit("cfg", Changes().set("config", "role_cascades", per_stage), {})
+        # Default parallel gates (no injected role_cascades) resolve distinct models from data/models.json.
         t_tier2 = {**self.task, "tier": 2}
         ran: list[tuple[str, str, str]] = []
 
@@ -691,14 +684,21 @@ class ReviewerDiversityTest(unittest.TestCase):
             ok, _detail, joined = self.sup._parallel_gate_fanout(t_tier2, "high", self.worktree, [])
         self.assertTrue(ok)
         by_name = {name: (provider, model) for name, provider, model in ran}
-        self.assertEqual(set(by_name), set(per_stage))
+        gate_names = {s.name for s in rigor.PARALLEL_GATE_STAGES}
+        self.assertEqual(set(by_name), gate_names)
         models_run = [model for _p, model in by_name.values()]
         self.assertEqual(len(models_run), len(set(models_run)),
                          f"two reviewers ran the same model: {models_run}")
-        for name, entries in per_stage.items():
-            want = (entries[0]["provider"], entries[0]["model"])
-            self.assertEqual(by_name[name], want, f"{name} ignored its configured stage cascade")
+        configured = {
+            name: override
+            for name, override in models.reviewer_overrides().items()
+            if name in gate_names
+        }
+        self.assertEqual(set(configured), gate_names - {rigor.REVIEW_CASCADE_STAGE})
+        for name, want in configured.items():
+            self.assertEqual(by_name[name], want, f"{name} ignored its configured reviewer model")
             self.assertIn(want[1], joined)
+        self.assertIn(by_name[rigor.REVIEW_CASCADE_STAGE][1], joined)
 
     def test_a_duplicate_reviewer_is_skipped_and_its_record_says_so(self):
         # Commits f48a8a0 and 4652af6 replaced 3 identical DeepSeek passes with 4 specialized gates
