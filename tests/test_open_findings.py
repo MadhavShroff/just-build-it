@@ -674,3 +674,105 @@ def test_dispatch_cap_updates_open_review_findings_before_diagnosis(tmp_path: Pa
         finally:
             store.close()
             sup.tracking.close()
+
+
+def test_parallel_gate_pass_clears_open_findings_atomically_before_standdown(tmp_path: Path) -> None:
+    """_parallel_gate_fanout clears open_review_findings in the same commit that marks all gates passed."""
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    task_doc = {"id": "T1", "title": "T1", "goal": "Fix app", "deps": [], "owns": ["src/**"], "acceptance": "true"}
+    sup, store = _make_supervisor(tmp_path, repo, [task_doc], rigor_level="high", name="atomic-clear")
+    try:
+        tree = wt.create_worktree(repo, "T1", "develop", sup.run_dir / "worktrees")
+        (tree / "src").mkdir(parents=True, exist_ok=True)
+        (tree / "src" / "app.ts").write_text("export const v = 1;\n", encoding="utf-8")
+        (tree / "src" / "app.spec.ts").write_text("export const s = 1;\n", encoding="utf-8")
+        head = wt.commit_all(tree, "impl commit")
+        sup._task_update(
+            "T1",
+            commit=head,
+            resume_after="acceptance",
+            open_review_findings=TWO_FINDINGS,
+        )
+        sup._agent_stage = mock.Mock(return_value=(True, "ok", "m-gate"))
+        sup._sync_with_origin_base = mock.Mock(return_value=(True, []))
+        sup._review_blocked = mock.Mock(return_value=None)
+
+        orig_commit = store.commit
+        triggered_standdown = False
+
+        def commit_and_standdown(kind, changes, meta=None):
+            nonlocal triggered_standdown
+            res = orig_commit(kind, changes, meta)
+            if kind == "task.stage" and any(
+                op.get("path") == "/plan/tasks/T1/failed_gates" and op.get("value") == []
+                for op in changes.ops
+            ):
+                triggered_standdown = True
+                sup._stopping = "standdown"
+            return res
+
+        store.commit = commit_and_standdown
+        sup._run_task_body("T1")
+        assert triggered_standdown, "expected _parallel_gate_fanout task.stage commit"
+        assert store.read("/plan/tasks/T1/failed_gates") == []
+        assert store.read("/plan/tasks/T1/open_review_findings") == []
+    finally:
+        store.close()
+        sup.tracking.close()
+
+
+def test_standalone_resumed_security_pass_keeps_sibling_gate_findings(tmp_path: Path) -> None:
+    """A standalone pass on resumed `security` removes only security findings while sibling gates stay failed."""
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    task_doc = {"id": "T1", "title": "T1", "goal": "Fix app", "deps": [], "owns": ["src/**"], "acceptance": "true"}
+    sup, store = _make_supervisor(tmp_path, repo, [task_doc], rigor_level="high", name="resumed-sec")
+    try:
+        tree = wt.create_worktree(repo, "T1", "develop", sup.run_dir / "worktrees")
+        (tree / "src").mkdir(parents=True, exist_ok=True)
+        (tree / "src" / "app.ts").write_text("export const v = 1;\n", encoding="utf-8")
+        (tree / "src" / "app.spec.ts").write_text("export const s = 1;\n", encoding="utf-8")
+        head = wt.commit_all(tree, "impl commit")
+        f3 = "test-audit: HIGH: F3 missing edge test in src/app.spec.ts:9"
+        sup._task_update(
+            "T1",
+            commit=head,
+            resume_after=rigor.REVIEW_CASCADE_STAGE,
+            failed_gates=[rigor.REVIEW_CASCADE_STAGE, rigor.SECURITY_STAGE, rigor.TEST_AUDIT_STAGE],
+            stages={
+                rigor.REVIEW_CASCADE_STAGE: {"status": "failed", "detail": "F1"},
+                rigor.SECURITY_STAGE: {"status": "failed", "detail": "F2"},
+                rigor.TEST_AUDIT_STAGE: {"status": "failed", "detail": "F3"},
+            },
+            open_review_findings=[*TWO_FINDINGS, f3],
+        )
+
+        def fake_agent_stage(_task, stage, _wt, _findings, **kw):
+            assert stage.name == rigor.SECURITY_STAGE
+            sup._task_update("T1", status="paused")
+            return True, "ok", "m-sec"
+
+        sup._agent_stage = fake_agent_stage
+        sup._sync_with_origin_base = mock.Mock(return_value=(True, []))
+        sup._review_blocked = mock.Mock(return_value=None)
+        sup._run_task_body("T1")
+        assert store.read("/plan/tasks/T1/stages/security/status") == "passed"
+        assert store.read("/plan/tasks/T1/open_review_findings") == [TWO_FINDINGS[0], f3]
+
+        # Unscoped open findings also survive a standalone security pass while sibling gates stay failed.
+        sup._task_update(
+            "T1",
+            status="ready",
+            resume_after=rigor.REVIEW_CASCADE_STAGE,
+            failed_gates=[rigor.TEST_AUDIT_STAGE],
+            stages={
+                rigor.REVIEW_CASCADE_STAGE: {"status": "passed", "detail": "ok"},
+                rigor.TEST_AUDIT_STAGE: {"status": "failed", "detail": "F3"},
+            },
+            open_review_findings=["HIGH: unscoped open finding"],
+        )
+        sup._run_task_body("T1")
+        assert store.read("/plan/tasks/T1/stages/security/status") == "passed"
+        assert store.read("/plan/tasks/T1/open_review_findings") == ["HIGH: unscoped open finding"]
+    finally:
+        store.close()
+        sup.tracking.close()

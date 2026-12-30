@@ -478,6 +478,35 @@ def _compute_failed_open_review_findings(
     return summarized
 
 
+def _next_open_findings_for_standalone_pass(cur_doc: dict, stage: rigor.Stage, level: str) -> list[str]:
+    """Compute `open_review_findings` after a standalone review or security stage passes.
+
+    A single non-parallel review stage (for example `review-1`) clears all open findings.
+    A standalone resumed parallel gate (`security`, `test-audit`, `methodology-audit`)
+    clears only its own findings while any sibling gate remains failed or unpassed.
+    """
+    prior_open = list(cur_doc.get("open_review_findings") or [])
+    if not prior_open or stage.role not in ("review", "security") or stage.name == rigor.DRY_RUN_STAGE:
+        return prior_open
+    parallel_names = {s.name for s in rigor.parallel_gate_stages(level, task=cur_doc)}
+    if len(parallel_names) <= 1 or stage.name not in parallel_names:
+        return []
+    by_gate, unscoped = _split_open_findings_by_gate(prior_open)
+    by_gate.pop(stage.name, None)
+    stages_map = dict(cur_doc.get("stages") or {})
+    failed_gates = set(cur_doc.get("failed_gates") or ())
+    sibling_unpassed = any(
+        g != stage.name and (stages_map.get(g) or {}).get("status") != "passed"
+        for g in (parallel_names | failed_gates)
+    )
+    remaining: list[str] = []
+    if unscoped and sibling_unpassed:
+        remaining.extend(unscoped)
+    for g_lines in by_gate.values():
+        remaining.extend(g_lines)
+    return remaining
+
+
 def _diagnosis_findings(findings: list[str], open_review_findings: Iterable[str] | None) -> list[str]:
     """Combine stop findings and open review findings inside the diagnosis brief budget.
 
@@ -4772,13 +4801,22 @@ class Supervisor:
                 # The start of a run reads this commit: without it, a restart sent a commit that CI had
                 # refused back to the merge step and skipped the fix (2026-12-25: S03-B3a).
                 refused = {} if ok or stage.role == "implement" else {"reviewed_commit": wt.head(worktree, "HEAD")}
-                self.store.commit("task.stage", Changes()
-                                  .set("plan", "tasks", tid, "stages", {**(task.get("stages") or {}),
-                                       stage.name: {"status": "passed" if ok else "failed",
-                                                    "detail": detail[:2000], "model": model, **refused,
-                                                    "provider": self._stage_provider(
-                                                        tid, stage.name, task.get("attempts", 0))}}),
-                                  {"task": tid})
+                stage_ch = Changes().set(
+                    "plan", "tasks", tid, "stages",
+                    {**(task.get("stages") or {}),
+                     stage.name: {"status": "passed" if ok else "failed",
+                                  "detail": detail[:2000], "model": model, **refused,
+                                  "provider": self._stage_provider(
+                                      tid, stage.name, task.get("attempts", 0))}},
+                )
+                if ok and stage.role in ("review", "security") and stage.name != rigor.DRY_RUN_STAGE:
+                    cur_open_doc = self.store.read(f"/plan/tasks/{tid}") or task
+                    cur_open = list(cur_open_doc.get("open_review_findings") or [])
+                    if cur_open:
+                        next_open = _next_open_findings_for_standalone_pass(cur_open_doc, stage, level)
+                        if next_open != cur_open:
+                            stage_ch.set("plan", "tasks", tid, "open_review_findings", next_open)
+                self.store.commit("task.stage", stage_ch, {"task": tid})
             if ok:
                 if task.get("infra_faults"):
                     self._task_update(tid, infra_faults=0, infra_retry_at=None)
@@ -4802,8 +4840,7 @@ class Supervisor:
                     if gate_stages:
                         stage_name = gate_stages[-1].name
                 cur_doc = self.store.read(f"/plan/tasks/{tid}") or task
-                if (stage.role in ("review", "security") and stage.name != rigor.DRY_RUN_STAGE
-                        and cur_doc.get("open_review_findings")):
+                if stage.name == rigor.REVIEW_CASCADE_STAGE and cur_doc.get("open_review_findings"):
                     self._task_update(tid, open_review_findings=[])
                     cur_doc = self.store.read(f"/plan/tasks/{tid}") or cur_doc
                 esc_count = int(cur_doc.get("frontier_escalation_count", 0) or 0)
@@ -5989,6 +6026,12 @@ class Supervisor:
                         "model": None,
                         "provider": "host" if mech_checked else "folded",
                     }
+            raw_prior_open = self.store.read(f"/plan/tasks/{tid}/open_review_findings")
+            prior_open = (
+                raw_prior_open
+                if isinstance(raw_prior_open, list)
+                else list(task.get("open_review_findings") or [])
+            )
             ch = (Changes()
                   .set("plan", "tasks", tid, "stages", recorded)
                   .set("plan", "tasks", tid, "passed_gates", new_passed if not advisory_capped else {s.name: head_rev for s in stages if head_rev})
@@ -5996,6 +6039,13 @@ class Supervisor:
                   .set("plan", "tasks", tid, "review_rounds", review_rounds))
             if head_rev:
                 ch.set("plan", "tasks", tid, "gate_base_commit", head_rev)
+            if passed:
+                if prior_open:
+                    ch.set("plan", "tasks", tid, "open_review_findings", [])
+            elif not self._is_task_interrupted_by_pause(tid):
+                next_open = _merge_parallel_gate_open_findings(prior_open, gate_outcomes, passed=False)
+                if next_open != prior_open:
+                    ch.set("plan", "tasks", tid, "open_review_findings", next_open)
             self.store.commit("task.stage", ch, {"task": tid})
 
         if advisory_capped:
