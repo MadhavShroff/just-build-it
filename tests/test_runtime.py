@@ -168,6 +168,7 @@ class RunFixture(unittest.TestCase):
         self.ci = FakeCI(self.repo, self.tmp / "ci-scratch")
         self.sup = supervisor(self.store, self.hooks, self.run_dir, self.repo, use_tmux=use_tmux,
                               ci_adapter=self.ci.adapter)
+        self.sup.ci_poll_interval = 0.05
         self.addCleanup(self.cleanup)
         return self.sup
 
@@ -421,10 +422,27 @@ class Runs(RunFixture):
                                         "review-cascade", "security",
                                         "test-audit", "methodology-audit", "dry-run", "merge"])
         self.assertTrue(all(s["status"] == "passed" for s in stages.values()))
-        for rname in ("review-cascade", "security", "test-audit", "methodology-audit", "dry-run"):
+        # Commit b507257 records reviewed_commit on agent gates; commits 4652af6/662ef8a fold
+        # methodology-audit and skip LLM dry-run on non-UI, non-tier-2 standard tasks.
+        reviewed = stages["review-cascade"].get("reviewed_commit")
+        self.assertRegex(reviewed or "", r"^[0-9a-f]{40}$")
+        for rname in ("review-cascade", "security", "test-audit"):
             self.assertEqual(stages[rname], {"status": "passed", "detail": "simulated result",
                                              "model": "sim-l",
-                                             "provider": "simulator"})
+                                             "provider": "simulator",
+                                             "reviewed_commit": reviewed})
+        self.assertEqual(stages["methodology-audit"], {
+            "status": "passed",
+            "detail": "deterministic host mechanical checks passed (folded into review-cascade)",
+            "model": None,
+            "provider": "host",
+        })
+        self.assertEqual(stages["dry-run"], {
+            "status": "passed",
+            "detail": "dry-run skipped: deterministic host mechanical checks passed",
+            "model": None,
+            "provider": None,
+        })
 
 
 class ReviewFanout(RunFixture):
@@ -437,19 +455,20 @@ class ReviewFanout(RunFixture):
     """
 
     def test_all_four_reviews_are_in_flight_at_once(self):
-        sup = self.make([task("a")], rigor="high")
+        # Commits 4652af6/662ef8a fold methodology-audit on non-tier-2 S/M tasks; tier 2 keeps all four LLM gates.
+        sup = self.make([{**task("a"), "tier": 2}], rigor="high")
         FANOUT = ("review-cascade", "security", "test-audit", "methodology-audit")
         barrier = threading.Barrier(4, timeout=20)
         arrived, lock = [], threading.Lock()
         original = sup._agent_stage
 
-        def agent_stage(task_, stage, worktree, findings, *, discard=True, forced_choice=None, delta_from=None):
+        def agent_stage(task_, stage, worktree, findings, *, discard=True, forced_choice=None, delta_from=None, **kw):
             if stage.name in FANOUT:
                 with lock:
                     arrived.append(stage.name)
                 barrier.wait()
             return original(task_, stage, worktree, findings, discard=discard,
-                            forced_choice=forced_choice, delta_from=delta_from)
+                            forced_choice=forced_choice, delta_from=delta_from, **kw)
 
         sup._agent_stage = agent_stage
         sup.start_execution()
@@ -611,7 +630,6 @@ class StopModes(RunFixture):
         self.assertEqual({self.status(t) for t in "abc"}, {"paused"})
 
     def test_finish(self):
-        os.environ["JBI_SIM_SLOW"] = "0.5"
         self.env = {"JBI_SIM_SLOW": "0.5"}
         self.start_and_stop("finish")
         self.assertEqual({self.status(t) for t in "abc"}, {"merged"})
@@ -727,6 +745,7 @@ class ReviewFindings(unittest.TestCase):
         self.ci = FakeCI(repo or self.tmp, self.tmp / "ci-scratch")
         sup = Supervisor(store, hooks, self.tmp / "run", repo, use_tmux=False, ci_adapter=self.ci.adapter,
                          tracking=Tracking(self.tmp / f"fleet-{uuid.uuid4().hex[:6]}.db"))
+        sup.ci_poll_interval = 0.05
         self.addCleanup(sup.tracking.close)
         self.addCleanup(lambda: (sup.stop("kill"), hooks.stopped_event.wait(20)))
         return sup, store, hooks
@@ -819,6 +838,7 @@ class ReviewFindings(unittest.TestCase):
         wt.init_repo(repo)
         (repo / "x").write_text("x")
         wt.commit_all(repo, "x")
+        # Commit 8f0dbdf retries transient infra errors (GitError, LeaseError) three times before failing.
         sup, store, hooks = self.supervisor(repo, [task("a")])
         calls = []
         original = wt.create_worktree
@@ -830,9 +850,23 @@ class ReviewFindings(unittest.TestCase):
         self.addCleanup(setattr, wt, "create_worktree", original)
         sup.start_execution()
         self.assertTrue(wait_for(lambda: store.read("/plan/tasks/a/status") == "failed", 10))
-        time.sleep(2.5)
-        self.assertEqual(len(calls), 1, "a failed task was admitted again")
+        time.sleep(1.5)
+        self.assertEqual(len(calls), 4, "GitError must fail after 3 infra retries and never re-admit")
         self.assertIn("boom", store.read("/plan/tasks/a/findings")[0])
+
+        # A non-infra exception still marks the task failed on the first call with no re-admission.
+        sup2, store2, hooks2 = self.supervisor(repo, [task("b")])
+        non_infra_calls = []
+
+        def non_infra(*a, **k):
+            non_infra_calls.append(1)
+            raise RuntimeError("hard crash")
+        wt.create_worktree = non_infra
+        sup2.start_execution()
+        self.assertTrue(wait_for(lambda: store2.read("/plan/tasks/b/status") == "failed", 10))
+        time.sleep(1.0)
+        self.assertEqual(len(non_infra_calls), 1, "a failed task was admitted again")
+        self.assertIn("hard crash", store2.read("/plan/tasks/b/findings")[0])
 
     def test_6_pause_resume_skip(self):
         repo = self.tmp / "r"
