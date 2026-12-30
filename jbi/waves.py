@@ -47,7 +47,7 @@ OPTIONAL_TASK_META = (
     # Schema v2 (docs/DAG-WRITER-REQUIREMENTS.md): the owned-path kinds, the files a task
     # creates, the behaviours with their test descriptors, the test files the implementer may
     # not edit, and the just-in-time steps file. The brief and the verifier read them.
-    "owns_spec", "creates", "distinct_from", "behaviours", "read_only", "steps", "tier2",
+    "owns_spec", "creates", "distinct_from", "behaviours", "reads", "read_only", "steps", "tier2",
     "tier", "size", "epic", "kind",
     "hold", "needs_env", "notes", "ci_machinery", "size_reason", "allow_conflict_reason", "split_plan",
 )
@@ -68,7 +68,7 @@ def normalize(task: dict) -> dict:
     }
     for key in OPTIONAL_TASK_META:
         if key in task and task[key] is not None:
-            out[key] = task[key]
+            out[key] = list(task[key]) if key == "reads" and isinstance(task[key], list) else task[key]
     return out
 
 
@@ -92,6 +92,13 @@ def validate(tasks: list[dict]) -> None:
         for path in task.get("owns", []):
             if not isinstance(path, str) or path.startswith("/") or ".." in path.split("/") or "\\" in path:
                 raise ProtocolError("conflict", f"Task {tid!r} owns an unsafe path {path!r}.", task=tid)
+        if "reads" in task and task["reads"] is not None:
+            if not isinstance(task["reads"], list):
+                raise ProtocolError("conflict", f"Task {tid!r} has a bad reads list.", task=tid)
+            for path in task["reads"]:
+                if (not isinstance(path, str) or not path.strip()
+                        or path.startswith("/") or ".." in path.split("/") or "\\" in path):
+                    raise ProtocolError("conflict", f"Task {tid!r} reads an unsafe path {path!r}.", task=tid)
     for task in tasks:
         deps = task["deps"]
         if not isinstance(deps, list) or len(set(deps)) != len(deps):

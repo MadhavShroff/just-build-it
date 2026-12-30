@@ -598,6 +598,33 @@ def _companion_owned(normalized: str, owns: Iterable[str]) -> bool:
     return False
 
 
+def _strip_dot_slash(text: str) -> str:
+    """Strip only leading `./` prefixes without removing leading dots from dot-directories."""
+    while text.startswith("./"):
+        text = text.removeprefix("./")
+    return text
+
+
+def _path_declared(path: str, patterns: Iterable[str]) -> bool:
+    """True when `path` directly matches an entry, directory prefix, or glob in `patterns`."""
+    clean = _strip_dot_slash(str(path or "").strip().replace("\\", "/"))
+    if not clean:
+        return False
+    for raw in patterns:
+        pat = _strip_dot_slash(str(raw or "").strip().replace("\\", "/")).rstrip("/")
+        if not pat:
+            continue
+        if clean == pat or clean.startswith(pat + "/"):
+            return True
+        if pat.endswith("/**"):
+            prefix = pat[:-3].rstrip("/")
+            if not prefix or clean == prefix or clean.startswith(prefix + "/"):
+                return True
+        if any(ch in pat for ch in "*?[") and fnmatch.fnmatchcase(clean, pat):
+            return True
+    return False
+
+
 def path_matches(path: str, owns: Iterable[str]) -> bool:
     """True when `path` equals an owns entry, sits under it, matches its glob, or is a companion."""
     owns_list = list(owns)
@@ -1022,7 +1049,8 @@ class BashGuard:
     """Conservative fence for shell commands: a parsed pre-check and a git-based post-check."""
 
     def __init__(self, workdir: Path, owns: Iterable[str], authorize: Callable[[str], bool] | None = None,
-                 allow_commits: bool = False, acceptance: str | None = None):
+                 allow_commits: bool = False, acceptance: str | None = None,
+                 reads: Iterable[str] = ()):
         self.root = Path(os.path.realpath(workdir))
         # The task's own acceptance command (written by the DAG author, not the agent). Only this exact
         # command skips the interpreter script-file refusal; every other check still runs on it.
@@ -1031,6 +1059,7 @@ class BashGuard:
         self._acceptance_parts: dict[str, list[str]] = acceptance_parts(self.acceptance)
         self._acceptance_tokens: list[str] | None = self._acceptance_parts.get(self.acceptance)
         self.owns = tuple(owns)
+        self.reads = tuple(str(p).strip() for p in reads if isinstance(p, str) and str(p).strip())
         self._ignored_backup: dict[str, tuple[str, os.stat_result | None, bytes | None, str | None]] = {}
         self.authorize = authorize
         self.allow_commits = allow_commits
@@ -1158,8 +1187,15 @@ class BashGuard:
                             continue
         return snap
 
+    def is_read_only(self, path: str) -> bool:
+        """True when `path` is declared in `reads` and not explicitly in `owns`."""
+        clean = _strip_dot_slash(path)
+        return bool(self.reads and _path_declared(clean, self.reads) and not _path_declared(clean, self.owns))
+
     def owned(self, path: str) -> bool:
-        clean = path[2:] if path.startswith("./") else path
+        clean = _strip_dot_slash(path)
+        if self.is_read_only(clean):
+            return False
         if not path_matches(clean, self.owns):
             return False
         if self.authorize is None:
@@ -1910,7 +1946,7 @@ class ToolExecutor:
                  clock: Callable[[], float] = time.monotonic, shell_parent: Path | None = None,
                  services_channel: Path | None = None, services_dir: Path | None = None,
                  home_allow: tuple[str, ...] = (), on_progress: Callable[[str], None] | None = None,
-                 acceptance: str | None = None):
+                 acceptance: str | None = None, reads: Iterable[str] = ()):
         self.workdir = Path(workdir)
         # The run's `sandbox.home_allow` (fix1 F5): agent bash binds these HOME paths too.
         self.home_allow = tuple(home_allow)
@@ -1921,11 +1957,13 @@ class ToolExecutor:
         self.on_progress = on_progress
         self.root = Path(os.path.realpath(workdir))
         self.task_id, self.tracking, self.owns = task_id, tracking, tuple(owns)
+        self.reads = tuple(str(p).strip() for p in reads if isinstance(p, str) and str(p).strip())
         self.bash_max_sec = bash_max_sec
         self.receipt = Path(receipt) if receipt else None
         self.clock = clock
         self._secrets = _secrets(dict(os.environ))
-        self.guard = BashGuard(self.root, self.owns, self._authorized, allowed_commits, acceptance=acceptance)
+        self.guard = BashGuard(self.root, self.owns, self._authorized, allowed_commits,
+                               acceptance=acceptance, reads=self.reads)
         parent = private_shell_parent(shell_parent) if shell_parent is not None else None
         self._shell_root = Path(tempfile.mkdtemp(prefix="jbi-lite-shell-", dir=parent))
         try:
@@ -1995,6 +2033,8 @@ class ToolExecutor:
         rel = target.relative_to(self.root).as_posix()
         if rel == "." or rel == ".git" or rel.startswith(".git/"):
             raise ToolError("this path is not writable")
+        if self.guard.is_read_only(rel):
+            raise ToolError(f"write refused: {rel!r} is declared in reads (read-only, not leased)")
         try:
             self.tracking.authorize_write(self.task_id, rel)
         except Exception as exc:
@@ -2225,6 +2265,7 @@ class LiteHarness(ToolExecutor):
                  clock: Callable[[], float] = time.monotonic,
                  services_channel: Path | None = None, services_dir: Path | None = None,
                  home_allow: tuple[str, ...] = (), acceptance: str | None = None,
+                 reads: Iterable[str] = (),
                  check_sections: bool = False,
                  receipt_check: Callable[[], list[str]] | None = None):
         # Order of 6c037ad: the transport and the checkpoint check come first, so a bad CLAUDE_MUX_HEADERS
@@ -2238,7 +2279,7 @@ class LiteHarness(ToolExecutor):
         super().__init__(workdir=workdir, task_id=task_id, tracking=tracking, owns=owns, receipt=receipt,
                          bash_max_sec=bash_max_sec, allowed_commits=allowed_commits, clock=clock,
                          services_channel=services_channel, services_dir=services_dir, home_allow=home_allow,
-                         acceptance=acceptance)
+                         acceptance=acceptance, reads=reads)
         self.model = model
         self.max_turns, self.max_output_tokens, self.effort = max_turns, max_output_tokens, effort
         self.wrap_up_final_turn = wrap_up_final_turn

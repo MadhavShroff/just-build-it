@@ -130,6 +130,8 @@ def flatten(doc: dict[str, Any]) -> list[dict[str, Any]]:
                         "size_reason", "allow_conflict_reason", "split_plan"):
                 if key in task:
                     out[key] = task[key]
+            if "reads" in task:
+                out["reads"] = list(task["reads"])
             tasks.append(out)
     return tasks
 

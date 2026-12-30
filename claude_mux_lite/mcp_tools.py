@@ -180,6 +180,7 @@ class McpServer:
 def build_executor(spec: dict, tracking: Any, shell_parent: Path | None = None) -> ToolExecutor:
     return ToolExecutor(workdir=Path(spec["workdir"]), task_id=spec["task_id"], tracking=tracking,
                         owns=tuple(spec["owns"]),
+                        reads=tuple(str(x) for x in spec.get("reads") or ()),
                         receipt=Path(spec["receipt"]) if spec.get("receipt") else None,
                         shell_parent=shell_parent,
                         services_channel=Path(spec["services_channel"]) if spec.get("services_channel") else None,

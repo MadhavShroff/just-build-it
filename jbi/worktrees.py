@@ -367,9 +367,17 @@ def commit_all(path: Path, message: str) -> str | None:
     return git(path, "rev-parse", "HEAD")
 
 
-def commit_owned(path: Path, message: str, owns: Iterable[str]) -> str | None:
-    """Commit only the dirty paths that the task owns. The other edits stay in the worktree."""
-    owned = [rel for rel in dirty_paths(path) if path_owned(rel, list(owns))]
+def commit_owned(
+    path: Path, message: str, owns: Iterable[str], *, reads: Iterable[str] = ()
+) -> str | None:
+    """Commit only the dirty paths that the task owns and not paths in `reads`. Other edits stay."""
+    owns_list = list(owns)
+    reads_list = [p for p in reads if isinstance(p, str) and p.strip()]
+    owned = [
+        rel for rel in dirty_paths(path)
+        if path_owned(rel, owns_list)
+        and not (reads_list and is_read_only_path(rel, owns_list, reads_list))
+    ]
     if not owned or merge_in_progress(path):
         return None
     git(path, "add", "-A", "--", *owned)
@@ -377,12 +385,48 @@ def commit_owned(path: Path, message: str, owns: Iterable[str]) -> str | None:
     return git(path, "rev-parse", "HEAD")
 
 
+def _strip_dot_slash(text: str) -> str:
+    """Strip only leading `./` prefixes without removing leading dots from dot-directories."""
+    while text.startswith("./"):
+        text = text.removeprefix("./")
+    return text
+
+
 def _path_text(value: str) -> str:
     """Remove only the explicit repository-relative prefix and one offered quote."""
     text = value.strip()
     if len(text) > 1 and text[0] == text[-1] == '"':
         text = text[1:-1]
-    return text[2:] if text.startswith("./") else text
+    return _strip_dot_slash(text)
+
+
+def _path_declared(path: str, patterns: Iterable[str]) -> bool:
+    """Return True when `path` directly matches an entry, directory prefix, or glob in `patterns`."""
+    clean = _strip_dot_slash(str(path or "").strip().replace("\\", "/"))
+    if not clean:
+        return False
+    for raw in patterns:
+        pat = _strip_dot_slash(str(raw or "").strip().replace("\\", "/")).rstrip("/")
+        if not pat:
+            continue
+        if clean == pat or clean.startswith(pat + "/"):
+            return True
+        if pat.endswith("/**"):
+            prefix = pat[:-3].rstrip("/")
+            if not prefix or clean == prefix or clean.startswith(prefix + "/"):
+                return True
+        if any(ch in pat for ch in "*?[") and fnmatch.fnmatchcase(clean, pat):
+            return True
+    return False
+
+
+def is_read_only_path(path: str, owns: Iterable[str] = (), reads: Iterable[str] = ()) -> bool:
+    """Return True when `path` matches `reads` and is not explicitly declared in `owns`."""
+    reads_list = [p for p in reads if isinstance(p, str) and p.strip()]
+    if not reads_list or not _path_declared(path, reads_list):
+        return False
+    owns_list = [p for p in owns if isinstance(p, str) and p.strip()]
+    return not (owns_list and _path_declared(path, owns_list))
 
 
 def dirty_paths(worktree: Path) -> list[str]:

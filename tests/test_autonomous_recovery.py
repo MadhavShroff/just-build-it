@@ -537,7 +537,10 @@ def test_shared_registry_out_of_scope_gap_auto_widens_and_resolves_without_parki
     sup, store = _make_supervisor(
         tmp_path,
         repo,
-        [{"id": "T1", "title": "T1", "goal": "G", "deps": [], "owns": ["src/t1.ts"], "acceptance": "true"}],
+        [{
+            "id": "T1", "title": "T1", "goal": "G", "deps": [],
+            "owns": ["tangram-backend/nest-backend/src/shared/privacy/t1.ts"], "acceptance": "true",
+        }],
         rigor_level="vibe",
         name="oos-shared-registry",
         base_branch="develop",

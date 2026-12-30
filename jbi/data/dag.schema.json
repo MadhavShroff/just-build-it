@@ -257,6 +257,8 @@
         "deps": {"type": "array", "items": {"$ref": "#/$defs/id"}},
         "behaviours": {"type": "array", "minItems": 1, "items": {"type": "string", "pattern": "^[A-Z][0-9]{2}-B[0-9]{2}$"}},
         "owns": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/owned"}},
+        "reads": {"type": "array", "items": {"$ref": "#/$defs/relpath"},
+                  "description": "Repo-relative paths that this task reads in the sandbox without holding an exclusive write lease."},
         "read_only": {"type": "array", "items": {"$ref": "#/$defs/relpath"}},
         "services": {"oneOf": [
           {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/text"}},

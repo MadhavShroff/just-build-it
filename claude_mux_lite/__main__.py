@@ -125,7 +125,12 @@ def quality_findings(spec: dict) -> list[str]:
     try:
         fork = wt.git(worktree, "merge-base", base, "HEAD", check=False).strip() or base
         changed = [*wt.git(worktree, "diff", "--name-only", fork, check=False).splitlines(), *wt.dirty_paths(worktree)]
-        owned = [p for p in dict.fromkeys(changed) if p and wt.path_owned(p, spec["owns"])]
+        reads = tuple(str(x) for x in spec.get("reads") or ())
+        owned = [
+            p for p in dict.fromkeys(changed)
+            if p and wt.path_owned(p, spec["owns"])
+            and not (reads and wt.is_read_only_path(p, spec["owns"], reads))
+        ]
         syntax = [error for p in owned if (error := guards.check_syntax(worktree / p))]
         return [*syntax, *guards.check_code_quality(worktree, owned, base_ref=fork)]
     except (wt.GitError, OSError) as error:         # the host runs the same rules again after the session
@@ -369,7 +374,8 @@ def parent_fence(spec: dict, tracking) -> BashGuard:
     task_id = spec["task_id"]
     return BashGuard(Path(spec["workdir"]), tuple(spec["owns"]),
                      lambda rel: authorize_lease_write(tracking, task_id, rel), allow_commits=True,
-                     acceptance=spec.get("acceptance"))
+                     acceptance=spec.get("acceptance"),
+                     reads=tuple(str(x) for x in spec.get("reads") or ()))
 
 
 class Inbox:
@@ -880,7 +886,9 @@ def main(arguments: list[str]) -> int:
                     services_channel=Path(spec["services_channel"]) if spec.get("services_channel") else None,
                     services_dir=Path(spec["services_dir"]) if spec.get("services_dir") else None,
                     home_allow=tuple(str(x) for x in spec.get("home_allow") or ()),
-                    acceptance=spec.get("acceptance"), check_sections=bool(spec.get("check_sections")),
+                    acceptance=spec.get("acceptance"),
+                    reads=tuple(str(x) for x in spec.get("reads") or ()),
+                    check_sections=bool(spec.get("check_sections")),
                     receipt_check=(lambda: quality_findings(spec)) if spec.get("quality_base") else None,
                 )
                 result = harness.run(correction_note + spec["brief"])
