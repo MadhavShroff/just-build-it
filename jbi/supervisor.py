@@ -7687,9 +7687,10 @@ class Supervisor:
         A path leaves the claim only when HEAD is clean and the own is a plain file path that no
         changed file matches and no kept own covers. Keeps directory owns, glob owns, host pin
         paths, additive paths, companion files, created/modified/deleted/renamed paths
-        (`--no-renames --name-status`), host-changed paths, and `.out`/gitignored outputs. When
-        HEAD is dirty, a merge is in progress, or the diff or ignore status fails, prunes nothing.
-        Returns the sorted list of pruned paths.
+        (`--no-renames --name-status`), host-changed paths, and `.out`/gitignored outputs. Re-reads
+        live `owns` once under `_lock` and drops only checked unedited paths so concurrent additions
+        stay in both `store` and `fleet.db`. When HEAD is dirty, a merge is in progress, or the diff
+        or ignore status fails, prunes nothing. Returns the sorted list of pruned paths.
         """
         if tid == "bootstrap" or not (Path(worktree) / ".git").exists():
             return []
@@ -7771,31 +7772,56 @@ class Supervisor:
                     kept_indices.add(idx)
                     changed_keep = True
 
-        kept_raw = [raw_owns[i] for i in range(len(raw_owns)) if i in kept_indices]
-        dropped_raw = [raw_owns[i] for i in range(len(raw_owns)) if i not in kept_indices]
-        if not kept_raw or not dropped_raw:
+        checked_droppable = {
+            cleaned_owns[i] for i in range(len(raw_owns))
+            if i not in kept_indices and cleaned_owns[i]
+        }
+        if not checked_droppable:
             return []
-        try:
-            kept = tracking_mod.normalize_owns(kept_raw)
-        except tracking_mod.InvalidInput:
-            return []
-        dropped = sorted({
-            tracking_mod.normalize_path(p) if p != "*" else p
-            for p in dropped_raw
-        })
         lock = getattr(self, "_lock", None)
         with lock if lock is not None else contextlib.nullcontext():
+            live_doc = self.store.read(f"/plan/tasks/{tid}")
+            if not isinstance(live_doc, dict):
+                return []
+            live_owns = [
+                str(p).strip() for p in (live_doc.get("owns") or ())
+                if isinstance(p, str) and str(p).strip()
+            ]
+            if len(live_owns) <= 1 or live_owns == ["*"]:
+                return []
+            cleaned_live = [wt._strip_dot_slash(own.replace("\\", "/")).rstrip("/") for own in live_owns]
+            live_kept_indices = {
+                idx for idx, clean in enumerate(cleaned_live)
+                if clean not in checked_droppable
+            }
+            changed_live = True
+            while changed_live:
+                changed_live = False
+                live_kept_raw = [live_owns[i] for i in live_kept_indices if live_owns[i]]
+                for idx, clean in enumerate(cleaned_live):
+                    if idx not in live_kept_indices and clean and wt.path_owned(clean, live_kept_raw):
+                        live_kept_indices.add(idx)
+                        changed_live = True
+            kept_raw = [live_owns[i] for i in range(len(live_owns)) if i in live_kept_indices]
+            dropped_raw = [live_owns[i] for i in range(len(live_owns)) if i not in live_kept_indices]
+            if not kept_raw or not dropped_raw:
+                return []
+            try:
+                kept = tracking_mod.normalize_owns(kept_raw)
+            except tracking_mod.InvalidInput:
+                return []
+            dropped = sorted({
+                tracking_mod.normalize_path(p) if p != "*" else p
+                for p in dropped_raw
+            })
             if tracking is not None and tracking.get_task(tid) is not None:
                 try:
-                    res = tracking.shrink_lease(tid, kept)
-                    kept = list(res["owns"])
-                    if res["pruned"]:
-                        dropped = sorted(set(dropped) | set(res["pruned"]))
-                except tracking_mod.LeaseError as exc:
+                    tracking.shrink_lease(tid, drop_owns=dropped)
+                except (tracking_mod.LeaseError, tracking_mod.InvalidInput) as exc:
                     self.store.log("lease", f"{tid}: post-implement lease shrink skipped: {exc}", task=tid)
                     return []
             prior_pruned = [
-                str(p).strip() for p in (self.store.read(f"/plan/tasks/{tid}/pruned_owns") or ())
+                str(p).strip() for p in (live_doc.get("pruned_owns") or ())
                 if isinstance(p, str) and str(p).strip()
             ]
             merged_pruned = [p for p in sorted(set(prior_pruned) | set(dropped)) if p not in set(kept)]

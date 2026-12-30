@@ -140,7 +140,9 @@ def test_post_implement_prune_drops_plain_files_and_keeps_dir_glob_pin_additive_
         "src/old.ts",
         "src/new.ts",
         "src/dir",
+        "src/dir/inside.ts",
         "src/glob/*.ts",
+        "src/glob/one.ts",
         census_pin,
         additive_path,
         additive_comp,
@@ -179,14 +181,16 @@ def test_post_implement_prune_drops_plain_files_and_keeps_dir_glob_pin_additive_
         assert "src/beta.ts" not in live_a["owns"]
         assert sorted(owns_after) == sorted(live_a["owns"])
 
-        # Touched file, rename source & target, dir, glob, host pin, additive, companions, and .out stayed.
+        # Touched file, rename source & target, dir, glob, plain owns covered by dir/glob, pin, additive, companions, and .out stayed.
         for must_keep in (
             "src/alpha.ts",
             "src/alpha.helpers.ts",
             "src/old.ts",
             "src/new.ts",
             "src/dir",
+            "src/dir/inside.ts",
             "src/glob/*.ts",
+            "src/glob/one.ts",
             census_pin,
             additive_path,
             additive_comp,
@@ -294,6 +298,79 @@ def test_after_prune_write_checks_and_lease_agree_and_refuse_pruned_file(tmp_pat
         reverted, _f_errs = post_fence.reconcile()
         assert "src/beta.ts" in reverted
         assert (wt_a / "src/beta.ts").read_text(encoding="utf-8") == "export const b = 1;\n"
+    finally:
+        sup.tracking.close()
+        store.close()
+
+
+def test_prune_keeps_concurrent_task_override_and_glob_coverage_under_lock(tmp_path: Path) -> None:
+    """Paths added concurrently while prune checks gitignore stay in store and fleet.db, and drop_owns shrinks atomically."""
+    repo = tmp_path / "repo"
+    wt.init_repo(repo)
+    files = {
+        "src/a.ts": "export const a = 1;\n",
+        "src/b.ts": "export const b = 1;\n",
+        "src/extra.ts": "export const extra = 1;\n",
+        "src/covered/plain.ts": "export const p = 1;\n",
+    }
+    for rel, body in files.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+    base = wt.commit_all(repo, "init")
+    assert base is not None
+
+    sup, store = _make_sup(tmp_path, repo, [{
+        "id": "A", "title": "Task A", "goal": "Edit a", "deps": [],
+        "owns": ["src/a.ts", "src/b.ts", "src/covered/plain.ts"], "acceptance": "true",
+    }], name="concurrent-prune")
+    try:
+        wt_a = wt.create_worktree(repo, "A", base, sup.run_dir / "worktrees")
+        wt.pin_git_metadata(wt_a, repo)
+        sup._task_lease("A", wt_a)
+
+        (wt_a / "src/a.ts").write_text("export const a = 2;\n", encoding="utf-8")
+        wt.commit_all(wt_a, "edit a only")
+
+        real_git_ignored = sup._git_ignored_paths
+        injected = {"done": False}
+
+        def racy_git_ignored(worktree: Path, paths: list[str]) -> set[str] | None:
+            result = real_git_ignored(worktree, paths)
+            if not injected["done"]:
+                injected["done"] = True
+                # Concurrent task.override + widen_lease adds plain `src/extra.ts` and glob `src/covered/*.ts`.
+                sup.tracking.widen_lease("A", ["src/a.ts", "src/b.ts", "src/covered/plain.ts", "src/extra.ts", "src/covered/*.ts"])
+                store.commit(
+                    "task.override",
+                    Changes().set(
+                        "plan", "tasks", "A", "owns",
+                        ["src/a.ts", "src/b.ts", "src/covered/plain.ts", "src/extra.ts", "src/covered/*.ts"],
+                    ),
+                    {"task": "A"},
+                )
+            return result
+
+        sup._git_ignored_paths = racy_git_ignored
+        pruned = sup._prune_unedited_owns("A", wt_a, "vibe")
+
+        # Only `src/b.ts` left: concurrent `src/extra.ts`, `src/covered/*.ts`, and covered `src/covered/plain.ts` all stayed.
+        assert injected["done"] is True
+        assert pruned == ["src/b.ts"]
+        owns_after = set(store.read("/plan/tasks/A/owns") or [])
+        lease_after = set(
+            [r for r in sup.tracking.fleet()["leases"] if r["task_id"] == "A" and r["released_at"] is None][0]["owns"]
+        )
+        assert owns_after == {"src/a.ts", "src/extra.ts", "src/covered/*.ts", "src/covered/plain.ts"}
+        assert lease_after == owns_after
+        assert store.read("/plan/tasks/A/pruned_owns") == ["src/b.ts"]
+
+        # Direct Tracking.shrink_lease(drop_owns=...) drops only the requested path and refuses emptying a lease.
+        res = sup.tracking.shrink_lease("A", drop_owns=["src/extra.ts"])
+        assert res["pruned"] == ["src/extra.ts"]
+        assert set(res["owns"]) == {"src/a.ts", "src/covered/*.ts", "src/covered/plain.ts"}
+        with pytest.raises(tracking_mod.LeaseError):
+            sup.tracking.shrink_lease("A", drop_owns=["src/a.ts", "src/covered/*.ts", "src/covered/plain.ts"])
     finally:
         sup.tracking.close()
         store.close()

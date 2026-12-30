@@ -1018,14 +1018,25 @@ class Tracking:
             lease = self._live_lease(task_id, db)
             return lease if lease is not None else self._task(task_id, db)
 
-    def shrink_lease(self, task_id: str, keep_owns: Iterable[str]) -> dict:
+    def shrink_lease(
+        self,
+        task_id: str,
+        keep_owns: Iterable[str] | None = None,
+        *,
+        drop_owns: Iterable[str] | None = None,
+    ) -> dict:
         """Drop unedited paths from `task_id` and its live lease without releasing the lease.
 
-        Every kept path must already belong to the task's owned paths; widening stays in
-        `widen_lease`. Returns `{"owns": kept, "pruned": dropped, "lease": live_lease_or_none}`.
+        Pass either `keep_owns` (every kept path must already belong to the task) or `drop_owns`
+        (drops only those exact paths from the current owned set so concurrent additions stay).
+        Widening stays in `widen_lease`, and an empty remaining owned set is refused.
+        Returns `{"owns": kept, "pruned": dropped, "lease": live_lease_or_none}`.
         """
         _check_id(task_id, "task")
-        wanted = normalize_owns(keep_owns)
+        if (keep_owns is None) == (drop_owns is None):
+            raise InvalidInput("shrink_lease requires exactly one of keep_owns or drop_owns")
+        wanted = normalize_owns(keep_owns) if keep_owns is not None else None
+        to_drop = set(normalize_owns(drop_owns)) if drop_owns is not None else None
         stamp = _now()
         with self._tx() as db:
             task = self._task(task_id, db)
@@ -1033,13 +1044,20 @@ class Tracking:
                 raise LeaseError(f"task {task_id} is merged and keeps its owned paths")
             current = list(task["owns"])
             current_set = set(current)
-            extra = [p for p in wanted if p not in current_set]
-            if extra:
-                raise LeaseError(
-                    f"shrink_lease for task {task_id} cannot add unowned path(s): {', '.join(extra)}"
-                )
-            kept = sorted(wanted)
-            dropped = [p for p in current if p not in set(kept)]
+            if wanted is not None:
+                extra = [p for p in wanted if p not in current_set]
+                if extra:
+                    raise LeaseError(
+                        f"shrink_lease for task {task_id} cannot add unowned path(s): {', '.join(extra)}"
+                    )
+                kept = sorted(wanted)
+                dropped = [p for p in current if p not in set(kept)]
+            else:
+                assert to_drop is not None
+                kept = sorted(p for p in current if p not in to_drop)
+                if not kept:
+                    raise LeaseError(f"shrink_lease for task {task_id} cannot drop every owned path")
+                dropped = [p for p in current if p in to_drop]
             if dropped:
                 raw_owns = json.dumps(kept)
                 db.execute("UPDATE tasks SET owns=?, updated_at=? WHERE id=?", (raw_owns, stamp, task_id))
