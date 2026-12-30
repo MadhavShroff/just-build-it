@@ -778,8 +778,8 @@ def test_check_mechanical_methodology_pass_and_failure_modes(tmp_path: Path) -> 
     )
     assert ok_findings == []
 
-    # 4. Unowned path changed vs base fails.
-    unowned_findings = guards.check_mechanical_methodology(worktree, {"id": "T1"}, ["src/calc.ts"], base_branch="develop")
+    # 4. Unowned non-companion path changed vs base fails (commit b507257 grants companion *.spec.ts).
+    unowned_findings = guards.check_mechanical_methodology(worktree, {"id": "T1"}, ["src/other.ts"], base_branch="develop")
     assert any("unowned path" in f for f in unowned_findings)
 
     # 5. Dirty working tree fails.

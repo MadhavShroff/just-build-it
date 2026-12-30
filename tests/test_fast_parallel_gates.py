@@ -42,7 +42,7 @@ class FastPipelineLayoutTests(unittest.TestCase):
             receipt=Path("/tmp/r.txt"), base_branch="develop",
             delta_from="6573b85e9cf9a5e6c3b25d4fe28e9f9487afe65a",
         )
-        self.assertIn("Delta review mode: earlier pass already succeeded at `6573b85e9c`", text)
+        self.assertIn("Delta review mode from `6573b85e9c`:", text)
         self.assertIn("git diff 6573b85e9c..HEAD", text)
         self.assertIn("Do not re-run the acceptance command", text)
 
@@ -103,13 +103,13 @@ class ParallelGateExecutionTests(RunFixture):
         lock = threading.Lock()
         original = sup._agent_stage
 
-        def agent_stage(task_, stage, worktree, findings, *, discard=True, forced_choice=None, delta_from=None):
+        def agent_stage(task_, stage, worktree, findings, *, discard=True, forced_choice=None, delta_from=None, **kw):
             if stage.name in GATES:
                 with lock:
                     arrived.append(stage.name)
                 barrier.wait()
             return original(task_, stage, worktree, findings, discard=discard,
-                            forced_choice=forced_choice, delta_from=delta_from)
+                            forced_choice=forced_choice, delta_from=delta_from, **kw)
 
         sup._agent_stage = agent_stage
         sup.start_execution()
@@ -124,14 +124,14 @@ class ParallelGateExecutionTests(RunFixture):
         fail_once = {"test-audit": True}
         original = sup._agent_stage
 
-        def agent_stage(task_, stage, worktree, findings, *, discard=True, forced_choice=None, delta_from=None):
+        def agent_stage(task_, stage, worktree, findings, *, discard=True, forced_choice=None, delta_from=None, **kw):
             with lock:
                 calls.append((stage.name, delta_from))
             if stage.name == "test-audit" and fail_once["test-audit"]:
                 fail_once["test-audit"] = False
                 return False, "FINDING: stubbed test harness", "sim-l"
             return original(task_, stage, worktree, findings, discard=discard,
-                            forced_choice=forced_choice, delta_from=delta_from)
+                            forced_choice=forced_choice, delta_from=delta_from, **kw)
 
         sup._agent_stage = agent_stage
         with mock.patch.object(sup, "_delta_touches_tier2", return_value=False):

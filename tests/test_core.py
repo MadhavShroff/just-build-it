@@ -74,16 +74,22 @@ class ProtocolTest(unittest.TestCase):
         cid, ctype, payload = protocol.validate_command(
             {"id": "c-1", "type": "run.configure", "payload": {"rigor": "vibe", "profile": "micro"}})
         self.assertEqual((cid, ctype, payload), ("c-1", "run.configure", {"rigor": "vibe", "profile": "micro"}))
+        # Commit a6320e0 (#40) made rigor and profile optional so run.configure can update one field.
+        self.assertEqual(
+            protocol.validate_command({"id": "c-2", "type": "run.configure", "payload": {"rigor": "vibe"}}),
+            ("c-2", "run.configure", {"rigor": "vibe"}),
+        )
         cases = [({"id": "", "type": "run.start"}, "payload_invalid"),
                  ({"id": "c", "type": "nope"}, "command_unknown"),
-                 ({"id": "c", "type": "run.configure", "payload": {"rigor": "vibe"}}, "payload_invalid"),
+                 ({"id": "c", "type": "run.configure", "payload": {"rigor": "bogus"}}, "payload_invalid"),
                  ({"id": "c", "type": "run.stop", "payload": {"mode": "explode"}}, "payload_invalid"),
                  ({"id": "c", "type": "run.start", "payload": {"extra": 1}}, "payload_invalid"),
                  ({"id": "c", "type": "task.retry", "payload": {"task": "Bad Id"}}, "payload_invalid")]
         for body, code in cases:
-            with self.subTest(body=body), self.assertRaises(ProtocolError) as caught:
-                protocol.validate_command(body)
-            self.assertEqual(caught.exception.code, code)
+            with self.subTest(body=body):
+                with self.assertRaises(ProtocolError) as caught:
+                    protocol.validate_command(body)
+                self.assertEqual(caught.exception.code, code)
 
     def test_secret_fields_are_redacted(self):
         redacted = protocol.redact("account.set", {"provider": "claude", "enabled": True, "api_key": "sk-1"})
