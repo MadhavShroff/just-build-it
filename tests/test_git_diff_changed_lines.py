@@ -4,11 +4,13 @@ Each host Git call sets `-c diff.external=` without `--no-ext-diff`. Git then tr
 tool with an empty name, exits 128 and prints no patch. `guards._git_changed_line_numbers` read that as
 "no changed line", so each quality rule of a tracked file was dropped before it reached the agent.
 """
+import os
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -97,6 +99,42 @@ class GitDiffChangedLinesTest(unittest.TestCase):
         (self.repo / ".git").mkdir(exist_ok=True)
         wt.trusted_git(self.repo / ".git", self.repo / ".git", self.repo, "diff", "-U0", "HEAD", "--", "app.py")
         self.assertIn("--no-ext-diff", seen[0])
+
+    def test_sandbox_patch_diff_works_and_ignores_user_external_diff(self) -> None:
+        from claude_mux_lite.harness import BashGuard, fence_env
+        from claude_mux_lite.private_git import PrivateGit
+        from claude_mux_lite.sandbox import LinuxSandbox, leased_shell
+
+        self._edit("def f():\n    return 2\n")
+        fake_home = Path(tempfile.mkdtemp(prefix="jbi-gitdiff-home-"))
+        scratch = Path(tempfile.mkdtemp(prefix="jbi-gitdiff-scratch-"))
+        self.addCleanup(shutil.rmtree, fake_home, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, scratch, ignore_errors=True)
+        (fake_home / ".gitconfig").write_text("[diff]\n\texternal = /bin/false\n", encoding="utf-8")
+
+        guard = BashGuard(self.repo, ("app.py",), lambda p: p == "app.py")
+        private = PrivateGit(guard, scratch)
+        self.addCleanup(private.__exit__)
+        with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+            with LinuxSandbox(
+                self.repo,
+                git_dir=guard.git_dir,
+                common_dir=guard.common_dir,
+                scratch=scratch / "cmd",
+                private_git=True,
+                real_common_dir=private.real_common,
+                home_allow=(".gitconfig",),
+            ) as fence:
+                proc = subprocess.run(
+                    fence.argv('test -f "$HOME/.gitconfig" && git diff HEAD -- app.py'),
+                    capture_output=True, text=True, stdin=subprocess.DEVNULL, env=fence_env(), timeout=30,
+                )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("+    return 2", proc.stdout)
+
+        shell_out = leased_shell(BashGuard(self.repo, ("app.py",), lambda p: p == "app.py"), "git diff HEAD -- app.py")
+        self.assertEqual(shell_out.returncode, 0, shell_out.stderr)
+        self.assertIn("+    return 2", shell_out.stdout)
 
 
 if __name__ == "__main__":

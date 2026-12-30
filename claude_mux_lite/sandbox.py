@@ -520,7 +520,10 @@ class LinuxSandbox:
         return args
 
     def argv(self, command: str) -> list[str]:
-        """Wrap one shell in a read-only root, a private /tmp and the authorized writable leaves."""
+        """Wrap one shell in a read-only root, a private /tmp and the authorized writable leaves.
+
+        Git ignores user and system config (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`),
+        so a host `diff.external` setting never runs while `git diff` keeps the built-in diff."""
         if self.root is None:
             raise SandboxError("the sandbox must be entered before bash dispatch")
         # Order matters: the HOME tmpfs and the /run tmpfs come first, so the worktree, Git
@@ -539,12 +542,14 @@ class LinuxSandbox:
                 "--bind", str(self.scratch), str(self.scratch),
                 "--ro-bind", str(self.no_hooks), str(self.no_hooks),
                 "--setenv", "JBI_WORKDIR", str(self.workdir), "--setenv", "TMPDIR", str(self.scratch),
-                "--setenv", "NODE_OPTIONS", "--max-old-space-size=8192"]
+                "--setenv", "NODE_OPTIONS", "--max-old-space-size=8192",
+                "--setenv", "GIT_CONFIG_GLOBAL", os.devnull,
+                "--setenv", "GIT_CONFIG_NOSYSTEM", "1"]
         if self.private_git:
             argv += ["--setenv", "GIT_DIR", str(self.git_dir),
                      "--setenv", "GIT_COMMON_DIR", str(self.common_dir),
                      "--setenv", "GIT_WORK_TREE", str(self.workdir),
-                     "--setenv", "GIT_CONFIG_COUNT", "6",
+                     "--setenv", "GIT_CONFIG_COUNT", "5",
                      "--setenv", "GIT_CONFIG_KEY_0", "commit.gpgSign",
                      "--setenv", "GIT_CONFIG_VALUE_0", "false",
                      "--setenv", "GIT_CONFIG_KEY_1", "core.hooksPath",
@@ -554,9 +559,7 @@ class LinuxSandbox:
                      "--setenv", "GIT_CONFIG_KEY_3", "tag.gpgSign",
                      "--setenv", "GIT_CONFIG_VALUE_3", "false",
                      "--setenv", "GIT_CONFIG_KEY_4", "core.untrackedCache",
-                     "--setenv", "GIT_CONFIG_VALUE_4", "false",
-                     "--setenv", "GIT_CONFIG_KEY_5", "diff.external",
-                     "--setenv", "GIT_CONFIG_VALUE_5", ""]
+                     "--setenv", "GIT_CONFIG_VALUE_4", "false"]
         prelude = ""
         if self.services_dir is not None:
             argv += services_bind_args(self.services_dir)
