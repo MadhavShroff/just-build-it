@@ -5381,13 +5381,19 @@ class Supervisor:
         The pool and the cooldowns ride along, so the key's model input is the same
         choice the dispatch will make: a cooled lane hashes to its own key instead of
         reading a hit recorded by a different lane. For an implement stage, any open
-        review findings on the task are included so retries never reuse a stale hit."""
+        review findings on the task ride in their own field so distinct brief layouts
+        never share one cache key while tasks with no open finding keep the same key."""
         tasks = (self.store.read("/plan") or {}).get("tasks") or {}
-        open_review = list((tasks.get(tid) or {}).get("open_review_findings") or ()) if stage.role == "implement" else []
-        key_findings = [*open_review, *[f for f in findings if f not in open_review]] if open_review else findings
+        open_review = (
+            [str(f).strip() for f in ((tasks.get(tid) or {}).get("open_review_findings") or ()) if str(f).strip()]
+            if stage.role == "implement"
+            else []
+        )
+        extra = {"open_review_findings": open_review} if open_review else {}
         return self._task_cache.key_for(self.repo, tasks, tid, stage, base=base,
-                                        state=self.store.snapshot()[1], findings=key_findings,
-                                        pool=self.provider_pool, cooldowns=self.cooldowns)
+                                        state=self.store.snapshot()[1], findings=findings,
+                                        pool=self.provider_pool, cooldowns=self.cooldowns,
+                                        **extra)
 
     def _evict_failed_commits(self, tid: str, stage: rigor.Stage, worktree: Path,
                               implement_commits: set[str]) -> None:

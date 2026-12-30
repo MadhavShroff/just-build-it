@@ -776,3 +776,38 @@ def test_standalone_resumed_security_pass_keeps_sibling_gate_findings(tmp_path: 
     finally:
         store.close()
         sup.tracking.close()
+
+
+def test_taskkey_separates_open_review_findings_from_stage_errors_and_strips_whitespace(tmp_path: Path) -> None:
+    """Distinct brief layouts produce distinct cache keys and stripped duplicates produce matching cache keys."""
+    _origin, repo, base = _make_repo_with_origin(tmp_path, branch="develop")
+    task_doc = {"id": "T1", "title": "T1", "goal": "Fix app", "deps": [], "owns": ["src/app.ts"], "acceptance": "true"}
+    sup, store = _make_supervisor(tmp_path, repo, [task_doc], rigor_level="high", name="key-boundary")
+    try:
+        impl_stage = rigor.stage("high", "implement")
+        # Boundary: open=[A] + findings=[B] renders a different brief from open=[] + findings=[A, B].
+        sup._task_update("T1", open_review_findings=[])
+        key_plain_ab = sup._taskkey("T1", impl_stage, base, ["A", "B"])
+        sup._task_update("T1", open_review_findings=["A"])
+        key_open_a_err_b = sup._taskkey("T1", impl_stage, base, ["B"])
+        sup._task_update("T1", open_review_findings=["A", "B"])
+        key_open_ab_err_none = sup._taskkey("T1", impl_stage, base, [])
+        assert key_plain_ab != key_open_a_err_b
+        assert key_open_a_err_b != key_open_ab_err_none
+        assert key_plain_ab != key_open_ab_err_none
+
+        # Strip normalization: trailing whitespace in open_review_findings deduplicates matching findings like briefs.render.
+        sup._task_update("T1", open_review_findings=["A"])
+        key_clean = sup._taskkey("T1", impl_stage, base, ["A", "B"])
+        sup._task_update("T1", open_review_findings=["A  "])
+        key_trailing_ws = sup._taskkey("T1", impl_stage, base, ["A", "B"])
+        assert key_trailing_ws == key_clean
+        assert key_trailing_ws == key_open_a_err_b
+
+        # Whitespace-only open_review_findings behaves like no open finding.
+        sup._task_update("T1", open_review_findings=["   "])
+        key_ws_only = sup._taskkey("T1", impl_stage, base, ["A", "B"])
+        assert key_ws_only == key_plain_ab
+    finally:
+        store.close()
+        sup.tracking.close()

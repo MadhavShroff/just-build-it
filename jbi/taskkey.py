@@ -101,7 +101,8 @@ def _hashes(repo: Path, base: str, paths: list[str]) -> dict[str, str] | None:
 
 def task_key(repo: Path | str, task: dict, base: str, choice, *, level: str, stage,
              dep_keys: dict[str, str | None] | None = None,
-             findings: list[str] | None = None) -> str | None:
+             findings: list[str] | None = None,
+             open_review_findings: list[str] | None = None) -> str | None:
     """The key of one stage of one task from its inputs (2.1, 2.2).
 
     `choice` is the resolved stage choice: an object with `provider`, `model` and
@@ -115,8 +116,10 @@ def task_key(repo: Path | str, task: dict, base: str, choice, *, level: str, sta
     file, and 3.2 forbids folding an input in to make a hit more likely.
 
     `findings` is an input too. It is the text a failed attempt returned, so a retry
-    that carries new findings has a new key and re-runs. That keeps 3.1 true for the
-    one input a retry adds.
+    that carries new findings has a new key and re-runs. When `open_review_findings`
+    is non-empty, its stripped items occupy a separate payload field and duplicate
+    lines are stripped from `findings` to match `briefs.render`. When it is empty,
+    the payload stays unchanged.
     """
     paths = sorted({p for p in (_owned(o) for o in (task.get("owns") or ())) if p})
     hashes = _hashes(Path(repo), base, paths)
@@ -128,6 +131,13 @@ def task_key(repo: Path | str, task: dict, base: str, choice, *, level: str, sta
         if not key:
             return None                               # 3.1: a dependency without a key is unknown
         pairs.append([tid, key])
+    open_reviews = [str(f).strip() for f in (open_review_findings or ()) if str(f).strip()]
+    if open_reviews:
+        open_set = set(open_reviews)
+        stage_errors = [str(f).strip() for f in (findings or ()) if str(f).strip() and str(f).strip() not in open_set]
+        retry_text = normalise(" ".join(stage_errors))
+    else:
+        retry_text = normalise(" ".join(findings or ()))
     payload = {
         "v": KEY_VERSION,
         "jbi": __version__,
@@ -135,7 +145,7 @@ def task_key(repo: Path | str, task: dict, base: str, choice, *, level: str, sta
         "owns": sorted([path, sha] for path, sha in hashes.items()),
         "deps": pairs,
         "acceptance": normalise(task.get("acceptance")),
-        "retry": normalise(" ".join(findings or ())),
+        "retry": retry_text,
         "rigor": level,
         "stage": stage.name,
         "role": stage.role,
@@ -143,6 +153,8 @@ def task_key(repo: Path | str, task: dict, base: str, choice, *, level: str, sta
         "model": getattr(choice, "model", None),
         "tier": getattr(choice, "tier", None),
     }
+    if open_reviews:
+        payload["open_review"] = [normalise(f) for f in open_reviews]
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(blob).hexdigest()
 
@@ -195,6 +207,7 @@ class WorkCache:
 
     def key_for(self, repo: Path | str, tasks: dict, tid: str, stage, *, base: str,
                 state: dict, findings: list[str] | None = None,
+                open_review_findings: list[str] | None = None,
                 pool: models.ProviderPool | None = None,
                 cooldowns: models.ProviderCooldowns | None = None,
                 _memo: dict | None = None) -> str | None:
@@ -223,7 +236,8 @@ class WorkCache:
                 # instead of returning None and disabling the entire cache.
                 dep_keys[dep] = f"external:{dep}"
         memo[tid] = task_key(repo, task, base, choice, level=level, stage=stage,
-                             dep_keys=dep_keys, findings=findings)
+                             dep_keys=dep_keys, findings=findings,
+                             open_review_findings=open_review_findings)
         return memo[tid]
 
     # ---- consulting and recording ----------------------------------------------------
