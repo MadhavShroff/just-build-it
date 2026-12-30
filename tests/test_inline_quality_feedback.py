@@ -450,6 +450,17 @@ class InlineQualityFeedbackTests(unittest.TestCase):
         self.assertIn("[redacted]", block1)
         self.assertNotIn("zzzz", block1)
         self.assertNotIn("Hint", block1)
+        self.assertTrue(block1.endswith("... [redacted]: simplify branches or extract helpers."), block1)
+
+        direct = guards.check_file_quality_block(
+            self.repo,
+            "src/red_huge.py",
+            redact_fn=lambda s: s.replace("zzzz", "[redacted]").replace("Hint", "[redacted]"),
+        )
+        self.assertEqual(len(direct.splitlines()), 1, direct)
+        self.assertLessEqual(len(direct), 1200)
+        self.assertNotIn("zzzz", direct)
+        self.assertTrue(direct.endswith("... [redacted]: simplify branches or extract helpers."), direct)
 
         res2 = self._turn_results(transport, 2)[0]
         block2 = self._appended_block(res2["content"], f"OK: wrote {len(eight_near_cap)} chars to src/red_eight.py")
@@ -543,11 +554,38 @@ class InlineQualityFeedbackTests(unittest.TestCase):
     def test_quality_counter_is_thread_safe_across_concurrent_tool_calls(self) -> None:
         bad1 = "async def r1(xs):\n    for x in xs:\n        await go(x, 1)\n"
         bad2 = "async def r2(xs):\n    for x in xs:\n        await go(x, 2)\n"
+        orig_check = guards.check_code_quality
 
-        def _run_concurrent_pair(harness: _FakeToolsHarness) -> tuple[list[dict], list[BaseException]]:
+        def _run_concurrent_pair(
+            harness: _FakeToolsHarness,
+            first: tuple[str, str, str],
+            second: tuple[str, str, str],
+        ) -> tuple[list[dict], list[BaseException], int]:
             barrier = threading.Barrier(2, timeout=5)
+            overlap_done = threading.Event()
+            state_lock = threading.Lock()
+            active = 0
+            max_active = 0
+            first_entered = False
             results: list[dict] = []
             errors: list[BaseException] = []
+
+            def _slow_check(*args, **kwargs):
+                nonlocal active, max_active, first_entered
+                with state_lock:
+                    active += 1
+                    max_active = max(max_active, active)
+                    wait_for_overlap = not first_entered
+                    first_entered = True
+                if wait_for_overlap:
+                    overlap_done.wait(timeout=0.15)
+                else:
+                    overlap_done.set()
+                try:
+                    return orig_check(*args, **kwargs)
+                finally:
+                    with state_lock:
+                        active -= 1
 
             def _worker(uid: str, rel: str, content: str) -> None:
                 try:
@@ -560,15 +598,49 @@ class InlineQualityFeedbackTests(unittest.TestCase):
                 except BaseException as exc:
                     errors.append(exc)
 
-            t1 = threading.Thread(target=_worker, args=("c1", "src/t1.py", bad1))
-            t2 = threading.Thread(target=_worker, args=("c2", "src/t2.py", bad2))
-            t1.start()
-            t2.start()
-            t1.join(timeout=10)
-            t2.join(timeout=10)
-            return results, errors
+            with mock.patch.object(guards, "check_code_quality", side_effect=_slow_check):
+                t1 = threading.Thread(target=_worker, args=first)
+                t2 = threading.Thread(target=_worker, args=second)
+                t1.start()
+                t2.start()
+                t1.join(timeout=10)
+                t2.join(timeout=10)
+            return results, errors, max_active
 
-        # Case 1: 39 edits through the real tool loop, then 2 concurrent edits racing at check 39 -> 40.
+        # Case 1: 2 threads race on ONE file with identical content -> serialized and checked once.
+        race_one_out: dict[str, object] = {}
+
+        class _OneFileRaceScript(Script):
+            def __call__(self, payload: dict) -> dict:
+                if len(self.payloads) == 0:
+                    race_one_out["results"], race_one_out["errors"], race_one_out["max_active"] = _run_concurrent_pair(
+                        harness0,
+                        ("s1", "src/race.py", bad1),
+                        ("s2", "src/race.py", bad1),
+                    )
+                return super().__call__(payload)
+
+        harness0 = _FakeToolsHarness(
+            workdir=self.repo,
+            model="m",
+            task_id="t1",
+            tracking=self.tr,
+            owns=("src",),
+            transport=_OneFileRaceScript(reply(text("BRIEF t1 | uncommitted | PASS\nDID: one file race"))),
+            sleep=lambda _: None,
+        )
+        res0 = harness0.run("one file race")
+        self.assertEqual(res0.exit_code, 0, res0.final_text)
+        self.assertEqual(race_one_out["errors"], [])
+        pair0 = race_one_out["results"]
+        assert isinstance(pair0, list)
+        self.assertEqual(len(pair0), 2)
+        self.assertEqual(harness0._quality_checks, 1)
+        self.assertEqual(race_one_out["max_active"], 1)
+        self.assertEqual(len([r for r in pair0 if "[quality:no-await-in-loop]" in r["content"]]), 1, pair0)
+        self.assertEqual(len([r for r in pair0 if "[quality:no-await-in-loop]" not in r["content"]]), 1, pair0)
+
+        # Case 2: 39 edits through the real tool loop, then 2 concurrent edits on ONE file racing at check 39 -> 40.
         turns = [
             reply(use(f"u{i}", "write_file", path="src/a.py", content=f"async def f{i}(xs):\n    for x in xs:\n        await go(x, {i})\n"))
             for i in range(39)
@@ -579,7 +651,11 @@ class InlineQualityFeedbackTests(unittest.TestCase):
         class _RaceAt39Script(Script):
             def __call__(self, payload: dict) -> dict:
                 if len(self.payloads) == 39:
-                    race1_out["results"], race1_out["errors"] = _run_concurrent_pair(harness1)
+                    race1_out["results"], race1_out["errors"], race1_out["max_active"] = _run_concurrent_pair(
+                        harness1,
+                        ("c1", "src/race39.py", bad1),
+                        ("c2", "src/race39.py", bad2),
+                    )
                 return super().__call__(payload)
 
         harness1 = _FakeToolsHarness(
@@ -591,27 +667,30 @@ class InlineQualityFeedbackTests(unittest.TestCase):
             transport=_RaceAt39Script(*turns),
             sleep=lambda _: None,
         )
-        with mock.patch.object(guards, "check_code_quality", wraps=guards.check_code_quality) as spy1:
-            res1 = harness1.run("race at 39")
+        res1 = harness1.run("race at 39")
         self.assertEqual(res1.exit_code, 0, res1.final_text)
         self.assertEqual(race1_out["errors"], [])
         pair1 = race1_out["results"]
         assert isinstance(pair1, list)
         self.assertEqual(len(pair1), 2)
-        self.assertEqual(spy1.call_count, 40)
         self.assertEqual(harness1._quality_checks, 40)
+        self.assertEqual(race1_out["max_active"], 1)
         with_block = [r for r in pair1 if "[quality:no-await-in-loop]" in r["content"]]
         without_block = [r for r in pair1 if "[quality:no-await-in-loop]" not in r["content"]]
         self.assertEqual(len(with_block), 1, pair1)
         self.assertEqual(len(without_block), 1, pair1)
 
-        # Case 2: 2 concurrent edits racing at check 0 -> 2 (no lost increment).
+        # Case 3: 2 concurrent edits racing at check 0 -> 2 (no lost increment).
         race2_out: dict[str, object] = {}
 
         class _RaceAt0Script(Script):
             def __call__(self, payload: dict) -> dict:
                 if len(self.payloads) == 0:
-                    race2_out["results"], race2_out["errors"] = _run_concurrent_pair(harness2)
+                    race2_out["results"], race2_out["errors"], race2_out["max_active"] = _run_concurrent_pair(
+                        harness2,
+                        ("d1", "src/t1.py", bad1),
+                        ("d2", "src/t2.py", bad2),
+                    )
                 return super().__call__(payload)
 
         harness2 = _FakeToolsHarness(
@@ -623,14 +702,13 @@ class InlineQualityFeedbackTests(unittest.TestCase):
             transport=_RaceAt0Script(reply(text("BRIEF t1 | uncommitted | PASS\nDID: zero race"))),
             sleep=lambda _: None,
         )
-        with mock.patch.object(guards, "check_code_quality", wraps=guards.check_code_quality) as spy2:
-            res2 = harness2.run("race at 0")
+        res2 = harness2.run("race at 0")
         self.assertEqual(res2.exit_code, 0, res2.final_text)
         self.assertEqual(race2_out["errors"], [])
+        self.assertEqual(race2_out["max_active"], 1)
         pair2 = race2_out["results"]
         assert isinstance(pair2, list)
         self.assertEqual(len(pair2), 2)
-        self.assertEqual(spy2.call_count, 2)
         self.assertEqual(harness2._quality_checks, 2)
         self.assertTrue(all("[quality:no-await-in-loop]" in r["content"] for r in pair2), pair2)
 
