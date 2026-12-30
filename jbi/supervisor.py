@@ -1462,6 +1462,7 @@ class Supervisor:
         self._gate_paused: set[str] = set()
         self._wake = threading.Event()
         self._stopping: str | None = None
+        self._stopped: bool = False
         saved_op_pause = store.read("/run/operator_pause")
         self._operator_paused: bool = bool(isinstance(saved_op_pause, dict) and saved_op_pause.get("paused"))
         self._paused_interrupting: set[str] = set()
@@ -3657,7 +3658,11 @@ class Supervisor:
 
     def _schedule(self) -> None:
         seq = self.store.seq
-        while self._stopping not in ("quit", "kill", "standdown"):
+        while (
+            self._stopping not in ("quit", "kill", "standdown")
+            and not getattr(self, "_stopped", False)
+            and not getattr(self.store, "_closed", False)
+        ):
             try:
                 self.reconcile_sessions()
                 self._admit()
@@ -8753,6 +8758,8 @@ class Supervisor:
                     session.direct.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     pass
+        self._stopped = True
+        self.wake()
         self.hooks.stopped(mode)
 
     def recorded(self) -> set[int]:
