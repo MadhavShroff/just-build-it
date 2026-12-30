@@ -269,6 +269,39 @@ def _review_rounds_that_failed(history: list[dict]) -> list[list[str]]:
             if h.get("stage") == rigor.REVIEW_CASCADE_STAGE and "(host)" not in "".join((h.get("findings") or [])[:1])]
 
 
+def _is_review_findings_verdict(stage: rigor.Stage, findings: list[str], *, ci_refused: bool = False) -> bool:
+    """True when `findings` come from a failed review or security gate, not a host check or CI refusal."""
+    if ci_refused or stage.role not in ("review", "security") or stage.name == rigor.DRY_RUN_STAGE:
+        return False
+    first = next((str(line).strip() for line in findings if str(line).strip()), "")
+    return (bool(first) and "(host)" not in first
+            and not first.startswith(("empty diff against ", "CI red")))
+
+
+def _diagnosis_findings(findings: list[str], open_review_findings: Iterable[str] | None) -> list[str]:
+    """Combine stop findings and open review findings inside the diagnosis brief budget.
+
+    Reserve space so up to 40 open review finding lines stay within the 99 lines after
+    `Stop reason:` (matching the 100-item and 160-line limits in `briefs.render`).
+    """
+    raw_open = [ln.strip() for item in (open_review_findings or ())
+                for ln in str(item).splitlines() if ln.strip()]
+    if not raw_open:
+        return findings
+    review_lines = raw_open[:40]
+    flat_findings = [ln.strip() for item in findings for ln in str(item).splitlines() if ln.strip()]
+    if len(flat_findings) <= 99 and all(ln in flat_findings for ln in review_lines):
+        return findings
+    keep = max(1, 99 - (len(review_lines) + 1))
+    missing_open = [ln for ln in review_lines if ln not in set(flat_findings[:keep])]
+    if not missing_open:
+        return findings[:99] if len(findings) > 99 else findings
+    extra_keep = max(1, 99 - (len(missing_open) + 1))
+    missing_set = set(missing_open)
+    kept_head = [ln for ln in flat_findings if ln not in missing_set][:extra_keep]
+    return [*kept_head, "Open review findings:", *missing_open]
+
+
 def _clip_middle(text: str) -> str:
     """Keep the first line and the last 3500 characters of a long request body."""
     if len(text) <= 4000:
@@ -1486,6 +1519,7 @@ class Supervisor:
         # chose, so it is never a provider verdict (verify4-B LOW-1).
         self._guard_failed: set[str] = set()
         self._zero_work_reroute: set[str] = set()
+        self._ci_refused_stage: set[str] = set()
         self._waves_done: set[int] = set()
         self._all_merged = False
         self._scheduler: threading.Thread | None = None
@@ -2059,7 +2093,7 @@ class Supervisor:
         return moved
 
     def _diagnose(self, tid: str, task: dict, worktree: Path) -> None:
-        """Run the due diagnosis and act on it: retry with guidance and the missing files, or ask one question."""
+        """Run the due diagnosis (including any open review findings) and act on it: retry with guidance and the missing files, or ask one question."""
         state = dict(task.get("diagnosis") or {})
         findings = list(task.get("findings") or [])
         # An attempt that ends before acceptance never ran these tests, so their red came only after the last
@@ -2068,8 +2102,9 @@ class Supervisor:
             clean, notes = self._run_registry_tests(tid, worktree, self._sync_base_branch())
             if not clean:
                 findings = [*findings[:60], REGISTRY_ALSO_RED, *notes][:100]
+        diag_findings = _diagnosis_findings(findings, task.get("open_review_findings"))
         _ok, detail, model = self._agent_stage(task, rigor.DIAGNOSIS, worktree,
-                                               [f"Stop reason: {state.get('reason')}", *findings])
+                                               [f"Stop reason: {state.get('reason')}", *diag_findings])
         if self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid):
             self._task_update(tid, resume_after=None)       # "due" stays, so the next start asks again
             return
@@ -4200,7 +4235,8 @@ class Supervisor:
                                   .set("plan", "tasks", tid, "status", "merged")
                                   .set("plan", "tasks", tid, "commit", squash_sha)
                                   .set("plan", "tasks", tid, "stages", stages)
-                                  .set("plan", "tasks", tid, "findings", []),
+                                  .set("plan", "tasks", tid, "findings", [])
+                                  .set("plan", "tasks", tid, "open_review_findings", []),
                                   {"task": tid})
                 self._progress()
                 return
@@ -4560,6 +4596,10 @@ class Supervisor:
                     if gate_stages:
                         stage_name = gate_stages[-1].name
                 cur_doc = self.store.read(f"/plan/tasks/{tid}") or task
+                if (stage.role in ("review", "security") and stage.name != rigor.DRY_RUN_STAGE
+                        and cur_doc.get("open_review_findings")):
+                    self._task_update(tid, open_review_findings=[])
+                    cur_doc = self.store.read(f"/plan/tasks/{tid}") or cur_doc
                 esc_count = int(cur_doc.get("frontier_escalation_count", 0) or 0)
                 esc_stage = cur_doc.get("frontier_escalation_stage")
                 esc_flag = bool(cur_doc.get("frontier_escalate"))
@@ -4704,7 +4744,13 @@ class Supervisor:
                 self._evict_failed_commits(tid, stage, worktree, implement_commits)
                 # Store the verdict before any wait for a sibling lease. A stop in that wait lost the review
                 # findings, and the next implementer changed nothing (2026-12-25: W04-FX1).
-                self._task_update(tid, findings=_summarize_findings(detail))
+                summarized = _summarize_findings(detail)
+                updates: dict[str, Any] = {"findings": summarized}
+                ci_refused = tid in self.__dict__.setdefault("_ci_refused_stage", set())
+                self._ci_refused_stage.discard(tid)
+                if _is_review_findings_verdict(stage, summarized, ci_refused=ci_refused):
+                    updates["open_review_findings"] = summarized
+                self._task_update(tid, **updates)
             current_owns_pre = list(self.store.read(f"/plan/tasks/{tid}/owns") or [])
             shared_oos_files = _extract_shared_registry_oos_paths(detail, worktree, current_owns_pre)
             if not shared_oos_files:
@@ -5082,10 +5128,13 @@ class Supervisor:
 
         The pool and the cooldowns ride along, so the key's model input is the same
         choice the dispatch will make: a cooled lane hashes to its own key instead of
-        reading a hit recorded by a different lane."""
+        reading a hit recorded by a different lane. For an implement stage, any open
+        review findings on the task are included so retries never reuse a stale hit."""
         tasks = (self.store.read("/plan") or {}).get("tasks") or {}
+        open_review = list((tasks.get(tid) or {}).get("open_review_findings") or ()) if stage.role == "implement" else []
+        key_findings = [*open_review, *[f for f in findings if f not in open_review]] if open_review else findings
         return self._task_cache.key_for(self.repo, tasks, tid, stage, base=base,
-                                        state=self.store.snapshot()[1], findings=findings,
+                                        state=self.store.snapshot()[1], findings=key_findings,
                                         pool=self.provider_pool, cooldowns=self.cooldowns)
 
     def _evict_failed_commits(self, tid: str, stage: rigor.Stage, worktree: Path,
@@ -5254,6 +5303,7 @@ class Supervisor:
     def _run_stage(self, task: dict, stage: rigor.Stage, level: str, worktree: Path,
                    findings: list[str]) -> tuple[bool, str, str | None]:
         tid = task["id"]
+        self.__dict__.setdefault("_ci_refused_stage", set()).discard(tid)
         if self.store.read(f"/plan/tasks/{tid}/status") != "paused":
             self._task_update(tid, "task.stage", stage=stage.name, error=None,
                               status=STAGE_STATUS.get(stage.role, "verifying"))
@@ -5264,6 +5314,7 @@ class Supervisor:
         if stage.role not in ("implement", "merge"):
             red = self._ci_refused_head(tid, worktree)
             if red:
+                self.__dict__.setdefault("_ci_refused_stage", set()).add(tid)
                 self.store.log("ci", f"{tid}: CI already refused this head; {stage.name} does not run", task=tid)
                 return False, red, None
         if stage.role == "acceptance":
@@ -5985,6 +6036,7 @@ class Supervisor:
         fold_meth = bool(stage.name == rigor.REVIEW_CASCADE_STAGE and self._folded_methodology.get(tid, False))
         brief, receipt = briefs.write(self.run_dir, task=task, role=stage.role, stage=stage.name,
                                       attempt=attempt, findings=findings if stage.role == "implement" or stage in (rigor.METHOD_REVIEW, rigor.DIAGNOSIS) else None,
+                                      open_review_findings=task.get("open_review_findings") if stage.role == "implement" else None,
                                       shared_helpers=shared, checkpoint_note=ckpt_note,
                                       base_branch=base_branch, delta_from=delta_from,
                                       service_catalog=self._service_catalog(task["id"]),
@@ -7744,7 +7796,7 @@ class Supervisor:
             head = task.get("commit") or wt.head(worktree, "HEAD") or ""
             self.store.log("ci", f"DRY RUN: {tid} would submit {head[:10]} through ci-conductor. "
                                  "Nothing was pushed or merged.", task=tid)
-            self._task_update(tid, status="merged", commit=head, dry_run=True)
+            self._task_update(tid, status="merged", commit=head, dry_run=True, open_review_findings=[])
             return True
         done = threading.Event()
         self._merge_done[tid] = done
@@ -8000,7 +8052,7 @@ class Supervisor:
             if job.task in self._merge_done:
                 self._merge_done[job.task].set()
             return
-        self._task_update(job.task, status="merged", commit=sha)
+        self._task_update(job.task, status="merged", commit=sha, open_review_findings=[])
         patch_file = job.worktree / ".jbi" / "architecture.patch.json"
         try:
             patch = json.loads(patch_file.read_text())
@@ -8075,7 +8127,8 @@ class Supervisor:
                                       .set("plan", "tasks", tid, "status", "merged")
                                       .set("plan", "tasks", tid, "commit", squash_sha)
                                       .set("plan", "tasks", tid, "stages", stages)
-                                      .set("plan", "tasks", tid, "findings", []),
+                                      .set("plan", "tasks", tid, "findings", [])
+                                      .set("plan", "tasks", tid, "open_review_findings", []),
                                       {"task": tid})
                     self._progress()
                 self._merge_ok[tid] = True

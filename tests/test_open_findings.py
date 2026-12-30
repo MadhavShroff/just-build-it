@@ -1,0 +1,326 @@
+"""Tests for persistent open review findings across stage errors, diagnosis, and retries."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest import mock
+
+from jbi import briefs, rigor, supervisor, worktrees as wt
+from tests.test_autonomous_recovery import _make_repo_with_origin, _make_supervisor
+
+TWO_FINDINGS = [
+    "review-cascade: HIGH: F1 guard null tenantId in src/app.ts:12",
+    "security: HIGH: F2 scrub raw token from audit log in src/app.ts:44",
+]
+ACCEPTANCE_ERROR = "exit 1\nFAIL src/app.spec.ts: expected 200, got 500"
+
+
+def _make_impl_session(sup: supervisor.Supervisor, impl_briefs: list[str], *, pause_on: int | None = None):
+    calls = 0
+
+    def fake_run_session(task, role, cmd, cwd, provider, model, attempt, **kw):
+        nonlocal calls
+        calls += 1
+        brief_file = briefs.brief_path(sup.run_dir, task, role, attempt)
+        receipt_file = briefs.receipt_path(sup.run_dir, task, role, attempt)
+        impl_briefs.append(brief_file.read_text(encoding="utf-8"))
+        target = Path(cwd) / "src" / "app.ts"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"export const rev = {calls};\n", encoding="utf-8")
+        receipt_file.write_text(f"BRIEF {task} | uncommitted | PASS\nDID: rev {calls}\n", encoding="utf-8")
+        if pause_on is not None and calls == pause_on:
+            sup._task_update(task, status="paused")
+        return type("S", (), {"status": {"exit_code": 0, "reason": None}})()
+
+    return fake_run_session
+
+
+def test_two_open_findings_survive_stage_error_and_appear_in_next_brief(tmp_path: Path) -> None:
+    """Two findings from a failed review survive an acceptance error and appear in the next brief."""
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    task_doc = {"id": "T1", "title": "T1", "goal": "Fix app", "deps": [], "owns": ["src/**"], "acceptance": "true"}
+    sup, store = _make_supervisor(tmp_path, repo, [task_doc], rigor_level="high", name="open-two")
+    try:
+        impl_briefs: list[str] = []
+        acc_outcomes = [(True, "exit 0"), (False, ACCEPTANCE_ERROR)]
+        review_outcomes = [(False, "\n".join(TWO_FINDINGS), "m")]
+
+        sup.run_session = _make_impl_session(sup, impl_briefs, pause_on=3)
+        sup._run_acceptance_command = lambda _t, _w: acc_outcomes.pop(0)
+        sup._run_registry_tests = mock.Mock(return_value=(True, []))
+        sup._parallel_gate_fanout = lambda _t, _l, _w, _f: review_outcomes.pop(0)
+        sup._sync_with_origin_base = mock.Mock(return_value=(True, []))
+        sup._review_blocked = mock.Mock(return_value=None)
+
+        sup._run_task_body("T1")
+
+        assert len(impl_briefs) == 3, f"expected 3 implement briefs, got {len(impl_briefs)}"
+        # Attempt 2 sees both open review findings with no duplicate Stage error section.
+        assert "## Open review findings" in impl_briefs[1]
+        assert "## Stage error" not in impl_briefs[1]
+        for item in TWO_FINDINGS:
+            assert item in impl_briefs[1]
+        # Attempt 3 runs after acceptance failed and still carries both open review findings plus the stage error.
+        assert "## Open review findings" in impl_briefs[2]
+        assert "## Stage error" in impl_briefs[2]
+        for item in TWO_FINDINGS:
+            assert item in impl_briefs[2]
+        assert "FAIL src/app.spec.ts: expected 200, got 500" in impl_briefs[2]
+        assert store.read("/plan/tasks/T1/open_review_findings") == TWO_FINDINGS
+    finally:
+        store.close()
+        sup.tracking.close()
+
+
+def test_closed_finding_leaves_list_and_passing_review_clears_all(tmp_path: Path) -> None:
+    """A finding closed by a later review leaves open_review_findings, and a passing review clears the list."""
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    task_doc = {"id": "T1", "title": "T1", "goal": "Fix app", "deps": [], "owns": ["src/**"], "acceptance": "true"}
+    sup, store = _make_supervisor(tmp_path, repo, [task_doc], rigor_level="high", name="close-one")
+    try:
+        impl_briefs: list[str] = []
+        diag_briefs: list[str] = []
+        acc_outcomes = [(True, "exit 0"), (True, "exit 0"), (False, ACCEPTANCE_ERROR), (True, "exit 0")]
+        review_outcomes = [
+            (False, "\n".join(TWO_FINDINGS), "m"),
+            (False, TWO_FINDINGS[1], "m"),
+            (True, "all parallel gates passed", "m"),
+        ]
+        impl_session = _make_impl_session(sup, impl_briefs)
+
+        def fake_run_session(task, stage_name, cmd, cwd, provider, model, attempt, **kw):
+            if stage_name == rigor.DIAGNOSIS.name:
+                brief_file = briefs.brief_path(sup.run_dir, task, stage_name, attempt)
+                receipt_file = briefs.receipt_path(sup.run_dir, task, stage_name, attempt)
+                diag_briefs.append(brief_file.read_text(encoding="utf-8"))
+                receipt_file.write_text(
+                    f"BRIEF {task} | uncommitted | PASS\nACTION: fix\nGUIDANCE: fix acceptance and F2\n",
+                    encoding="utf-8",
+                )
+                return type("S", (), {"status": {"exit_code": 0, "reason": None}})()
+            return impl_session(task, stage_name, cmd, cwd, provider, model, attempt, **kw)
+
+        def fake_review(_task, _level, _wt, _findings):
+            res = review_outcomes.pop(0)
+            if res[0]:
+                sup._task_update("T1", status="paused")
+            return res
+
+        sup.run_session = fake_run_session
+        sup._run_acceptance_command = lambda _t, _w: acc_outcomes.pop(0)
+        sup._run_registry_tests = mock.Mock(return_value=(True, []))
+        sup._parallel_gate_fanout = fake_review
+        sup._sync_with_origin_base = mock.Mock(return_value=(True, []))
+        sup._review_blocked = mock.Mock(return_value=None)
+
+        # Attempts 1-3 end by queueing diagnosis after 3 stalls; run diagnosis, then attempt 4.
+        sup._run_task_body("T1")
+        assert store.read("/plan/tasks/T1/open_review_findings") == [TWO_FINDINGS[1]]
+        assert (store.read("/plan/tasks/T1/diagnosis") or {}).get("due") is True
+        sup._run_task_body("T1")   # runs diagnosis and retries the task
+        sup._run_task_body("T1")   # runs attempt 4, passes acceptance and review-cascade
+
+        assert len(impl_briefs) == 4, f"expected 4 implement briefs, got {len(impl_briefs)}"
+        assert len(diag_briefs) == 1, f"expected 1 diagnosis brief, got {len(diag_briefs)}"
+        # Attempt 3 runs after round 2 closed F1: only F2 stays.
+        assert TWO_FINDINGS[0] not in impl_briefs[2]
+        assert TWO_FINDINGS[1] in impl_briefs[2]
+        # Diagnosis after attempt 3's acceptance error names F2 and does not revive F1.
+        assert TWO_FINDINGS[0] not in diag_briefs[0]
+        assert TWO_FINDINGS[1] in diag_briefs[0]
+        # Attempt 4 runs after acceptance error and diagnosis: F1 stays absent, F2 and stage error both appear.
+        assert "## Open review findings" in impl_briefs[3]
+        assert "## Stage error" in impl_briefs[3]
+        assert TWO_FINDINGS[0] not in impl_briefs[3]
+        assert TWO_FINDINGS[1] in impl_briefs[3]
+        assert "FAIL src/app.spec.ts: expected 200, got 500" in impl_briefs[3]
+        assert "Diagnosis GUIDANCE: fix acceptance and F2" in impl_briefs[3]
+        # Round 3 passed: open_review_findings is now empty.
+        assert store.read("/plan/tasks/T1/open_review_findings") == []
+    finally:
+        store.close()
+        sup.tracking.close()
+
+
+def test_ci_refusal_and_host_check_do_not_clobber_open_findings(tmp_path: Path) -> None:
+    """CI head refusals and host-only checks never replace open_review_findings."""
+    review_stage = rigor.stage("high", rigor.REVIEW_CASCADE_STAGE)
+    dry_run_stage = rigor.stage("high", rigor.DRY_RUN_STAGE)
+    assert not supervisor._is_review_findings_verdict(review_stage, ["CI red (job 9, PR #12, head abc)"])
+    assert not supervisor._is_review_findings_verdict(review_stage, ["methodology-audit: methodology-audit (host): dirty"])
+    assert not supervisor._is_review_findings_verdict(review_stage, ["empty diff against develop: no changes"])
+    assert not supervisor._is_review_findings_verdict(review_stage, ["anything"], ci_refused=True)
+    assert not supervisor._is_review_findings_verdict(dry_run_stage, ["dry-run finding"])
+    assert supervisor._is_review_findings_verdict(review_stage, [TWO_FINDINGS[0]])
+
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    task_doc = {"id": "T1", "title": "T1", "goal": "Fix app", "deps": [], "owns": ["src/**"], "acceptance": "true"}
+    sup, store = _make_supervisor(tmp_path, repo, [task_doc], rigor_level="high", name="ci-refuse")
+    try:
+        sup._task_update("T1", open_review_findings=TWO_FINDINGS)
+        ci_red = "CI red (job 9, PR #12, head abc123456789)\nFAIL e2e/login.spec.ts: 500 error"
+        impl_briefs: list[str] = []
+        ci_calls = 0
+
+        def fake_ci_refused(_tid, _wt):
+            nonlocal ci_calls
+            ci_calls += 1
+            return ci_red if ci_calls == 2 else None
+
+        sup.run_session = _make_impl_session(sup, impl_briefs, pause_on=2)
+        sup._ci_refused_head = fake_ci_refused
+        sup._run_acceptance_command = mock.Mock(return_value=(True, "exit 0"))
+        sup._run_registry_tests = mock.Mock(return_value=(True, []))
+        sup._sync_with_origin_base = mock.Mock(return_value=(True, []))
+        sup._review_blocked = mock.Mock(return_value=None)
+
+        sup._run_task_body("T1")
+
+        assert store.read("/plan/tasks/T1/open_review_findings") == TWO_FINDINGS
+        assert len(impl_briefs) == 2
+        assert "## Open review findings" in impl_briefs[1]
+        assert "## Stage error" in impl_briefs[1]
+        for item in TWO_FINDINGS:
+            assert item in impl_briefs[1]
+        assert "FAIL e2e/login.spec.ts: 500 error" in impl_briefs[1]
+    finally:
+        store.close()
+        sup.tracking.close()
+
+
+def test_diagnosis_names_open_findings_within_brief_budget_and_keeps_them(tmp_path: Path) -> None:
+    """Diagnosis keeps open review findings inside the 100-item brief budget and preserves them after retry."""
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    task_doc = {"id": "T1", "title": "T1", "goal": "Fix", "deps": [], "owns": ["src/**"], "acceptance": "true"}
+    sup, store = _make_supervisor(tmp_path, repo, [task_doc], rigor_level="high", name="diag-open")
+    try:
+        tree = wt.create_worktree(repo, "T1", "develop", sup.run_dir / "worktrees")
+        ci_lines = [f"CI failure line {i}" for i in range(100)]
+        sup._task_update(
+            "T1",
+            findings=ci_lines,
+            open_review_findings=TWO_FINDINGS,
+            diagnosis={"due": True, "count": 0, "reason": "8 failed attempts"},
+        )
+        seen: list[list[str]] = []
+
+        def fake_agent_stage(doc, stage, worktree, findings, **kw):
+            seen.append(list(findings))
+            return True, "ACTION: fix\nGUIDANCE: fix open review findings first", "m"
+
+        sup._agent_stage = fake_agent_stage
+        sup._run_registry_tests = mock.Mock(return_value=(True, []))
+        sup._diagnose("T1", {**store.read("/plan/tasks/T1"), "id": "T1"}, tree)
+
+        assert seen, "_diagnose did not run the diagnosis stage"
+        assert len(seen[0]) <= 100, f"diagnosis findings exceeded briefs.render 100-item cap: {len(seen[0])}"
+        diag_brief = briefs.render(
+            task=store.read("/plan/tasks/T1"),
+            role="review",
+            stage="diagnosis",
+            attempt=3,
+            receipt=tmp_path / "diag-receipt.txt",
+            findings=seen[0],
+        )
+        for item in TWO_FINDINGS:
+            assert item in seen[0], f"missing from diagnosis findings: {item}"
+            assert item in diag_brief, f"dropped from rendered diagnosis brief: {item}"
+        # After diagnosis retries the task, open_review_findings stay on the task and reach the next brief.
+        updated = store.read("/plan/tasks/T1")
+        assert updated["open_review_findings"] == TWO_FINDINGS
+        next_brief = briefs.render(
+            task=updated,
+            role="implement",
+            stage="implement",
+            attempt=4,
+            receipt=tmp_path / "impl-receipt.txt",
+            findings=updated["findings"],
+            open_review_findings=updated["open_review_findings"],
+        )
+        assert "## Open review findings" in next_brief
+        assert "## Stage error" in next_brief
+        for item in TWO_FINDINGS:
+            assert item in next_brief
+        assert "Diagnosis GUIDANCE: fix open review findings first" in next_brief
+    finally:
+        store.close()
+        sup.tracking.close()
+
+
+def test_long_brief_shares_budget_between_open_findings_and_stage_errors(tmp_path: Path) -> None:
+    """When total finding lines exceed MAX_FINDING_LINES, unused error budget goes to open review findings."""
+    task = {"id": "T1", "title": "T1", "goal": "Fix", "owns": ["src/**"], "acceptance": "true"}
+    review_items = [f"review item {i}\ndetail {i}" for i in range(85)]
+    short_errors = [f"stage error {i}" for i in range(5)]
+    rendered = briefs.render(
+        task=task,
+        role="implement",
+        stage="implement",
+        attempt=2,
+        receipt=tmp_path / "r1.txt",
+        findings=short_errors,
+        open_review_findings=review_items,
+    )
+    assert "## Open review findings" in rendered
+    assert "## Stage error" in rendered
+    assert "review item 65" in rendered
+    assert "stage error 4" in rendered
+
+    long_errors = [f"stage error {i}\nextra {i}" for i in range(60)]
+    both_long = briefs.render(
+        task=task,
+        role="implement",
+        stage="implement",
+        attempt=2,
+        receipt=tmp_path / "r2.txt",
+        findings=long_errors,
+        open_review_findings=review_items,
+    )
+    assert "## Open review findings" in both_long
+    assert "## Stage error" in both_long
+    assert "more review finding lines left out" in both_long
+    assert "more stage error lines left out" in both_long
+
+
+def test_task_with_no_open_finding_gets_unchanged_brief_and_cache_key(tmp_path: Path) -> None:
+    """A task with no open finding gets the exact brief of before and a distinct cache key once findings open."""
+    task = {"id": "T1", "title": "T1", "goal": "Fix app", "owns": ["src/app.ts"], "acceptance": "true"}
+    receipt = tmp_path / "r.txt"
+    plain_first = briefs.render(task=task, role="implement", stage="implement", attempt=0, receipt=receipt)
+    empty_first = briefs.render(
+        task=task, role="implement", stage="implement", attempt=0, receipt=receipt, open_review_findings=[]
+    )
+    assert empty_first == plain_first
+    assert "## Open review findings" not in empty_first
+    assert "## Stage error" not in empty_first
+    assert "jbi-preflight" not in empty_first
+
+    err = ["FAIL src/app.spec.ts: expected 200, got 500"]
+    plain_retry = briefs.render(
+        task=task, role="implement", stage="implement", attempt=1, receipt=receipt, findings=err
+    )
+    empty_retry = briefs.render(
+        task=task, role="implement", stage="implement", attempt=1, receipt=receipt,
+        findings=err, open_review_findings=[],
+    )
+    assert empty_retry == plain_retry
+    assert "## Findings from the last attempt" in empty_retry
+    assert "## Open review findings" not in empty_retry
+    assert "## Stage error" not in empty_retry
+
+    _origin, repo, base = _make_repo_with_origin(tmp_path, branch="develop")
+    task_doc = {"id": "T1", "title": "T1", "goal": "Fix app", "deps": [], "owns": ["src/app.ts"], "acceptance": "true"}
+    sup, store = _make_supervisor(tmp_path, repo, [task_doc], rigor_level="high", name="no-open")
+    try:
+        impl_stage = rigor.stage("high", "implement")
+        key_none = sup._taskkey("T1", impl_stage, base, err)
+        sup._task_update("T1", open_review_findings=[])
+        key_empty = sup._taskkey("T1", impl_stage, base, err)
+        sup._task_update("T1", open_review_findings=TWO_FINDINGS)
+        key_open = sup._taskkey("T1", impl_stage, base, err)
+        assert key_none is not None
+        assert key_empty == key_none
+        assert key_open != key_none
+    finally:
+        store.close()
+        sup.tracking.close()

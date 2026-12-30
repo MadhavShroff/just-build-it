@@ -362,11 +362,14 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
            prior_review_findings: list[str] | None = None,
            reviewed_commit: str | None = None,
            threat_model: str | None = None,
-           decisions: list[str] | None = None) -> str:
+           decisions: list[str] | None = None,
+           open_review_findings: list[str] | None = None) -> str:
     """The directive text for one step of one task, at most MAX_LINES when the task specification allows it.
 
     The common block is read once and the step block once, and the
     two are joined. Nothing is copied into the step block.
+    When an implement step carries `open_review_findings`, the brief renders
+    `## Open review findings` and, for distinct stage errors, `## Stage error`.
     """
     effective_base = delta_from[:10] if delta_from else base_branch
     step = step_directive(role, stage, base_branch=effective_base)
@@ -408,10 +411,26 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
     if checkpoint_note:
         middle_blocks += ["## Checkpoint Resume", checkpoint_note, ""]
     diff_only_stage = (role in ("review", "security") or stage in ("review-cascade", "security", "test-audit")) and stage != "dry-run"
-    finding_lines = _flatten(["## Findings of each review round" if stage == "method-review" else "## Why the task stopped" if stage == "diagnosis" else "## Findings from the last attempt", *(f"- {f}" for f in findings[:100]), ""]) if findings else []
-    if finding_lines and role == "implement":
-        # 2026-12-27: three sessions got exact edits from the last one, proved them again and ended with no edit.
-        finding_lines.insert(1, EDIT_FIRST_RULE)
+    raw_open = (
+        list(task.get("open_review_findings") or [])
+        if open_review_findings is None
+        else list(open_review_findings)
+    ) if role == "implement" else []
+    open_reviews = [str(f).strip() for f in raw_open if str(f).strip()]
+    stage_errors: list[str] = []
+    review_block: list[str] = []
+    error_block: list[str] = []
+    if open_reviews and role == "implement":
+        open_set = set(open_reviews)
+        stage_errors = [str(f).strip() for f in (findings or []) if str(f).strip() and str(f).strip() not in open_set]
+        review_block = _flatten(["## Open review findings", EDIT_FIRST_RULE, *(f"- {f}" for f in open_reviews[:100]), ""])
+        error_block = _flatten(["## Stage error", *(f"- {f}" for f in stage_errors[:100]), ""]) if stage_errors else []
+        finding_lines = [*review_block, *error_block]
+    else:
+        finding_lines = _flatten(["## Findings of each review round" if stage == "method-review" else "## Why the task stopped" if stage == "diagnosis" else "## Findings from the last attempt", *(f"- {f}" for f in findings[:100]), ""]) if findings else []
+        if finding_lines and role == "implement":
+            # 2026-12-27: three sessions got exact edits from the last one, proved them again and ended with no edit.
+            finding_lines.insert(1, EDIT_FIRST_RULE)
     findings_at = len(_flatten(middle_blocks))
     if diff_only_stage and delta_from and prior_review_findings:
         prior_lines = [str(f).strip() for f in prior_review_findings if str(f).strip()]
@@ -550,8 +569,21 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
     if finding_lines:
         del middle[findings_at:findings_at + len(finding_lines)]
         if len(finding_lines) > MAX_FINDING_LINES:
-            left_out = len(finding_lines) - MAX_FINDING_LINES + 2
-            finding_lines = [*finding_lines[:MAX_FINDING_LINES - 2], f"... ({left_out} more finding lines left out)", ""]
+            if review_block and error_block:
+                half = MAX_FINDING_LINES // 2
+                err_budget = min(len(error_block), max(half, MAX_FINDING_LINES - len(review_block)))
+                rev_budget = MAX_FINDING_LINES - err_budget
+                if len(review_block) > rev_budget:
+                    cut = len(review_block) - rev_budget + 2
+                    review_block = [*review_block[:max(2, rev_budget - 2)], f"... ({cut} more review finding lines left out)", ""]
+                rem = MAX_FINDING_LINES - len(review_block)
+                if len(error_block) > rem:
+                    cut = len(error_block) - rem + 2
+                    error_block = [*error_block[:max(2, rem - 2)], f"... ({cut} more stage error lines left out)", ""]
+                finding_lines = [*review_block, *error_block]
+            else:
+                left_out = len(finding_lines) - MAX_FINDING_LINES + 2
+                finding_lines = [*finding_lines[:MAX_FINDING_LINES - 2], f"... ({left_out} more finding lines left out)", ""]
         header = [*header, *finding_lines]
     return _assemble(stable, header, middle, footer)
 
@@ -569,7 +601,8 @@ def write(run_dir: Path, *, task: dict, role: str, stage: str, attempt: int,
           prior_review_findings: list[str] | None = None,
           reviewed_commit: str | None = None,
           threat_model: str | None = None,
-          decisions: list[str] | None = None) -> tuple[Path, Path]:
+          decisions: list[str] | None = None,
+          open_review_findings: list[str] | None = None) -> tuple[Path, Path]:
     """Write the brief for one stage. Returns (brief path, receipt path)."""
     path = brief_path(run_dir, task["id"], stage, attempt)
     receipt = receipt_path(run_dir, task["id"], stage, attempt)
@@ -584,7 +617,7 @@ def write(run_dir: Path, *, task: dict, role: str, stage: str, attempt: int,
                            fold_methodology=fold_methodology,
                            prior_review_findings=prior_review_findings,
                            reviewed_commit=reviewed_commit, threat_model=threat_model,
-                           decisions=decisions))
+                           decisions=decisions, open_review_findings=open_review_findings))
     return path, receipt
 
 
