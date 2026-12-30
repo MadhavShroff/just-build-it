@@ -346,11 +346,26 @@ def _read_open_review_findings(raw: object) -> dict[str, list[str]]:
 
 
 def _gate_verdict_lines(detail: str, max_lines: int = 100) -> list[str]:
-    """Return stripped non-empty lines of one gate's verdict, capped per gate at `max_lines`."""
+    """Return stripped non-empty lines of one gate's verdict, capped per gate at `max_lines`.
+
+    When a verdict exceeds `max_lines`, keep head and tail lines up to `max_lines - 1`
+    with an explicit middle notice stating the omitted line count.
+    """
+    if max_lines <= 0:
+        return []
     non_empty = [ln.strip() for ln in str(detail or "").splitlines() if ln.strip()]
     if len(non_empty) <= max_lines:
         return non_empty
-    return _summarize_findings("\n".join(non_empty), max_lines=max_lines)
+    if max_lines == 1:
+        return [non_empty[0]]
+    keep_total = max_lines - 1
+    tail = 15 if max_lines >= 35 else (keep_total // 3)
+    head = keep_total - tail
+    cut = len(non_empty) - keep_total
+    notice = f"... ({cut} more verdict lines left out)"
+    if tail <= 0:
+        return [*non_empty[:head], notice]
+    return [*non_empty[:head], notice, *non_empty[-tail:]]
 
 
 def _apply_gate_outcomes(

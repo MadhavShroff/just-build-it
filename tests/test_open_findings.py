@@ -1458,3 +1458,61 @@ def test_diagnosis_findings_keeps_duplicate_detail_lines_and_per_gate_budgets(tm
     finally:
         store.close()
         sup.tracking.close()
+
+
+def test_gate_verdict_lines_keeps_cap_with_truncation_notice_and_no_stage_error_spill(tmp_path: Path) -> None:
+    """Finding 1: plain >100-line gate verdicts keep 99 lines plus an explicit omitted-count notice instead of dropping to 30 lines."""
+    exact_100 = [f"HIGH: EXACT-{i:03d}" for i in range(100)]
+    assert supervisor._gate_verdict_lines("\n".join(exact_100)) == exact_100
+    over_101 = [f"HIGH: OVER-{i:03d}" for i in range(101)]
+    capped_101 = supervisor._gate_verdict_lines("\n".join(over_101))
+    assert len(capped_101) == 100
+    assert "... (2 more verdict lines left out)" in capped_101
+
+    rev_lines = [f"HIGH: REV-{i:03d}" for i in range(120)]
+    sec_lines = [f"HIGH: SEC-{i}" for i in range(5)]
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    task_doc = {"id": "T1", "title": "T1", "goal": "Fix app", "deps": [], "owns": ["src/**"], "acceptance": "true"}
+    sup, store = _make_supervisor(tmp_path, repo, [task_doc], rigor_level="high", name="verdict-cap")
+    try:
+        impl_briefs: list[str] = []
+        orig_agent_stage = sup._agent_stage
+
+        def fake_agent_stage(task, stage, worktree, findings, **kw):
+            if stage.role == "implement":
+                return orig_agent_stage(task, stage, worktree, findings, **kw)
+            if stage.name == rigor.REVIEW_CASCADE_STAGE:
+                return False, "\n".join(rev_lines), "m-rev"
+            if stage.name == rigor.SECURITY_STAGE:
+                return False, "\n".join(sec_lines), "m-sec"
+            return True, "ok", "m-ta"
+
+        sup.run_session = _make_impl_session(sup, impl_briefs, pause_on=2)
+        sup._agent_stage = fake_agent_stage
+        sup._run_acceptance_command = mock.Mock(return_value=(True, "exit 0"))
+        sup._run_registry_tests = mock.Mock(return_value=(True, []))
+        sup._sync_with_origin_base = mock.Mock(return_value=(True, []))
+        sup._review_blocked = mock.Mock(return_value=None)
+
+        sup._run_task_body("T1")
+
+        stored = store.read("/plan/tasks/T1/open_review_findings")
+        assert len(stored[rigor.REVIEW_CASCADE_STAGE]) == 100
+        assert "HIGH: REV-000" in stored[rigor.REVIEW_CASCADE_STAGE]
+        assert "HIGH: REV-083" in stored[rigor.REVIEW_CASCADE_STAGE]
+        assert "... (21 more verdict lines left out)" in stored[rigor.REVIEW_CASCADE_STAGE]
+        assert "HIGH: REV-105" in stored[rigor.REVIEW_CASCADE_STAGE]
+        assert "HIGH: REV-119" in stored[rigor.REVIEW_CASCADE_STAGE]
+        assert stored[rigor.SECURITY_STAGE] == sec_lines
+
+        assert len(impl_briefs) == 2
+        assert "## Open review findings" in impl_briefs[1]
+        assert "## Stage error" not in impl_briefs[1]
+        assert "HIGH: REV-083" in impl_briefs[1]
+        assert "... (21 more verdict lines left out)" in impl_briefs[1]
+        assert "HIGH: REV-119" in impl_briefs[1]
+        for line in sec_lines:
+            assert line in impl_briefs[1]
+    finally:
+        store.close()
+        sup.tracking.close()
