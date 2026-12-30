@@ -970,8 +970,7 @@ class InlineQualityFeedbackTests(unittest.TestCase):
             res1 = harness1.run("same file race")
         self.assertEqual(res1.exit_code, 0, res1.final_text)
         self.assertEqual(race_out["errors"], [])
-        self.assertEqual(len(seen_contents), 2)
-        self.assertEqual(seen_contents[-1], v2)
+        self.assertEqual(seen_contents, [v1, v2])
         self.assertEqual(harness1._quality_checks, 2)
         self.assertEqual(harness1._quality_checked.get("src/race.py"), hashlib.sha256(v2.encode("utf-8")).digest())
         self.assertEqual(race_out["r3"]["content"], f"OK: wrote {len(v2)} chars to src/race.py")
@@ -1042,7 +1041,7 @@ class InlineQualityFeedbackTests(unittest.TestCase):
             res2 = harness2.run("size race")
         self.assertEqual(res2.exit_code, 0, res2.final_text)
         self.assertEqual(big_errors, [])
-        self.assertEqual(len(checked_line_counts), 1)
+        self.assertEqual(checked_line_counts, [3])
         self.assertNotIn("src/big_race.py", harness2._quality_checked)
         self.assertEqual(harness2._quality_checks, 1)
 
@@ -1285,13 +1284,16 @@ class InlineQualityFeedbackTests(unittest.TestCase):
         self.assertEqual(block2.count("["), 1, block2)
         self.assertEqual(block2.count("]"), 1, block2)
 
-    def test_quality_lock_excludes_tool_calls_and_rereads_after_digest(self) -> None:
+    def test_quality_lock_covers_edit_tools_and_rereads_after_digest(self) -> None:
+        from claude_mux_lite.harness import ToolError
+
         bad_async = "async def run_bad(xs):\n    for x in xs:\n        await go(x)\n"
         long_code = "def ok():\n    return 1\n\n" + _long_py_func("slow_big", 199)
 
-        # Part 1: _quality_lock is never held while an edit tool call runs, so concurrent edits do not block.
+        # Part 1: _quality_lock is held across edit execution and check, blocking concurrent edits while non-edits proceed.
         in_edit = threading.Event()
         release_edit = threading.Event()
+        peer_started = threading.Event()
         probe: dict[str, object] = {}
 
         class _StallEditHarness(_FakeToolsHarness):
@@ -1299,6 +1301,8 @@ class InlineQualityFeedbackTests(unittest.TestCase):
                 if inp.get("path") == "src/a.py":
                     in_edit.set()
                     release_edit.wait(timeout=5)
+                if inp.get("path") == "src/tool_err.py":
+                    raise ToolError("simulated edit error")
                 return super()._t_edit_file(inp, deadline)
 
         class _ConcurrentProbeScript(Script):
@@ -1319,44 +1323,81 @@ class InlineQualityFeedbackTests(unittest.TestCase):
 
                     t1 = threading.Thread(target=_slow_edit)
                     t1.start()
+                    t2: threading.Thread | None = None
                     try:
                         probe["entered_edit"] = in_edit.wait(timeout=5)
-                        # Direct probe from another thread: lock must be free while _t_edit_file is running.
+                        # Direct probe from another thread: lock is held while _t_edit_file runs, and non-edits do not wait.
                         lock_free: list[bool] = []
-                        peer_out: dict[str, dict] = {}
+                        read_out: list[dict] = []
+                        peer_out: list[dict] = []
                         peer_err: list[BaseException] = []
 
-                        def _peer() -> None:
+                        def _probe_and_read() -> None:
+                            acquired = harness1._get_quality_lock().acquire(blocking=False)
+                            lock_free.append(acquired)
+                            if acquired:
+                                harness1._get_quality_lock().release()
+                            read_out.append(harness1._tool_result(
+                                {"type": "tool_use", "id": "r_nonedit", "name": "read_file",
+                                 "input": {"path": "src/a.py"}},
+                                float("inf"),
+                            ))
+
+                        t_read = threading.Thread(target=_probe_and_read)
+                        t_read.start()
+                        t_read.join(timeout=2)
+                        probe["read_finished"] = not t_read.is_alive()
+                        probe["lock_free"] = lock_free
+                        probe["read_out"] = read_out
+
+                        def _peer_edit() -> None:
                             try:
-                                acquired = harness1._get_quality_lock().acquire(blocking=False)
-                                lock_free.append(acquired)
-                                if acquired:
-                                    harness1._get_quality_lock().release()
-                                peer_out["md"] = harness1._tool_result(
-                                    {"type": "tool_use", "id": "p_md", "name": "write_file",
-                                     "input": {"path": "src/notes.md", "content": "notes\n"}},
-                                    float("inf"),
-                                )
-                                peer_out["py"] = harness1._tool_result(
+                                peer_started.set()
+                                peer_out.append(harness1._tool_result(
                                     {"type": "tool_use", "id": "p_py", "name": "write_file",
                                      "input": {"path": "src/peer.py", "content": bad_async}},
                                     float("inf"),
-                                )
+                                ))
                             except BaseException as exc:
                                 peer_err.append(exc)
 
-                        t2 = threading.Thread(target=_peer)
+                        t2 = threading.Thread(target=_peer_edit)
                         t2.start()
-                        t2.join(timeout=2)
-                        probe["peer_finished"] = not t2.is_alive()
-                        probe["lock_free"] = lock_free
+                        peer_started.wait(timeout=2)
+                        t2.join(timeout=0.15)
+                        probe["peer_blocked_while_stalled"] = t2.is_alive()
+                        release_edit.set()
+                        t1.join(timeout=5)
+                        t2.join(timeout=5)
+                        probe["peer_finished_after_release"] = not t2.is_alive()
                         probe["peer_out"] = peer_out
                         probe["peer_err"] = peer_err
                     finally:
                         release_edit.set()
                         t1.join(timeout=5)
+                        if t2 is not None:
+                            t2.join(timeout=5)
                     probe["t1_out"] = t1_out
                     probe["t1_err"] = t1_err
+                    # Lock releases cleanly on edit tool error.
+                    err_res = harness1._tool_result(
+                        {"type": "tool_use", "id": "e_err", "name": "edit_file",
+                         "input": {"path": "src/tool_err.py", "old_text": "x", "new_text": "y"}},
+                        float("inf"),
+                    )
+                    probe["err_res"] = err_res
+                    free_after_err: list[bool] = []
+
+                    def _check_free() -> None:
+                        acq = harness1._get_quality_lock().acquire(blocking=False)
+                        free_after_err.append(acq)
+                        if acq:
+                            harness1._get_quality_lock().release()
+
+                    t_free = threading.Thread(target=_check_free)
+                    t_free.start()
+                    t_free.join(timeout=2)
+                    probe["free_after_err"] = free_after_err
                 return super().__call__(payload)
 
         harness1 = _StallEditHarness(
@@ -1365,36 +1406,44 @@ class InlineQualityFeedbackTests(unittest.TestCase):
             task_id="t1",
             tracking=self.tr,
             owns=("src",),
-            transport=_ConcurrentProbeScript(reply(text("BRIEF t1 | uncommitted | PASS\nDID: unlocked edit"))),
+            transport=_ConcurrentProbeScript(reply(text("BRIEF t1 | uncommitted | PASS\nDID: locked edit"))),
             sleep=lambda _: None,
         )
-        res1 = harness1.run("unlocked edit")
+        res1 = harness1.run("locked edit")
         self.assertEqual(res1.exit_code, 0, res1.final_text)
         self.assertTrue(probe.get("entered_edit"), probe)
-        self.assertTrue(probe.get("peer_finished"), probe)
-        self.assertEqual(probe.get("lock_free"), [True], probe)
+        self.assertTrue(probe.get("read_finished"), probe)
+        self.assertEqual(probe.get("lock_free"), [False], probe)
+        self.assertTrue(probe.get("peer_blocked_while_stalled"), probe)
+        self.assertTrue(probe.get("peer_finished_after_release"), probe)
         self.assertEqual(probe.get("peer_err"), [], probe)
         self.assertEqual(probe.get("t1_err"), [], probe)
+        self.assertEqual(probe.get("free_after_err"), [True], probe)
+        err_res = probe["err_res"]
+        assert isinstance(err_res, dict)
+        self.assertTrue(err_res.get("is_error"), err_res)
         peer_out = probe["peer_out"]
-        assert isinstance(peer_out, dict)
-        self.assertEqual(peer_out["md"]["content"], "OK: wrote 6 chars to src/notes.md")
-        self.assertIn("[quality:no-await-in-loop]", peer_out["py"]["content"])
+        assert isinstance(peer_out, list) and len(peer_out) == 1
+        self.assertIn("[quality:no-await-in-loop]", peer_out[0]["content"])
         t1_out = probe["t1_out"]
         assert isinstance(t1_out, list) and len(t1_out) == 1
         self.assertIn("[quality:max-function-lines]", t1_out[0]["content"])
 
-        # Part 2: non-checkable edit paths and non-edit tools acquire _quality_lock 0 times; checked edits acquire once.
+        # Part 2: non-edit tools acquire _quality_lock 0 times; edit tools acquire and release it cleanly.
         class _CountingLock:
             def __init__(self) -> None:
                 self._lock = threading.RLock()
                 self.takes = 0
+                self.depth = 0
 
             def __enter__(self):
                 self.takes += 1
+                self.depth += 1
                 self._lock.acquire()
                 return self
 
             def __exit__(self, *args):
+                self.depth -= 1
                 self._lock.release()
                 return False
 
@@ -1406,10 +1455,8 @@ class InlineQualityFeedbackTests(unittest.TestCase):
             tracking=self.tr,
             owns=("src",),
             transport=Script(
-                reply(use("k1", "write_file", path="src/doc.md", content="hi\n")),
-                reply(use("k2", "write_file", path="src/foo.spec.ts", content="export const x = 1;\n")),
-                reply(use("k3", "read_file", path="src/a.py")),
-                reply(use("k4", "write_file", path="src/checked_once.py", content="x = 1\n")),
+                reply(use("k1", "read_file", path="src/a.py")),
+                reply(use("k2", "bash", command="CLEAN:src/ignored.py")),
                 reply(text("BRIEF t1 | uncommitted | PASS\nDID: lock counts")),
             ),
             sleep=lambda _: None,
@@ -1417,7 +1464,8 @@ class InlineQualityFeedbackTests(unittest.TestCase):
         harness2._quality_lock = spy_lock
         res2 = harness2.run("lock counts")
         self.assertEqual(res2.exit_code, 0, res2.final_text)
-        self.assertEqual(spy_lock.takes, 1)
+        self.assertEqual(spy_lock.takes, 0)
+        self.assertEqual(spy_lock.depth, 0)
 
         # Part 3: post-check after_digest re-read prevents caching a stale digest when an unlocked writer modifies the file.
         orig_check = guards.check_code_quality
