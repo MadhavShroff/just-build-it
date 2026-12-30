@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from jbi import supervisor, tracking as tracking_mod
+from jbi import jsonpatch as jp, supervisor, tracking as tracking_mod
+from tests.fixtures.fake_supervisor import make_fake_supervisor
 
 
 class _FakeStore:
@@ -21,6 +22,8 @@ class _FakeStore:
         for part in path.strip("/").split("/"):
             if not part:
                 continue
+            if not isinstance(cur, dict) or part not in cur:
+                return None
             cur = cur[part]
         return cur
 
@@ -29,6 +32,11 @@ class _FakeStore:
 
     def log(self, kind: str, text: str, task: str | None = None) -> None:
         self.logs.append((kind, text, task))
+
+    def commit(self, _etype: str, ops, _meta: dict | None = None) -> None:
+        raw = ops.ops if hasattr(ops, "ops") else list(ops)
+        jp.apply(self._state, raw)
+        self.seq += 1
 
     def wait(self, _seq: int, _timeout: float) -> None:
         self._state["plan"]["tasks"]["W02-B5"]["status"] = "paused"
@@ -41,6 +49,14 @@ class _FakeTracking:
     def fleet(self) -> dict:
         return {"leases": list(self._leases)}
 
+    def get_task(self, _tid: str) -> dict | None:
+        return None
+
+    def release(self, tid: str, **_kw) -> None:
+        for row in self._leases:
+            if row.get("task_id") == tid and row.get("released_at") is None:
+                row["released_at"] = "now"
+
 
 class _FakeThread:
     def __init__(self, alive: bool = True) -> None:
@@ -51,23 +67,21 @@ class _FakeThread:
 
 
 def _make_supervisor(tasks: dict, leases: list[dict], max_sessions: int = 6) -> supervisor.Supervisor:
-    sup = supervisor.Supervisor.__new__(supervisor.Supervisor)
-    sup._lock = threading.RLock()
-    sup._stopping = None
-    sup._running = {}
-    sup._waiting_for_lease = set()
-    sup._handovers = {}
-    sup.cooldowns = mock.MagicMock()
-    sup.sibling_lease_poll_interval = 0.01
-    sup.store = _FakeStore({
-        "plan": {"tasks": tasks, "order": list(tasks)},
-        "config": {"max_sessions": max_sessions, "max_load_per_cpu": 0.0, "min_free_mem_mb": 0},
-        "run": {},
-    })
-    sup.tracking = _FakeTracking(leases)
-    sup._reconcile_quota_pause = lambda: False
-    sup._is_merge_only = lambda _tid, _doc, _cfg: False
-    return sup
+    return make_fake_supervisor(
+        cooldowns=mock.MagicMock(),
+        sibling_lease_poll_interval=0.01,
+        store=_FakeStore({
+            "plan": {"tasks": tasks, "order": list(tasks)},
+            "config": {"rigor": "high", "profile": "balanced", "max_sessions": max_sessions,
+                       "max_load_per_cpu": 0.0, "min_free_mem_mb": 0},
+            "accounts": {"simulator": {"label": "Simulator", "enabled": True, "status": "ok"}},
+            "requests": {},
+            "run": {},
+        }),
+        tracking=_FakeTracking(leases),
+        _reconcile_quota_pause=lambda: False,
+        _is_merge_only=lambda _tid, _doc, _cfg: False,
+    )
 
 
 class TestAdmitLeaseDeadlock(unittest.TestCase):

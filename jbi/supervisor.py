@@ -3790,7 +3790,8 @@ class Supervisor:
                         live_lease_tasks.append(aw_tid)
             if released_any:
                 fleet_leases = self.tracking.fleet()["leases"]
-            active_holders = list(dict.fromkeys([*running, *active_merge_handovers, *live_lease_tasks, *awaiting_all]))
+            non_waiting_running = [t for t in running if t not in self._waiting_for_lease]
+            active_holders = list(dict.fromkeys([*non_waiting_running, *active_merge_handovers, *live_lease_tasks, *awaiting_all]))
             additive = self._additive_paths()
             implement_ahead = self._implement_ahead_enabled(config)
             awaiting_ids = waves.awaiting_review_tasks(plan)
