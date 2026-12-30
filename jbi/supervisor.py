@@ -1061,14 +1061,17 @@ def _file_exceeds_line_limit(worktree: Path, norm: str, max_lines: int) -> bool:
 def _path_module_scope(path: str, worktree: Path | None = None) -> tuple[str, str | None]:
     """Return `(package_root, module_root)` for a repo-relative path.
 
-    Normalized directory owns keep their trailing directory segment. Direct child files of
-    `<pkg>/src` (such as `src/mikro-orm.config.ts`) receive `<pkg>/src/.` so they do not match
-    submodules under `<pkg>/src/*`. Paths under `<pkg>/test` receive a concrete test scope so a
-    `test/` own never disables cross-module limits across `<pkg>/src/*`.
+    Normalized directory owns keep their trailing directory segment. Direct child files of the
+    repository root (such as `tsconfig.json` and `jest.config.ts`) receive `(".", ".")`, so the
+    cap treats them as cross-module for tasks outside the root and as a bounded root scope for
+    tasks that own a root file. Direct child files of `<pkg>/src` (such as
+    `src/mikro-orm.config.ts`) receive `<pkg>/src/.` so they do not match submodules under
+    `<pkg>/src/*`. Paths under `<pkg>/test` receive a concrete test scope so a `test/` own never
+    disables cross-module limits across `<pkg>/src/*`.
     """
     raw_text = str(path or "").strip().replace("\\", "/")
     clean = wt._strip_dot_slash(raw_text).rstrip("/")
-    if not clean:
+    if not clean or clean == ".":
         return "", None
     raw_parts = [p for p in clean.split("/") if p]
     had_glob = False
@@ -1076,6 +1079,8 @@ def _path_module_scope(path: str, worktree: Path | None = None) -> tuple[str, st
         raw_parts.pop()
         had_glob = True
     if not raw_parts:
+        if not raw_text.endswith("/") and "/" not in clean and clean not in ("*", "**"):
+            return ".", "."
         return "", None
     is_dir = raw_text.endswith("/") or had_glob
     if not is_dir:
@@ -1092,7 +1097,7 @@ def _path_module_scope(path: str, worktree: Path | None = None) -> tuple[str, st
             is_dir = "." not in last and last not in _EXTENSIONLESS_FILENAMES and not last.endswith("-paths")
     dirs = raw_parts if is_dir else raw_parts[:-1]
     if not dirs:
-        return "", None
+        return ".", "."
     for idx, seg in enumerate(dirs):
         if seg in _SRC_ROOT_SEGS:
             pkg = "/".join(dirs[:idx])
@@ -1138,7 +1143,9 @@ def _is_cross_module(
 
     Host-refreshed pin paths (`HOST_REFRESHED_PIN_PATHS`) sit in another module for every task:
     agents never widen them without diagnosis, and a host-refreshed pin in `current_owns` never
-    opens its directory or module to cross-module agent widening.
+    opens its directory or module to cross-module agent widening. Direct child files of the
+    repository root carry scope `(".", ".")`, so tasks outside the root cannot widen them and
+    tasks owning a root file cannot widen into repository subdirectories without diagnosis.
     """
     cand_clean = wt._strip_dot_slash(str(candidate or "").strip().replace("\\", "/")).rstrip("/")
     if not cand_clean:
