@@ -11,7 +11,7 @@ import pytest
 from claude_mux_lite.__main__ import parent_fence
 from claude_mux_lite.harness import BashGuard, ToolError
 from claude_mux_lite.mcp_tools import build_executor
-from jbi import briefs, dag_loader, guards, peer_coordination as pc, protocol, registry_tests, rigor, waves, worktrees as wt
+from jbi import briefs, dag_loader, guards, peer_coordination as pc, protocol, registry_tests, rigor, site_census, waves, worktrees as wt
 from jbi.store import Changes, Store, now
 from jbi.supervisor import (
     Supervisor,
@@ -391,6 +391,155 @@ def test_reads_paths_are_refused_by_widening_registry_notes_and_diagnosis(tmp_pa
         live = [r for r in sup.tracking.fleet()["leases"] if r["task_id"] == "A" and r["released_at"] is None]
         for row in live:
             assert "src/ref/types.spec.ts" not in row["owns"]
+    finally:
+        sup.tracking.close()
+        store.close()
+
+
+def test_uncapped_widening_host_refreshers_and_merge_never_own_lease_or_commit_reads(tmp_path: Path) -> None:
+    """Uncapped widening, all four host refreshers, and merge-conflict paths obey `reads`."""
+    from tests.test_autonomous_recovery import _make_repo_with_origin, _make_supervisor
+
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    auth_own = "tangram-backend/nest-backend/src/modules/auth/auth.service.ts"
+    idx_file = "tangram-backend/nest-backend/src/modules/auth/auth.expected-indexes.ts"
+    census_rel = site_census.CENSUS
+    tier2_rel = "scripts/lib/ci-tier2-paths"
+    derived_pin = "tangram-backend/nest-backend/docs/runbooks/a02-auth-deployment.rc.json"
+    p02_pin = "tangram-backend/nest-backend/src/projects/storage/project-store-paths.ts"
+    conflict_ro = "tangram-backend/nest-backend/src/modules/billing/shared-contract.ts"
+    refresh_script = "scripts/lib/ops/refresh-a02-pin.mjs"
+
+    files = {
+        auth_own: "import { Cron } from '@nestjs/schedule';\nexport class AuthSvc {\n  @Cron('* * * * *')\n  tick() {}\n}\n",
+        census_rel: (
+            "export const SCHEDULED_SITES = [\n"
+            "  { site: 'modules/auth/auth.service.ts:3' },\n"
+            "];\n"
+        ),
+        tier2_rel: "# tier2\ntangram-backend/nest-backend/src/a.expected-indexes.ts\n",
+        derived_pin: '{"hash":"v0"}\n',
+        p02_pin: "export const PATHS = ['v0'];\n",
+        conflict_ro: "export const CONTRACT = 'base';\n",
+        refresh_script: (
+            "import fs from 'node:fs';\n"
+            f"fs.writeFileSync({derived_pin!r}, JSON.stringify({{hash: 'v1'}}) + '\\n');\n"
+        ),
+    }
+    for rel, body in files.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+    (repo / ".jbi").mkdir(exist_ok=True)
+    (repo / ".jbi/additive-paths.json").write_text(
+        json.dumps({"lease_only": [census_rel, tier2_rel, derived_pin, p02_pin]}), encoding="utf-8"
+    )
+    base2 = wt.commit_all(repo, "seed")
+    assert base2 is not None
+    subprocess.run(
+        ["git", "-C", str(repo), "push", "-q", "origin", "develop:develop"],
+        check=True, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+    )
+
+    all_reads = [census_rel, tier2_rel, derived_pin, p02_pin, conflict_ro]
+    sup, store = _make_supervisor(
+        tmp_path,
+        repo,
+        [
+            {
+                "id": "A", "title": "Task A", "goal": "Auth work", "deps": [],
+                "owns": [auth_own, idx_file], "reads": all_reads, "acceptance": "true",
+            },
+            {
+                "id": "B", "title": "Task B", "goal": "Own census", "deps": [],
+                "owns": [census_rel], "acceptance": "true",
+            },
+        ],
+        rigor_level="vibe",
+        name="reads-uncapped",
+        base_branch="develop",
+        enable_agy=False,
+    )
+    store.commit(
+        "account.status",
+        Changes().set("accounts", "claude", {"enabled": False, "status": "missing"}),
+        {},
+    )
+    sup._peer_monitor = pc.PeerFleetMonitor(sup.run_dir.parent, sup.run_dir, repo)
+    try:
+        wt_a = wt.create_worktree(repo, "A", base2, sup.run_dir / "worktrees")
+        wt.pin_git_metadata(wt_a, repo)
+        sup._task_lease("A", wt_a)
+
+        # 1. Direct uncapped widening (`enforce_agent_cap=False`) and `_widen_host_additive_owns` refuse every `reads` path.
+        refused: list[str] = []
+        reasons: dict[str, str] = {}
+        widened, conflicts = sup._widen_unleased_or_collect_conflicts(
+            "A", all_reads, enforce_agent_cap=False, worktree=wt_a, out_refused=refused, out_reasons=reasons,
+        )
+        assert widened == [] and conflicts == []
+        assert set(refused) == set(all_reads)
+        assert all(reasons[p] == "declared in reads" for p in all_reads)
+        sup._widen_host_additive_owns("A", [census_rel, tier2_rel, derived_pin, p02_pin])
+
+        # 2. All four host refreshers skip/revert `reads` paths: never own, never lease, never commit, never block B.
+        (wt_a / auth_own).write_text(
+            "// moved\n// moved2\nimport { Cron } from '@nestjs/schedule';\n"
+            "export class AuthSvc {\n  @Cron('* * * * *')\n  tick() {}\n}\n",
+            encoding="utf-8",
+        )
+        (wt_a / idx_file).write_text("export const IDX = [];\n", encoding="utf-8")
+        head_before_refresh = wt.commit_all(wt_a, "shift cron and add index")
+        assert head_before_refresh is not None
+
+        pinned = wt._RUNTIME_GIT.get(wt_a.resolve())
+        assert sup._maybe_refresh_derived_pins("A", wt_a, pinned) == []
+        (wt_a / p02_pin).write_text("export const PATHS = ['v1'];\n", encoding="utf-8")
+        assert sup._commit_census_pins("A", wt_a) is False
+
+        assert wt.head(wt_a, "HEAD") == head_before_refresh
+        assert wt.dirty_paths(wt_a) == []
+        assert (wt_a / p02_pin).read_text(encoding="utf-8") == "export const PATHS = ['v0'];\n"
+        assert (wt_a / derived_pin).read_text(encoding="utf-8") == '{"hash":"v0"}\n'
+
+        # Sibling B leases census_rel freely while A stays live!
+        wt_b = wt.create_worktree(repo, "B", base2, sup.run_dir / "worktrees")
+        wt.pin_git_metadata(wt_b, repo)
+        lease_b = sup._task_lease("B", wt_b)
+        assert lease_b["owns"] == [census_rel]
+
+        # 3. Merge conflict on a `reads` path aborts cleanly in both `_sync_with_origin_base` and `_run_conflict_resolver_subagent`.
+        (wt_a / conflict_ro).write_text("export const CONTRACT = 'task';\n", encoding="utf-8")
+        head_before_sync = wt.commit_all(wt_a, "conflicting commit")
+        (repo / conflict_ro).write_text("export const CONTRACT = 'origin';\n", encoding="utf-8")
+        wt.commit_all(repo, "origin edit")
+        subprocess.run(
+            ["git", "-C", str(repo), "push", "-q", "origin", "develop:develop"],
+            check=True, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+        )
+
+        synced, sync_findings = sup._sync_with_origin_base("A", wt_a, "develop")
+        assert synced is False
+        assert any("declared in reads" in f and conflict_ro in f for f in sync_findings)
+        assert wt.merge_in_progress(wt_a) is False
+        assert wt.head(wt_a, "HEAD") == head_before_sync
+
+        res_ok, res_findings = sup._run_conflict_resolver_subagent(
+            "A", wt_a, [conflict_ro], "origin/develop", "merge_conflict"
+        )
+        assert res_ok is False
+        assert any("declared in reads" in f and conflict_ro in f for f in res_findings)
+        assert wt.merge_in_progress(wt_a) is False
+        assert wt.head(wt_a, "HEAD") == head_before_sync
+
+        # None of `all_reads` ever entered A's owns or fleet.db lease.
+        owns_a = set(store.read("/plan/tasks/A/owns") or [])
+        lease_a = set(
+            [r for r in sup.tracking.fleet()["leases"] if r["task_id"] == "A" and r["released_at"] is None][0]["owns"]
+        )
+        for ro in all_reads:
+            assert ro not in owns_a
+            assert ro not in lease_a
     finally:
         sup.tracking.close()
         store.close()

@@ -1334,6 +1334,33 @@ def _candidate_hits_reads(norm: str, owns_list: list[str], reads_list: list[str]
     return False
 
 
+def _split_task_reads(store: Store, tid: str, paths: Iterable[str]) -> tuple[list[str], list[str]]:
+    """Split `paths` into `(writable, read_only)` against the task's `owns` and `reads`."""
+    path_list = list(paths)
+    task_doc = store.read(f"/plan/tasks/{tid}")
+    if not isinstance(task_doc, dict):
+        return path_list, []
+    cur_reads = [
+        str(p).strip() for p in (task_doc.get("reads") or ())
+        if isinstance(p, str) and str(p).strip()
+    ]
+    if not cur_reads:
+        return path_list, []
+    cur_owns = [
+        str(p).strip() for p in (task_doc.get("owns") or ())
+        if isinstance(p, str) and str(p).strip()
+    ]
+    writable: list[str] = []
+    blocked: list[str] = []
+    for raw in path_list:
+        clean = wt._strip_dot_slash(str(raw).strip().replace("\\", "/")).rstrip("/")
+        if clean and _candidate_hits_reads(clean, cur_owns, cur_reads):
+            blocked.append(raw)
+        else:
+            writable.append(raw)
+    return writable, blocked
+
+
 def _unowned_or_read_only(
     paths: Iterable[str],
     owns: Iterable[str],
@@ -7364,8 +7391,9 @@ class Supervisor:
         """Widen `owns` for unleased paths and return `(widened, [(path, holder_tid), ...])`.
 
         `name_owned` also adds a path that a companion rule already covers, so that the brief names it.
-        When `enforce_agent_cap=True`, applies the 6-path cap, 2,500-line limit, same-module rule,
-        and `reads` refusal before taking `_lease_turn` and records newly widened paths on
+        Paths declared in `reads` are refused for every caller, whether or not `enforce_agent_cap`
+        is set. When `enforce_agent_cap=True`, applies the 6-path cap, 2,500-line limit, and
+        same-module rule before taking `_lease_turn` and records newly widened paths on
         `auto_widened_owns`. Host pin refreshers, merge conflicts, lease waits, and diagnosis call
         this without `enforce_agent_cap`.
         """
@@ -7445,12 +7473,12 @@ class Supervisor:
                     if isinstance(p, str) and str(p).strip()
                 ] if isinstance(task_doc, dict) else []
                 pruned_set = _normalize_pruned_set(pruned_owns)
+                reads_list = [
+                    str(p).strip() for p in ((task_doc or {}).get("reads") or ())
+                    if isinstance(p, str) and str(p).strip()
+                ] if isinstance(task_doc, dict) else []
                 auto_widened_prior: list[str] = []
                 if enforce_agent_cap:
-                    reads_list = [
-                        str(p).strip() for p in ((task_doc or {}).get("reads") or ())
-                        if isinstance(p, str) and str(p).strip()
-                    ] if isinstance(task_doc, dict) else []
                     auto_widened_prior = [
                         str(p).strip() for p in ((task_doc or {}).get("auto_widened_owns") or ())
                         if isinstance(p, str) and str(p).strip()
@@ -7493,17 +7521,33 @@ class Supervisor:
                         )
                 else:
                     needed = []
+                    reads_refused: list[str] = []
                     for raw in cand_list:
                         try:
                             norm = tracking_mod.normalize_path(raw)
                         except Exception:
                             continue
-                        if _is_protected_infra_path(norm) or (
-                            norm in current_owns if name_owned else wt.path_owned(norm, current_owns)
-                        ):
+                        if _is_protected_infra_path(norm):
+                            continue
+                        if reads_list and _candidate_hits_reads(norm, current_owns, reads_list):
+                            if norm not in reads_refused:
+                                reads_refused.append(norm)
+                            continue
+                        if norm in current_owns if name_owned else wt.path_owned(norm, current_owns):
                             continue
                         if norm not in needed:
                             needed.append(norm)
+                    if reads_refused:
+                        if out_refused is not None:
+                            out_refused.extend(p for p in reads_refused if p not in out_refused)
+                        if out_reasons is not None:
+                            for p in reads_refused:
+                                out_reasons.setdefault(p, "declared in reads")
+                        self.store.log(
+                            "lease",
+                            f"{tid}: widening refused read-only path(s) {', '.join(reads_refused[:6])} (declared in reads)",
+                            task=tid,
+                        )
                 if not needed:
                     return [], []
                 additive = self._additive_paths()
@@ -7885,13 +7929,16 @@ class Supervisor:
                     pass
 
     def _widen_host_additive_owns(self, tid: str, paths: list[str]) -> None:
-        """Best-effort widen `owns` (and lease) for host-refreshed additive pin/registry paths."""
+        """Best-effort widen `owns` (and lease) for host-refreshed additive pin/registry paths outside `reads`."""
         if not paths or self.store.read(f"/plan/tasks/{tid}") is None:
+            return
+        writable_paths, _ro_blocked = _split_task_reads(self.store, tid, paths)
+        if not writable_paths:
             return
         cur_owns = list(self.store.read(f"/plan/tasks/{tid}/owns") or [])
         additive = self._additive_paths()
         to_add = [
-            p for p in paths
+            p for p in writable_paths
             if not wt.path_owned(p, cur_owns) and (not additive or tracking_mod.is_additive_path(p, additive))
         ]
         if not to_add:
@@ -7949,6 +7996,9 @@ class Supervisor:
         tier2_rel = "scripts/lib/ci-tier2-paths"
         tier2_file = worktree / tier2_rel
         if not tier2_file.is_file() or tier2_file.is_symlink():
+            return []
+        if _split_task_reads(self.store, tid, [tier2_rel])[1]:
+            self.store.log("git", f"{tid}: skipped {tier2_rel} sync (declared in reads)", task=tid)
             return []
         task_doc = self.store.read(f"/plan/tasks/{tid}") or {}
         owns = list(task_doc.get("owns") or [])
@@ -8027,6 +8077,13 @@ class Supervisor:
         census = Path(worktree) / site_census.CENSUS
         if not census.is_file():
             return False
+        if _split_task_reads(self.store, tid, [site_census.CENSUS])[1]:
+            self.store.log(
+                "git",
+                f"{tid}: skipped scheduled site census refresh ({site_census.CENSUS} is declared in reads)",
+                task=tid,
+            )
+            return False
         base = self._sync_base_branch((self.store.read("/config") or {}).get("rigor"))
         ref = f"origin/{base}" if wt.head(worktree, f"origin/{base}") else base
         base_sha = wt.git(worktree, "merge-base", "HEAD", ref, check=False)
@@ -8095,6 +8152,14 @@ class Supervisor:
                     and p != ".yarn/install-state.gz"
                     and not p.endswith("/.yarn/install-state.gz")
                 ]
+                script_changed, ro_blocked = _split_task_reads(self.store, tid, script_changed)
+                if ro_blocked:
+                    self._revert_uncommitted_paths(wt_root, ro_blocked)
+                    self.store.log(
+                        "git",
+                        f"{tid}: reverted derived pin refresh on read-only path(s) {', '.join(ro_blocked)}",
+                        task=tid,
+                    )
                 if not script_changed:
                     continue
                 syntax_bad = [p for p in script_changed if guards.check_syntax(wt_root / p) is not None]
@@ -8221,6 +8286,10 @@ class Supervisor:
         if not norm_files:
             wt.abort_merge(worktree)
             return False, [f"conflict resolver received no resolvable files ({reason})"]
+        _writable_norm, ro_norm = _split_task_reads(self.store, tid, norm_files)
+        if ro_norm:
+            wt.abort_merge(worktree)
+            return False, [f"conflict resolver refused read-only path (declared in reads): {', '.join(ro_norm)}"]
 
         _widened, sibling_conflicts = self._widen_unleased_or_collect_conflicts(tid, norm_files)
         if sibling_conflicts:
@@ -8270,6 +8339,10 @@ class Supervisor:
                         norm_files.append(norm)
                         extra_norm.append(norm)
                 if extra_norm:
+                    _writable_extra, ro_extra = _split_task_reads(self.store, tid, extra_norm)
+                    if ro_extra:
+                        wt.abort_merge(worktree)
+                        return False, [f"conflict resolver refused read-only path (declared in reads): {', '.join(ro_extra)}"]
                     _w2, sib2 = self._widen_unleased_or_collect_conflicts(tid, extra_norm)
                     if sib2:
                         wt.abort_merge(worktree)
@@ -8427,7 +8500,7 @@ class Supervisor:
                 # The merge commit holds the conflicted files. Acceptance discards what is not committed, so
                 # commit the paired edits and deletions of the agent too.
                 new_head = wt.commit_owned(worktree, f"{tid}: edits of the conflict resolver",
-                                           fresh_task["owns"]) or new_head
+                                           fresh_task["owns"], reads=fresh_task.get("reads") or ()) or new_head
             except wt.GitError as error:
                 wt.abort_merge(worktree)
                 self.store.log("git", f"{tid}: merge commit finalization failed: {error}", task=tid)
@@ -8542,6 +8615,15 @@ class Supervisor:
         if protected_hit:
             wt.abort_merge(worktree)
             msg = f"origin/{base_branch} conflicts on protected infrastructure paths: {files_text}."
+            self.store.log("git", f"{tid}: {msg}", task=tid)
+            return False, [msg]
+        _writable_conf, ro_conflicted = _split_task_reads(self.store, tid, norm_conflicted)
+        if ro_conflicted:
+            wt.abort_merge(worktree)
+            msg = (
+                f"origin/{base_branch} conflicts on read-only path(s) declared in reads: "
+                f"{', '.join(ro_conflicted)}."
+            )
             self.store.log("git", f"{tid}: {msg}", task=tid)
             return False, [msg]
         # Deterministic additive and derived-pin merge runs BEFORE invoking any LLM conflict resolver.
@@ -8811,7 +8893,7 @@ class Supervisor:
         return code == 0 and not changed
 
     def _commit_census_pins(self, tid: str, worktree: Path) -> bool:
-        """Commit the pins that a census tool wrote. True when a pin changed."""
+        """Commit the pins that a census tool wrote, skipping and reverting `reads` paths. True when a pin changed."""
         dirty_pins = [
             p for p in wt.dirty_paths(worktree)
             if p in (
@@ -8821,6 +8903,10 @@ class Supervisor:
                 "tangram-backend/nest-backend/src/platform-direct/native/__tests__/header-census.spec.ts",
             )
         ]
+        dirty_pins, ro_blocked = _split_task_reads(self.store, tid, dirty_pins)
+        if ro_blocked:
+            self._revert_uncommitted_paths(worktree, ro_blocked)
+            self.store.log("ci", f"{tid}: reverted census pin refresh on read-only path(s) {', '.join(ro_blocked)}", task=tid)
         if dirty_pins:
             pinned = wt._RUNTIME_GIT.get(Path(worktree).resolve())
             commit_msg = f"chore(jbi): refresh deterministic census pins for {tid}"
