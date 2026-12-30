@@ -5867,6 +5867,13 @@ class Supervisor:
                     and _is_review_findings_verdict(s, [s_detail], model=s_model)
                 )
                 gate_outcomes[s.name] = ("verdict" if is_real else "non_verdict", s_detail)
+        if folded_methodology and not mech_failed:
+            rev_status = (gate_outcomes.get(rigor.REVIEW_CASCADE_STAGE) or ("non_verdict", ""))[0]
+            gate_outcomes[rigor.METHODOLOGY_AUDIT_STAGE] = (
+                ("passed", "")
+                if (passed or rev_status in ("passed", "verdict"))
+                else ("non_verdict", "")
+            )
 
         if self._stopping not in ("quit", "kill", "standdown"):
             recorded = dict(self.store.read(f"/plan/tasks/{tid}/stages") or {})

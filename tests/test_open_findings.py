@@ -1306,3 +1306,85 @@ def test_stale_gate_results_do_not_leak_after_pause_or_commit_failure(tmp_path: 
     finally:
         store.close()
         sup.tracking.close()
+
+
+def test_folded_methodology_clears_prior_tier2_finding_when_review_completes_and_keeps_on_outage(tmp_path: Path) -> None:
+    """Finding 4: when tier-2 edits revert and methodology-audit folds into review-cascade, a completed review clears it and an outage keeps it."""
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    tier2_cfg = repo / "scripts" / "lib" / "ci-tier2-paths"
+    tier2_cfg.parent.mkdir(parents=True, exist_ok=True)
+    tier2_cfg.write_text("tier2/\n", encoding="utf-8")
+    cfg_sha = wt.commit_all(repo, "configure tier-2 path prefix")
+    assert cfg_sha
+    wt.git(repo, "update-ref", "refs/remotes/origin/develop", cfg_sha)
+
+    task_doc = {"id": "T1", "title": "T1", "goal": "Fix app", "deps": [], "owns": ["**/*.ts"], "acceptance": "true"}
+    sup, store = _make_supervisor(tmp_path, repo, [task_doc], rigor_level="high", name="folded-meth")
+    try:
+        tree = wt.create_worktree(repo, "T1", "develop", sup.run_dir / "worktrees")
+        (tree / "src").mkdir(parents=True, exist_ok=True)
+        (tree / "src" / "app.ts").write_text("export const v = 1;\n", encoding="utf-8")
+        (tree / "src" / "app.spec.ts").write_text("export const s = 1;\n", encoding="utf-8")
+        (tree / "tier2").mkdir(parents=True, exist_ok=True)
+        (tree / "tier2" / "policy.ts").write_text("export const p = 1;\n", encoding="utf-8")
+        head1 = wt.commit_all(tree, "round 1 touches tier2")
+        sup._task_update("T1", commit=head1)
+
+        meth_finding = "HIGH: remove tier-2 edit in tier2/policy.ts"
+        f1b = "HIGH: F1b guard empty input in src/app.ts:12"
+        round_num = 1
+
+        def fake_agent_stage(_task, stage, _wt, _findings, **kw):
+            if round_num == 1:
+                if stage.name == rigor.METHODOLOGY_AUDIT_STAGE:
+                    return False, meth_finding, "m-meth"
+                return True, "ok", "m-other"
+            if round_num == 2:
+                if stage.name == rigor.REVIEW_CASCADE_STAGE:
+                    return False, "no valid receipt (exit 1, timeout)", "m-rev"
+                if stage.name == rigor.SECURITY_STAGE:
+                    return False, F2_TEXT, "m-sec"
+                return True, "ok", "m-other"
+            if round_num == 3:
+                if stage.name == rigor.REVIEW_CASCADE_STAGE:
+                    return False, f1b, "m-rev"
+                return True, "ok", "m-other"
+            return True, "ok", "m"
+
+        sup._agent_stage = fake_agent_stage
+
+        # Round 1: branch diff touches tier2/ -> methodology-audit runs separately and fails.
+        ok1, _d1, _m1 = sup._parallel_gate_fanout(store.read("/plan/tasks/T1"), "high", tree, [])
+        assert ok1 is False
+        assert store.read("/plan/tasks/T1/open_review_findings") == {
+            rigor.METHODOLOGY_AUDIT_STAGE: [meth_finding],
+        }
+
+        # Revert tier2/ edit -> real _task_touches_tier2 becomes False and methodology-audit folds into review-cascade.
+        (tree / "tier2" / "policy.ts").unlink()
+        (tree / "src" / "app.ts").write_text("export const v = 2;\n", encoding="utf-8")
+        head2 = wt.commit_all(tree, "round 2 reverts tier2")
+        sup._task_update("T1", commit=head2)
+
+        # Round 2: review-cascade times out -> folded methodology check did not finish, so methodology-audit stays open.
+        round_num = 2
+        ok2, _d2, _m2 = sup._parallel_gate_fanout(store.read("/plan/tasks/T1"), "high", tree, [])
+        assert ok2 is False
+        assert store.read("/plan/tasks/T1/open_review_findings") == {
+            rigor.SECURITY_STAGE: [F2_TEXT],
+            rigor.METHODOLOGY_AUDIT_STAGE: [meth_finding],
+        }
+
+        # Round 3: review-cascade completes with verdict F1b while security passes -> folded methodology-audit clears.
+        (tree / "src" / "app.ts").write_text("export const v = 3;\n", encoding="utf-8")
+        head3 = wt.commit_all(tree, "round 3 fixes security")
+        sup._task_update("T1", commit=head3)
+        round_num = 3
+        ok3, _d3, _m3 = sup._parallel_gate_fanout(store.read("/plan/tasks/T1"), "high", tree, [])
+        assert ok3 is False
+        assert store.read("/plan/tasks/T1/open_review_findings") == {
+            rigor.REVIEW_CASCADE_STAGE: [f1b],
+        }
+    finally:
+        store.close()
+        sup.tracking.close()
