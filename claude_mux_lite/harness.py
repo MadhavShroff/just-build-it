@@ -2030,7 +2030,7 @@ class ToolExecutor:
         return authorize_lease_write(self.tracking, self.task_id, rel)
 
     def _get_quality_lock(self) -> Any:
-        """Return the per-executor re-entrant lock guarding inline quality edits and checks."""
+        """Return the per-executor re-entrant lock guarding inline quality reads, digests, claims, and checks."""
         lock = self.__dict__.get("_quality_lock")
         if lock is None:
             lock = self.__dict__.setdefault("_quality_lock", threading.RLock())
@@ -2055,31 +2055,28 @@ class ToolExecutor:
     def _tool_result(self, block: dict, deadline: float) -> dict:
         """Run one tool call and append bounded inline quality findings after owned source edits."""
         name, inp = block.get("name"), block.get("input")
-        is_edit = name in INLINE_QUALITY_EDIT_TOOLS and isinstance(inp, dict)
-        edit_lock = self._get_quality_lock() if is_edit else contextlib.nullcontext()
-        with edit_lock:
-            if not isinstance(inp, dict):
-                text = f"ERROR: tool input for {name!r} must be an object"
-            elif name not in TOOL_NAMES:
-                text = f"ERROR: unknown tool {name!r}. Use only: {', '.join(TOOL_NAMES)}"
-            else:
-                try:
-                    text = getattr(self, f"_t_{name}")(inp, deadline)
-                except ToolError as exc:
-                    text = f"ERROR: {exc}"
-                except Exception as exc:
-                    text = f"ERROR: {name} failed: {redact(f'{type(exc).__name__}: {exc}', self._secrets)}"
-            out = {"type": "tool_result", "tool_use_id": block["id"], "content": _tool_text(text)}
-            if text.startswith("ERROR"):
-                out["is_error"] = True
-            elif is_edit:
-                try:
-                    note = self._inline_quality_note(inp.get("path"))
-                    if note:
-                        out["content"] = f"{out['content']}\n\n{note}"
-                except Exception as exc:
-                    self._report_quality_error(inp.get("path"), exc)
-            return out
+        if not isinstance(inp, dict):
+            text = f"ERROR: tool input for {name!r} must be an object"
+        elif name not in TOOL_NAMES:
+            text = f"ERROR: unknown tool {name!r}. Use only: {', '.join(TOOL_NAMES)}"
+        else:
+            try:
+                text = getattr(self, f"_t_{name}")(inp, deadline)
+            except ToolError as exc:
+                text = f"ERROR: {exc}"
+            except Exception as exc:
+                text = f"ERROR: {name} failed: {redact(f'{type(exc).__name__}: {exc}', self._secrets)}"
+        out = {"type": "tool_result", "tool_use_id": block["id"], "content": _tool_text(text)}
+        if text.startswith("ERROR"):
+            out["is_error"] = True
+        elif name in INLINE_QUALITY_EDIT_TOOLS:
+            try:
+                note = self._inline_quality_note(inp.get("path"))
+                if note:
+                    out["content"] = f"{out['content']}\n\n{note}"
+            except Exception as exc:
+                self._report_quality_error(inp.get("path"), exc)
+        return out
 
     def _quality_target(self, raw_path: Any) -> tuple[Path, str] | None:
         """Return (target, rel) for an owned non-test source file using `jbi.guards._is_test_source`, or None."""
@@ -2104,8 +2101,19 @@ class ToolExecutor:
             return None
         return (target, rel)
 
+    def _store_quality_digest(self, target: Path, rel: str, digest: bytes, checked: dict[str, bytes]) -> None:
+        """Record `digest` for `rel` only when the file on disk still matches `digest`."""
+        try:
+            after_digest = hashlib.sha256(target.read_text(encoding="utf-8").encode("utf-8")).digest()
+        except (OSError, UnicodeDecodeError):
+            after_digest = b""
+        if after_digest == digest:
+            checked[rel] = digest
+        else:
+            checked.pop(rel, None)
+
     def _run_inline_quality_check(self, target: Path, rel: str) -> str:
-        """Read, hash, check, and then claim the quality slot for one file while holding `_quality_lock`."""
+        """Read, hash, check, verify the post-check digest, and claim the quality slot under `_quality_lock`."""
         text = target.read_text(encoding="utf-8")
         checked = self.__dict__.setdefault("_quality_checked", {})
         if len(text.splitlines()) > INLINE_QUALITY_MAX_LINES:
@@ -2137,14 +2145,7 @@ class ToolExecutor:
             INLINE_QUALITY_MAX_FINDING_LINES,
             INLINE_QUALITY_MAX_FINDING_CHARS,
         ) if note else ""
-        try:
-            after_digest = hashlib.sha256(target.read_text(encoding="utf-8").encode("utf-8")).digest()
-        except (OSError, UnicodeDecodeError):
-            after_digest = b""
-        if after_digest == digest:
-            checked[rel] = digest
-        else:
-            checked.pop(rel, None)
+        self._store_quality_digest(target, rel, digest, checked)
         self._quality_checks = getattr(self, "_quality_checks", 0) + 1
         return bound
 
@@ -2152,13 +2153,15 @@ class ToolExecutor:
         """Run bounded, locked inline quality checks; report any error to `on_progress` without burning budget."""
         error_path: Any = raw_path
         try:
+            if getattr(self, "_quality_checks", 0) >= INLINE_QUALITY_MAX_CHECKS:
+                return ""
+            resolved = self._quality_target(raw_path)
+            if resolved is None:
+                return ""
+            error_path = resolved[1]
             with self._get_quality_lock():
                 if getattr(self, "_quality_checks", 0) >= INLINE_QUALITY_MAX_CHECKS:
                     return ""
-                resolved = self._quality_target(raw_path)
-                if resolved is None:
-                    return ""
-                error_path = resolved[1]
                 return self._run_inline_quality_check(resolved[0], resolved[1])
         except Exception as exc:
             self._report_quality_error(error_path, exc)
