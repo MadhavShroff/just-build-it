@@ -8919,7 +8919,11 @@ class Supervisor:
         return code == 0 and not changed
 
     def _commit_census_pins(self, tid: str, worktree: Path) -> bool:
-        """Commit the pins that a census tool wrote, skipping and reverting `reads` paths. True when a pin changed."""
+        """Commit the pins that a census tool wrote, skipping and reverting `reads` paths.
+
+        Returns True when any census pin changed, including a read-only pin reverted because
+        `reads` forbids committing it, so `_refresh_p02_snapshot` never marks a drifted pin proven.
+        """
         dirty_pins = [
             p for p in wt.dirty_paths(worktree)
             if p in (
@@ -8955,7 +8959,7 @@ class Supervisor:
             # (2026-12-24: #1362 was red because only the registry was new).
             self._widen_host_additive_owns(tid, dirty_pins)
             self._maybe_refresh_derived_pins(tid, worktree, pinned)
-        return bool(dirty_pins)
+        return bool(dirty_pins or ro_blocked)
 
     def _run_registry_tests(self, tid: str, worktree: Path, merge_base: str) -> tuple[bool, list[str]]:
         """Run the repository-wide tests of the list file (audit R4). CI runs them again."""
