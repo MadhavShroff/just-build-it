@@ -54,10 +54,12 @@ Checks (each finding carries its code):
   L029 feature-orphan-task     A task in this DAG is not covered by any declared feature.
   L030 feature-external-dep    A task depends on an external task id not listed in completed_deps.
   L031 prereq-missing          A declared founder prerequisite (key, env var, or console setup) is not ready.
+  L032 god-file-unsplit        (warning) `owns` lists a known god-file without a sibling handler file.
   L033 task-too-large          A NEW task owns more than 12 paths and gives no `size_reason`.
   L034 task-large              (warning) A NEW task owns more than 8 paths. L033, L034 and L038 never
                          run on a stored plan (`task_size`, `task_oversized_risk`), so a plan that
                          already runs still resumes.
+  L035 owns-pairing            (warning) `owns` lists a file that normally requires a paired companion file.
   L038 task-oversized-risk     A NEW task is oversized when it owns paths in more than 4 top-level
                          subsystems (escape: `size_reason`), lists `backend` and `ui` (or `ui-prod`)
                          with more than 2 other services (escape: `size_reason`), or owns a file of
@@ -1105,7 +1107,7 @@ _OWNS_PAIRING_RULES: tuple[tuple[re.Pattern[str], str, str], ...] = (
 
 
 def owns_pairing_warnings(task: dict[str, Any]) -> list[Finding]:
-    """Warn when `owns` includes a file that normally requires a companion file in `owns`."""
+    """L035 (warning): warn when `owns` includes a file that normally requires a companion file in `owns`."""
     tid = str(task.get("id") or "")
     owns = [str(p).replace("\\", "/") for p in (task.get("owns") or ())]
     if not owns:
@@ -1118,7 +1120,7 @@ def owns_pairing_warnings(task: dict[str, Any]) -> list[Finding]:
         if any(p.endswith(companion) or companion in p for p in owns):
             continue
         findings.append(Finding(
-            "L031",
+            "L035",
             tid,
             f"owns includes {label} path '{matched}' without '{companion}'; "
             f"add '{companion}' to owns if fan-out updates are needed",
