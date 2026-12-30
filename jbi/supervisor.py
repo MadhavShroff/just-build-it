@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -334,190 +335,70 @@ def _is_review_findings_verdict(
     return True
 
 
-def _split_open_findings_by_gate(items: Iterable[str] | None) -> tuple[dict[str, list[str]], list[str]]:
-    """Group open review finding lines by parallel-gate prefix while preserving order.
+def _has_open_review_findings(raw: object) -> bool:
+    """True when `raw` is a non-empty per-gate open review findings mapping."""
+    return isinstance(raw, Mapping) and bool(raw)
 
-    Continuation lines without a gate prefix stay attached to the preceding gate.
-    Unprefixed leading lines are returned in `unscoped`.
+
+def _read_open_review_findings(raw: object) -> dict[str, list[str]]:
+    """Return a normalized `{gate: [lines]}` mapping in fixed gate order."""
+    return {gate: lines for gate, lines in briefs.ordered_open_review_gates(raw)}
+
+
+def _gate_verdict_lines(detail: str, max_lines: int = 100) -> list[str]:
+    """Return stripped non-empty lines of one gate's verdict, capped per gate at `max_lines`."""
+    non_empty = [ln.strip() for ln in str(detail or "").splitlines() if ln.strip()]
+    if len(non_empty) <= max_lines:
+        return non_empty
+    return _summarize_findings("\n".join(non_empty), max_lines=max_lines)
+
+
+def _apply_gate_outcomes(
+    prior_open: Mapping[str, Iterable[str]] | None,
+    gate_outcomes: Mapping[str, tuple[str, str]],
+) -> dict[str, list[str]]:
+    """Apply per-gate review outcomes to the `{gate: [lines]}` mapping.
+
+    A gate with `"passed"` deletes its entry. A gate with `"verdict"` replaces its
+    entry with the verdict's stripped lines. A gate with `"non_verdict"` (outage,
+    turn cap, spin, pause, stop, crash, host check, or CI refusal) keeps its prior
+    entry untouched. Any gate absent from `gate_outcomes` keeps its prior entry.
     """
-    by_gate: dict[str, list[str]] = {}
-    unscoped: list[str] = []
-    current_gate: str | None = None
-    for item in items or ():
-        for raw_line in str(item).splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-            gate, _rest = _strip_gate_prefix(line)
-            if gate is not None:
-                current_gate = gate
-                by_gate.setdefault(gate, []).append(line)
-            elif current_gate is not None:
-                by_gate[current_gate].append(line)
-            else:
-                unscoped.append(line)
-    return by_gate, unscoped
-
-
-def _format_gate_finding_lines(gate_name: str, detail: str) -> list[str]:
-    """Prefix the first non-empty line of a gate verdict with `<gate_name>: ` when absent."""
-    lines = [ln.strip() for ln in str(detail or "").splitlines() if ln.strip()]
-    if not lines:
-        return []
-    existing_gate, _rest = _strip_gate_prefix(lines[0])
-    if existing_gate != gate_name:
-        lines[0] = f"{gate_name}: {lines[0]}"
-    return lines
-
-
-def _merge_parallel_gate_open_findings(
-    prior_open: Iterable[str] | None,
-    gate_outcomes: list[tuple[str, str, str]],
-    *,
-    passed: bool,
-) -> list[str]:
-    """Merge per-gate review outcomes into the task's `open_review_findings` list.
-
-    Passing gates clear their own prior findings. Gates with a real review verdict
-    replace their own prior findings. Gates with a non-verdict failure (outage,
-    turn cap, spin, host check, or exception) keep their prior findings untouched
-    and never store error text.
-    """
-    if passed:
-        return []
-    prior_list = [ln.strip() for item in (prior_open or ()) for ln in str(item).splitlines() if ln.strip()]
-    by_gate, unscoped = _split_open_findings_by_gate(prior_list)
-    has_real_verdict = any(status == "verdict" for _g, status, _d in gate_outcomes)
-    has_gate_pass = any(status == "passed" for _g, status, _d in gate_outcomes)
-    if not has_real_verdict and not has_gate_pass:
-        return prior_list
-    outcome_by_gate = {gate: (status, detail) for gate, status, detail in gate_outcomes}
-    merged: list[str] = []
-    if unscoped and not has_real_verdict:
-        merged.extend(unscoped)
-    ordered_gates = list(dict.fromkeys([*(g for g, _s, _d in gate_outcomes), *by_gate.keys()]))
-    for gate in ordered_gates:
-        if gate in outcome_by_gate:
-            status, detail = outcome_by_gate[gate]
-            if status == "passed":
-                continue
-            if status == "verdict":
-                merged.extend(_format_gate_finding_lines(gate, detail))
-            else:
-                merged.extend(by_gate.get(gate, ()))
+    updated = _read_open_review_findings(prior_open)
+    for raw_gate, (status, detail) in gate_outcomes.items():
+        gate = str(raw_gate).strip()
+        if not gate:
+            continue
+        if status == "passed":
+            updated.pop(gate, None)
+        elif status == "verdict":
+            lines = _gate_verdict_lines(detail)
+            if lines:
+                updated[gate] = lines
+        elif status == "non_verdict":
+            continue
         else:
-            merged.extend(by_gate.get(gate, ()))
-    return _summarize_findings("\n".join(merged)) if len(merged) > 100 else merged
+            raise ValueError(f"unknown gate outcome status: {status!r}")
+    return _read_open_review_findings(updated)
 
 
-def _compute_failed_open_review_findings(
-    cur_doc: dict,
-    stage: rigor.Stage,
-    level: str,
-    detail: str,
-    model: str | None,
-    *,
-    gate_verdicts: list[tuple[str, str, str]] | None = None,
-    gate_res: dict[str, tuple[bool, str]] | None = None,
+def _diagnosis_findings(
+    findings: list[str],
+    open_review_findings: Mapping[str, Iterable[str]] | None,
 ) -> list[str]:
-    """Compute the next `open_review_findings` after a failed stage without clobbering outaged gates."""
-    prior_open = list(cur_doc.get("open_review_findings") or [])
-    if stage.role not in ("review", "security") or stage.name == rigor.DRY_RUN_STAGE:
-        return prior_open
-    if stage.name == rigor.REVIEW_CASCADE_STAGE:
-        if gate_verdicts is not None:
-            return _merge_parallel_gate_open_findings(prior_open, gate_verdicts, passed=False)
-        if gate_res:
-            outcomes: list[tuple[str, str, str]] = []
-            for g_name, (g_ok, g_detail) in gate_res.items():
-                if g_ok:
-                    outcomes.append((g_name, "passed", g_detail))
-                else:
-                    g_stage = rigor.Stage(
-                        g_name,
-                        "security" if g_name == rigor.SECURITY_STAGE else "review",
-                        g_name,
-                    )
-                    is_real = _is_review_findings_verdict(g_stage, [g_detail], model=model)
-                    outcomes.append((g_name, "verdict" if is_real else "non_verdict", g_detail))
-            return _merge_parallel_gate_open_findings(prior_open, outcomes, passed=False)
-        summarized = _summarize_findings(detail)
-        if model is None or model == "":
-            return prior_open
-        by_gate_new, unscoped_new = _split_open_findings_by_gate(summarized)
-        if by_gate_new and not unscoped_new:
-            outcomes_mock: list[tuple[str, str, str]] = []
-            prior_by_gate, _ = _split_open_findings_by_gate(prior_open)
-            has_verdict = False
-            for g_name, g_lines in by_gate_new.items():
-                g_stage = rigor.Stage(
-                    g_name,
-                    "security" if g_name == rigor.SECURITY_STAGE else "review",
-                    g_name,
-                )
-                if _is_review_findings_verdict(g_stage, g_lines, model=model):
-                    has_verdict = True
-                    outcomes_mock.append((g_name, "verdict", "\n".join(g_lines)))
-                else:
-                    outcomes_mock.append((g_name, "non_verdict", "\n".join(g_lines)))
-            if not has_verdict:
-                return prior_open
-            for prev_g in prior_by_gate:
-                if prev_g not in by_gate_new:
-                    outcomes_mock.append((prev_g, "passed", ""))
-            return _merge_parallel_gate_open_findings(prior_open, outcomes_mock, passed=False)
-        return summarized if _is_review_findings_verdict(stage, summarized, model=model) else prior_open
-    summarized = _summarize_findings(detail)
-    if not _is_review_findings_verdict(stage, summarized, model=model):
-        return prior_open
-    parallel_names = {s.name for s in rigor.parallel_gate_stages(level)}
-    if len(parallel_names) > 1 and stage.name in parallel_names:
-        return _merge_parallel_gate_open_findings(
-            prior_open, [(stage.name, "verdict", detail)], passed=False
-        )
-    return summarized
-
-
-def _next_open_findings_for_standalone_pass(cur_doc: dict, stage: rigor.Stage, level: str) -> list[str]:
-    """Compute `open_review_findings` after a standalone review or security stage passes.
-
-    A single non-parallel review stage (for example `review-1`) clears all open findings.
-    A standalone resumed parallel gate (`security`, `test-audit`, `methodology-audit`)
-    clears only its own findings while any sibling gate remains failed or unpassed.
-    """
-    prior_open = list(cur_doc.get("open_review_findings") or [])
-    if not prior_open or stage.role not in ("review", "security") or stage.name == rigor.DRY_RUN_STAGE:
-        return prior_open
-    parallel_names = {s.name for s in rigor.parallel_gate_stages(level, task=cur_doc)}
-    if len(parallel_names) <= 1 or stage.name not in parallel_names:
-        return []
-    by_gate, unscoped = _split_open_findings_by_gate(prior_open)
-    by_gate.pop(stage.name, None)
-    stages_map = dict(cur_doc.get("stages") or {})
-    failed_gates = set(cur_doc.get("failed_gates") or ())
-    sibling_unpassed = any(
-        g != stage.name and (stages_map.get(g) or {}).get("status") != "passed"
-        for g in (parallel_names | failed_gates)
-    )
-    remaining: list[str] = []
-    if unscoped and sibling_unpassed:
-        remaining.extend(unscoped)
-    for g_lines in by_gate.values():
-        remaining.extend(g_lines)
-    return remaining
-
-
-def _diagnosis_findings(findings: list[str], open_review_findings: Iterable[str] | None) -> list[str]:
     """Combine stop findings and open review findings inside the diagnosis brief budget.
 
     Reserve space so up to 40 distinct open review finding lines stay within the 99
     non-blank lines after `Stop reason:` (matching the 100-item and 160-line limits in
     `briefs.render`). Returns `findings` unchanged when no open review finding exists.
     """
-    raw_open = [ln.strip() for item in (open_review_findings or ())
-                for ln in str(item).splitlines() if ln.strip()]
-    if not raw_open:
+    ordered_open = briefs.ordered_open_review_gates(open_review_findings)
+    if not ordered_open:
         return findings
+    raw_open: list[str] = []
+    for gate, lines in ordered_open:
+        raw_open.append(f"{gate}: {lines[0]}")
+        raw_open.extend(lines[1:])
     review_lines = list(dict.fromkeys(raw_open))[:40]
     flat_findings = [ln.strip() for item in findings for ln in str(item).splitlines() if ln.strip()]
     if len(flat_findings) <= 99 and all(ln in flat_findings for ln in review_lines):
@@ -1767,7 +1648,6 @@ class Supervisor:
         self._service_channels: dict[str, services_mod.ControlServer] = {}
         self.metrics = metrics_mod.RunMetrics(self.run_dir)
         self._last_gate_results: dict[str, dict[str, tuple[bool, str]]] = {}
-        self._last_gate_verdicts: dict[str, list[tuple[str, str, str]]] = {}
         self._merge_retry_backoffs: tuple[float, ...] = MERGE_TRANSIENT_BACKOFFS
         self._folded_methodology: dict[str, bool] = {}
         self._shared_diff_cache: dict[tuple[str, str, str], str] = {}
@@ -4461,13 +4341,14 @@ class Supervisor:
                 squash_sha = merges[-1]["squash_sha"] if merges else (existing.get("head_commit") or "")
                 stages = dict(task.get("stages") or {})
                 stages.setdefault("merge", {"status": "passed", "detail": f"merged {squash_sha[:12]}", "model": None})
-                self.store.commit("task.merged", Changes()
-                                  .set("plan", "tasks", tid, "status", "merged")
-                                  .set("plan", "tasks", tid, "commit", squash_sha)
-                                  .set("plan", "tasks", tid, "stages", stages)
-                                  .set("plan", "tasks", tid, "findings", [])
-                                  .set("plan", "tasks", tid, "open_review_findings", []),
-                                  {"task": tid})
+                merged_ch = (Changes()
+                             .set("plan", "tasks", tid, "status", "merged")
+                             .set("plan", "tasks", tid, "commit", squash_sha)
+                             .set("plan", "tasks", tid, "stages", stages)
+                             .set("plan", "tasks", tid, "findings", []))
+                if _has_open_review_findings(task.get("open_review_findings")):
+                    merged_ch.set("plan", "tasks", tid, "open_review_findings", {})
+                self.store.commit("task.merged", merged_ch, {"task": tid})
                 self._progress()
                 return
             base = existing["base_commit"]
@@ -4783,11 +4664,6 @@ class Supervisor:
                     self._task_update(tid, resume_after=stage_name)
                 return
             gate_res = self._last_gate_results.pop(tid, None) if stage.name == rigor.REVIEW_CASCADE_STAGE else None
-            gate_verdicts = (
-                self.__dict__.setdefault("_last_gate_verdicts", {}).pop(tid, None)
-                if stage.name == rigor.REVIEW_CASCADE_STAGE
-                else None
-            )
             try:
                 self.metrics.record_stage(
                     tid, stage.name, role=stage.role, attempt=int(task.get("attempts", 0) or 0),
@@ -4809,11 +4685,23 @@ class Supervisor:
                                   "provider": self._stage_provider(
                                       tid, stage.name, task.get("attempts", 0))}},
                 )
-                if ok and stage.role in ("review", "security") and stage.name != rigor.DRY_RUN_STAGE:
-                    cur_open_doc = self.store.read(f"/plan/tasks/{tid}") or task
-                    cur_open = list(cur_open_doc.get("open_review_findings") or [])
-                    if cur_open:
-                        next_open = _next_open_findings_for_standalone_pass(cur_open_doc, stage, level)
+                if stage.role in ("review", "security") and stage.name != rigor.DRY_RUN_STAGE:
+                    if ok:
+                        if _has_open_review_findings(task.get("open_review_findings")):
+                            cur_open = _read_open_review_findings(
+                                self.store.read(f"/plan/tasks/{tid}/open_review_findings")
+                            )
+                            next_open = _apply_gate_outcomes(cur_open, {stage.name: ("passed", detail)})
+                            if next_open != cur_open:
+                                stage_ch.set("plan", "tasks", tid, "open_review_findings", next_open)
+                    elif _is_review_findings_verdict(stage, [detail], model=model):
+                        raw_cur = (
+                            self.store.read(f"/plan/tasks/{tid}/open_review_findings")
+                            if _has_open_review_findings(task.get("open_review_findings"))
+                            else {}
+                        )
+                        cur_open = _read_open_review_findings(raw_cur)
+                        next_open = _apply_gate_outcomes(cur_open, {stage.name: ("verdict", detail)})
                         if next_open != cur_open:
                             stage_ch.set("plan", "tasks", tid, "open_review_findings", next_open)
                 self.store.commit("task.stage", stage_ch, {"task": tid})
@@ -4840,8 +4728,12 @@ class Supervisor:
                     if gate_stages:
                         stage_name = gate_stages[-1].name
                 cur_doc = self.store.read(f"/plan/tasks/{tid}") or task
-                if stage.name == rigor.REVIEW_CASCADE_STAGE and cur_doc.get("open_review_findings"):
-                    self._task_update(tid, open_review_findings=[])
+                if (
+                    hit is not None
+                    and stage.name == rigor.REVIEW_CASCADE_STAGE
+                    and _has_open_review_findings(cur_doc.get("open_review_findings"))
+                ):
+                    self._task_update(tid, open_review_findings={})
                     cur_doc = self.store.read(f"/plan/tasks/{tid}") or cur_doc
                 esc_count = int(cur_doc.get("frontier_escalation_count", 0) or 0)
                 esc_stage = cur_doc.get("frontier_escalation_stage")
@@ -4890,12 +4782,6 @@ class Supervisor:
             if total_dispatches > max_dispatches:
                 cap_attempts = int(cur_doc_cap.get("attempts", 0) or 0)
                 cap_findings = _summarize_findings(detail)
-                next_open = _compute_failed_open_review_findings(
-                    cur_doc_cap, stage, level, detail, model,
-                    gate_verdicts=gate_verdicts, gate_res=gate_res,
-                )
-                if next_open != list(cur_doc_cap.get("open_review_findings") or []):
-                    self._task_update(tid, open_review_findings=next_open)
                 self.store.log(
                     "task",
                     f"{tid}: hard dispatch cap exceeded ({total_dispatches} > {max_dispatches}); escalating to request",
@@ -4993,16 +4879,7 @@ class Supervisor:
                 self._evict_failed_commits(tid, stage, worktree, implement_commits)
                 # Store the verdict before any wait for a sibling lease. A stop in that wait lost the review
                 # findings, and the next implementer changed nothing (2026-12-25: W04-FX1).
-                summarized = _summarize_findings(detail)
-                updates: dict[str, Any] = {"findings": summarized}
-                cur_open_doc = self.store.read(f"/plan/tasks/{tid}") or task
-                next_open = _compute_failed_open_review_findings(
-                    cur_open_doc, stage, level, detail, model,
-                    gate_verdicts=gate_verdicts, gate_res=gate_res,
-                )
-                if next_open != list(cur_open_doc.get("open_review_findings") or []):
-                    updates["open_review_findings"] = next_open
-                self._task_update(tid, **updates)
+                self._task_update(tid, findings=_summarize_findings(detail))
             current_owns_pre = list(self.store.read(f"/plan/tasks/{tid}/owns") or [])
             shared_oos_files = _extract_shared_registry_oos_paths(detail, worktree, current_owns_pre)
             if not shared_oos_files:
@@ -5385,9 +5262,9 @@ class Supervisor:
         never share one cache key while tasks with no open finding keep the same key."""
         tasks = (self.store.read("/plan") or {}).get("tasks") or {}
         open_review = (
-            [str(f).strip() for f in ((tasks.get(tid) or {}).get("open_review_findings") or ()) if str(f).strip()]
+            _read_open_review_findings((tasks.get(tid) or {}).get("open_review_findings"))
             if stage.role == "implement"
-            else []
+            else {}
         )
         extra = {"open_review_findings": open_review} if open_review else {}
         return self._task_cache.key_for(self.repo, tasks, tid, stage, base=base,
@@ -5561,7 +5438,6 @@ class Supervisor:
     def _run_stage(self, task: dict, stage: rigor.Stage, level: str, worktree: Path,
                    findings: list[str]) -> tuple[bool, str, str | None]:
         tid = task["id"]
-        self.__dict__.setdefault("_last_gate_verdicts", {}).pop(tid, None)
         if self.store.read(f"/plan/tasks/{tid}/status") != "paused":
             self._task_update(tid, "task.stage", stage=stage.name, error=None,
                               status=STAGE_STATUS.get(stage.role, "verifying"))
@@ -5753,7 +5629,6 @@ class Supervisor:
         base_branch = self._sync_base_branch(level)
         state = self.store.snapshot()[1]
         tid = task["id"]
-        self.__dict__.setdefault("_last_gate_verdicts", {}).pop(tid, None)
         attempt = task.get("attempts", 0)
         head_rev = wt.head(worktree, "HEAD") or task.get("commit") or ""
         if self._has_empty_diff(worktree, base_branch):
@@ -5791,9 +5666,6 @@ class Supervisor:
         if mech_failed:
             mech_detail = "methodology-audit (host): " + "; ".join(mech_findings)
             self._last_gate_results[tid] = {rigor.METHODOLOGY_AUDIT_STAGE: (False, mech_detail)}
-            self.__dict__.setdefault("_last_gate_verdicts", {})[tid] = [
-                (rigor.METHODOLOGY_AUDIT_STAGE, "non_verdict", mech_detail)
-            ]
             preserved_passed = {
                 k: v for k, v in prev_passed.items()
                 if head_rev and v == head_rev and k != rigor.METHODOLOGY_AUDIT_STAGE
@@ -5977,10 +5849,10 @@ class Supervisor:
                     task=tid,
                 )
 
-        gate_outcomes: list[tuple[str, str, str]] = []
+        gate_outcomes: dict[str, tuple[str, str]] = {}
         for s, (s_ok, s_detail, s_model) in zip(stages, ordered):
             if s_ok or advisory_capped:
-                gate_outcomes.append((s.name, "passed", s_detail))
+                gate_outcomes[s.name] = ("passed", s_detail)
             else:
                 is_real = (
                     s.name not in gate_exceptions
@@ -5988,10 +5860,7 @@ class Supervisor:
                     and s.name not in host_results
                     and _is_review_findings_verdict(s, [s_detail], model=s_model)
                 )
-                gate_outcomes.append((s.name, "verdict" if is_real else "non_verdict", s_detail))
-        if folded_methodology and mech_failed:
-            gate_outcomes.append((rigor.METHODOLOGY_AUDIT_STAGE, "non_verdict", mech_detail))
-        self.__dict__.setdefault("_last_gate_verdicts", {})[tid] = gate_outcomes
+                gate_outcomes[s.name] = ("verdict" if is_real else "non_verdict", s_detail)
 
         if self._stopping not in ("quit", "kill", "standdown"):
             recorded = dict(self.store.read(f"/plan/tasks/{tid}/stages") or {})
@@ -6033,10 +5902,8 @@ class Supervisor:
                         "provider": "host" if mech_checked else "folded",
                     }
             raw_prior_open = self.store.read(f"/plan/tasks/{tid}/open_review_findings")
-            prior_open = (
-                raw_prior_open
-                if isinstance(raw_prior_open, list)
-                else list(task.get("open_review_findings") or [])
+            prior_open = _read_open_review_findings(
+                raw_prior_open if isinstance(raw_prior_open, Mapping) else task.get("open_review_findings")
             )
             ch = (Changes()
                   .set("plan", "tasks", tid, "stages", recorded)
@@ -6045,11 +5912,8 @@ class Supervisor:
                   .set("plan", "tasks", tid, "review_rounds", review_rounds))
             if head_rev:
                 ch.set("plan", "tasks", tid, "gate_base_commit", head_rev)
-            if passed:
-                if prior_open:
-                    ch.set("plan", "tasks", tid, "open_review_findings", [])
-            elif not self._is_task_interrupted_by_pause(tid):
-                next_open = _merge_parallel_gate_open_findings(prior_open, gate_outcomes, passed=False)
+            if not self._is_task_interrupted_by_pause(tid):
+                next_open = _apply_gate_outcomes(prior_open, gate_outcomes)
                 if next_open != prior_open:
                     ch.set("plan", "tasks", tid, "open_review_findings", next_open)
             self.store.commit("task.stage", ch, {"task": tid})
@@ -6327,9 +6191,13 @@ class Supervisor:
             shared_diff = cached_diff
         review_head = wt.head(worktree, "HEAD") if stage.role != "implement" and (worktree / ".git").exists() else None
         fold_meth = bool(stage.name == rigor.REVIEW_CASCADE_STAGE and self._folded_methodology.get(tid, False))
+        open_kw = (
+            {"open_review_findings": task["open_review_findings"]}
+            if stage.role == "implement" and _has_open_review_findings(task.get("open_review_findings"))
+            else {}
+        )
         brief, receipt = briefs.write(self.run_dir, task=task, role=stage.role, stage=stage.name,
                                       attempt=attempt, findings=findings if stage.role == "implement" or stage in (rigor.METHOD_REVIEW, rigor.DIAGNOSIS) else None,
-                                      open_review_findings=task.get("open_review_findings") if stage.role == "implement" else None,
                                       shared_helpers=shared, checkpoint_note=ckpt_note,
                                       base_branch=base_branch, delta_from=delta_from,
                                       service_catalog=self._service_catalog(task["id"]),
@@ -6338,7 +6206,8 @@ class Supervisor:
                                       prior_review_findings=prior_review_findings,
                                       reviewed_commit=review_head,
                                       threat_model=self._threat_model(stage, worktree, base_branch),
-                                      decisions=briefs.conductor_decisions(self.store.read("/requests"), tid))
+                                      decisions=briefs.conductor_decisions(self.store.read("/requests"), tid),
+                                      **open_kw)
         job = agents.AgentJob(choice.provider, choice.model, tid, stage.role, worktree, brief, receipt,
                               attempt, tuple(task.get("owns") or ()))
         if choice.provider != "simulator":
@@ -8089,7 +7958,12 @@ class Supervisor:
             head = task.get("commit") or wt.head(worktree, "HEAD") or ""
             self.store.log("ci", f"DRY RUN: {tid} would submit {head[:10]} through ci-conductor. "
                                  "Nothing was pushed or merged.", task=tid)
-            self._task_update(tid, status="merged", commit=head, dry_run=True, open_review_findings=[])
+            clear_open = (
+                {"open_review_findings": {}}
+                if _has_open_review_findings(task.get("open_review_findings"))
+                else {}
+            )
+            self._task_update(tid, status="merged", commit=head, dry_run=True, **clear_open)
             return True
         done = threading.Event()
         self._merge_done[tid] = done
@@ -8341,11 +8215,18 @@ class Supervisor:
         return True
 
     def _merged(self, job: MergeJob, sha: str) -> None:
-        if self._merge_ok.get(job.task) and self.store.read(f"/plan/tasks/{job.task}/commit") == sha:
+        cur_task = self.store.read(f"/plan/tasks/{job.task}")
+        cur_doc = cur_task if isinstance(cur_task, Mapping) else {}
+        if self._merge_ok.get(job.task) and cur_doc.get("commit") == sha:
             if job.task in self._merge_done:
                 self._merge_done[job.task].set()
             return
-        self._task_update(job.task, status="merged", commit=sha, open_review_findings=[])
+        clear_open = (
+            {"open_review_findings": {}}
+            if _has_open_review_findings(cur_doc.get("open_review_findings"))
+            else {}
+        )
+        self._task_update(job.task, status="merged", commit=sha, **clear_open)
         patch_file = job.worktree / ".jbi" / "architecture.patch.json"
         try:
             patch = json.loads(patch_file.read_text())
@@ -8409,20 +8290,23 @@ class Supervisor:
         # A notice cannot bypass the current-base handover lock of a concurrent poll.
         with self._handover_lock, self._ci_lock:
             existing = self.tracking.get_task(tid)
-            if self.store.read(f"/plan/tasks/{tid}/status") == "merged" or (existing and existing.get("state") == "merged"):
-                if self.store.read(f"/plan/tasks/{tid}/status") != "merged":
+            cur_task = self.store.read(f"/plan/tasks/{tid}")
+            cur_doc = cur_task if isinstance(cur_task, Mapping) else {}
+            if cur_doc.get("status") == "merged" or (existing and existing.get("state") == "merged"):
+                if cur_doc.get("status") != "merged":
                     merges = [m for m in self.tracking.fleet()["merges"] if m["task_id"] == tid]
                     squash_sha = merges[-1]["squash_sha"] if merges else (
                         notice.get("merge_sha") or (existing or {}).get("head_commit") or "")
-                    stages = dict(self.store.read(f"/plan/tasks/{tid}/stages") or {})
+                    stages = dict(cur_doc.get("stages") or {})
                     stages.setdefault("merge", {"status": "passed", "detail": f"merged {squash_sha[:12]}", "model": None})
-                    self.store.commit("task.merged", Changes()
-                                      .set("plan", "tasks", tid, "status", "merged")
-                                      .set("plan", "tasks", tid, "commit", squash_sha)
-                                      .set("plan", "tasks", tid, "stages", stages)
-                                      .set("plan", "tasks", tid, "findings", [])
-                                      .set("plan", "tasks", tid, "open_review_findings", []),
-                                      {"task": tid})
+                    merged_ch = (Changes()
+                                 .set("plan", "tasks", tid, "status", "merged")
+                                 .set("plan", "tasks", tid, "commit", squash_sha)
+                                 .set("plan", "tasks", tid, "stages", stages)
+                                 .set("plan", "tasks", tid, "findings", []))
+                    if _has_open_review_findings(cur_doc.get("open_review_findings")):
+                        merged_ch.set("plan", "tasks", tid, "open_review_findings", {})
+                    self.store.commit("task.merged", merged_ch, {"task": tid})
                     self._progress()
                 self._merge_ok[tid] = True
                 self._merge_done[tid].set()

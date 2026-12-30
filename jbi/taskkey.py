@@ -22,10 +22,11 @@ import json
 import os
 import tempfile
 import threading
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import __version__, models, rigor, worktrees as wt
+from . import __version__, briefs, models, rigor, worktrees as wt
 
 # 3.3: a key input changed, so no result is reused across this boundary.
 KEY_VERSION = 1
@@ -102,7 +103,7 @@ def _hashes(repo: Path, base: str, paths: list[str]) -> dict[str, str] | None:
 def task_key(repo: Path | str, task: dict, base: str, choice, *, level: str, stage,
              dep_keys: dict[str, str | None] | None = None,
              findings: list[str] | None = None,
-             open_review_findings: list[str] | None = None) -> str | None:
+             open_review_findings: Mapping[str, Iterable[str]] | None = None) -> str | None:
     """The key of one stage of one task from its inputs (2.1, 2.2).
 
     `choice` is the resolved stage choice: an object with `provider`, `model` and
@@ -117,9 +118,9 @@ def task_key(repo: Path | str, task: dict, base: str, choice, *, level: str, sta
 
     `findings` is an input too. It is the text a failed attempt returned, so a retry
     that carries new findings has a new key and re-runs. When `open_review_findings`
-    is non-empty, its stripped items occupy a separate payload field and duplicate
-    lines are stripped from `findings` to match `briefs.render`. When it is empty,
-    the payload stays unchanged.
+    is non-empty, its per-gate entries occupy a separate ordered payload field and
+    covered lines are stripped from `findings` to match `briefs.render`. When it is
+    empty, the payload stays unchanged.
     """
     paths = sorted({p for p in (_owned(o) for o in (task.get("owns") or ())) if p})
     hashes = _hashes(Path(repo), base, paths)
@@ -131,10 +132,9 @@ def task_key(repo: Path | str, task: dict, base: str, choice, *, level: str, sta
         if not key:
             return None                               # 3.1: a dependency without a key is unknown
         pairs.append([tid, key])
-    open_reviews = [str(f).strip() for f in (open_review_findings or ()) if str(f).strip()]
-    if open_reviews:
-        open_set = set(open_reviews)
-        stage_errors = [str(f).strip() for f in (findings or ()) if str(f).strip() and str(f).strip() not in open_set]
+    ordered_open = briefs.ordered_open_review_gates(open_review_findings)
+    if ordered_open:
+        stage_errors = briefs.open_review_stage_errors(ordered_open, findings)
         retry_text = normalise(" ".join(stage_errors))
     else:
         retry_text = normalise(" ".join(findings or ()))
@@ -153,8 +153,10 @@ def task_key(repo: Path | str, task: dict, base: str, choice, *, level: str, sta
         "model": getattr(choice, "model", None),
         "tier": getattr(choice, "tier", None),
     }
-    if open_reviews:
-        payload["open_review"] = [normalise(f) for f in open_reviews]
+    if ordered_open:
+        payload["open_review"] = [
+            [gate, [normalise(f) for f in lines]] for gate, lines in ordered_open
+        ]
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(blob).hexdigest()
 
@@ -207,7 +209,7 @@ class WorkCache:
 
     def key_for(self, repo: Path | str, tasks: dict, tid: str, stage, *, base: str,
                 state: dict, findings: list[str] | None = None,
-                open_review_findings: list[str] | None = None,
+                open_review_findings: Mapping[str, Iterable[str]] | None = None,
                 pool: models.ProviderPool | None = None,
                 cooldowns: models.ProviderCooldowns | None = None,
                 _memo: dict | None = None) -> str | None:

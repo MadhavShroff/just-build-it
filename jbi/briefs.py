@@ -16,9 +16,9 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
 
 from . import guards
 
@@ -349,6 +349,135 @@ def conductor_decisions(requests: dict | None, task_id: str) -> list[str]:
     return found[-MAX_DECISIONS:]
 
 
+OPEN_REVIEW_GATE_ORDER: tuple[str, ...] = (
+    "review-cascade",
+    "security",
+    "test-audit",
+    "methodology-audit",
+    "review-1",
+)
+
+
+def ordered_open_review_gates(raw: object) -> list[tuple[str, list[str]]]:
+    """Return non-empty `(gate, lines)` pairs from a per-gate mapping in fixed gate order."""
+    if not isinstance(raw, Mapping):
+        return []
+    items: list[tuple[str, list[str]]] = []
+    for raw_gate, raw_lines in raw.items():
+        gate = str(raw_gate).strip()
+        if not gate or raw_lines is None or isinstance(raw_lines, (str, bytes)):
+            continue
+        lines = [
+            ln.strip()
+            for item in raw_lines
+            for ln in str(item).splitlines()
+            if ln.strip()
+        ]
+        if lines:
+            items.append((gate, lines))
+    order = {name: idx for idx, name in enumerate(OPEN_REVIEW_GATE_ORDER)}
+    items.sort(key=lambda pair: (order.get(pair[0], len(order)), pair[0]))
+    return items
+
+
+def open_review_stage_errors(
+    ordered_open: list[tuple[str, list[str]]],
+    findings: Iterable[str] | None,
+) -> list[str]:
+    """Return stripped finding lines not already covered by `ordered_open`."""
+    covered: set[str] = set()
+    for gate, lines in ordered_open:
+        for ln in lines:
+            covered.add(ln)
+            covered.add(f"{gate}: {ln}")
+    return [
+        ln
+        for item in (findings or ())
+        for ln in (part.strip() for part in str(item).splitlines())
+        if ln and ln not in covered
+    ]
+
+
+def allocate_gate_budgets(needs: list[int], budget: int) -> list[int]:
+    """Allocate `budget` lines across gates so short gates keep every line and long gates share the rest."""
+    n = len(needs)
+    if n == 0:
+        return []
+    alloc = [0] * n
+    remaining = set(range(n))
+    left = max(0, budget)
+    while remaining and left > 0:
+        share = left // len(remaining)
+        extra = left % len(remaining)
+        if share == 0:
+            for idx in sorted(remaining):
+                if extra <= 0:
+                    break
+                take = min(needs[idx] - alloc[idx], 1)
+                alloc[idx] += take
+                left -= take
+                extra -= take
+            break
+        settled: list[int] = []
+        for idx in sorted(remaining):
+            need_more = needs[idx] - alloc[idx]
+            if need_more <= share:
+                alloc[idx] += need_more
+                left -= need_more
+                settled.append(idx)
+        if settled:
+            for idx in settled:
+                remaining.remove(idx)
+            continue
+        for idx in sorted(remaining):
+            bump = 1 if extra > 0 else 0
+            if extra > 0:
+                extra -= 1
+            take = min(needs[idx] - alloc[idx], share + bump)
+            alloc[idx] += take
+            left -= take
+        break
+    return alloc
+
+
+def _render_open_review_block(
+    ordered_open: list[tuple[str, list[str]]],
+    *,
+    budget: int | None = None,
+) -> list[str]:
+    """Render `## Open review findings` in fixed gate order with per-gate line budgets."""
+    if not ordered_open:
+        return []
+    head = _flatten(["## Open review findings", EDIT_FIRST_RULE])
+    needs = [1 + len(lines) for _gate, lines in ordered_open]
+    total_untruncated = len(head) + sum(needs) + 1
+    if budget is None or total_untruncated <= budget:
+        out = list(head)
+        for gate, lines in ordered_open:
+            out.append(f"### {gate}")
+            out.extend(f"- {ln}" for ln in lines)
+        out.append("")
+        return out
+    gates_budget = max(0, budget - len(head) - 1)
+    allocs = allocate_gate_budgets(needs, gates_budget)
+    out = list(head)
+    for (gate, lines), alloc in zip(ordered_open, allocs):
+        if alloc <= 0:
+            continue
+        out.append(f"### {gate}")
+        if alloc >= 1 + len(lines):
+            out.extend(f"- {ln}" for ln in lines)
+        elif alloc == 1:
+            continue
+        else:
+            kept = max(0, alloc - 2)
+            out.extend(f"- {ln}" for ln in lines[:kept])
+            cut = len(lines) - kept
+            out.append(f"... ({cut} more {gate} finding lines left out)")
+    out.append("")
+    return out
+
+
 def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
            findings: list[str] | None = None, goal: str | None = None,
            shared_helpers: list[str] | None = None,
@@ -363,13 +492,14 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
            reviewed_commit: str | None = None,
            threat_model: str | None = None,
            decisions: list[str] | None = None,
-           open_review_findings: list[str] | None = None) -> str:
+           open_review_findings: Mapping[str, Iterable[str]] | None = None) -> str:
     """The directive text for one step of one task, at most MAX_LINES when the task specification allows it.
 
     The common block is read once and the step block once, and the
     two are joined. Nothing is copied into the step block.
-    When an implement step carries `open_review_findings`, the brief renders
-    `## Open review findings` and, for distinct stage errors, `## Stage error`.
+    When an implement step carries per-gate `open_review_findings`, the brief renders
+    `## Open review findings` in fixed gate order with per-gate line budgets, and
+    `## Stage error` for distinct stage errors.
     """
     effective_base = delta_from[:10] if delta_from else base_branch
     step = step_directive(role, stage, base_branch=effective_base)
@@ -412,18 +542,17 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
         middle_blocks += ["## Checkpoint Resume", checkpoint_note, ""]
     diff_only_stage = (role in ("review", "security") or stage in ("review-cascade", "security", "test-audit")) and stage != "dry-run"
     raw_open = (
-        list(task.get("open_review_findings") or [])
+        task.get("open_review_findings")
         if open_review_findings is None
-        else list(open_review_findings)
-    ) if role == "implement" else []
-    open_reviews = [str(f).strip() for f in raw_open if str(f).strip()]
+        else open_review_findings
+    ) if role == "implement" else None
+    ordered_open = ordered_open_review_gates(raw_open)
     stage_errors: list[str] = []
     review_block: list[str] = []
     error_block: list[str] = []
-    if open_reviews and role == "implement":
-        open_set = set(open_reviews)
-        stage_errors = [str(f).strip() for f in (findings or []) if str(f).strip() and str(f).strip() not in open_set]
-        review_block = _flatten(["## Open review findings", EDIT_FIRST_RULE, *(f"- {f}" for f in open_reviews[:100]), ""])
+    if ordered_open and role == "implement":
+        stage_errors = open_review_stage_errors(ordered_open, findings)
+        review_block = _render_open_review_block(ordered_open)
         error_block = _flatten(["## Stage error", *(f"- {f}" for f in stage_errors[:100]), ""]) if stage_errors else []
         finding_lines = [*review_block, *error_block]
     else:
@@ -573,14 +702,15 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
                 half = MAX_FINDING_LINES // 2
                 err_budget = min(len(error_block), max(half, MAX_FINDING_LINES - len(review_block)))
                 rev_budget = MAX_FINDING_LINES - err_budget
-                if len(review_block) > rev_budget:
-                    cut = len(review_block) - rev_budget + 2
-                    review_block = [*review_block[:max(2, rev_budget - 2)], f"... ({cut} more review finding lines left out)", ""]
+                review_block = _render_open_review_block(ordered_open, budget=rev_budget)
                 rem = MAX_FINDING_LINES - len(review_block)
                 if len(error_block) > rem:
                     cut = len(error_block) - rem + 2
                     error_block = [*error_block[:max(2, rem - 2)], f"... ({cut} more stage error lines left out)", ""]
                 finding_lines = [*review_block, *error_block]
+            elif review_block:
+                review_block = _render_open_review_block(ordered_open, budget=MAX_FINDING_LINES)
+                finding_lines = review_block
             else:
                 left_out = len(finding_lines) - MAX_FINDING_LINES + 2
                 finding_lines = [*finding_lines[:MAX_FINDING_LINES - 2], f"... ({left_out} more finding lines left out)", ""]
@@ -602,7 +732,7 @@ def write(run_dir: Path, *, task: dict, role: str, stage: str, attempt: int,
           reviewed_commit: str | None = None,
           threat_model: str | None = None,
           decisions: list[str] | None = None,
-          open_review_findings: list[str] | None = None) -> tuple[Path, Path]:
+          open_review_findings: Mapping[str, Iterable[str]] | None = None) -> tuple[Path, Path]:
     """Write the brief for one stage. Returns (brief path, receipt path)."""
     path = brief_path(run_dir, task["id"], stage, attempt)
     receipt = receipt_path(run_dir, task["id"], stage, attempt)
