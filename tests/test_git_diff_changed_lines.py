@@ -227,6 +227,22 @@ class GitDiffChangedLinesTest(unittest.TestCase):
             ["app.py:3: await inside loop without 'sequential-ok:' comment"],
         )
 
+    def test_pathspec_named_like_diff_flag_and_leading_global_option_still_get_flags(self) -> None:
+        from jbi import worktrees as wt
+
+        weird = self.repo / "--no-ext-diff"
+        weird.write_text("base\n", encoding="utf-8")
+        _git(self.repo, "add", "--", "--no-ext-diff")
+        _git(self.repo, "commit", "-q", "-m", "weird")
+        weird.write_text("next\n", encoding="utf-8")
+
+        out = wt.git(self.repo, "diff", "-U0", "HEAD", "--", "--no-ext-diff")
+        self.assertIn("+next", out)
+
+        self._edit("def f():\n    return 2\n")
+        global_out = wt.git(self.repo, "-c", "color.ui=false", "diff", "-U0", "HEAD", "--", "app.py")
+        self.assertIn("+    return 2", global_out)
+
 
 if __name__ == "__main__":
     unittest.main()

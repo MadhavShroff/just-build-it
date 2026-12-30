@@ -186,17 +186,29 @@ def _run_git(argv: list[str], env: dict) -> subprocess.CompletedProcess:
         time.sleep(0.2)
 
 
+_GIT_GLOBAL_VALUE_FLAGS = frozenset({
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source",
+})
+
+
 def _safe_diff_args(args: tuple[str, ...]) -> tuple[str, ...]:
     """Give each `git diff` the flags `--no-ext-diff` and `--no-textconv`.
 
     Each host Git call sets `diff.external` to an empty name, so that no external diff tool of a user runs.
     Without `--no-ext-diff`, Git tries to run that empty name for a patch diff, exits 128 and prints no patch.
-    Without `--no-textconv`, a repository `diff.<driver>.textconv` filter transforms diff output and shifts hunk lines."""
-    if args and args[0] == "diff":
-        extra = tuple(f for f in ("--no-ext-diff", "--no-textconv") if f not in args)
-        if extra:
-            return ("diff", *extra, *args[1:])
-    return args
+    Without `--no-textconv`, a repository `diff.<driver>.textconv` filter transforms diff output and shifts hunk lines.
+    Skips leading global flags and checks only options before `--` so a pathspec never suppresses these flags."""
+    idx = 0
+    while idx < len(args) and args[idx].startswith("-") and args[idx] != "--":
+        idx += 2 if args[idx] in _GIT_GLOBAL_VALUE_FLAGS else 1
+    if idx >= len(args) or args[idx] != "diff":
+        return args
+    tail = args[idx + 1:]
+    opts = tail[:tail.index("--")] if "--" in tail else tail
+    extra = tuple(f for f in ("--no-ext-diff", "--no-textconv") if f not in opts)
+    if not extra:
+        return args
+    return (*args[:idx + 1], *extra, *tail)
 
 
 def trusted_git(git_dir: Path, common_dir: Path, workdir: Path, *args: str,
