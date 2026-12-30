@@ -2009,7 +2009,7 @@ class ToolExecutor:
         return authorize_lease_write(self.tracking, self.task_id, rel)
 
     def _tool_result(self, block: dict, deadline: float) -> dict:
-        """Run one tool call and append bounded inline quality findings after owned source edits."""
+        """Run one tool call and append bounded inline quality findings after owned source edits; ignore hook errors."""
         name, inp = block.get("name"), block.get("input")
         if not isinstance(inp, dict):
             text = f"ERROR: tool input for {name!r} must be an object"
@@ -2026,58 +2026,58 @@ class ToolExecutor:
         if text.startswith("ERROR"):
             out["is_error"] = True
         elif name in INLINE_QUALITY_EDIT_TOOLS and isinstance(inp, dict):
-            note = self._inline_quality_note(inp.get("path"))
-            if note:
-                out["content"] = f"{out['content']}\n\n{note}"
+            try:
+                note = self._inline_quality_note(inp.get("path"))
+                if note:
+                    out["content"] = f"{out['content']}\n\n{note}"
+            except Exception:
+                pass
         return out
 
     def _quality_target(self, raw_path: Any) -> tuple[Path, str] | None:
-        """Return (target, rel) when `raw_path` is an owned source file inside the workspace."""
-        owns = getattr(self, "owns", ())
-        if not owns or not hasattr(self, "root"):
-            return None
+        """Return (target, rel) for an owned source file inside the workspace, or None on any error."""
         try:
+            owns = getattr(self, "owns", ())
+            if not owns or not hasattr(self, "root"):
+                return None
             target = self._resolve(raw_path)
-        except ToolError:
+            candidate = Path(raw_path)
+            if not candidate.is_absolute():
+                candidate = self.root / candidate
+            if candidate.is_symlink() or not target.is_file():
+                return None
+            if target.suffix.lower() not in INLINE_QUALITY_SUFFIXES:
+                return None
+            rel = _strip_dot_slash(target.relative_to(self.root).as_posix())
+            if rel in ("", ".", ".git") or rel.startswith(".git/"):
+                return None
+            guard = getattr(self, "guard", None)
+            if guard is not None and guard.is_read_only(rel):
+                return None
+            return (target, rel) if (_path_declared(rel, owns) or path_matches(rel, owns)) else None
+        except Exception:
             return None
-        candidate = Path(raw_path)
-        if not candidate.is_absolute():
-            candidate = self.root / candidate
-        if candidate.is_symlink() or not target.is_file():
-            return None
-        if target.suffix.lower() not in INLINE_QUALITY_SUFFIXES:
-            return None
-        rel = _strip_dot_slash(target.relative_to(self.root).as_posix())
-        if rel in ("", ".", ".git") or rel.startswith(".git/"):
-            return None
-        guard = getattr(self, "guard", None)
-        if guard is not None and guard.is_read_only(rel):
-            return None
-        return (target, rel) if (_path_declared(rel, owns) or path_matches(rel, owns)) else None
 
     def _inline_quality_note(self, raw_path: Any) -> str:
-        """Run bounded inline quality checks after one edit tool call."""
-        checks = getattr(self, "_quality_checks", 0)
-        if checks >= INLINE_QUALITY_MAX_CHECKS:
-            return ""
-        resolved = self._quality_target(raw_path)
-        if resolved is None:
-            return ""
-        target, rel = resolved
+        """Run bounded inline quality checks after one edit tool call, returning '' on any error."""
         try:
+            checks = getattr(self, "_quality_checks", 0)
+            if checks >= INLINE_QUALITY_MAX_CHECKS:
+                return ""
+            resolved = self._quality_target(raw_path)
+            if resolved is None:
+                return ""
+            target, rel = resolved
             text = target.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            return ""
-        checked = self.__dict__.setdefault("_quality_checked", {})
-        if len(text.splitlines()) > INLINE_QUALITY_MAX_LINES:
-            checked.pop(rel, None)
-            return ""
-        digest = hashlib.sha256(text.encode("utf-8")).digest()
-        if checked.get(rel) == digest:
-            return ""
-        checked[rel] = digest
-        self._quality_checks = checks + 1
-        try:
+            checked = self.__dict__.setdefault("_quality_checked", {})
+            if len(text.splitlines()) > INLINE_QUALITY_MAX_LINES:
+                checked.pop(rel, None)
+                return ""
+            digest = hashlib.sha256(text.encode("utf-8")).digest()
+            if checked.get(rel) == digest:
+                return ""
+            checked[rel] = digest
+            self._quality_checks = checks + 1
             guards = importlib.import_module("jbi.guards")
             note = guards.check_file_quality_block(
                 self.root,

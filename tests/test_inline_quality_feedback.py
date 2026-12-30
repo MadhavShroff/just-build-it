@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import tempfile
@@ -357,6 +358,56 @@ class InlineQualityFeedbackTests(unittest.TestCase):
         b4 = self._appended_block(self._turn_results(transport, 4)[0]["content"], f"OK: wrote {len(large_updated)} chars to src/large.ts")
         self.assertIn("[quality:max-append-to-large-file] src/large.ts:1:", b4)
         self.assertIn("Hint:", b4)
+
+    def test_inline_quality_errors_preserve_old_tool_result(self) -> None:
+        bad = _long_py_func("too_long", 199)
+        sub_dir = self.repo / "src" / "sub"
+        self.addCleanup(lambda: sub_dir.exists() and os.chmod(sub_dir, 0o755))
+
+        class _LockDirAfterWriteHarness(_FakeToolsHarness):
+            def _t_write_file(self, inp: dict, deadline: float) -> str:
+                out = super()._t_write_file(inp, deadline)
+                if inp.get("path") == "src/sub/a.py":
+                    os.chmod(self.root / "src" / "sub", 0o000)
+                return out
+
+        result, transport = self._run(
+            reply(use("u1", "write_file", path="src/sub/a.py", content=bad)),
+            reply(text("BRIEF t1 | uncommitted | PASS\nDID: permission error")),
+            cls=_LockDirAfterWriteHarness,
+        )
+        os.chmod(sub_dir, 0o755)
+        self.assertEqual(result.exit_code, 0, result.final_text)
+        res1 = self._turn_results(transport, 1)[0]
+        self.assertEqual(res1["content"].encode("utf-8"), f"OK: wrote {len(bad)} chars to src/sub/a.py".encode("utf-8"))
+        self.assertNotIn("is_error", res1)
+
+        with mock.patch.object(_FakeToolsHarness, "_inline_quality_note", side_effect=RuntimeError("hook boom")):
+            result2, transport2 = self._run(
+                reply(use("u2", "write_file", path="src/a.py", content=bad)),
+                reply(text("BRIEF t1 | uncommitted | PASS\nDID: hook error")),
+            )
+        self.assertEqual(result2.exit_code, 0, result2.final_text)
+        res2 = self._turn_results(transport2, 1)[0]
+        self.assertEqual(res2["content"].encode("utf-8"), f"OK: wrote {len(bad)} chars to src/a.py".encode("utf-8"))
+        self.assertNotIn("is_error", res2)
+
+        harness = _FakeToolsHarness(
+            workdir=self.repo,
+            model="m",
+            task_id="t1",
+            tracking=self.tr,
+            owns=("src",),
+            transport=Script(),
+            sleep=lambda _: None,
+        )
+        self.addCleanup(lambda: (harness._private_git.__exit__(), shutil.rmtree(harness._shell_root, ignore_errors=True)))
+        with mock.patch.object(Path, "is_symlink", side_effect=OSError("stat boom")):
+            self.assertIsNone(harness._quality_target("src/a.py"))
+        with mock.patch.object(harness, "_quality_target", side_effect=RuntimeError("target boom")):
+            self.assertEqual(harness._inline_quality_note("src/a.py"), "")
+        with mock.patch.object(guards, "check_code_quality", side_effect=RuntimeError("guard boom")):
+            self.assertEqual(guards.check_file_quality_block(self.repo, "src/a.py"), "")
 
 
 if __name__ == "__main__":
