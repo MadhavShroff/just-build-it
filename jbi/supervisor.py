@@ -334,6 +334,150 @@ def _is_review_findings_verdict(
     return True
 
 
+def _split_open_findings_by_gate(items: Iterable[str] | None) -> tuple[dict[str, list[str]], list[str]]:
+    """Group open review finding lines by parallel-gate prefix while preserving order.
+
+    Continuation lines without a gate prefix stay attached to the preceding gate.
+    Unprefixed leading lines are returned in `unscoped`.
+    """
+    by_gate: dict[str, list[str]] = {}
+    unscoped: list[str] = []
+    current_gate: str | None = None
+    for item in items or ():
+        for raw_line in str(item).splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            gate, _rest = _strip_gate_prefix(line)
+            if gate is not None:
+                current_gate = gate
+                by_gate.setdefault(gate, []).append(line)
+            elif current_gate is not None:
+                by_gate[current_gate].append(line)
+            else:
+                unscoped.append(line)
+    return by_gate, unscoped
+
+
+def _format_gate_finding_lines(gate_name: str, detail: str) -> list[str]:
+    """Prefix the first non-empty line of a gate verdict with `<gate_name>: ` when absent."""
+    lines = [ln.strip() for ln in str(detail or "").splitlines() if ln.strip()]
+    if not lines:
+        return []
+    existing_gate, _rest = _strip_gate_prefix(lines[0])
+    if existing_gate != gate_name:
+        lines[0] = f"{gate_name}: {lines[0]}"
+    return lines
+
+
+def _merge_parallel_gate_open_findings(
+    prior_open: Iterable[str] | None,
+    gate_outcomes: list[tuple[str, str, str]],
+    *,
+    passed: bool,
+) -> list[str]:
+    """Merge per-gate review outcomes into the task's `open_review_findings` list.
+
+    Passing gates clear their own prior findings. Gates with a real review verdict
+    replace their own prior findings. Gates with a non-verdict failure (outage,
+    turn cap, spin, host check, or exception) keep their prior findings untouched
+    and never store error text.
+    """
+    if passed:
+        return []
+    prior_list = [ln.strip() for item in (prior_open or ()) for ln in str(item).splitlines() if ln.strip()]
+    by_gate, unscoped = _split_open_findings_by_gate(prior_list)
+    has_real_verdict = any(status == "verdict" for _g, status, _d in gate_outcomes)
+    has_gate_pass = any(status == "passed" for _g, status, _d in gate_outcomes)
+    if not has_real_verdict and not has_gate_pass:
+        return prior_list
+    outcome_by_gate = {gate: (status, detail) for gate, status, detail in gate_outcomes}
+    merged: list[str] = []
+    if unscoped and not has_real_verdict:
+        merged.extend(unscoped)
+    ordered_gates = list(dict.fromkeys([*(g for g, _s, _d in gate_outcomes), *by_gate.keys()]))
+    for gate in ordered_gates:
+        if gate in outcome_by_gate:
+            status, detail = outcome_by_gate[gate]
+            if status == "passed":
+                continue
+            if status == "verdict":
+                merged.extend(_format_gate_finding_lines(gate, detail))
+            else:
+                merged.extend(by_gate.get(gate, ()))
+        else:
+            merged.extend(by_gate.get(gate, ()))
+    return _summarize_findings("\n".join(merged)) if len(merged) > 100 else merged
+
+
+def _compute_failed_open_review_findings(
+    cur_doc: dict,
+    stage: rigor.Stage,
+    level: str,
+    detail: str,
+    model: str | None,
+    *,
+    gate_verdicts: list[tuple[str, str, str]] | None = None,
+    gate_res: dict[str, tuple[bool, str]] | None = None,
+) -> list[str]:
+    """Compute the next `open_review_findings` after a failed stage without clobbering outaged gates."""
+    prior_open = list(cur_doc.get("open_review_findings") or [])
+    if stage.role not in ("review", "security") or stage.name == rigor.DRY_RUN_STAGE:
+        return prior_open
+    if stage.name == rigor.REVIEW_CASCADE_STAGE:
+        if gate_verdicts is not None:
+            return _merge_parallel_gate_open_findings(prior_open, gate_verdicts, passed=False)
+        if gate_res:
+            outcomes: list[tuple[str, str, str]] = []
+            for g_name, (g_ok, g_detail) in gate_res.items():
+                if g_ok:
+                    outcomes.append((g_name, "passed", g_detail))
+                else:
+                    g_stage = rigor.Stage(
+                        g_name,
+                        "security" if g_name == rigor.SECURITY_STAGE else "review",
+                        g_name,
+                    )
+                    is_real = _is_review_findings_verdict(g_stage, [g_detail], model=model)
+                    outcomes.append((g_name, "verdict" if is_real else "non_verdict", g_detail))
+            return _merge_parallel_gate_open_findings(prior_open, outcomes, passed=False)
+        summarized = _summarize_findings(detail)
+        if model is None or model == "":
+            return prior_open
+        by_gate_new, unscoped_new = _split_open_findings_by_gate(summarized)
+        if by_gate_new and not unscoped_new:
+            outcomes_mock: list[tuple[str, str, str]] = []
+            prior_by_gate, _ = _split_open_findings_by_gate(prior_open)
+            has_verdict = False
+            for g_name, g_lines in by_gate_new.items():
+                g_stage = rigor.Stage(
+                    g_name,
+                    "security" if g_name == rigor.SECURITY_STAGE else "review",
+                    g_name,
+                )
+                if _is_review_findings_verdict(g_stage, g_lines, model=model):
+                    has_verdict = True
+                    outcomes_mock.append((g_name, "verdict", "\n".join(g_lines)))
+                else:
+                    outcomes_mock.append((g_name, "non_verdict", "\n".join(g_lines)))
+            if not has_verdict:
+                return prior_open
+            for prev_g in prior_by_gate:
+                if prev_g not in by_gate_new:
+                    outcomes_mock.append((prev_g, "passed", ""))
+            return _merge_parallel_gate_open_findings(prior_open, outcomes_mock, passed=False)
+        return summarized if _is_review_findings_verdict(stage, summarized, model=model) else prior_open
+    summarized = _summarize_findings(detail)
+    if not _is_review_findings_verdict(stage, summarized, model=model):
+        return prior_open
+    parallel_names = {s.name for s in rigor.parallel_gate_stages(level)}
+    if len(parallel_names) > 1 and stage.name in parallel_names:
+        return _merge_parallel_gate_open_findings(
+            prior_open, [(stage.name, "verdict", detail)], passed=False
+        )
+    return summarized
+
+
 def _diagnosis_findings(findings: list[str], open_review_findings: Iterable[str] | None) -> list[str]:
     """Combine stop findings and open review findings inside the diagnosis brief budget.
 
@@ -1593,6 +1737,7 @@ class Supervisor:
         self._service_channels: dict[str, services_mod.ControlServer] = {}
         self.metrics = metrics_mod.RunMetrics(self.run_dir)
         self._last_gate_results: dict[str, dict[str, tuple[bool, str]]] = {}
+        self._last_gate_verdicts: dict[str, list[tuple[str, str, str]]] = {}
         self._merge_retry_backoffs: tuple[float, ...] = MERGE_TRANSIENT_BACKOFFS
         self._folded_methodology: dict[str, bool] = {}
         self._shared_diff_cache: dict[tuple[str, str, str], str] = {}
@@ -4608,6 +4753,11 @@ class Supervisor:
                     self._task_update(tid, resume_after=stage_name)
                 return
             gate_res = self._last_gate_results.pop(tid, None) if stage.name == rigor.REVIEW_CASCADE_STAGE else None
+            gate_verdicts = (
+                self.__dict__.setdefault("_last_gate_verdicts", {}).pop(tid, None)
+                if stage.name == rigor.REVIEW_CASCADE_STAGE
+                else None
+            )
             try:
                 self.metrics.record_stage(
                     tid, stage.name, role=stage.role, attempt=int(task.get("attempts", 0) or 0),
@@ -4801,8 +4951,13 @@ class Supervisor:
                 # findings, and the next implementer changed nothing (2026-12-25: W04-FX1).
                 summarized = _summarize_findings(detail)
                 updates: dict[str, Any] = {"findings": summarized}
-                if _is_review_findings_verdict(stage, summarized, model=model):
-                    updates["open_review_findings"] = summarized
+                cur_open_doc = self.store.read(f"/plan/tasks/{tid}") or task
+                next_open = _compute_failed_open_review_findings(
+                    cur_open_doc, stage, level, detail, model,
+                    gate_verdicts=gate_verdicts, gate_res=gate_res,
+                )
+                if next_open != list(cur_open_doc.get("open_review_findings") or []):
+                    updates["open_review_findings"] = next_open
                 self._task_update(tid, **updates)
             current_owns_pre = list(self.store.read(f"/plan/tasks/{tid}/owns") or [])
             shared_oos_files = _extract_shared_registry_oos_paths(detail, worktree, current_owns_pre)
@@ -5356,6 +5511,7 @@ class Supervisor:
     def _run_stage(self, task: dict, stage: rigor.Stage, level: str, worktree: Path,
                    findings: list[str]) -> tuple[bool, str, str | None]:
         tid = task["id"]
+        self.__dict__.setdefault("_last_gate_verdicts", {}).pop(tid, None)
         if self.store.read(f"/plan/tasks/{tid}/status") != "paused":
             self._task_update(tid, "task.stage", stage=stage.name, error=None,
                               status=STAGE_STATUS.get(stage.role, "verifying"))
@@ -5547,6 +5703,7 @@ class Supervisor:
         base_branch = self._sync_base_branch(level)
         state = self.store.snapshot()[1]
         tid = task["id"]
+        self.__dict__.setdefault("_last_gate_verdicts", {}).pop(tid, None)
         attempt = task.get("attempts", 0)
         head_rev = wt.head(worktree, "HEAD") or task.get("commit") or ""
         if self._has_empty_diff(worktree, base_branch):
@@ -5584,6 +5741,9 @@ class Supervisor:
         if mech_failed:
             mech_detail = "methodology-audit (host): " + "; ".join(mech_findings)
             self._last_gate_results[tid] = {rigor.METHODOLOGY_AUDIT_STAGE: (False, mech_detail)}
+            self.__dict__.setdefault("_last_gate_verdicts", {})[tid] = [
+                (rigor.METHODOLOGY_AUDIT_STAGE, "non_verdict", mech_detail)
+            ]
             preserved_passed = {
                 k: v for k, v in prev_passed.items()
                 if head_rev and v == head_rev and k != rigor.METHODOLOGY_AUDIT_STAGE
@@ -5678,6 +5838,7 @@ class Supervisor:
             )
 
         results: dict[str, tuple[bool, str, str | None]] = {}
+        gate_exceptions: set[str] = set()
         lock = threading.Lock()
         self._folded_methodology[tid] = folded_methodology
 
@@ -5695,6 +5856,8 @@ class Supervisor:
                     **prior_kw,
                 )
             except Exception as error:          # one gate failing never hides the others
+                with lock:
+                    gate_exceptions.add(stage.name)
                 got = (False, f"{type(error).__name__}: {error}", None)
             with lock:
                 results[stage.name] = got
@@ -5763,6 +5926,22 @@ class Supervisor:
                     f"{tid}: review cap reached (round {review_rounds}) with no CRITICAL/HIGH findings; passing with advisory notes",
                     task=tid,
                 )
+
+        gate_outcomes: list[tuple[str, str, str]] = []
+        for s, (s_ok, s_detail, s_model) in zip(stages, ordered):
+            if s_ok or advisory_capped:
+                gate_outcomes.append((s.name, "passed", s_detail))
+            else:
+                is_real = (
+                    s.name not in gate_exceptions
+                    and s.name in results
+                    and s.name not in host_results
+                    and _is_review_findings_verdict(s, [s_detail], model=s_model)
+                )
+                gate_outcomes.append((s.name, "verdict" if is_real else "non_verdict", s_detail))
+        if folded_methodology and mech_failed:
+            gate_outcomes.append((rigor.METHODOLOGY_AUDIT_STAGE, "non_verdict", mech_detail))
+        self.__dict__.setdefault("_last_gate_verdicts", {})[tid] = gate_outcomes
 
         if self._stopping not in ("quit", "kill", "standdown"):
             recorded = dict(self.store.read(f"/plan/tasks/{tid}/stages") or {})

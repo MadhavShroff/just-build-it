@@ -436,3 +436,116 @@ def test_non_verdict_failures_preserve_open_findings_and_host_prose_updates_them
     finally:
         store.close()
         sup.tracking.close()
+
+
+def test_mixed_parallel_gate_outage_keeps_outaged_gate_findings_and_drops_outage_text(tmp_path: Path) -> None:
+    """In real parallel gate threads, a mixed outage preserves the outaged gate's prior findings and stores no outage text."""
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    task_doc = {"id": "T1", "title": "T1", "goal": "Fix app", "deps": [], "owns": ["src/**"], "acceptance": "true"}
+    sup, store = _make_supervisor(tmp_path, repo, [task_doc], rigor_level="high", name="mixed-outage")
+    try:
+        impl_briefs: list[str] = []
+        round_num = 0
+        f1 = "HIGH: F1 guard null tenantId in src/app.ts:12"
+        f1_new = "HIGH: F1b guard empty tenantId in src/app.ts:15"
+        f2 = "HIGH: F2 scrub raw token from audit log in src/app.ts:44\nsee src/audit.ts:9"
+        f3 = "HIGH: F3 assert error response in src/app.spec.ts:20"
+        orig_agent_stage = sup._agent_stage
+
+        def fake_agent_stage(task, stage, worktree, findings, **kw):
+            if stage.role == "implement":
+                return orig_agent_stage(task, stage, worktree, findings, **kw)
+            if round_num == 1:
+                if stage.name == rigor.REVIEW_CASCADE_STAGE:
+                    return False, f1, "m-rev"
+                if stage.name == rigor.SECURITY_STAGE:
+                    return False, f2, "m-sec"
+                return True, "ok", "m-ta"
+            if round_num == 2:
+                if stage.name == rigor.REVIEW_CASCADE_STAGE:
+                    return False, f1_new, "m-rev"
+                if stage.name == rigor.SECURITY_STAGE:
+                    return False, "no valid receipt (exit 1, timeout)", "m-sec"
+                return True, "ok", "m-ta"
+            if round_num == 3:
+                if stage.name == rigor.REVIEW_CASCADE_STAGE:
+                    return True, "ok", "m-rev"
+                if stage.name == rigor.SECURITY_STAGE:
+                    raise RuntimeError("security worker crashed")
+                if stage.name == rigor.TEST_AUDIT_STAGE:
+                    return False, f3, "m-ta"
+            return True, "ok", "m"
+
+        rev = 0
+
+        def make_round_session(pause_on: int):
+            calls = 0
+
+            def fake_run_session(task, role, cmd, cwd, provider, model, attempt, **kw):
+                nonlocal calls, rev
+                calls += 1
+                rev += 1
+                brief_file = briefs.brief_path(sup.run_dir, task, role, attempt)
+                receipt_file = briefs.receipt_path(sup.run_dir, task, role, attempt)
+                impl_briefs.append(brief_file.read_text(encoding="utf-8"))
+                target = Path(cwd) / "src" / "app.ts"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(f"export const rev = {rev};\n", encoding="utf-8")
+                spec = Path(cwd) / "src" / "app.spec.ts"
+                spec.write_text(f"export const specRev = {rev};\n", encoding="utf-8")
+                receipt_file.write_text(f"BRIEF {task} | uncommitted | PASS\nDID: rev {rev}\n", encoding="utf-8")
+                if calls == pause_on:
+                    sup._task_update(task, status="paused")
+                return type("S", (), {"status": {"exit_code": 0, "reason": None}})()
+
+            return fake_run_session
+
+        sup._agent_stage = fake_agent_stage
+        sup._run_acceptance_command = mock.Mock(return_value=(True, "exit 0"))
+        sup._run_registry_tests = mock.Mock(return_value=(True, []))
+        sup._sync_with_origin_base = mock.Mock(return_value=(True, []))
+        sup._review_blocked = mock.Mock(return_value=None)
+
+        # Round 1: review-cascade fails with F1, security fails with multi-line F2, test-audit passes.
+        round_num = 1
+        sup.run_session = make_round_session(pause_on=2)
+        sup._run_task_body("T1")
+        assert store.read("/plan/tasks/T1/open_review_findings") == [
+            "review-cascade: HIGH: F1 guard null tenantId in src/app.ts:12",
+            "security: HIGH: F2 scrub raw token from audit log in src/app.ts:44",
+            "see src/audit.ts:9",
+        ]
+
+        # Round 2: review-cascade updates F1->F1b while security times out -> F1b updates, F2 stays, timeout is dropped.
+        round_num = 2
+        sup.run_session = make_round_session(pause_on=1)
+        sup._task_update("T1", status="ready", attempts=0, attempt_history=[], stage_stall_count=0)
+        sup._run_task_body("T1")
+        open_after_r2 = store.read("/plan/tasks/T1/open_review_findings")
+        assert open_after_r2 == [
+            "review-cascade: HIGH: F1b guard empty tenantId in src/app.ts:15",
+            "security: HIGH: F2 scrub raw token from audit log in src/app.ts:44",
+            "see src/audit.ts:9",
+        ]
+        assert not any("no valid receipt" in line or "timeout" in line for line in open_after_r2)
+        assert "review-cascade: HIGH: F1b guard empty tenantId in src/app.ts:15" in impl_briefs[-1]
+        assert "security: HIGH: F2 scrub raw token from audit log in src/app.ts:44" in impl_briefs[-1]
+
+        # Round 3: review-cascade passes (closing F1), security raises in its gate thread, test-audit reports F3.
+        round_num = 3
+        sup.run_session = make_round_session(pause_on=1)
+        sup._task_update("T1", status="ready", attempts=0, attempt_history=[], stage_stall_count=0)
+        sup._run_task_body("T1")
+        open_after_r3 = store.read("/plan/tasks/T1/open_review_findings")
+        assert open_after_r3 == [
+            "security: HIGH: F2 scrub raw token from audit log in src/app.ts:44",
+            "see src/audit.ts:9",
+            "test-audit: HIGH: F3 assert error response in src/app.spec.ts:20",
+        ]
+        assert not any("RuntimeError" in line or "crashed" in line for line in open_after_r3)
+        assert "review-cascade: HIGH: F1" not in impl_briefs[-1]
+        assert "security: HIGH: F2 scrub raw token from audit log in src/app.ts:44" in impl_briefs[-1]
+        assert "test-audit: HIGH: F3 assert error response in src/app.spec.ts:20" in impl_briefs[-1]
+    finally:
+        store.close()
+        sup.tracking.close()
