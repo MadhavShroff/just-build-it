@@ -705,9 +705,9 @@ def check_file_quality_block(
     max_chars: int = 1200,
     redact_fn: Callable[[str], str] | None = None,
 ) -> str:
-    """Run `check_code_quality` on one file, redact before capping, and return '' on any error."""
+    """Run `check_code_quality` on one non-test file, redact before capping, and return '' on any error."""
     try:
-        if max_lines <= 0 or max_chars <= 0:
+        if max_lines <= 0 or max_chars <= 0 or _is_test_source(rel):
             return ""
         findings = check_code_quality(worktree, [rel])
         if not findings:

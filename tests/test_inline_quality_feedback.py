@@ -455,6 +455,72 @@ class InlineQualityFeedbackTests(unittest.TestCase):
         self.assertLessEqual(len(block3), 1200)
         self.assertNotIn("zzzz", block3)
 
+    def test_test_files_get_no_check_no_git_call_and_no_count(self) -> None:
+        ts_long = lambda idx: (
+            f"export function spec_{idx}(total: number) {{\n"
+            + "\n".join(f"  total += {i + idx};" for i in range(200))
+            + "\n  return total;\n}\n"
+        )
+        test_edits: list[tuple[str, str]] = [(f"src/foo.spec.ts", ts_long(i)) for i in range(35)]
+        test_edits.extend([
+            ("src/bar.test.tsx", ts_long(35)),
+            ("src/test_mod.py", _long_py_func("test_big", 199, 1)),
+            ("src/mod_test.py", _long_py_func("big_test", 199, 2)),
+            ("tests/helper.py", _long_py_func("helper_big", 199, 3)),
+            ("src/__tests__/item.ts", ts_long(36)),
+        ])
+        bad_py = _long_py_func("real_big", 199)
+        turns = [
+            reply(use(f"t{i}", "write_file", path=rel, content=body))
+            for i, (rel, body) in enumerate(test_edits)
+        ]
+        turns.append(reply(use("src_edit", "write_file", path="src/a.py", content=bad_py)))
+        turns.append(reply(text("BRIEF t1 | uncommitted | PASS\nDID: skipped tests")))
+
+        snapshot: dict[str, int] = {}
+
+        class _HookScript(Script):
+            def __call__(self, payload: dict) -> dict:
+                if len(self.payloads) == len(test_edits):
+                    snapshot["quality_calls"] = quality_spy.call_count
+                    snapshot["block_calls"] = block_spy.call_count
+                    snapshot["subproc_calls"] = subproc_spy.call_count
+                    snapshot["checks"] = harness._quality_checks
+                return super().__call__(payload)
+
+        transport = _HookScript(*turns)
+        harness = _FakeToolsHarness(
+            workdir=self.repo,
+            model="m",
+            task_id="t1",
+            tracking=FakeTracking(["src", "tests"]),
+            owns=("src", "tests"),
+            transport=transport,
+            sleep=lambda _: None,
+        )
+        with mock.patch.object(guards, "check_code_quality", wraps=guards.check_code_quality) as quality_spy, \
+             mock.patch.object(guards, "check_file_quality_block", wraps=guards.check_file_quality_block) as block_spy, \
+             mock.patch.object(subprocess, "run", wraps=subprocess.run) as subproc_spy:
+            result = harness.run("edit tests then source")
+
+        self.assertEqual(result.exit_code, 0, result.final_text)
+        self.assertEqual(snapshot, {"quality_calls": 0, "block_calls": 0, "subproc_calls": 0, "checks": 0})
+        for i, (rel, body) in enumerate(test_edits):
+            res = self._turn_results(transport, i + 1)[0]
+            self.assertEqual(res["content"], f"OK: wrote {len(body)} chars to {rel}")
+        src_res = self._turn_results(transport, len(test_edits) + 1)[0]
+        src_block = self._appended_block(src_res["content"], f"OK: wrote {len(bad_py)} chars to src/a.py")
+        self.assertIn("[quality:max-function-lines] src/a.py:1:", src_block)
+        self.assertEqual(quality_spy.call_count, 1)
+        self.assertEqual(block_spy.call_count, 1)
+        self.assertEqual(harness._quality_checks, 1)
+
+        with mock.patch.object(guards, "check_code_quality", wraps=guards.check_code_quality) as direct_q, \
+             mock.patch.object(subprocess, "run", wraps=subprocess.run) as direct_sub:
+            self.assertEqual(guards.check_file_quality_block(self.repo, "src/foo.spec.ts"), "")
+        self.assertEqual(direct_q.call_count, 0)
+        self.assertEqual(direct_sub.call_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
