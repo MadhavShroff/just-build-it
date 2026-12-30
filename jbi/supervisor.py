@@ -1557,7 +1557,7 @@ class Supervisor:
     def _warn_policy(self, message: str) -> None:
         """Record one policy reload warning in run.db, or on stderr when no store exists."""
         store = getattr(self, "store", None)
-        if store is not None:
+        if store is not None and callable(getattr(store, "log", None)):
             store.log("policy", message)
         else:
             print(f"[jbi.policy] {message}", file=sys.stderr, flush=True)
@@ -1574,7 +1574,7 @@ class Supervisor:
             return current
         if repo is None:
             return current
-        updated = services_mod.reload_config(repo, warn=self._warn_policy)
+        updated = services_mod.reload_config(repo, warn=getattr(self, "_warn_policy", None))
         if updated is not current:
             self.services_config = updated
             self._loaded_services_config = updated
@@ -1585,22 +1585,31 @@ class Supervisor:
 
     def _reload_policies(self) -> None:
         """Ask the policy loader to refresh changed policy files on each scheduler pass."""
-        self._configured_additive_paths()
-        self._reload_services_config()
+        warn = getattr(self, "_warn_policy", None)
+        configured_additive = getattr(self, "_configured_additive_paths", None)
+        if callable(configured_additive):
+            configured_additive()
+        reload_services = getattr(self, "_reload_services_config", None)
+        if callable(reload_services):
+            reload_services()
         try:
             repo = self.repo
         except Exception:
             repo = None
         if repo is not None:
-            registry_tests.load(repo, warn=self._warn_policy)
-        models.catalog(warn=self._warn_policy)
+            registry_tests.load(repo, warn=warn)
+        models.catalog(warn=warn)
         slots = getattr(self, "model_slots", None)
         if slots is not None and callable(getattr(slots, "reload", None)):
-            slots.reload(warn=self._warn_policy)
+            slots.reload(warn=warn)
 
     def _configured_additive_paths(self) -> tuple[str, ...]:
         """Return cached additive shared-hub paths from `<repo>/.jbi/additive-paths.json`."""
-        return tracking_mod.load_additive_paths(self.repo, warn=self._warn_policy)
+        try:
+            repo = self.repo
+        except Exception:
+            return ()
+        return tracking_mod.load_additive_paths(repo, warn=getattr(self, "_warn_policy", None))
 
     def _needs_llm_dry_run(self, task: dict) -> bool:
         """True when a task requires an LLM dry-run stage (UI/browser service or explicit opt-in)."""
@@ -1738,7 +1747,9 @@ class Supervisor:
 
     def _services_for(self, tid: str) -> services_mod.ServicesConfig | None:
         """The services config of one task: the shared file, then the run's changes, then the task's."""
-        self._reload_services_config()
+        reload_services = getattr(self, "_reload_services_config", None)
+        if callable(reload_services):
+            reload_services()
         if self.services_config is None or getattr(self, "store", None) is None:
             return self.services_config
         task = self.store.read(f"/plan/tasks/{tid}") or {}
@@ -3588,7 +3599,7 @@ class Supervisor:
         and paid for one more resolver (2026-12-25: #1391, #1399 and #1400 all claimed version 39).
         The lock is a file lock that all runs of the repository share; the end of a process frees it.
         False says that a stop or a pause ended the wait: the caller does no more work."""
-        paths = tracking_mod.load_turn_paths(self.repo, warn=self._warn_policy)
+        paths = tracking_mod.load_turn_paths(self.repo, warn=getattr(self, "_warn_policy", None))
         if tid in self._turns or not paths or not (worktree / ".git").exists():
             return True
         if not wt.git(worktree, "diff", "--name-only", f"origin/{base_branch}...HEAD", "--", *paths,
@@ -3715,7 +3726,9 @@ class Supervisor:
         if self._stopping or self._operator_paused:
             return
         with self._lock:
-            self._reload_policies()
+            reload_policies = getattr(self, "_reload_policies", None)
+            if callable(reload_policies):
+                reload_policies()
             quota_paused = self._reconcile_quota_pause()
             plan, config = self.store.read("/plan"), self.store.read("/config")
             peer_snap = self._reconcile_peer_holds(plan)
@@ -3848,17 +3861,21 @@ class Supervisor:
                             waits[tid] = "no review model is free"
                             continue
                 if not merge_only and not is_awaiting_review and task_doc.get("gate_wait"):
-                    need_gb, need_cpus = self._task_service_needs(tid, task_doc)
+                    needs_fn = getattr(self, "_task_service_needs", None)
+                    need_gb, need_cpus = needs_fn(tid, task_doc) if callable(needs_fn) else (0.0, 0.0)
                     if need_gb > 0 or need_cpus > 0:
                         if not gate_checked:
                             gate_checked = True
-                            free_now = self._gate_free()
+                            gate_free_fn = getattr(self, "_gate_free", None)
+                            free_now = gate_free_fn() if callable(gate_free_fn) else None
                             gate_free = [free_now[0], free_now[1]] if free_now is not None else None
                         if gate_free is not None:
                             if need_gb > max(gate_free[0], 0.0) + 1e-6 or need_cpus > max(gate_free[1], 0.0) + 1e-6:
                                 reason = (f"needs {need_gb:g}G and {need_cpus:g} CPUs, GATE has "
                                           f"{max(gate_free[0], 0.0):.1f}G and {max(gate_free[1], 0.0):.1f} CPUs free")
-                                self._log_gate_wait(tid, reason, periodic_only=True)
+                                log_gate_wait = getattr(self, "_log_gate_wait", None)
+                                if callable(log_gate_wait):
+                                    log_gate_wait(tid, reason, periodic_only=True)
                                 waits[tid] = "waiting for GATE capacity"
                                 continue
                             gate_free[0] -= need_gb
@@ -4307,7 +4324,9 @@ class Supervisor:
                             self._defer_for_gate_capacity(tid, stage_name, failed, worktree)
                             return
                         self._log_gate_wait(tid, failed)
-                        delay = self._gate_backoff(gate_retry)
+                        gate_backoff = getattr(self, "_gate_backoff", None)
+                        delay = (gate_backoff(gate_retry) if callable(gate_backoff)
+                                 else float(getattr(self, "_gate_retry_interval", 20.0)))
                         gate_retry += 1
                         gate_waited += self._sleep_gate_backoff(tid, delay)
                         if self._stopping:
@@ -4352,8 +4371,9 @@ class Supervisor:
             if deferred_gate is not None:
                 self._defer_for_gate_capacity(tid, stage_name, deferred_gate, worktree)
                 return
-            if tid in getattr(self, "_gate_paused", ()):
-                self._gate_paused.discard(tid)
+            gate_paused = getattr(self, "_gate_paused", None)
+            if gate_paused and tid in gate_paused:
+                gate_paused.discard(tid)
                 self._task_update(tid, resume_after=stage_name)
                 return
             if tid in self._base_conflict:
@@ -5042,7 +5062,9 @@ class Supervisor:
                             self.__dict__.setdefault("_gate_deferred", {})[tid] = msg
                             return False, f"exit 1\nwaiting for GATE capacity: {msg}"
                         self._log_gate_wait(tid, msg, prefix="acceptance waiting for GATE capacity")
-                        delay = self._gate_backoff(gate_retry)
+                        gate_backoff = getattr(self, "_gate_backoff", None)
+                        delay = (gate_backoff(gate_retry) if callable(gate_backoff)
+                                 else float(getattr(self, "_gate_retry_interval", 20.0)))
                         gate_retry += 1
                         gate_waited += self._sleep_gate_backoff(tid, delay)
                         if self._stopping:
@@ -7534,7 +7556,7 @@ class Supervisor:
 
         def key() -> tuple[str, str, str]:
             tree = wt.git(worktree, "rev-parse", "HEAD^{tree}", check=False)
-            return tree, base_sha, repr(registry_tests.load(Path(self.repo), warn=self._warn_policy))
+            return tree, base_sha, repr(registry_tests.load(Path(self.repo), warn=getattr(self, "_warn_policy", None)))
 
         def log(m: str) -> None:
             if "without a result" in m:
@@ -7578,7 +7600,7 @@ class Supervisor:
         Three tasks each used an attempt or a request to ask for the same file (2026-12-25: C01-B2a, C01-B2d,
         CAL-B1)."""
         notes = []
-        for path, do in registry_tests.fixes_for(Path(self.repo), detail, warn=self._warn_policy):
+        for path, do in registry_tests.fixes_for(Path(self.repo), detail, warn=getattr(self, "_warn_policy", None)):
             held = self._widen_unleased_or_collect_conflicts(tid, [path], name_owned=True)[1]
             notes.append(f"{do} File: {path} ({'held by ' + held[0][1] if held else 'you own it'}).")
         return notes
