@@ -545,19 +545,12 @@ class InlineQualityFeedbackTests(unittest.TestCase):
 
         def _run_concurrent_pair(harness: _FakeToolsHarness) -> tuple[list[dict], list[BaseException]]:
             barrier = threading.Barrier(2, timeout=5)
-            orig_target = harness._quality_target
-
-            def _sync_target(raw_path):
-                res = orig_target(raw_path)
-                if raw_path in ("src/t1.py", "src/t2.py"):
-                    barrier.wait()
-                return res
-
             results: list[dict] = []
             errors: list[BaseException] = []
 
             def _worker(uid: str, rel: str, content: str) -> None:
                 try:
+                    barrier.wait()
                     out = harness._tool_result(
                         {"type": "tool_use", "id": uid, "name": "write_file", "input": {"path": rel, "content": content}},
                         float("inf"),
@@ -566,13 +559,12 @@ class InlineQualityFeedbackTests(unittest.TestCase):
                 except BaseException as exc:
                     errors.append(exc)
 
-            with mock.patch.object(harness, "_quality_target", side_effect=_sync_target):
-                t1 = threading.Thread(target=_worker, args=("c1", "src/t1.py", bad1))
-                t2 = threading.Thread(target=_worker, args=("c2", "src/t2.py", bad2))
-                t1.start()
-                t2.start()
-                t1.join(timeout=10)
-                t2.join(timeout=10)
+            t1 = threading.Thread(target=_worker, args=("c1", "src/t1.py", bad1))
+            t2 = threading.Thread(target=_worker, args=("c2", "src/t2.py", bad2))
+            t1.start()
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
             return results, errors
 
         # Case 1: 39 edits through the real tool loop, then 2 concurrent edits racing at check 39 -> 40.
@@ -805,6 +797,163 @@ class InlineQualityFeedbackTests(unittest.TestCase):
         self.assertFalse(hasattr(harness_mod, "_is_inline_quality_path"))
         self.assertFalse(hasattr(harness_mod, "INLINE_QUALITY_TEST_DIRS"))
         self.assertFalse(hasattr(harness_mod, "INLINE_QUALITY_TEST_SUFFIXES"))
+
+    def test_same_file_concurrent_edits_check_each_content_once(self) -> None:
+        v1 = "async def run_v1(xs):\n    for x in xs:\n        await go(x, 1)\n"
+        v2 = "async def run_v2(xs):\n    for x in xs:\n        await go(x, 2)\n"
+        over_limit = _long_py_func("too_long", 199) + "\n".join(f"x_{i} = {i}" for i in range(4001 - 201)) + "\n"
+
+        # Case 1: Thread 1 reads V1, Thread 2 races with V2 on the same file, then a 3rd write sends V2 again.
+        # Each content (V1 and V2) must be checked once; V2 must never be checked 3 times.
+        seen_contents: list[str] = []
+        orig_check = guards.check_code_quality
+        orig_read_text = Path.read_text
+
+        def _recording_check(worktree, changed_paths, **kwargs):
+            for rel in changed_paths:
+                seen_contents.append((Path(worktree) / rel).read_text(encoding="utf-8"))
+            return orig_check(worktree, changed_paths, **kwargs)
+
+        race_out: dict[str, object] = {}
+
+        class _SameFileRaceScript(Script):
+            def __call__(self, payload: dict) -> dict:
+                if len(self.payloads) == 0:
+                    t1_read = threading.Event()
+                    t2_done = threading.Event()
+                    triggered = False
+                    errors: list[BaseException] = []
+                    results: list[dict] = []
+
+                    def _t2():
+                        try:
+                            if t1_read.wait(timeout=5):
+                                results.append(harness1._tool_result(
+                                    {"type": "tool_use", "id": "r2", "name": "write_file",
+                                     "input": {"path": "src/race.py", "content": v2}},
+                                    float("inf"),
+                                ))
+                        except BaseException as exc:
+                            errors.append(exc)
+                        finally:
+                            t2_done.set()
+
+                    def _hooked_read_text(path_self, *args, **kwargs):
+                        nonlocal triggered
+                        content = orig_read_text(path_self, *args, **kwargs)
+                        if not triggered and path_self.name == "race.py" and content == v1:
+                            triggered = True
+                            t1_read.set()
+                            t2_done.wait(timeout=0.15)
+                        return content
+
+                    t2 = threading.Thread(target=_t2)
+                    t2.start()
+                    try:
+                        with mock.patch.object(Path, "read_text", _hooked_read_text):
+                            results.append(harness1._tool_result(
+                                {"type": "tool_use", "id": "r1", "name": "write_file",
+                                 "input": {"path": "src/race.py", "content": v1}},
+                                float("inf"),
+                            ))
+                    finally:
+                        t1_read.set()
+                        t2.join(timeout=5)
+                    # Third edit writes V2 again: digest already recorded -> must skip.
+                    r3 = harness1._tool_result(
+                        {"type": "tool_use", "id": "r3", "name": "write_file",
+                         "input": {"path": "src/race.py", "content": v2}},
+                        float("inf"),
+                    )
+                    race_out["errors"] = errors
+                    race_out["r3"] = r3
+                return super().__call__(payload)
+
+        harness1 = _FakeToolsHarness(
+            workdir=self.repo,
+            model="m",
+            task_id="t1",
+            tracking=self.tr,
+            owns=("src",),
+            transport=_SameFileRaceScript(reply(text("BRIEF t1 | uncommitted | PASS\nDID: same file race"))),
+            sleep=lambda _: None,
+        )
+        with mock.patch.object(guards, "check_code_quality", side_effect=_recording_check):
+            res1 = harness1.run("same file race")
+        self.assertEqual(res1.exit_code, 0, res1.final_text)
+        self.assertEqual(race_out["errors"], [])
+        self.assertEqual(seen_contents, [v1, v2])
+        self.assertEqual(harness1._quality_checks, 2)
+        self.assertEqual(race_out["r3"]["content"], f"OK: wrote {len(v2)} chars to src/race.py")
+
+        # Case 2: Thread 1 writes short V1 while Thread 2 races with a 4,001-line file -> never checks > 4,000 lines.
+        checked_line_counts: list[int] = []
+
+        def _counting_check(worktree, changed_paths, **kwargs):
+            for rel in changed_paths:
+                checked_line_counts.append(len((Path(worktree) / rel).read_text(encoding="utf-8").splitlines()))
+            return orig_check(worktree, changed_paths, **kwargs)
+
+        big_errors: list[BaseException] = []
+
+        class _OverLimitRaceScript(Script):
+            def __call__(self, payload: dict) -> dict:
+                if len(self.payloads) == 0:
+                    t1_read = threading.Event()
+                    t2_done = threading.Event()
+                    triggered = False
+
+                    def _t2():
+                        try:
+                            if t1_read.wait(timeout=5):
+                                harness2._tool_result(
+                                    {"type": "tool_use", "id": "b2", "name": "write_file",
+                                     "input": {"path": "src/big_race.py", "content": over_limit}},
+                                    float("inf"),
+                                )
+                        except BaseException as exc:
+                            big_errors.append(exc)
+                        finally:
+                            t2_done.set()
+
+                    def _hooked_read_text(path_self, *args, **kwargs):
+                        nonlocal triggered
+                        content = orig_read_text(path_self, *args, **kwargs)
+                        if not triggered and path_self.name == "big_race.py" and content == v1:
+                            triggered = True
+                            t1_read.set()
+                            t2_done.wait(timeout=0.15)
+                        return content
+
+                    t2 = threading.Thread(target=_t2)
+                    t2.start()
+                    try:
+                        with mock.patch.object(Path, "read_text", _hooked_read_text):
+                            harness2._tool_result(
+                                {"type": "tool_use", "id": "b1", "name": "write_file",
+                                 "input": {"path": "src/big_race.py", "content": v1}},
+                                float("inf"),
+                            )
+                    finally:
+                        t1_read.set()
+                        t2.join(timeout=5)
+                return super().__call__(payload)
+
+        harness2 = _FakeToolsHarness(
+            workdir=self.repo,
+            model="m",
+            task_id="t1",
+            tracking=self.tr,
+            owns=("src",),
+            transport=_OverLimitRaceScript(reply(text("BRIEF t1 | uncommitted | PASS\nDID: size race"))),
+            sleep=lambda _: None,
+        )
+        with mock.patch.object(guards, "check_code_quality", side_effect=_counting_check):
+            res2 = harness2.run("size race")
+        self.assertEqual(res2.exit_code, 0, res2.final_text)
+        self.assertEqual(big_errors, [])
+        self.assertEqual(checked_line_counts, [3])
+        self.assertEqual(harness2._quality_checks, 1)
 
 
 if __name__ == "__main__":
