@@ -269,13 +269,69 @@ def _review_rounds_that_failed(history: list[dict]) -> list[list[str]]:
             if h.get("stage") == rigor.REVIEW_CASCADE_STAGE and "(host)" not in "".join((h.get("findings") or [])[:1])]
 
 
-def _is_review_findings_verdict(stage: rigor.Stage, findings: list[str], *, ci_refused: bool = False) -> bool:
-    """True when `findings` come from a failed review or security gate, not a host check or CI refusal."""
-    if ci_refused or stage.role not in ("review", "security") or stage.name == rigor.DRY_RUN_STAGE:
+_MODEL_UNSET: object = object()
+_PARALLEL_GATE_NAMES: tuple[str, ...] = tuple(s.name for s in rigor.PARALLEL_GATE_STAGES)
+_HOST_CHECK_DETAIL_RE = re.compile(
+    r"^(?:(?:review-cascade|security|test-audit|methodology-audit|dry-run):\s+)?"
+    r"(?:(?:methodology-audit|dry-run) \(host\):|empty diff against )"
+)
+_INTERRUPTED_DETAIL_RE = re.compile(r"^(?:stopped by |interrupted by |paused by operator$)")
+_GATE_MISSING_REPORT_RE = re.compile(r"^[\w-]+ did not report$")
+
+
+def _strip_gate_prefix(line: str) -> tuple[str | None, str]:
+    """Split a leading `<parallel-gate>: ` prefix from `line`, or return `(None, line)`."""
+    for gate in _PARALLEL_GATE_NAMES:
+        prefix = f"{gate}:"
+        if line.startswith(prefix):
+            rest = line[len(prefix):]
+            if not rest or rest[0].isspace():
+                return gate, rest.lstrip()
+    return None, line
+
+
+def _is_review_findings_verdict(
+    stage: rigor.Stage,
+    findings: list[str],
+    *,
+    ci_refused: bool = False,
+    model: object = _MODEL_UNSET,
+) -> bool:
+    """True when `findings` come from a real review or security verdict.
+
+    Rejects host checks, CI refusals, missing-model failures (such as gate-thread
+    exceptions), session outages, turn-cap stops, and read-only spins. Real review
+    findings that happen to mention `(host)` in prose still return True.
+    """
+    if (
+        ci_refused
+        or model is None
+        or model == ""
+        or stage.role not in ("review", "security")
+        or stage.name == rigor.DRY_RUN_STAGE
+    ):
         return False
-    first = next((str(line).strip() for line in findings if str(line).strip()), "")
-    return (bool(first) and "(host)" not in first
-            and not first.startswith(("empty diff against ", "CI red")))
+    lines = [str(ln).strip() for item in findings for ln in str(item).splitlines() if str(ln).strip()]
+    if not lines:
+        return False
+    first = lines[0]
+    _gate, unprefixed_first = _strip_gate_prefix(first)
+    if not unprefixed_first:
+        return False
+    if _HOST_CHECK_DETAIL_RE.match(first) or _HOST_CHECK_DETAIL_RE.match(unprefixed_first):
+        return False
+    if unprefixed_first.startswith("CI red"):
+        return False
+    if _INTERRUPTED_DETAIL_RE.match(unprefixed_first) or _GATE_MISSING_REPORT_RE.fullmatch(unprefixed_first):
+        return False
+    unprefixed_joined = "\n".join([unprefixed_first, *lines[1:]])
+    if (
+        _is_session_outage(unprefixed_joined)
+        or _SESSION_FAULT_RE.search(unprefixed_joined)
+        or _AGENT_AT_FAULT_RE.search(unprefixed_joined)
+    ):
+        return False
+    return True
 
 
 def _diagnosis_findings(findings: list[str], open_review_findings: Iterable[str] | None) -> list[str]:
@@ -1519,7 +1575,6 @@ class Supervisor:
         # chose, so it is never a provider verdict (verify4-B LOW-1).
         self._guard_failed: set[str] = set()
         self._zero_work_reroute: set[str] = set()
-        self._ci_refused_stage: set[str] = set()
         self._waves_done: set[int] = set()
         self._all_merged = False
         self._scheduler: threading.Thread | None = None
@@ -4746,9 +4801,7 @@ class Supervisor:
                 # findings, and the next implementer changed nothing (2026-12-25: W04-FX1).
                 summarized = _summarize_findings(detail)
                 updates: dict[str, Any] = {"findings": summarized}
-                ci_refused = tid in self.__dict__.setdefault("_ci_refused_stage", set())
-                self._ci_refused_stage.discard(tid)
-                if _is_review_findings_verdict(stage, summarized, ci_refused=ci_refused):
+                if _is_review_findings_verdict(stage, summarized, model=model):
                     updates["open_review_findings"] = summarized
                 self._task_update(tid, **updates)
             current_owns_pre = list(self.store.read(f"/plan/tasks/{tid}/owns") or [])
@@ -5303,7 +5356,6 @@ class Supervisor:
     def _run_stage(self, task: dict, stage: rigor.Stage, level: str, worktree: Path,
                    findings: list[str]) -> tuple[bool, str, str | None]:
         tid = task["id"]
-        self.__dict__.setdefault("_ci_refused_stage", set()).discard(tid)
         if self.store.read(f"/plan/tasks/{tid}/status") != "paused":
             self._task_update(tid, "task.stage", stage=stage.name, error=None,
                               status=STAGE_STATUS.get(stage.role, "verifying"))
@@ -5314,7 +5366,6 @@ class Supervisor:
         if stage.role not in ("implement", "merge"):
             red = self._ci_refused_head(tid, worktree)
             if red:
-                self.__dict__.setdefault("_ci_refused_stage", set()).add(tid)
                 self.store.log("ci", f"{tid}: CI already refused this head; {stage.name} does not run", task=tid)
                 return False, red, None
         if stage.role == "acceptance":

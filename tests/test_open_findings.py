@@ -324,3 +324,115 @@ def test_task_with_no_open_finding_gets_unchanged_brief_and_cache_key(tmp_path: 
     finally:
         store.close()
         sup.tracking.close()
+
+
+def test_non_verdict_failures_preserve_open_findings_and_host_prose_updates_them(tmp_path: Path) -> None:
+    """Turn-cap stops, read-only spins, gate-thread exceptions, and CI refusals keep open findings; `(host)` prose updates them."""
+    review_stage = rigor.stage("medium", rigor.REVIEW_CASCADE_STAGE)
+    assert not supervisor._is_review_findings_verdict(review_stage, ["ERROR: max_turns 80 reached (exit 1)"])
+    assert not supervisor._is_review_findings_verdict(review_stage, ["review-cascade: ERROR: max_turns 80 reached (exit 1)"])
+    assert not supervisor._is_review_findings_verdict(review_stage, ["unproductive read-only spin: 12 reads"])
+    assert not supervisor._is_review_findings_verdict(review_stage, ["review-cascade: RuntimeError: boom"], model=None)
+    host_prose = "review-cascade: HIGH: bind loopback instead of 0.0.0.0 (host) in src/app.ts:12"
+    assert supervisor._is_review_findings_verdict(review_stage, [host_prose], model="m")
+
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    task_doc = {"id": "T1", "title": "T1", "goal": "Fix app", "deps": [], "owns": ["src/**"], "acceptance": "true"}
+    sup, store = _make_supervisor(tmp_path, repo, [task_doc], rigor_level="medium", name="non-verdict")
+    try:
+        impl_briefs: list[str] = []
+        expected_f1 = TWO_FINDINGS[0]
+        agent_outcomes: list[object] = [
+            (False, "HIGH: F1 guard null tenantId in src/app.ts:12", "m"),
+            (False, "ERROR: max_turns 80 reached (exit 1)", "m"),
+            (False, "unproductive read-only spin: 10 reads without edits", "m"),
+            RuntimeError("gate thread crashed"),
+            (False, "HIGH: bind loopback instead of 0.0.0.0 (host) in src/app.ts:12", "m"),
+        ]
+
+        orig_agent_stage = sup._agent_stage
+
+        def fake_agent_stage(task, stage, worktree, findings, **kw):
+            if stage.name != rigor.REVIEW_CASCADE_STAGE:
+                return orig_agent_stage(task, stage, worktree, findings, **kw)
+            outcome = agent_outcomes.pop(0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        rev = 0
+
+        def make_round_session(pause_on: int):
+            calls = 0
+
+            def fake_run_session(task, role, cmd, cwd, provider, model, attempt, **kw):
+                nonlocal calls, rev
+                calls += 1
+                rev += 1
+                brief_file = briefs.brief_path(sup.run_dir, task, role, attempt)
+                receipt_file = briefs.receipt_path(sup.run_dir, task, role, attempt)
+                impl_briefs.append(brief_file.read_text(encoding="utf-8"))
+                target = Path(cwd) / "src" / "app.ts"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(f"export const rev = {rev};\n", encoding="utf-8")
+                receipt_file.write_text(f"BRIEF {task} | uncommitted | PASS\nDID: rev {rev}\n", encoding="utf-8")
+                if calls == pause_on:
+                    sup._task_update(task, status="paused")
+                return type("S", (), {"status": {"exit_code": 0, "reason": None}})()
+
+            return fake_run_session
+
+        sup._agent_stage = fake_agent_stage
+        sup._run_acceptance_command = mock.Mock(return_value=(True, "exit 0"))
+        sup._run_registry_tests = mock.Mock(return_value=(True, []))
+        sup._sync_with_origin_base = mock.Mock(return_value=(True, []))
+        sup._review_blocked = mock.Mock(return_value=None)
+
+        for idx, expected_open in enumerate((
+            [expected_f1],
+            [expected_f1],
+            [expected_f1],
+            [expected_f1],
+            [host_prose],
+        )):
+            sup.run_session = make_round_session(pause_on=2 if idx == 0 else 1)
+            sup._task_update(
+                "T1",
+                status="ready",
+                attempts=0,
+                attempt_history=[],
+                stage_stall_count=0,
+                diagnosis=None,
+                method_review=None,
+            )
+            sup._run_task_body("T1")
+            assert store.read("/plan/tasks/T1/open_review_findings") == expected_open
+            assert expected_open[0] in impl_briefs[-1]
+
+        assert not agent_outcomes, f"unconsumed outcomes: {agent_outcomes}"
+
+        # Non-"CI red" CI refusal still preserves open_review_findings via model=None.
+        ci_calls = 0
+
+        def fake_ci_refused(_tid, _wt):
+            nonlocal ci_calls
+            ci_calls += 1
+            return "verdict RED (job 9, PR #12)\nFAIL e2e/login.spec.ts: 500" if ci_calls == 2 else None
+
+        sup._ci_refused_head = fake_ci_refused
+        sup.run_session = make_round_session(pause_on=1)
+        sup._task_update(
+            "T1",
+            status="ready",
+            attempts=0,
+            attempt_history=[],
+            stage_stall_count=0,
+            diagnosis=None,
+            method_review=None,
+        )
+        sup._run_task_body("T1")
+        assert store.read("/plan/tasks/T1/open_review_findings") == [host_prose]
+        assert host_prose in impl_briefs[-1]
+    finally:
+        store.close()
+        sup.tracking.close()
