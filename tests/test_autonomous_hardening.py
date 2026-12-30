@@ -632,6 +632,7 @@ class LeaseAutoWidenAndSiblingWaitTests(unittest.TestCase):
             [
                 "tangram-backend/nest-backend/scripts/owned.mjs",
                 "tangram-backend/nest-backend/src/projects/owned.ts",
+                "tangram-backend/nest-backend/src/owned.ts",
             ],
             repo=self.repo,
         )
@@ -641,8 +642,11 @@ class LeaseAutoWidenAndSiblingWaitTests(unittest.TestCase):
                 "tangram-backend/nest-backend/scripts/e01-census.mjs",
                 "tangram-backend/nest-backend/src/projects/storage/index.ts",
                 "tangram-backend/nest-backend/src/mikro-orm.config.ts",
-                "tangram-backend/nest-backend/docs/runbooks/a02-auth-deployment.rc.json",
             },
+        )
+        self.assertNotIn(
+            "tangram-backend/nest-backend/docs/runbooks/a02-auth-deployment.rc.json",
+            backend_extracted,
         )
         for forbidden in (
             "src/feature/prod-impl.ts",
@@ -885,7 +889,7 @@ class LeaseAutoWidenAndSiblingWaitTests(unittest.TestCase):
             self.repo,
             [
                 {"id": "T1", "title": "T1", "goal": "G1", "deps": [], "owns": [census_rel], "acceptance": "true"},
-                {"id": "T2", "title": "T2", "goal": "G2", "deps": [], "owns": ["src/t2.ts"], "acceptance": "true"},
+                {"id": "T2", "title": "T2", "goal": "G2", "deps": [], "owns": ["tangram-backend/nest-backend/scripts/t2.mjs"], "acceptance": "true"},
             ],
             rigor_level="vibe",
             name="sibling-wait",

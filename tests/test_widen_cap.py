@@ -8,7 +8,12 @@ from unittest.mock import MagicMock
 
 from jbi import guards, peer_coordination as pc, protocol, rigor, site_census, waves, worktrees as wt
 from jbi.store import Changes, Store, now
-from jbi.supervisor import Supervisor, _extract_widenable_paths, _resolve_gap_files
+from jbi.supervisor import (
+    Supervisor,
+    _extract_shared_registry_oos_paths,
+    _extract_widenable_paths,
+    _resolve_gap_files,
+)
 
 
 class _NoopHooks:
@@ -210,6 +215,7 @@ def test_shared_registry_oos_and_registry_fix_notes_have_no_host_exemption(tmp_p
     _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
     auth_own = "tangram-backend/nest-backend/src/modules/auth/auth.service.ts"
     pin_rel = "tangram-backend/nest-backend/src/projects/storage/project-store-paths.ts"
+    p02_spec = "tangram-backend/nest-backend/src/projects/storage/__tests__/p02-snapshot-promotion.spec.ts"
     census_rel = site_census.CENSUS
     additive_billing = "tangram-backend/nest-backend/src/modules/billing/reg.spec.ts"
     read_spec = "tangram-backend/nest-backend/src/modules/auth/__tests__/ro.spec.ts"
@@ -217,7 +223,7 @@ def test_shared_registry_oos_and_registry_fix_notes_have_no_host_exemption(tmp_p
     same_mod_specs = [
         f"tangram-backend/nest-backend/src/modules/auth/__tests__/s{i}.spec.ts" for i in range(7)
     ]
-    for rel in (auth_own, pin_rel, census_rel, additive_billing, read_spec, *same_mod_specs):
+    for rel in (auth_own, pin_rel, p02_spec, census_rel, additive_billing, read_spec, *same_mod_specs):
         p = repo / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("export const x = 1;\n", encoding="utf-8")
@@ -235,6 +241,7 @@ def test_shared_registry_oos_and_registry_fix_notes_have_no_host_exemption(tmp_p
             {"test": "reg.spec.ts", "file": additive_billing, "do": "Update billing reg."},
             {"test": "huge-reg.spec.ts", "file": huge_spec, "do": "Update huge."},
             {"test": "pin-reg.spec.ts", "file": pin_rel, "do": "Update pin."},
+            {"test": "p02-reg.spec.ts", "file": p02_spec, "do": "Update p02."},
         ],
     }]}), encoding="utf-8")
     base2 = wt.commit_all(repo, "seed")
@@ -256,7 +263,7 @@ def test_shared_registry_oos_and_registry_fix_notes_have_no_host_exemption(tmp_p
     sup._peer_monitor = pc.PeerFleetMonitor(sup.run_dir.parent, sup.run_dir, repo)
     assert sup._frontier_resolver_available() is True
     try:
-        all_requested = [pin_rel, census_rel, additive_billing, read_spec, huge_spec, *same_mod_specs]
+        all_requested = [pin_rel, p02_spec, census_rel, additive_billing, read_spec, huge_spec, *same_mod_specs]
 
         def fake_agent_stage(task, stage, wt_path, findings, *, discard=True, forced_choice=None, delta_from=None):
             if forced_choice is None:
@@ -272,13 +279,12 @@ def test_shared_registry_oos_and_registry_fix_notes_have_no_host_exemption(tmp_p
 
         owns = set(store.read("/plan/tasks/T1/owns") or [])
         auto_widened = list(store.read("/plan/tasks/T1/auto_widened_owns") or [])
-        # `pin_rel` spent 1 of the 6 slots (no host exemption for agents!), leaving 5 slots for same-mod specs.
-        assert pin_rel in owns
-        assert pin_rel in auto_widened
-        assert len(auto_widened) == 6
-        assert same_mod_specs[5] not in owns
+        # Only same-module specs within the 6-path cap enter owns; host pins & cross-module paths are refused.
+        assert auto_widened == same_mod_specs[:6]
+        assert set(same_mod_specs[:6]).issubset(owns)
         assert same_mod_specs[6] not in owns
-        # Cross-module census & additive lease_only, >2,500-line, and reads were all refused.
+        assert pin_rel not in owns
+        assert p02_spec not in owns
         assert census_rel not in owns
         assert additive_billing not in owns
         assert huge_spec not in owns
@@ -286,9 +292,8 @@ def test_shared_registry_oos_and_registry_fix_notes_have_no_host_exemption(tmp_p
         # Remaining refused gaps were NOT dropped: task paused on ownership_gap request.
         assert store.read("/plan/tasks/T1/status") == "request"
 
-        # Registry fix notes also obey the cap: refuse cross-module additive, >2,500-line, and cap-full pin.
-        sup._task_update("T1", status="running", owns=[auth_own, *same_mod_specs[:6]],
-                         auto_widened_owns=list(same_mod_specs[:6]))
+        # Registry fix notes also obey the cap even at 0/6 slots: refuse cross-module additive, p02, pin, and >2,500 lines.
+        sup._task_update("T1", status="running", owns=[auth_own], auto_widened_owns=[])
         notes_cross = sup._registry_fix_notes("T1", "registry tests failed: reg.spec.ts")
         assert notes_cross and "not widened" in notes_cross[0] and "you own it" not in notes_cross[0]
         assert additive_billing not in store.read("/plan/tasks/T1/owns")
@@ -300,6 +305,10 @@ def test_shared_registry_oos_and_registry_fix_notes_have_no_host_exemption(tmp_p
         notes_pin = sup._registry_fix_notes("T1", "registry tests failed: pin-reg.spec.ts")
         assert notes_pin and "not widened" in notes_pin[0] and "you own it" not in notes_pin[0]
         assert pin_rel not in store.read("/plan/tasks/T1/owns")
+
+        notes_p02 = sup._registry_fix_notes("T1", "registry tests failed: p02-reg.spec.ts")
+        assert notes_p02 and "not widened" in notes_p02[0] and "you own it" not in notes_p02[0]
+        assert p02_spec not in store.read("/plan/tasks/T1/owns")
     finally:
         store.close()
         sup.tracking.close()
@@ -316,6 +325,7 @@ def test_host_pin_refreshers_bypass_agent_cap_while_agents_stay_capped(tmp_path:
     census_rel = site_census.CENSUS
     derived_pin = "tangram-backend/nest-backend/docs/runbooks/a02-auth-deployment.rc.json"
     p02_pin = "tangram-backend/nest-backend/src/projects/storage/project-store-paths.ts"
+    header_pin = "tangram-backend/nest-backend/src/platform-direct/native/__tests__/header-census.ts"
     refresh_script = "scripts/lib/ops/refresh-a02-pin.mjs"
     prior_six = [f"tangram-backend/nest-backend/src/modules/auth/__tests__/w{i}.spec.ts" for i in range(6)]
 
@@ -329,7 +339,8 @@ def test_host_pin_refreshers_bypass_agent_cap_while_agents_stay_capped(tmp_path:
             "];\n"
         ),
         derived_pin: '{"hash":"v0"}\n',
-        p02_pin: "export const PATHS = ['v0'];\n" + ("// pad\n" * 2505),
+        p02_pin: "export const PATHS = ['v0'];\n",
+        header_pin: "export const HEADERS = ['v0'];\n" + ("// pad\n" * 2505),
         refresh_script: (
             "import fs from 'node:fs';\n"
             f"fs.writeFileSync({derived_pin!r}, JSON.stringify({{hash: 'v1'}}) + '\\n');\n"
@@ -342,7 +353,7 @@ def test_host_pin_refreshers_bypass_agent_cap_while_agents_stay_capped(tmp_path:
         p.write_text(body, encoding="utf-8")
     (repo / ".jbi").mkdir(exist_ok=True)
     (repo / ".jbi/additive-paths.json").write_text(
-        json.dumps({"lease_only": [tier2_rel, census_rel, derived_pin, p02_pin]}), encoding="utf-8"
+        json.dumps({"lease_only": [tier2_rel, census_rel, derived_pin, p02_pin, header_pin]}), encoding="utf-8"
     )
     base = wt.commit_all(repo, "init")
     assert base is not None
@@ -358,17 +369,18 @@ def test_host_pin_refreshers_bypass_agent_cap_while_agents_stay_capped(tmp_path:
         sup._task_lease("A", wt_a)
         sup._task_update("A", auto_widened_owns=list(prior_six))
 
-        # First prove an AGENT cannot widen >2,500-line or cross-module pins, nor any pin at cap 6/6.
+        # First prove an AGENT cannot widen ANY short host pin without diagnosis (even at 0/6 cap).
         assert _extract_widenable_paths(
-            f"OUT_OF_SCOPE [{census_rel}, {p02_pin}]: agent pin request", wt_a, [auth_own]
+            f"OUT_OF_SCOPE [{tier2_rel}, {census_rel}, {derived_pin}, {p02_pin}]: agent pin request",
+            wt_a, [auth_own],
         ) == []
         refused: list[str] = []
         w_agent, _c = sup._widen_unleased_or_collect_conflicts(
-            "A", [tier2_rel, census_rel, derived_pin, p02_pin],
+            "A", [tier2_rel, census_rel, derived_pin, p02_pin, header_pin],
             enforce_agent_cap=True, worktree=wt_a, out_refused=refused,
         )
         assert w_agent == []
-        assert set(refused) == {tier2_rel, census_rel, derived_pin, p02_pin}
+        assert set(refused) == {tier2_rel, census_rel, derived_pin, p02_pin, header_pin}
 
         # Shift @Cron down by 2 lines, add an expected-indexes file, and commit owned work.
         (wt_a / auth_own).write_text(
@@ -388,8 +400,9 @@ def test_host_pin_refreshers_bypass_agent_cap_while_agents_stay_capped(tmp_path:
         assert derived_pin in refreshed
         assert tier2_rel in refreshed
 
-        # Run real host refresher 4 (`_commit_census_pins` on >2,500-line p02 pin).
-        (wt_a / p02_pin).write_text("export const PATHS = ['v1'];\n" + ("// pad\n" * 2505), encoding="utf-8")
+        # Run real host refresher 4 (`_commit_census_pins` on short p02 pin and >2,500-line header pin).
+        (wt_a / p02_pin).write_text("export const PATHS = ['v1'];\n", encoding="utf-8")
+        (wt_a / header_pin).write_text("export const HEADERS = ['v1'];\n" + ("// pad\n" * 2505), encoding="utf-8")
         assert sup._commit_census_pins("A", wt_a) is True
 
         # Every refreshed pin is now owned, leased, spent 0 agent cap slots, and passes methodology!
@@ -397,7 +410,7 @@ def test_host_pin_refreshers_bypass_agent_cap_while_agents_stay_capped(tmp_path:
         lease_owns = set(
             [r for r in sup.tracking.fleet()["leases"] if r["task_id"] == "A" and r["released_at"] is None][0]["owns"]
         )
-        for pin in (tier2_rel, census_rel, derived_pin, p02_pin):
+        for pin in (tier2_rel, census_rel, derived_pin, p02_pin, header_pin):
             assert pin in owns_now
             assert pin in lease_owns
         assert store.read("/plan/tasks/A/auto_widened_owns") == prior_six
@@ -477,3 +490,126 @@ def test_merge_conflict_widening_stays_uncapped_while_agent_oos_is_capped(tmp_pa
     finally:
         store.close()
         sup.tracking.close()
+
+
+def test_host_pin_paths_stay_cross_module_for_every_agent_door_and_after_host_refresh(tmp_path: Path) -> None:
+    """Host pins are cross-module for every task and never open their modules after a host refresh."""
+    repo = tmp_path / "repo"
+    wt.init_repo(repo)
+    auth_own = "tangram-backend/nest-backend/src/modules/auth/auth.service.ts"
+    storage_own = "tangram-backend/nest-backend/src/projects/storage/store.service.ts"
+    tier2_rel = "scripts/lib/ci-tier2-paths"
+    derived_pin = "tangram-backend/nest-backend/docs/runbooks/a02-auth-deployment.rc.json"
+    p02_pin = "tangram-backend/nest-backend/src/projects/storage/project-store-paths.ts"
+    p02_spec = "tangram-backend/nest-backend/src/projects/storage/__tests__/p02-snapshot-promotion.spec.ts"
+    census_rel = site_census.CENSUS
+    header_pin = "tangram-backend/nest-backend/src/platform-direct/native/__tests__/header-census.ts"
+    boot_other = "tangram-backend/nest-backend/src/bootstrap/other.service.ts"
+    plat_other = "tangram-backend/nest-backend/src/platform-direct/native/__tests__/other.spec.ts"
+
+    files = {
+        auth_own: "import { Cron } from '@nestjs/schedule';\nexport class AuthSvc {\n  @Cron('* * * * *')\n  tick() {}\n}\n",
+        storage_own: "export const store = 1;\n",
+        tier2_rel: "# tier2\n",
+        derived_pin: '{"hash":"v0"}\n',
+        p02_pin: "export const PATHS = ['v0'];\n",
+        p02_spec: "it('p02', () => {});\n",
+        census_rel: (
+            "export const SCHEDULED_SITES = [\n"
+            "  { site: 'modules/auth/auth.service.ts:3' },\n"
+            "];\n"
+        ),
+        header_pin: "export const HEADERS = ['v0'];\n",
+        boot_other: "export const otherBoot = 1;\n",
+        plat_other: "it('other plat', () => {});\n",
+    }
+    for rel, body in files.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+    (repo / ".jbi").mkdir(exist_ok=True)
+    (repo / ".jbi/additive-paths.json").write_text(
+        json.dumps({"lease_only": [tier2_rel, derived_pin, p02_pin, census_rel, header_pin]}),
+        encoding="utf-8",
+    )
+    (repo / ".jbi/registry-tests.json").write_text(json.dumps({"groups": [{
+        "cwd": "tangram-backend/nest-backend",
+        "runner": "true",
+        "when": ["tangram-backend/nest-backend/"],
+        "tests": ["src/reg.spec.ts"],
+        "fixes": [
+            {"test": "p02-pin.spec.ts", "file": p02_pin, "do": "Update p02 pin."},
+            {"test": "a02-pin.spec.ts", "file": derived_pin, "do": "Update a02 pin."},
+            {"test": "tier2-pin.spec.ts", "file": tier2_rel, "do": "Update tier2."},
+            {"test": "p02-spec.spec.ts", "file": p02_spec, "do": "Update p02 spec."},
+            {"test": "boot-other.spec.ts", "file": boot_other, "do": "Update boot other."},
+        ],
+    }]}), encoding="utf-8")
+    base = wt.commit_all(repo, "init")
+    assert base is not None
+
+    # 1. Every short host pin is cross-module for an auth task AND even for a same-dir storage task.
+    for owns_case in ([auth_own], [storage_own]):
+        for pin in (tier2_rel, derived_pin, p02_pin, census_rel, header_pin):
+            detail = f"OUT_OF_SCOPE [{pin}]: need pin\n"
+            assert _extract_widenable_paths(detail, repo, owns_case) == []
+            assert _extract_shared_registry_oos_paths(detail, repo, owns_case) == []
+
+    # 2. Cross-module p02-*.ts is refused for an auth task through OUT_OF_SCOPE and shared-registry OOS.
+    p02_detail = f"OUT_OF_SCOPE [{p02_spec}]: need p02\n"
+    assert _extract_widenable_paths(p02_detail, repo, [auth_own]) == []
+    assert _extract_shared_registry_oos_paths(p02_detail, repo, [auth_own]) == []
+
+    sup, store = _make_sup(tmp_path, repo, [
+        {"id": "A", "title": "Auth", "goal": "Auth", "deps": [], "owns": [auth_own], "acceptance": "true"},
+        {"id": "S", "title": "Storage", "goal": "Storage", "deps": [], "owns": [storage_own], "acceptance": "true"},
+    ], name="host-pin-cross-mod")
+    try:
+        wt_a = wt.create_worktree(repo, "A", base, sup.run_dir / "worktrees")
+        wt.pin_git_metadata(wt_a, repo)
+        sup._task_lease("A", wt_a)
+        wt_s = wt.create_worktree(repo, "S", base, sup.run_dir / "worktrees")
+        wt.pin_git_metadata(wt_s, repo)
+        sup._task_lease("S", wt_s)
+
+        # 3. Registry fix notes at 0/6 cap refuse host pins (even for same-dir storage task) and cross-module p02.
+        for tid, test_name, target_rel in (
+            ("A", "p02-pin.spec.ts", p02_pin),
+            ("S", "p02-pin.spec.ts", p02_pin),
+            ("A", "a02-pin.spec.ts", derived_pin),
+            ("A", "tier2-pin.spec.ts", tier2_rel),
+            ("A", "p02-spec.spec.ts", p02_spec),
+        ):
+            notes = sup._registry_fix_notes(tid, f"registry tests failed: {test_name}")
+            assert notes and "not widened" in notes[0] and "cross-module" in notes[0]
+            assert target_rel not in store.read(f"/plan/tasks/{tid}/owns")
+
+        # 4. After real host refreshers add startup-assertions.service.ts and header-census.ts to A's owns,
+        # src/bootstrap/ and src/platform-direct/ STILL stay closed to agent widening!
+        (wt_a / auth_own).write_text(
+            "// moved\nimport { Cron } from '@nestjs/schedule';\nexport class AuthSvc {\n  @Cron('* * * * *')\n  tick() {}\n}\n",
+            encoding="utf-8",
+        )
+        wt.commit_all(wt_a, "shift cron")
+        assert sup._refresh_scheduled_sites("A", wt_a, wt._RUNTIME_GIT.get(wt_a.resolve())) is True
+        (wt_a / header_pin).write_text("export const HEADERS = ['v1'];\n", encoding="utf-8")
+        assert sup._commit_census_pins("A", wt_a) is True
+
+        owns_a = list(store.read("/plan/tasks/A/owns") or [])
+        assert census_rel in owns_a
+        assert header_pin in owns_a
+
+        assert _extract_widenable_paths(f"OUT_OF_SCOPE [{boot_other}]: need boot\n", wt_a, owns_a) == []
+        assert _extract_widenable_paths(f"OUT_OF_SCOPE [{plat_other}]: need plat\n", wt_a, owns_a) == []
+        refused_after: list[str] = []
+        w_after, _c = sup._widen_unleased_or_collect_conflicts(
+            "A", [boot_other, plat_other], enforce_agent_cap=True, worktree=wt_a, out_refused=refused_after,
+        )
+        assert w_after == []
+        assert set(refused_after) == {boot_other, plat_other}
+        notes_boot = sup._registry_fix_notes("A", "registry tests failed: boot-other.spec.ts")
+        assert notes_boot and "not widened" in notes_boot[0] and "cross-module" in notes_boot[0]
+        assert boot_other not in store.read("/plan/tasks/A/owns")
+    finally:
+        sup.tracking.close()
+        store.close()

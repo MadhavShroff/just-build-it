@@ -1134,27 +1134,35 @@ def _is_cross_module(
     *,
     worktree: Path | None = None,
 ) -> bool:
-    """True when `candidate` sits in a different package or module from every path in `current_owns`."""
-    if candidate in SAFE_WIDENABLE_EXACT or _is_shared_registry_path(candidate):
+    """True when `candidate` sits in a different package or module from every path in `current_owns`.
+
+    Host-refreshed pin paths (`HOST_REFRESHED_PIN_PATHS`) sit in another module for every task:
+    agents never widen them without diagnosis, and a host-refreshed pin in `current_owns` never
+    opens its directory or module to cross-module agent widening.
+    """
+    cand_clean = wt._strip_dot_slash(str(candidate or "").strip().replace("\\", "/")).rstrip("/")
+    if not cand_clean:
         return False
+    if cand_clean in HOST_REFRESHED_PIN_PATHS:
+        return True
     raw_owns = [str(p).strip() for p in current_owns if isinstance(p, str) and str(p).strip()]
     non_pin_owns = [
         p for p in raw_owns
-        if p not in SAFE_WIDENABLE_EXACT and not _is_shared_registry_path(p)
+        if wt._strip_dot_slash(p.replace("\\", "/")).rstrip("/") not in HOST_REFRESHED_PIN_PATHS
     ]
-    effective_owns = non_pin_owns or raw_owns
-    own_scopes = [_path_module_scope(p, worktree=worktree) for p in effective_owns]
+    if not non_pin_owns:
+        return bool(raw_owns)
+    own_scopes = [_path_module_scope(p, worktree=worktree) for p in non_pin_owns]
     bounded = [(pkg, mod) for pkg, mod in own_scopes if pkg or mod]
     if not bounded:
         return False
     cand_pkg, cand_mod = _path_module_scope(candidate, worktree=worktree)
     if not cand_pkg and not cand_mod:
         return False
-    cand_clean = wt._strip_dot_slash(str(candidate or "").strip().replace("\\", "/"))
     cand_is_evidence_out = ".out" in Path(cand_clean).parts and cand_clean.endswith("/**")
-    all_root_tests_glob = bool(effective_owns) and all(
+    all_root_tests_glob = bool(non_pin_owns) and all(
         wt._strip_dot_slash(p.replace("\\", "/")) in ("tests/**", "test/**")
-        for p in effective_owns
+        for p in non_pin_owns
     )
     if all_root_tests_glob and cand_pkg == "" and cand_mod in ("src/.", "app/.", "lib/."):
         return False
