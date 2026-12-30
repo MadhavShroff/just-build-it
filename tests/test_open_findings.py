@@ -549,3 +549,47 @@ def test_mixed_parallel_gate_outage_keeps_outaged_gate_findings_and_drops_outage
     finally:
         store.close()
         sup.tracking.close()
+
+
+def test_diagnosis_findings_strips_blank_lines_so_open_findings_stay_in_brief(tmp_path: Path) -> None:
+    """Blank lines in stop findings never push open review findings past briefs.render's 100-item cap."""
+    # Exact Finding 3 scenario: 1 blank line + 98 CI lines + F1 at index 99 (len(flat_findings) == 99).
+    f1 = TWO_FINDINGS[0]
+    findings_exact = ["", *(f"CI failure line {i}" for i in range(98)), f1]
+    # Also verify the >99 branch when blank lines precede F1 and more CI lines follow.
+    findings_over = ["", "   ", f1, *(f"CI failure line {i}" for i in range(105))]
+    # Without open findings, raw findings pass through unchanged.
+    assert supervisor._diagnosis_findings(findings_exact, []) is findings_exact
+
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    task_doc = {"id": "T1", "title": "T1", "goal": "Fix", "deps": [], "owns": ["src/**"], "acceptance": "true"}
+    sup, store = _make_supervisor(tmp_path, repo, [task_doc], rigor_level="high", name="diag-blank")
+    try:
+        tree = wt.create_worktree(repo, "T1", "develop", sup.run_dir / "worktrees")
+        sup._run_registry_tests = mock.Mock(return_value=(True, []))
+        for case_findings in (findings_exact, findings_over):
+            seen: list[list[str]] = []
+            sup._task_update(
+                "T1",
+                findings=case_findings,
+                open_review_findings=[f1],
+                diagnosis={"due": True, "count": 0, "reason": "8 failed attempts"},
+            )
+            sup._agent_stage = lambda doc, stage, worktree, f, _s=seen, **kw: (
+                _s.append(list(f)) or (True, "ACTION: fix\nGUIDANCE: fix F1", "m")
+            )
+            sup._diagnose("T1", {**store.read("/plan/tasks/T1"), "id": "T1"}, tree)
+            assert seen and len(seen[0]) <= 100
+            assert all(str(x).strip() for x in seen[0])
+            diag_brief = briefs.render(
+                task=store.read("/plan/tasks/T1"),
+                role="review",
+                stage="diagnosis",
+                attempt=3,
+                receipt=tmp_path / "diag-blank-receipt.txt",
+                findings=seen[0],
+            )
+            assert f1 in diag_brief, f"open finding dropped from diagnosis brief: {len(seen[0])} items"
+    finally:
+        store.close()
+        sup.tracking.close()

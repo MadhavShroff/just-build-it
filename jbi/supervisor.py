@@ -481,21 +481,22 @@ def _compute_failed_open_review_findings(
 def _diagnosis_findings(findings: list[str], open_review_findings: Iterable[str] | None) -> list[str]:
     """Combine stop findings and open review findings inside the diagnosis brief budget.
 
-    Reserve space so up to 40 open review finding lines stay within the 99 lines after
-    `Stop reason:` (matching the 100-item and 160-line limits in `briefs.render`).
+    Reserve space so up to 40 distinct open review finding lines stay within the 99
+    non-blank lines after `Stop reason:` (matching the 100-item and 160-line limits in
+    `briefs.render`). Returns `findings` unchanged when no open review finding exists.
     """
     raw_open = [ln.strip() for item in (open_review_findings or ())
                 for ln in str(item).splitlines() if ln.strip()]
     if not raw_open:
         return findings
-    review_lines = raw_open[:40]
+    review_lines = list(dict.fromkeys(raw_open))[:40]
     flat_findings = [ln.strip() for item in findings for ln in str(item).splitlines() if ln.strip()]
     if len(flat_findings) <= 99 and all(ln in flat_findings for ln in review_lines):
-        return findings
+        return flat_findings
     keep = max(1, 99 - (len(review_lines) + 1))
     missing_open = [ln for ln in review_lines if ln not in set(flat_findings[:keep])]
     if not missing_open:
-        return findings[:99] if len(findings) > 99 else findings
+        return flat_findings[:99]
     extra_keep = max(1, 99 - (len(missing_open) + 1))
     missing_set = set(missing_open)
     kept_head = [ln for ln in flat_findings if ln not in missing_set][:extra_keep]
