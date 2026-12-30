@@ -7088,9 +7088,9 @@ class Supervisor:
                                     self.tracking.record_commit(tid, new_head)
                             return True, []
 
-            # Before invoking the frontier LLM, try deterministic additive union merge on additive paths.
+            # Before invoking the frontier LLM, try deterministic additive and derived-pin merge.
             additive = tracking_mod.load_union_paths(self.repo)
-            if additive and wt.merge_in_progress(worktree):
+            if (additive or any(p in wt.DERIVED_PIN_KEYS for p in norm_files)) and wt.merge_in_progress(worktree):
                 auto_resolved, remaining_files = wt.resolve_additive_conflicts(worktree, norm_files, additive)
                 if auto_resolved:
                     self.store.log(
@@ -7342,9 +7342,9 @@ class Supervisor:
             msg = f"origin/{base_branch} conflicts on protected infrastructure paths: {files_text}."
             self.store.log("git", f"{tid}: {msg}", task=tid)
             return False, [msg]
-        # Deterministic additive-list union merge runs BEFORE invoking any LLM conflict resolver.
+        # Deterministic additive and derived-pin merge runs BEFORE invoking any LLM conflict resolver.
         additive = tracking_mod.load_union_paths(self.repo)
-        if additive:
+        if additive or any(p in wt.DERIVED_PIN_KEYS for p in norm_conflicted):
             auto_resolved, remaining_conflicts = wt.resolve_additive_conflicts(worktree, norm_conflicted, additive)
             if auto_resolved:
                 self.store.log(
