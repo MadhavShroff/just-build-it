@@ -25,6 +25,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -2041,8 +2042,19 @@ class ToolExecutor:
             lock = self.__dict__.setdefault("_quality_lock", threading.RLock())
         return lock
 
+    def _emit_quality_diagnostic(self, line: str) -> None:
+        """Send one inline-quality diagnostic line to `on_progress`, or `sys.stderr` when unset."""
+        progress = getattr(self, "on_progress", None)
+        try:
+            if progress is not None:
+                progress(line)
+            else:
+                print(line, file=sys.stderr, flush=True)
+        except Exception:
+            pass
+
     def _report_quality_error(self, raw_path: Any, exc: Exception) -> None:
-        """Count inline quality errors and emit at most `INLINE_QUALITY_MAX_ERROR_LINES` lines per session."""
+        """Count inline quality errors and emit at most `INLINE_QUALITY_MAX_ERROR_LINES` lines to progress or stderr."""
         err_name = type(exc).__name__
         with self._get_quality_lock():
             count = getattr(self, "_quality_errors", 0) + 1
@@ -2050,9 +2062,6 @@ class ToolExecutor:
             self._quality_last_error = err_name
             if count > INLINE_QUALITY_MAX_ERROR_LINES:
                 return
-        progress = getattr(self, "on_progress", None)
-        if progress is None:
-            return
         secrets = getattr(self, "_secrets", ())
         task_raw = str(getattr(self, "task_id", "") or "?")
         file_raw = str(raw_path if raw_path is not None else "?")
@@ -2060,13 +2069,10 @@ class ToolExecutor:
         clean_file = " ".join(re.sub(r"[\x00-\x1f\x7f\x85\u2028\u2029]+", " ", redact(file_raw, secrets)).split()) or "?"
         clean_err = " ".join(re.sub(r"[\x00-\x1f\x7f\x85\u2028\u2029]+", " ", redact(err_name, secrets)).split()) or "Exception"
         line = f"[jbi.lite] task={clean_task} inline_quality error={clean_err[:80]} file={clean_file[:200]}"
-        try:
-            progress(line)
-        except Exception:
-            pass
+        self._emit_quality_diagnostic(line)
 
     def _emit_quality_error_summary(self) -> None:
-        """Emit one session-end summary line when inline quality errors exceeded the line cap."""
+        """Emit one session-end summary line to progress or stderr when inline quality errors exceeded the cap."""
         if getattr(self, "_quality_errors", 0) <= INLINE_QUALITY_MAX_ERROR_LINES:
             return
         with self._get_quality_lock():
@@ -2075,9 +2081,6 @@ class ToolExecutor:
                 return
             self._quality_summary_emitted = True
             last_error = str(getattr(self, "_quality_last_error", "") or "Exception")
-        progress = getattr(self, "on_progress", None)
-        if progress is None:
-            return
         secrets = getattr(self, "_secrets", ())
         task_raw = str(getattr(self, "task_id", "") or "?")
         clean_task = " ".join(re.sub(r"[\x00-\x1f\x7f\x85\u2028\u2029]+", " ", redact(task_raw, secrets)).split()) or "?"
@@ -2087,10 +2090,7 @@ class ToolExecutor:
             f"[jbi.lite] task={clean_task} inline_quality "
             f"errors={count} suppressed={suppressed} last_error={clean_err[:80]}"
         )
-        try:
-            progress(line)
-        except Exception:
-            pass
+        self._emit_quality_diagnostic(line)
 
     def _tool_result(self, block: dict, deadline: float) -> dict:
         """Run one tool call and append bounded inline quality findings after owned source edits."""
@@ -2201,7 +2201,7 @@ class ToolExecutor:
         return bound
 
     def _inline_quality_note(self, raw_path: Any) -> str:
-        """Run bounded, locked inline quality checks; report any error to `on_progress` without burning budget."""
+        """Run bounded, locked inline quality checks; report errors to progress or stderr without burning budget."""
         error_path: Any = raw_path
         try:
             if getattr(self, "_quality_checks", 0) >= INLINE_QUALITY_MAX_CHECKS:

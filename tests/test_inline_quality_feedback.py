@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
+import json
 import os
 import shutil
 import subprocess
@@ -1589,6 +1592,97 @@ class InlineQualityFeedbackTests(unittest.TestCase):
         err_lines3 = [ln for ln in progress3 if "inline_quality" in ln]
         self.assertEqual(len(err_lines3), 1, err_lines3)
         self.assertIn("ModuleNotFoundError", err_lines3[0])
+
+    def test_mcp_path_writes_quality_errors_and_summary_to_stderr_only(self) -> None:
+        from claude_mux_lite.harness import HarnessResult
+        from claude_mux_lite.mcp_tools import McpServer, build_executor
+
+        spec = {"workdir": str(self.repo), "task_id": "mcp-t1", "owns": ["src"]}
+        with mock.patch.dict(os.environ, {"CLAUDE_MUX_API_KEY": "zzzz"}, clear=False):
+            executor = build_executor(spec, self.tr)
+        self.assertIsNone(executor.on_progress)
+        server = McpServer(executor, 60)
+
+        writes = [
+            ("src/sec_zzzz.py", "x = 1\n"),
+            ("src/sec_zzzz.py", "x = 1\n"),  # duplicate content: skipped by digest
+            ("src/a.py", "x = 2\n"),
+            ("src/a.py", "x = 3\n"),
+            ("src/a.py", "x = 4\n"),
+            ("src/a.py", "x = 5\n"),
+        ]
+        stdin = io.StringIO("\n".join(
+            json.dumps({
+                "jsonrpc": "2.0",
+                "id": idx + 1,
+                "method": "tools/call",
+                "params": {"name": "write_file", "arguments": {"path": path, "content": body}},
+            })
+            for idx, (path, body) in enumerate(writes)
+        ) + "\n")
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        calls = [0]
+
+        def _failing_check(worktree, changed_paths, **kwargs):
+            calls[0] += 1
+            if calls[0] == 5:
+                raise FileNotFoundError("git missing")
+            raise RuntimeError("mcp check boom")
+
+        try:
+            with mock.patch.object(guards, "check_code_quality", side_effect=_failing_check):
+                with contextlib.redirect_stderr(stderr):
+                    server.serve(stdin, stdout)
+                    mid_lines = stderr.getvalue().splitlines()
+                    executor._finish(HarnessResult())
+        finally:
+            executor._finish(HarnessResult())
+
+        replies = [json.loads(ln) for ln in stdout.getvalue().splitlines()]
+        self.assertEqual(len(replies), len(writes))
+        for idx, ((path, body), rep) in enumerate(zip(writes, replies), start=1):
+            self.assertEqual(rep["id"], idx)
+            self.assertFalse(rep["result"]["isError"], rep)
+            self.assertEqual(rep["result"]["content"][0]["text"], f"OK: wrote {len(body)} chars to {path}")
+        self.assertNotIn("inline_quality", stdout.getvalue())
+        self.assertEqual(calls[0], 5)
+        self.assertEqual(executor._quality_checks, 0)
+
+        self.assertEqual(len(mid_lines), 3, mid_lines)
+        self.assertIn("inline_quality error=RuntimeError", mid_lines[0])
+        self.assertIn("[redacted]", mid_lines[0])
+        self.assertNotIn("zzzz", mid_lines[0])
+
+        end_lines = stderr.getvalue().splitlines()
+        self.assertEqual(len(end_lines), 4, end_lines)
+        self.assertIn("task=mcp-t1", end_lines[3])
+        self.assertIn("errors=5", end_lines[3])
+        self.assertIn("suppressed=2", end_lines[3])
+        self.assertIn("last_error=FileNotFoundError", end_lines[3])
+
+        # When on_progress IS set, errors go to on_progress and never to stderr.
+        progress_out: list[str] = []
+        stderr_with_progress = io.StringIO()
+        harness_cb = _FakeToolsHarness(
+            workdir=self.repo,
+            model="m",
+            task_id="cb-t1",
+            tracking=self.tr,
+            owns=("src",),
+            transport=Script(
+                reply(use("p1", "write_file", path="src/a.py", content="x = 9\n")),
+                reply(text("BRIEF cb-t1 | uncommitted | PASS\nDID: cb")),
+            ),
+            on_progress=progress_out.append,
+            sleep=lambda _: None,
+        )
+        with mock.patch.object(guards, "check_code_quality", side_effect=RuntimeError("cb boom")):
+            with contextlib.redirect_stderr(stderr_with_progress):
+                res_cb = harness_cb.run("cb")
+        self.assertEqual(res_cb.exit_code, 0, res_cb.final_text)
+        self.assertEqual(stderr_with_progress.getvalue(), "")
+        self.assertEqual(len([ln for ln in progress_out if "inline_quality" in ln]), 1)
 
 
 if __name__ == "__main__":
