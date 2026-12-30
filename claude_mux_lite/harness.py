@@ -83,12 +83,6 @@ INLINE_QUALITY_MAX_LINES = 4000
 INLINE_QUALITY_MAX_CHECKS = 40
 INLINE_QUALITY_MAX_FINDING_LINES = 8
 INLINE_QUALITY_MAX_FINDING_CHARS = 1200
-INLINE_QUALITY_TEST_DIRS = frozenset({"test", "tests", "__tests__", "e2e", "__mocks__", "fixtures"})
-INLINE_QUALITY_TEST_SUFFIXES = (
-    ".spec.ts", ".spec.tsx", ".spec.js", ".spec.mjs",
-    ".test.ts", ".test.tsx", ".test.js", ".test.mjs",
-    ".e2e-spec.ts", "_test.py",
-)
 COMPACT_PROMPT = (
     "Create a factual technical checkpoint of the work completed in the turns above so execution can continue "
     "cleanly after context compaction without re-reading unchanged files.\n"
@@ -167,22 +161,6 @@ def _format_fence_detail(
         suffix = "...[truncated]"
         detail = detail[: max(0, max_chars - len(suffix))] + suffix
     return detail
-
-
-def _is_inline_quality_path(rel: str) -> bool:
-    """True when `rel` is a non-git, non-test workspace path eligible for inline quality checks."""
-    try:
-        if rel in ("", ".", ".git") or rel.startswith(".git/"):
-            return False
-        parts = rel.split("/")
-        name = parts[-1]
-        return not (
-            any(part in INLINE_QUALITY_TEST_DIRS for part in parts[:-1])
-            or name.startswith("test_")
-            or name.endswith(INLINE_QUALITY_TEST_SUFFIXES)
-        )
-    except Exception:
-        return False
 
 
 def _bound_inline_quality_block(note: str, max_lines: int, max_chars: int) -> str:
@@ -2081,26 +2059,28 @@ class ToolExecutor:
         return out
 
     def _quality_target(self, raw_path: Any) -> tuple[Path, str] | None:
-        """Return (target, rel) for an owned non-test source file in the workspace, or None on any error."""
+        """Return (target, rel) for an owned non-test source file using `jbi.guards._is_test_source`, or None."""
         try:
             owns = getattr(self, "owns", ())
             if not owns or not hasattr(self, "root"):
                 return None
             target = self._resolve(raw_path)
-            candidate = Path(raw_path)
-            if not candidate.is_absolute():
-                candidate = self.root / candidate
+            candidate = self.root / Path(raw_path)
             if candidate.is_symlink() or not target.is_file():
                 return None
             if target.suffix.lower() not in INLINE_QUALITY_SUFFIXES:
                 return None
             rel = _strip_dot_slash(target.relative_to(self.root).as_posix())
-            if not _is_inline_quality_path(rel):
+            if rel in ("", ".", ".git") or rel.startswith(".git/"):
                 return None
             guard = getattr(self, "guard", None)
             if guard is not None and guard.is_read_only(rel):
                 return None
-            return (target, rel) if (_path_declared(rel, owns) or path_matches(rel, owns)) else None
+            if not (_path_declared(rel, owns) or path_matches(rel, owns)):
+                return None
+            if importlib.import_module("jbi.guards")._is_test_source(rel):
+                return None
+            return (target, rel)
         except Exception:
             return None
 

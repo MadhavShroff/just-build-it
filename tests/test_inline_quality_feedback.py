@@ -739,6 +739,73 @@ class InlineQualityFeedbackTests(unittest.TestCase):
         for helper in inline_priv:
             self.assertGreaterEqual(src_text.count(helper), 2, helper)
 
+    def test_harness_uses_single_guards_test_file_rule(self) -> None:
+        from claude_mux_lite import harness as harness_mod
+
+        bad_py = _long_py_func("dot_test_big", 199)
+        bad_ts = (
+            "export function bigSpec(total: number) {\n"
+            + "\n".join(f"  total += {i};" for i in range(200))
+            + "\n  return total;\n}\n"
+        )
+        # `.test/a.py` is classified as test by guards._is_test_source; harness must agree and burn 0 checks.
+        transport = Script(
+            reply(use("u1", "write_file", path=".test/a.py", content=bad_py)),
+            reply(text("BRIEF t1 | uncommitted | PASS\nDID: dot test")),
+        )
+        harness = _FakeToolsHarness(
+            workdir=self.repo,
+            model="m",
+            task_id="t1",
+            tracking=FakeTracking([".test", "src"]),
+            owns=(".test", "src"),
+            transport=transport,
+            sleep=lambda _: None,
+        )
+        with mock.patch.object(guards, "check_file_quality_block", wraps=guards.check_file_quality_block) as block_spy, \
+             mock.patch.object(guards, "check_code_quality", wraps=guards.check_code_quality) as quality_spy:
+            result = harness.run("edit dot test path")
+        self.assertEqual(result.exit_code, 0, result.final_text)
+        self.assertEqual(block_spy.call_count, 0)
+        self.assertEqual(quality_spy.call_count, 0)
+        self.assertEqual(harness._quality_checks, 0)
+        res1 = self._turn_results(transport, 1)[0]
+        self.assertEqual(res1["content"], f"OK: wrote {len(bad_py)} chars to .test/a.py")
+
+        # Overriding guards._is_test_source controls both harness skip and guards check_code_quality.
+        def _custom_is_test(rel: str) -> bool:
+            return rel == "src/custom_fixture.py"
+
+        transport2 = Script(
+            reply(use("u2", "write_file", path="src/custom_fixture.py", content=bad_py)),
+            reply(use("u3", "write_file", path="src/foo.spec.ts", content=bad_ts)),
+            reply(text("BRIEF t1 | uncommitted | PASS\nDID: custom rule")),
+        )
+        harness2 = _FakeToolsHarness(
+            workdir=self.repo,
+            model="m",
+            task_id="t1",
+            tracking=FakeTracking(["src"]),
+            owns=("src",),
+            transport=transport2,
+            sleep=lambda _: None,
+        )
+        with mock.patch.object(guards, "_is_test_source", side_effect=_custom_is_test), \
+             mock.patch.object(guards, "check_file_quality_block", wraps=guards.check_file_quality_block) as block_spy2:
+            result2 = harness2.run("edit with custom rule")
+        self.assertEqual(result2.exit_code, 0, result2.final_text)
+        self.assertEqual(block_spy2.call_count, 1)
+        self.assertEqual(harness2._quality_checks, 1)
+        res_skip = self._turn_results(transport2, 1)[0]
+        self.assertEqual(res_skip["content"], f"OK: wrote {len(bad_py)} chars to src/custom_fixture.py")
+        res_checked = self._turn_results(transport2, 2)[0]
+        block = self._appended_block(res_checked["content"], f"OK: wrote {len(bad_ts)} chars to src/foo.spec.ts")
+        self.assertIn("[quality:max-function-lines] src/foo.spec.ts:1:", block)
+
+        self.assertFalse(hasattr(harness_mod, "_is_inline_quality_path"))
+        self.assertFalse(hasattr(harness_mod, "INLINE_QUALITY_TEST_DIRS"))
+        self.assertFalse(hasattr(harness_mod, "INLINE_QUALITY_TEST_SUFFIXES"))
+
 
 if __name__ == "__main__":
     unittest.main()
