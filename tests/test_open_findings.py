@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 from unittest import mock
 
-from jbi import briefs, rigor, supervisor, worktrees as wt
+import jbi
+from jbi import briefs, models, rigor, supervisor, taskkey, worktrees as wt
+from jbi.store import Changes
 from tests.test_autonomous_recovery import _make_repo_with_origin, _make_supervisor
+
+FC02044_FIRST_BRIEF_SHA256 = "e834478d9d332da0a92ed6abe77d80f327c890b6ebd7cc6c4bfdf45f75e1d5bc"
+FC02044_RETRY_BRIEF_SHA256 = "c4a8146c0935b301f5dab46b8a340b45ffcae0a70afd135dfbe2a09a52d1dafb"
 
 TWO_FINDINGS = [
     "review-cascade: HIGH: F1 guard null tenantId in src/app.ts:12",
@@ -158,7 +165,8 @@ def test_ci_refusal_and_host_check_do_not_clobber_open_findings(tmp_path: Path) 
     sup, store = _make_supervisor(tmp_path, repo, [task_doc], rigor_level="high", name="ci-refuse")
     try:
         sup._task_update("T1", open_review_findings=TWO_FINDINGS)
-        ci_red = "CI red (job 9, PR #12, head abc123456789)\nFAIL e2e/login.spec.ts: 500 error"
+        # Use a refusal body without the "CI red" prefix so the test fails if _run_stage's model=None guard is deleted.
+        ci_red = "verdict RED (job 9, PR #12, head abc123456789)\nFAIL e2e/login.spec.ts: 500 error"
         impl_briefs: list[str] = []
         ci_calls = 0
 
@@ -183,6 +191,14 @@ def test_ci_refusal_and_host_check_do_not_clobber_open_findings(tmp_path: Path) 
         for item in TWO_FINDINGS:
             assert item in impl_briefs[1]
         assert "FAIL e2e/login.spec.ts: 500 error" in impl_briefs[1]
+
+        # Real host mechanical check failure (source changed with no test file) through real _parallel_gate_fanout.
+        sup._ci_refused_head = mock.Mock(return_value=None)
+        sup.run_session = _make_impl_session(sup, impl_briefs, pause_on=1)
+        sup._task_update("T1", status="ready", resume_after="acceptance")
+        sup._run_task_body("T1")
+        assert store.read("/plan/tasks/T1/open_review_findings") == TWO_FINDINGS
+        assert any("methodology-audit (host):" in line for line in (store.read("/plan/tasks/T1/findings") or []))
     finally:
         store.close()
         sup.tracking.close()
@@ -283,13 +299,14 @@ def test_long_brief_shares_budget_between_open_findings_and_stage_errors(tmp_pat
 
 
 def test_task_with_no_open_finding_gets_unchanged_brief_and_cache_key(tmp_path: Path) -> None:
-    """A task with no open finding gets the exact brief of before and a distinct cache key once findings open."""
+    """A task with no open finding matches commit fc02044's exact brief and cache key, and changes once findings open."""
     task = {"id": "T1", "title": "T1", "goal": "Fix app", "owns": ["src/app.ts"], "acceptance": "true"}
-    receipt = tmp_path / "r.txt"
+    receipt = Path("/fixed/r.txt")
     plain_first = briefs.render(task=task, role="implement", stage="implement", attempt=0, receipt=receipt)
     empty_first = briefs.render(
         task=task, role="implement", stage="implement", attempt=0, receipt=receipt, open_review_findings=[]
     )
+    assert hashlib.sha256(plain_first.encode("utf-8")).hexdigest() == FC02044_FIRST_BRIEF_SHA256
     assert empty_first == plain_first
     assert "## Open review findings" not in empty_first
     assert "## Stage error" not in empty_first
@@ -303,6 +320,7 @@ def test_task_with_no_open_finding_gets_unchanged_brief_and_cache_key(tmp_path: 
         task=task, role="implement", stage="implement", attempt=1, receipt=receipt,
         findings=err, open_review_findings=[],
     )
+    assert hashlib.sha256(plain_retry.encode("utf-8")).hexdigest() == FC02044_RETRY_BRIEF_SHA256
     assert empty_retry == plain_retry
     assert "## Findings from the last attempt" in empty_retry
     assert "## Open review findings" not in empty_retry
@@ -313,14 +331,38 @@ def test_task_with_no_open_finding_gets_unchanged_brief_and_cache_key(tmp_path: 
     sup, store = _make_supervisor(tmp_path, repo, [task_doc], rigor_level="high", name="no-open")
     try:
         impl_stage = rigor.stage("high", "implement")
+        state = store.snapshot()[1]
+        choice = models.select(
+            state, "implement", task=state["plan"]["tasks"]["T1"], attempts=0,
+            pool=sup.provider_pool, cooldowns=sup.cooldowns,
+        )
+        fc02044_payload = {
+            "v": taskkey.KEY_VERSION,
+            "jbi": jbi.__version__,
+            "goal": taskkey.normalise(task_doc["goal"]),
+            "owns": [["src/app.ts", taskkey.MISSING]],
+            "deps": [],
+            "acceptance": taskkey.normalise(task_doc["acceptance"]),
+            "retry": taskkey.normalise(" ".join(err)),
+            "rigor": "high",
+            "stage": "implement",
+            "role": "implement",
+            "provider": choice.provider,
+            "model": choice.model,
+            "tier": choice.tier,
+        }
+        fc02044_key = hashlib.sha256(
+            json.dumps(fc02044_payload, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+
         key_none = sup._taskkey("T1", impl_stage, base, err)
         sup._task_update("T1", open_review_findings=[])
         key_empty = sup._taskkey("T1", impl_stage, base, err)
         sup._task_update("T1", open_review_findings=TWO_FINDINGS)
         key_open = sup._taskkey("T1", impl_stage, base, err)
-        assert key_none is not None
-        assert key_empty == key_none
-        assert key_open != key_none
+        assert key_none == fc02044_key
+        assert key_empty == fc02044_key
+        assert key_open != fc02044_key
     finally:
         store.close()
         sup.tracking.close()
@@ -811,3 +853,85 @@ def test_taskkey_separates_open_review_findings_from_stage_errors_and_strips_whi
     finally:
         store.close()
         sup.tracking.close()
+
+
+def test_all_four_merge_clear_paths_clear_open_review_findings(tmp_path: Path) -> None:
+    """Every merge completion and merged-state reconciliation path clears open_review_findings."""
+    task_doc = {"id": "T1", "title": "T1", "goal": "Fix app", "deps": [], "owns": ["src/**"], "acceptance": "true"}
+
+    def _seed_merged(sub_name: str):
+        sub = tmp_path / sub_name
+        sub.mkdir()
+        _origin, repo, base = _make_repo_with_origin(sub, branch="develop")
+        sup, store = _make_supervisor(sub, repo, [task_doc], rigor_level="high", name=sub_name)
+        tree = wt.create_worktree(repo, "T1", "develop", sup.run_dir / "worktrees")
+        (tree / "src").mkdir(parents=True, exist_ok=True)
+        (tree / "src" / "app.ts").write_text("export const v = 1;\n", encoding="utf-8")
+        head = wt.commit_all(tree, "impl commit")
+        assert head
+        return sup, store, tree, base, head
+
+    # 1. _run_task_body reconciliation when tracking already marks the task merged.
+    sup1, store1, tree1, base1, head1 = _seed_merged("reconcile-body")
+    try:
+        sup1.tracking.create_task(
+            task_id="T1", title="T1", goal="Fix app", owns=["src/**"],
+            branch="jbi/T1", worktree=tree1, base_commit=base1,
+        )
+        sup1.tracking.record_ci(
+            "T1", pr_number=12, head_sha=head1, base_commit=base1,
+            state="green", service_reply={"job": "j-1"}, green_run="run-1",
+        )
+        sup1.tracking.record_merge("T1", pr_number=12, head_sha=head1, squash_sha=head1, green_run="run-1")
+        sup1._task_update("T1", status="ready", open_review_findings=TWO_FINDINGS)
+        sup1._run_task_body("T1")
+        assert store1.read("/plan/tasks/T1/status") == "merged"
+        assert store1.read("/plan/tasks/T1/open_review_findings") == []
+    finally:
+        store1.close()
+        sup1.tracking.close()
+
+    # 2. _merge dry-run completion.
+    sup2, store2, tree2, _base2, head2 = _seed_merged("merge-dry-run")
+    try:
+        store2.commit("config.dry", Changes().set("config", "dry_run", True), {})
+        sup2._task_update("T1", status="verifying", commit=head2, open_review_findings=TWO_FINDINGS)
+        assert sup2._merge("T1", "high", tree2) is True
+        assert store2.read("/plan/tasks/T1/status") == "merged"
+        assert store2.read("/plan/tasks/T1/dry_run") is True
+        assert store2.read("/plan/tasks/T1/open_review_findings") == []
+    finally:
+        store2.close()
+        sup2.tracking.close()
+
+    # 3. _merged verified merge landing.
+    sup3, store3, tree3, _base3, head3 = _seed_merged("merged-direct")
+    try:
+        sup3._task_update("T1", status="merging", open_review_findings=TWO_FINDINGS)
+        sup3._merged(supervisor.MergeJob("T1", "jbi/T1", "high", tree3), head3)
+        assert store3.read("/plan/tasks/T1/status") == "merged"
+        assert store3.read("/plan/tasks/T1/commit") == head3
+        assert store3.read("/plan/tasks/T1/open_review_findings") == []
+    finally:
+        store3.close()
+        sup3.tracking.close()
+
+    # 4. ci_notice reconciliation when tracking already marks the task merged.
+    sup4, store4, tree4, base4, head4 = _seed_merged("ci-notice-merged")
+    try:
+        sup4.tracking.create_task(
+            task_id="T1", title="T1", goal="Fix app", owns=["src/**"],
+            branch="jbi/T1", worktree=tree4, base_commit=base4,
+        )
+        sup4.tracking.record_ci(
+            "T1", pr_number=14, head_sha=head4, base_commit=base4,
+            state="green", service_reply={"job": "j-2"}, green_run="run-2",
+        )
+        sup4.tracking.record_merge("T1", pr_number=14, head_sha=head4, squash_sha=head4, green_run="run-2")
+        sup4._task_update("T1", status="merging", open_review_findings=TWO_FINDINGS)
+        sup4.ci_notice("T1", {"merge_sha": head4})
+        assert store4.read("/plan/tasks/T1/status") == "merged"
+        assert store4.read("/plan/tasks/T1/open_review_findings") == []
+    finally:
+        store4.close()
+        sup4.tracking.close()
