@@ -1,0 +1,103 @@
+"""A patch diff through `wt.git` must work (2026-12-30).
+
+Each host Git call sets `-c diff.external=` without `--no-ext-diff`. Git then tries to run an external diff
+tool with an empty name, exits 128 and prints no patch. `guards._git_changed_line_numbers` read that as
+"no changed line", so each quality rule of a tracked file was dropped before it reached the agent.
+"""
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t.invalid", *args],
+        capture_output=True, text=True, check=True,
+    )
+    return proc.stdout
+
+
+class GitDiffChangedLinesTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="jbi-gitdiff-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        self.repo = tmp
+        _git(tmp, "init", "-q", "-b", "main")
+        (tmp / "app.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+        _git(tmp, "add", "app.py")
+        _git(tmp, "commit", "-q", "-m", "base")
+
+    def _edit(self, text: str) -> None:
+        (self.repo / "app.py").write_text(text, encoding="utf-8")
+
+    def test_patch_diff_of_an_uncommitted_edit_exits_zero(self) -> None:
+        from jbi import worktrees as wt
+
+        self._edit("def f():\n    return 2\n")
+        out = wt.git(self.repo, "diff", "-U0", "HEAD", "--", "app.py")      # check=True: a exit 128 raises
+        self.assertIn("+    return 2", out)
+
+    def test_guards_see_the_changed_lines_of_a_tracked_file(self) -> None:
+        from jbi import guards
+
+        self._edit("async def f(xs):\n    for x in xs:\n        await x\n")
+        self.assertEqual(guards._git_changed_line_numbers(self.repo, "app.py"), {1, 2, 3})
+
+    def test_quality_rule_fires_for_an_edit_in_a_tracked_file(self) -> None:
+        from jbi import guards
+
+        self._edit("async def f(xs):\n    for x in xs:\n        await x\n")
+        findings = guards.check_code_quality(self.repo, ["app.py"])
+        self.assertEqual(findings, ["app.py:3: await inside loop without 'sequential-ok:' comment"])
+
+    def test_a_rule_outside_the_changed_lines_stays_silent(self) -> None:
+        from jbi import guards
+
+        self._edit("async def f(xs):\n    for x in xs:\n        await x\n")
+        _git(self.repo, "add", "app.py")
+        _git(self.repo, "commit", "-q", "-m", "await")
+        self._edit("def g():\n    return 0\n")
+        self.assertEqual(guards.check_code_quality(self.repo, ["app.py"]), [])
+
+    def test_an_external_diff_setting_of_the_repository_never_runs(self) -> None:
+        from jbi import worktrees as wt
+
+        self._edit("def f():\n    return 2\n")
+        _git(self.repo, "config", "diff.external", "/bin/false")
+        try:
+            out = wt.git(self.repo, "diff", "-U0", "HEAD", "--", "app.py")
+        finally:
+            _git(self.repo, "config", "--unset", "diff.external")
+        self.assertIn("+    return 2", out)
+
+    def test_name_only_and_numstat_keep_their_output(self) -> None:
+        from jbi import worktrees as wt
+
+        (self.repo / "new.txt").write_text("x\n", encoding="utf-8")
+        _git(self.repo, "add", "new.txt")
+        self._edit("def f():\n    return 2\n")
+        self.assertEqual(wt.git(self.repo, "diff", "--name-only", "HEAD"), "app.py\nnew.txt")
+        self.assertEqual(wt.git(self.repo, "diff", "--numstat", "HEAD"), "1\t1\tapp.py\n1\t0\tnew.txt")
+
+    def test_pinned_git_diff_carries_no_ext_diff(self) -> None:
+        from jbi import worktrees as wt
+
+        seen: list[list[str]] = []
+        real = wt._run_git
+
+        def capture(argv: list[str], env: dict) -> subprocess.CompletedProcess:
+            seen.append(list(argv))
+            return real(argv, env)
+
+        wt._run_git = capture
+        self.addCleanup(setattr, wt, "_run_git", real)
+        self._edit("def f():\n    return 2\n")
+        (self.repo / ".git").mkdir(exist_ok=True)
+        wt.trusted_git(self.repo / ".git", self.repo / ".git", self.repo, "diff", "-U0", "HEAD", "--", "app.py")
+        self.assertIn("--no-ext-diff", seen[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
