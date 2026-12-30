@@ -382,35 +382,43 @@ def _apply_gate_outcomes(
     return _read_open_review_findings(updated)
 
 
+_DIAGNOSIS_OPEN_BUDGET = 40
+
+
 def _diagnosis_findings(
     findings: list[str],
     open_review_findings: Mapping[str, Iterable[str]] | None,
 ) -> list[str]:
-    """Combine stop findings and open review findings inside the diagnosis brief budget.
+    """Combine stop findings and per-gate open review findings inside the diagnosis brief budget.
 
-    Reserve space so up to 40 distinct open review finding lines stay within the 99
-    non-blank lines after `Stop reason:` (matching the 100-item and 160-line limits in
-    `briefs.render`). Returns `findings` unchanged when no open review finding exists.
+    Reserve up to 40 lines for open review findings in fixed gate order with per-gate
+    budgets, keeping repeated detail lines intact across gates and stage errors, within
+    the 99 non-blank lines after `Stop reason:` (matching `briefs.render`'s 100-item
+    limit). Returns `findings` unchanged when no open review finding exists.
     """
     ordered_open = briefs.ordered_open_review_gates(open_review_findings)
     if not ordered_open:
         return findings
-    raw_open: list[str] = []
-    for gate, lines in ordered_open:
-        raw_open.append(f"{gate}: {lines[0]}")
-        raw_open.extend(lines[1:])
-    review_lines = list(dict.fromkeys(raw_open))[:40]
+    needs = [len(lines) for _gate, lines in ordered_open]
+    allocs = briefs.allocate_gate_budgets(needs, _DIAGNOSIS_OPEN_BUDGET)
+    review_lines: list[str] = []
+    for (gate, lines), alloc in zip(ordered_open, allocs):
+        if alloc <= 0:
+            continue
+        if alloc >= len(lines):
+            review_lines.append(f"{gate}: {lines[0]}")
+            review_lines.extend(lines[1:])
+        elif alloc == 1:
+            review_lines.append(f"{gate}: {lines[0]}")
+        else:
+            kept = alloc - 1
+            review_lines.append(f"{gate}: {lines[0]}")
+            review_lines.extend(lines[1:kept])
+            cut = len(lines) - kept
+            review_lines.append(f"{gate}: ... ({cut} more finding lines left out)")
     flat_findings = [ln.strip() for item in findings for ln in str(item).splitlines() if ln.strip()]
-    if len(flat_findings) <= 99 and all(ln in flat_findings for ln in review_lines):
-        return flat_findings
-    keep = max(1, 99 - (len(review_lines) + 1))
-    missing_open = [ln for ln in review_lines if ln not in set(flat_findings[:keep])]
-    if not missing_open:
-        return flat_findings[:99]
-    extra_keep = max(1, 99 - (len(missing_open) + 1))
-    missing_set = set(missing_open)
-    kept_head = [ln for ln in flat_findings if ln not in missing_set][:extra_keep]
-    return [*kept_head, "Open review findings:", *missing_open]
+    keep = max(0, 99 - (len(review_lines) + 1))
+    return [*flat_findings[:keep], "Open review findings:", *review_lines]
 
 
 def _clip_middle(text: str) -> str:

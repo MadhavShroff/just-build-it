@@ -1388,3 +1388,73 @@ def test_folded_methodology_clears_prior_tier2_finding_when_review_completes_and
     finally:
         store.close()
         sup.tracking.close()
+
+
+def test_diagnosis_findings_keeps_duplicate_detail_lines_and_per_gate_budgets(tmp_path: Path) -> None:
+    """Finding 6: _diagnosis_findings keeps repeated detail lines across gates and stage errors and budgets per gate."""
+    shared_detail = "missing null check"
+    open_shared = {
+        rigor.SECURITY_STAGE: ["HIGH: src/audit.ts:44", shared_detail],
+        rigor.REVIEW_CASCADE_STAGE: ["HIGH: src/auth.ts:12", shared_detail],
+    }
+    stage_err = [shared_detail, "exit 1"]
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    task_doc = {"id": "T1", "title": "T1", "goal": "Fix", "deps": [], "owns": ["src/**"], "acceptance": "true"}
+    sup, store = _make_supervisor(tmp_path, repo, [task_doc], rigor_level="high", name="diag-dup-detail")
+    try:
+        tree = wt.create_worktree(repo, "T1", "develop", sup.run_dir / "worktrees")
+        sup._run_registry_tests = mock.Mock(return_value=(True, []))
+
+        seen: list[list[str]] = []
+        sup._task_update(
+            "T1",
+            findings=stage_err,
+            open_review_findings=open_shared,
+            diagnosis={"due": True, "count": 0, "reason": "8 failed attempts"},
+        )
+        sup._agent_stage = lambda doc, stage, worktree, f, **kw: (
+            seen.append(list(f)) or (True, "ACTION: fix\nGUIDANCE: fix both null checks", "m")
+        )
+        sup._diagnose("T1", {**store.read("/plan/tasks/T1"), "id": "T1"}, tree)
+
+        assert seen and len(seen[0]) <= 100
+        open_idx = seen[0].index("Open review findings:")
+        open_tail = seen[0][open_idx + 1:]
+        assert open_tail == [
+            "review-cascade: HIGH: src/auth.ts:12",
+            shared_detail,
+            "security: HIGH: src/audit.ts:44",
+            shared_detail,
+        ]
+        diag_brief = briefs.render(
+            task=store.read("/plan/tasks/T1"),
+            role="review",
+            stage="diagnosis",
+            attempt=3,
+            receipt=tmp_path / "diag-dup-receipt.txt",
+            findings=seen[0],
+        )
+        assert diag_brief.count(f"- {shared_detail}") == 3
+
+        # Per-gate budget: a 50-line gate cannot push a 2-line sibling gate out of diagnosis.
+        seen_budget: list[list[str]] = []
+        sup._task_update(
+            "T1",
+            findings=[f"CI line {i}" for i in range(80)],
+            open_review_findings={
+                rigor.REVIEW_CASCADE_STAGE: [f"HIGH: rev-{i}" for i in range(50)],
+                rigor.SECURITY_STAGE: ["HIGH: sec-0", "detail sec-0"],
+            },
+            diagnosis={"due": True, "count": 0, "reason": "8 failed attempts"},
+        )
+        sup._agent_stage = lambda doc, stage, worktree, f, **kw: (
+            seen_budget.append(list(f)) or (True, "ACTION: fix\nGUIDANCE: fix both gates", "m")
+        )
+        sup._diagnose("T1", {**store.read("/plan/tasks/T1"), "id": "T1"}, tree)
+        assert seen_budget and len(seen_budget[0]) <= 100
+        assert "security: HIGH: sec-0" in seen_budget[0]
+        assert "detail sec-0" in seen_budget[0]
+        assert any("more finding lines left out" in ln for ln in seen_budget[0])
+    finally:
+        store.close()
+        sup.tracking.close()
