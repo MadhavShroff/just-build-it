@@ -178,6 +178,27 @@ class GitDiffChangedLinesTest(unittest.TestCase):
         self.assertIn("### Diff\n", block)
         self.assertIn("+    return 2", block)
 
+    def test_host_git_argv_patch_diff_works_and_ignores_external_diff_and_textconv(self) -> None:
+        from claude_mux_lite.harness import host_git_argv, host_git_env
+
+        self._edit("def f():\n    return 2\n")
+        _git(self.repo, "config", "diff.external", "/bin/false")
+        _git(self.repo, "config", "diff.pad.textconv", 'sh -c "echo HEADER; cat \\"$1\\"" --')
+        (self.repo / ".git" / "info" / "attributes").write_text("*.py diff=pad\n", encoding="utf-8")
+        proc = subprocess.run(
+            host_git_argv("diff", "-U0", "HEAD", "--", "app.py", work_tree=self.repo),
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, env=host_git_env(),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("@@ -2 +2 @@", proc.stdout)
+        self.assertIn("+    return 2", proc.stdout)
+
+        status = subprocess.run(
+            host_git_argv("status", "--porcelain", work_tree=self.repo),
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, env=host_git_env(),
+        )
+        self.assertEqual(status.returncode, 0, status.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

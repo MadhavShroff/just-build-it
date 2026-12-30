@@ -755,12 +755,35 @@ def _token_text(command: str) -> str:
 
 SAFE_GIT = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "diff.external=")
 DISCOVERY_GIT = ("--no-optional-locks", "-c", "protocol.file.allow=never")
+_GIT_GLOBAL_VALUE_FLAGS = frozenset({
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source",
+})
+
+
+def _safe_diff_args(args: tuple[str, ...]) -> tuple[str, ...]:
+    """Give each `git diff` the flags `--no-ext-diff` and `--no-textconv`.
+
+    `SAFE_GIT` sets `-c diff.external=`. Without `--no-ext-diff` on `diff`, Git tries to run an
+    empty external diff tool and exits 128 on patch diffs. `--no-textconv` disables textconv
+    filters (including `.git/info/attributes`). Only options before `--` are inspected."""
+    idx = 0
+    while idx < len(args) and args[idx].startswith("-") and args[idx] != "--":
+        idx += 2 if args[idx] in _GIT_GLOBAL_VALUE_FLAGS else 1
+    if idx >= len(args) or args[idx] != "diff":
+        return args
+    tail = args[idx + 1:]
+    opts = tail[:tail.index("--")] if "--" in tail else tail
+    extra = tuple(f for f in ("--no-ext-diff", "--no-textconv") if f not in opts)
+    if not extra:
+        return args
+    return (*args[:idx + 1], *extra, *tail)
 
 
 def host_git_argv(*args: str, work_tree: Path | str | None = None, git_dir: Path | str | None = None,
                   discovery: bool = True) -> list[str]:
     """Build a Git argument list for fixed host code.
 
+    Adds `--no-ext-diff` and `--no-textconv` to `diff` calls because `SAFE_GIT` sets `-c diff.external=`.
     The caller must authorize writes and pin storage before an agent can edit the worktree."""
     argv = ["git", *SAFE_GIT,
             "--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904",
@@ -774,7 +797,7 @@ def host_git_argv(*args: str, work_tree: Path | str | None = None, git_dir: Path
             argv += [f"--work-tree={work_tree}"]
     elif work_tree is not None:
         argv += ["-C", str(work_tree)]
-    return argv + list(args)
+    return argv + list(_safe_diff_args(args))
 
 
 def _augment_user_path(raw_path: str, home: str) -> str:
