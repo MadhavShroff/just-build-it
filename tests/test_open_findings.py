@@ -1209,12 +1209,14 @@ def test_task_with_no_open_finding_emits_no_extra_merge_or_stage_writes(tmp_path
             seen_brief_kwargs.append(dict(kwargs))
             return orig_write(*args, **kwargs)
 
-        sup.run_session = lambda task, role, cmd, cwd, provider, model, attempt, **kw: (
+        def fake_session(task, role, cmd, cwd, provider, model, attempt, **kw):
             briefs.receipt_path(sup.run_dir, task, role, attempt).write_text(
                 f"BRIEF {task} | uncommitted | PASS\n", encoding="utf-8"
             )
-            or type("S", (), {"status": {"exit_code": 0, "reason": None}})()
-        )
+            return type("S", (), {"status": {"exit_code": 0, "reason": None}})()
+
+        assert sup._acquire_task_lease_or_wait("T1", tree) is True
+        sup.run_session = fake_session
         with mock.patch.object(briefs, "write", side_effect=spy_write):
             sup._agent_stage_with_choice(
                 store.read("/plan/tasks/T1"),
