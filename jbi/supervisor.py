@@ -4853,6 +4853,12 @@ class Supervisor:
             if total_dispatches > max_dispatches:
                 cap_attempts = int(cur_doc_cap.get("attempts", 0) or 0)
                 cap_findings = _summarize_findings(detail)
+                next_open = _compute_failed_open_review_findings(
+                    cur_doc_cap, stage, level, detail, model,
+                    gate_verdicts=gate_verdicts, gate_res=gate_res,
+                )
+                if next_open != list(cur_doc_cap.get("open_review_findings") or []):
+                    self._task_update(tid, open_review_findings=next_open)
                 self.store.log(
                     "task",
                     f"{tid}: hard dispatch cap exceeded ({total_dispatches} > {max_dispatches}); escalating to request",

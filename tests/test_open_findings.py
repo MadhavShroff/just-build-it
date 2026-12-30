@@ -593,3 +593,84 @@ def test_diagnosis_findings_strips_blank_lines_so_open_findings_stay_in_brief(tm
     finally:
         store.close()
         sup.tracking.close()
+
+
+def test_dispatch_cap_updates_open_review_findings_before_diagnosis(tmp_path: Path) -> None:
+    """When total_dispatches exceeds MAX_TOTAL_DISPATCHES on a failed review, open_review_findings updates before diagnosis."""
+    f1_cascade = "review-cascade: HIGH: F1 stale finding from round 1"
+    f2_raw = "HIGH: F2 latest finding from round 2"
+    f2_cascade = f"review-cascade: {f2_raw}"
+
+    for rigor_level, prior_open, expected_open in (
+        ("high", [f1_cascade], [f2_cascade]),
+        ("fast", ["HIGH: F1 stale finding from round 1"], [f2_raw]),
+    ):
+        sub_tmp = tmp_path / rigor_level
+        sub_tmp.mkdir()
+        _origin, repo, _base = _make_repo_with_origin(sub_tmp, branch="develop")
+        task_doc = {"id": "T1", "title": "T1", "goal": "Fix app", "deps": [], "owns": ["src/**"], "acceptance": "true"}
+        sup, store = _make_supervisor(sub_tmp, repo, [task_doc], rigor_level=rigor_level, name=f"cap-{rigor_level}")
+        try:
+            impl_briefs: list[str] = []
+            diag_briefs: list[str] = []
+            orig_agent_stage = sup._agent_stage
+
+            def fake_agent_stage(task, stage, worktree, findings, _orig=orig_agent_stage, **kw):
+                if stage.role == "implement" or stage == rigor.DIAGNOSIS:
+                    return _orig(task, stage, worktree, findings, **kw)
+                if stage.name in (rigor.REVIEW_CASCADE_STAGE, "review-1"):
+                    return False, f2_raw, "m-rev"
+                return True, "ok", "m-other"
+
+            rev = 0
+
+            def fake_run_session(task, stage_name, cmd, cwd, provider, model, attempt, **kw):
+                nonlocal rev
+                brief_file = briefs.brief_path(sup.run_dir, task, stage_name, attempt)
+                receipt_file = briefs.receipt_path(sup.run_dir, task, stage_name, attempt)
+                if stage_name == rigor.DIAGNOSIS.name:
+                    diag_briefs.append(brief_file.read_text(encoding="utf-8"))
+                    receipt_file.write_text(
+                        f"BRIEF {task} | uncommitted | PASS\nACTION: fix\nGUIDANCE: fix F2\n",
+                        encoding="utf-8",
+                    )
+                    return type("S", (), {"status": {"exit_code": 0, "reason": None}})()
+                rev += 1
+                impl_briefs.append(brief_file.read_text(encoding="utf-8"))
+                target = Path(cwd) / "src" / "app.ts"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(f"export const rev = {rev};\n", encoding="utf-8")
+                spec = Path(cwd) / "src" / "app.spec.ts"
+                spec.write_text(f"export const specRev = {rev};\n", encoding="utf-8")
+                receipt_file.write_text(f"BRIEF {task} | uncommitted | PASS\nDID: rev {rev}\n", encoding="utf-8")
+                if rev == 2:
+                    sup._task_update(task, status="paused")
+                return type("S", (), {"status": {"exit_code": 0, "reason": None}})()
+
+            sup.run_session = fake_run_session
+            sup._agent_stage = fake_agent_stage
+            sup._run_acceptance_command = mock.Mock(return_value=(True, "exit 0"))
+            sup._run_registry_tests = mock.Mock(return_value=(True, []))
+            sup._sync_with_origin_base = mock.Mock(return_value=(True, []))
+            sup._review_blocked = mock.Mock(return_value=None)
+            sup._task_dispatch_count = mock.Mock(return_value=rigor.MAX_TOTAL_DISPATCHES + 1)
+            sup._task_update("T1", open_review_findings=prior_open)
+
+            # Dispatch 26 review fails with F2 -> queues diagnosis with open_review_findings updated to F2.
+            sup._run_task_body("T1")
+            assert (store.read("/plan/tasks/T1/diagnosis") or {}).get("due") is True
+            assert store.read("/plan/tasks/T1/open_review_findings") == expected_open
+
+            # Diagnosis runs and reads F2 (not stale F1), then next retry attempt brief names F2 only.
+            sup._run_task_body("T1")
+            sup._task_dispatch_count = mock.Mock(return_value=1)
+            sup._run_task_body("T1")
+            assert len(diag_briefs) == 1
+            assert expected_open[0] in diag_briefs[0]
+            assert prior_open[0] not in diag_briefs[0]
+            assert len(impl_briefs) >= 2
+            assert expected_open[0] in impl_briefs[-1]
+            assert prior_open[0] not in impl_briefs[-1]
+        finally:
+            store.close()
+            sup.tracking.close()
