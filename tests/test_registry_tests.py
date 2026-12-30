@@ -189,6 +189,7 @@ class RegistryTests(RunFixture):
 
     def test_a_known_red_gives_the_task_the_file_that_repairs_it(self):
         sup, tree = self.start(other="red")
+        sup._task_update("a", owns=[BACKEND + "/src/x.ts"])
         path = BACKEND + "/src/stores.ts"
         listing = self.repo / ".jbi/registry-tests.json"
         doc = json.loads(listing.read_text())

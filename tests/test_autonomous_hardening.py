@@ -605,15 +605,39 @@ class LeaseAutoWidenAndSiblingWaitTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text("// stub\n", encoding="utf-8")
 
-        detail = "Blocked by lease scope or FAIL on:\n" + "\n".join(f"  FAIL {p}" for p in files)
-        extracted = supervisor._extract_widenable_paths(detail, self.repo, ["src/owned.ts"], repo=self.repo)
+        local_detail = "Blocked by lease scope or FAIL on:\n" + "\n".join(
+            f"  FAIL {p}" for p in (*files[:4], *files[8:])
+        )
+        local_extracted = supervisor._extract_widenable_paths(
+            local_detail,
+            self.repo,
+            ["src/feature/owned.ts", "test/owned.spec.ts"],
+            repo=self.repo,
+        )
         self.assertEqual(
-            set(extracted),
+            set(local_extracted),
             {
                 "src/feature/__tests__/helper.ts",
                 "src/feature/service.spec.ts",
                 "src/feature/util.test.ts",
                 "test/auth.e2e-spec.ts",
+            },
+        )
+        backend_detail = "Blocked by lease scope or FAIL on:\n" + "\n".join(
+            f"  FAIL {p}" for p in (*files[4:8], *files[8:])
+        )
+        backend_extracted = supervisor._extract_widenable_paths(
+            backend_detail,
+            self.repo,
+            [
+                "tangram-backend/nest-backend/scripts/owned.mjs",
+                "tangram-backend/nest-backend/src/projects/owned.ts",
+            ],
+            repo=self.repo,
+        )
+        self.assertEqual(
+            set(backend_extracted),
+            {
                 "tangram-backend/nest-backend/scripts/e01-census.mjs",
                 "tangram-backend/nest-backend/src/projects/storage/index.ts",
                 "tangram-backend/nest-backend/src/mikro-orm.config.ts",
@@ -628,7 +652,8 @@ class LeaseAutoWidenAndSiblingWaitTests(unittest.TestCase):
             ".claude/settings.json",
             "tangram-backend/.env.test",
         ):
-            self.assertNotIn(forbidden, extracted)
+            self.assertNotIn(forbidden, local_extracted)
+            self.assertNotIn(forbidden, backend_extracted)
 
         # Explicit LEASE GAP / [BLOCKED][LEASE] lines widen non-protected existing callers + *.module.ts,
         # while still blocking protected infra and package.json/yarn.lock.
@@ -640,7 +665,12 @@ class LeaseAutoWidenAndSiblingWaitTests(unittest.TestCase):
             "FAIL src/auth/auth.module.ts\n"
             "- [BLOCKED][LEASE] lease excludes src/feature/prod-impl.ts and (tangram-ui/app/(app)/layout.tsx) and package.json."
         )
-        gap_extracted = supervisor._extract_widenable_paths(gap_detail, self.repo, ["src/owned.ts"], repo=self.repo)
+        gap_extracted = supervisor._extract_widenable_paths(
+            gap_detail,
+            self.repo,
+            ["src/auth/owned.ts", "src/feature/owned.ts", "tangram-ui/app/(app)/owned.tsx"],
+            repo=self.repo,
+        )
         self.assertEqual(
             set(gap_extracted),
             {"src/auth/auth.module.ts", "src/feature/prod-impl.ts", "tangram-ui/app/(app)/layout.tsx"},
@@ -660,7 +690,12 @@ class LeaseAutoWidenAndSiblingWaitTests(unittest.TestCase):
             "MISSING_LEASE: nonexistent-folder/fake.p02-rows.ts and src/native-chart/package.json\n"
             "Verified: launch-d07.b2.spec.ts and native-chart.module.ts were checked in prose.\n"
         )
-        new_extracted = supervisor._extract_widenable_paths(new_file_detail, self.repo, ["src/owned.ts"], repo=self.repo)
+        new_extracted = supervisor._extract_widenable_paths(
+            new_file_detail,
+            self.repo,
+            ["src/native-chart/owned.ts", "tangram-ui/e2e/a01/owned.spec.ts"],
+            repo=self.repo,
+        )
         self.assertEqual(
             set(new_extracted),
             {

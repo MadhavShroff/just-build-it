@@ -1017,6 +1017,242 @@ def _passed_suites(text: str) -> tuple[str, ...]:
     return tuple({path.removeprefix("./") for verdict, path in rows if verdict == "PASS" and path not in failed})
 
 
+AUTO_WIDEN_MAX_PATHS = 6
+AUTO_WIDEN_MAX_LINES = 2500
+_TEST_DIR_SEGS = frozenset({"test", "tests", "e2e", "__tests__", "__mocks__"})
+_SRC_ROOT_SEGS = frozenset({"src", "app", "lib"})
+_EXTENSIONLESS_FILENAMES = frozenset({
+    "Makefile", "Dockerfile", "Jenkinsfile", "Procfile", "Gemfile", "Rakefile",
+    "ci-tier2-paths", "CODEOWNERS", "LICENSE", "README",
+})
+
+
+def _file_exceeds_line_limit(worktree: Path, norm: str, max_lines: int) -> bool:
+    """True when `worktree / norm` is an existing regular file with more than `max_lines` lines."""
+    if max_lines <= 0:
+        return False
+    target = Path(worktree).resolve() / norm
+    try:
+        if target.is_symlink() or not target.is_file():
+            return False
+        lines = 0
+        with target.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                lines += chunk.count(b"\n")
+                if lines > max_lines:
+                    return True
+        if lines == max_lines and target.stat().st_size > 0:
+            with target.open("rb") as fh:
+                fh.seek(-1, os.SEEK_END)
+                if fh.read(1) != b"\n":
+                    return True
+        return lines > max_lines
+    except OSError:
+        return False
+
+
+def _path_module_scope(path: str, worktree: Path | None = None) -> tuple[str, str | None]:
+    """Return `(package_root, module_root)` for a repo-relative path.
+
+    Normalized directory owns keep their trailing directory segment. Direct child files of
+    `<pkg>/src` (such as `src/mikro-orm.config.ts`) receive `<pkg>/src/.` so they do not match
+    submodules under `<pkg>/src/*`. Paths under `<pkg>/test` receive a concrete test scope so a
+    `test/` own never disables cross-module limits across `<pkg>/src/*`.
+    """
+    raw_text = str(path or "").strip().replace("\\", "/")
+    clean = wt._strip_dot_slash(raw_text).rstrip("/")
+    if not clean:
+        return "", None
+    raw_parts = [p for p in clean.split("/") if p]
+    had_glob = False
+    while raw_parts and any(ch in raw_parts[-1] for ch in "*?["):
+        raw_parts.pop()
+        had_glob = True
+    if not raw_parts:
+        return "", None
+    is_dir = raw_text.endswith("/") or had_glob
+    if not is_dir:
+        last = raw_parts[-1]
+        if worktree is not None:
+            target = Path(worktree) / clean
+            if target.is_dir():
+                is_dir = True
+            elif target.is_file():
+                is_dir = False
+            else:
+                is_dir = "." not in last and last not in _EXTENSIONLESS_FILENAMES and not last.endswith("-paths")
+        else:
+            is_dir = "." not in last and last not in _EXTENSIONLESS_FILENAMES and not last.endswith("-paths")
+    dirs = raw_parts if is_dir else raw_parts[:-1]
+    if not dirs:
+        return "", None
+    for idx, seg in enumerate(dirs):
+        if seg in _SRC_ROOT_SEGS:
+            pkg = "/".join(dirs[:idx])
+            rest = dirs[idx + 1:]
+            if not rest:
+                if not is_dir:
+                    return pkg, "/".join([*dirs[:idx + 1], "."])
+                return pkg, "/".join(dirs[:idx + 1])
+            if rest[0] in _TEST_DIR_SEGS:
+                return pkg, "/".join([*dirs[:idx + 1], "."])
+            if rest[0] == "modules":
+                if len(rest) >= 2 and rest[1] not in _TEST_DIR_SEGS:
+                    return pkg, "/".join([*dirs[:idx + 1], "modules", rest[1]])
+                if not is_dir:
+                    return pkg, "/".join([*dirs[:idx + 1], "modules", "."])
+                return pkg, "/".join([*dirs[:idx + 1], "modules"])
+            if seg == "app" and rest[0].startswith("(") and rest[0].endswith(")"):
+                if len(rest) >= 2 and rest[1] not in _TEST_DIR_SEGS:
+                    return pkg, "/".join([*dirs[:idx + 1], rest[0], rest[1]])
+                if not is_dir:
+                    return pkg, "/".join([*dirs[:idx + 1], rest[0], "."])
+                return pkg, "/".join([*dirs[:idx + 1], rest[0]])
+            return pkg, "/".join([*dirs[:idx + 1], rest[0]])
+    for idx, seg in enumerate(dirs):
+        if seg in _TEST_DIR_SEGS:
+            pkg = "/".join(dirs[:idx])
+            rest = dirs[idx + 1:]
+            if rest and rest[0] != ".out":
+                return pkg, "/".join([*dirs[:idx + 1], rest[0]])
+            if not is_dir:
+                return pkg, "/".join([*dirs[:idx + 1], "."])
+            return pkg, "/".join(dirs[:idx + 1])
+    return dirs[0], ("/".join(dirs[:2]) if len(dirs) >= 2 else dirs[0])
+
+
+def _is_cross_module(
+    candidate: str,
+    current_owns: Iterable[str],
+    *,
+    worktree: Path | None = None,
+) -> bool:
+    """True when `candidate` sits in a different package or module from every path in `current_owns`."""
+    if candidate in SAFE_WIDENABLE_EXACT or _is_shared_registry_path(candidate):
+        return False
+    raw_owns = [str(p).strip() for p in current_owns if isinstance(p, str) and str(p).strip()]
+    non_pin_owns = [
+        p for p in raw_owns
+        if p not in SAFE_WIDENABLE_EXACT and not _is_shared_registry_path(p)
+    ]
+    effective_owns = non_pin_owns or raw_owns
+    own_scopes = [_path_module_scope(p, worktree=worktree) for p in effective_owns]
+    bounded = [(pkg, mod) for pkg, mod in own_scopes if pkg or mod]
+    if not bounded:
+        return False
+    cand_pkg, cand_mod = _path_module_scope(candidate, worktree=worktree)
+    if not cand_pkg and not cand_mod:
+        return False
+    cand_clean = wt._strip_dot_slash(str(candidate or "").strip().replace("\\", "/"))
+    cand_is_evidence_out = ".out" in Path(cand_clean).parts and cand_clean.endswith("/**")
+    all_root_tests_glob = bool(effective_owns) and all(
+        wt._strip_dot_slash(p.replace("\\", "/")) in ("tests/**", "test/**")
+        for p in effective_owns
+    )
+    if all_root_tests_glob and cand_pkg == "" and cand_mod in ("src/.", "app/.", "lib/."):
+        return False
+    for own_pkg, own_mod in bounded:
+        if own_pkg != cand_pkg:
+            continue
+        if cand_is_evidence_out:
+            return False
+        if own_mod is None or cand_mod is None:
+            continue
+        if own_mod == cand_mod or cand_mod.startswith(own_mod + "/"):
+            return False
+    return True
+
+
+def _format_widen_refusals(paths: Iterable[str], reasons: dict[str, str] | None = None) -> str:
+    """Format refused paths together with the widening rule that refused each path."""
+    reason_map = reasons or {}
+    parts: list[str] = []
+    for path in list(paths)[:6]:
+        rule = reason_map.get(path)
+        parts.append(f"{path} ({rule})" if rule else path)
+    return ", ".join(parts)
+
+
+def _filter_auto_widen_candidates(
+    candidates: Iterable[str],
+    worktree: Path | None,
+    current_owns: Iterable[str],
+    *,
+    max_paths: int | None = AUTO_WIDEN_MAX_PATHS,
+    max_lines: int = AUTO_WIDEN_MAX_LINES,
+    has_diagnosis: bool = False,
+    reads: Iterable[str] = (),
+    name_owned: bool = False,
+    out_reasons: dict[str, str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Split agent widening `candidates` into `(allowed, refused)` using the agent cap rules.
+
+    Refuses protected infrastructure paths and `reads` paths. Skips paths already covered by
+    `current_owns` without spending a slot or triggering line or module refusals. When
+    `name_owned=True`, an unlisted companion already covered by `current_owns` is allowed with
+    zero cap slots spent. Without a diagnosis, enforces `max_paths` (6), `max_lines` (2,500),
+    and the module limit. No host-pin or additive exemption applies here.
+    """
+    owns_list = [str(p).strip() for p in current_owns if isinstance(p, str) and str(p).strip()]
+    reads_list = [str(p).strip() for p in reads if isinstance(p, str) and str(p).strip()]
+    allowed: list[str] = []
+    refused: list[str] = []
+    seen: set[str] = set()
+    new_count = 0
+
+    def _refuse(path: str, rule: str) -> None:
+        refused.append(path)
+        if out_reasons is not None and path not in out_reasons:
+            out_reasons[path] = rule
+
+    for raw in candidates:
+        try:
+            norm = tracking_mod.normalize_path(str(raw).strip())
+        except Exception:
+            if isinstance(raw, str) and raw.strip():
+                _refuse(raw.strip(), "invalid path")
+            continue
+        if norm in seen:
+            continue
+        seen.add(norm)
+        if _is_protected_infra_path(norm):
+            _refuse(norm, "protected infrastructure path")
+            continue
+        if reads_list and _candidate_hits_reads(norm, owns_list, reads_list):
+            _refuse(norm, "declared in reads")
+            continue
+        if name_owned:
+            if wt._path_declared(norm, owns_list):
+                continue
+            already_owned_companion = (
+                _path_or_dir_owned(norm[:-3], owns_list)
+                if norm.endswith("/**")
+                else wt.path_owned(norm, owns_list)
+            )
+        else:
+            already_owned = (
+                _path_or_dir_owned(norm[:-3], owns_list)
+                if norm.endswith("/**")
+                else wt.path_owned(norm, owns_list)
+            )
+            if already_owned:
+                continue
+            already_owned_companion = False
+        if not already_owned_companion:
+            if max_paths is not None and new_count >= max_paths:
+                _refuse(norm, f"automatic widening cap ({AUTO_WIDEN_MAX_PATHS} paths)")
+                continue
+            if not has_diagnosis and worktree is not None and _file_exceeds_line_limit(worktree, norm, max_lines):
+                _refuse(norm, f"file exceeds {max_lines}-line limit")
+                continue
+            if not has_diagnosis and _is_cross_module(norm, owns_list, worktree=worktree):
+                _refuse(norm, "cross-module path")
+                continue
+            new_count += 1
+        allowed.append(norm)
+    return allowed, refused
+
+
 def _candidate_hits_reads(norm: str, owns_list: list[str], reads_list: list[str]) -> bool:
     """True when `norm` is declared read-only or covers any read-only path in `reads_list`."""
     if not reads_list:
@@ -1065,10 +1301,21 @@ def _unowned_or_read_only(
     return out
 
 
-def _extract_widenable_paths(detail: str, worktree: Path, current_owns: Iterable[str], *,
-                             repo: Path | None = None,
-                             reads: Iterable[str] = ()) -> list[str]:
-    """Extract unowned, safe-widenable repo-relative file paths mentioned in `detail`."""
+def _extract_widenable_paths(
+    detail: str,
+    worktree: Path,
+    current_owns: Iterable[str],
+    *,
+    repo: Path | None = None,
+    max_paths: int | None = AUTO_WIDEN_MAX_PATHS,
+    max_lines: int = AUTO_WIDEN_MAX_LINES,
+    reads: Iterable[str] = (),
+) -> list[str]:
+    """Extract unowned, safe-widenable repo-relative file paths mentioned in `detail`.
+
+    Applies `_filter_auto_widen_candidates` (6-path cap, 2,500-line limit, same-module rule,
+    and `reads` refusal) without a diagnosis bypass.
+    """
     text = str(detail or "")
     if not text or not worktree.is_dir():
         return []
@@ -1079,7 +1326,7 @@ def _extract_widenable_paths(detail: str, worktree: Path, current_owns: Iterable
         text = text.replace(repo_prefix, "")
     owns_list = list(current_owns)
     reads_list = [str(p).strip() for p in reads if isinstance(p, str) and str(p).strip()]
-    found: list[str] = []
+    raw_candidates: list[str] = []
     seen: set[str] = set()
     # A suite that passed can print the stack trace of an error that it provokes (2026-12-26: I04-B5d and
     # S04-B3b took a library spec from such a trace, and then waited hours for the task that changes it).
@@ -1121,7 +1368,7 @@ def _extract_widenable_paths(detail: str, worktree: Path, current_owns: Iterable
                     if reads_list and _candidate_hits_reads(out_glob, owns_list, reads_list):
                         continue
                     seen.add(out_glob)
-                    found.append(out_glob)
+                    raw_candidates.append(out_glob)
                     break
                 if not explicit_lease_gap and (
                     not _is_safe_widenable_path(norm)
@@ -1133,9 +1380,18 @@ def _extract_widenable_paths(detail: str, worktree: Path, current_owns: Iterable
                 if not _is_widenable_worktree_target(worktree, norm):
                     continue
                 seen.add(norm)
-                found.append(norm)
+                raw_candidates.append(norm)
                 break
-    return found
+    allowed, _refused = _filter_auto_widen_candidates(
+        raw_candidates,
+        worktree,
+        owns_list,
+        max_paths=max_paths,
+        max_lines=max_lines,
+        has_diagnosis=False,
+        reads=reads_list,
+    )
+    return allowed
 
 
 AUTO_GRANT_MAX_FILES = 40
@@ -1484,9 +1740,11 @@ def _extract_shared_registry_oos_paths(
     worktree: Path,
     current_owns: Iterable[str],
     *,
+    max_paths: int | None = AUTO_WIDEN_MAX_PATHS,
+    max_lines: int = AUTO_WIDEN_MAX_LINES,
     reads: Iterable[str] = (),
 ) -> list[str]:
-    """Return resolved shared-registry/paired file paths named in `OUT_OF_SCOPE` findings."""
+    """Return allowed shared-registry/paired file paths from `OUT_OF_SCOPE` after the agent cap."""
     owns_list = list(current_owns)
     reads_list = [str(p).strip() for p in reads if isinstance(p, str) and str(p).strip()]
     patterns = _gap_path_patterns(detail, owns_list, worktree, reads=reads_list)
@@ -1497,12 +1755,22 @@ def _extract_shared_registry_oos_paths(
         return []
     if not any(_is_shared_registry_path(p) for p in gap_files):
         return []
-    return [
+    raw = [
         p for p in gap_files
-        if not wt.path_owned(p, owns_list)
-        and not (reads_list and _candidate_hits_reads(p, owns_list, reads_list))
-        and (_is_shared_registry_path(p) or _is_safe_widenable_path(p))
+        if _is_shared_registry_path(p) or _is_safe_widenable_path(p)
     ]
+    allowed, _capped = _filter_auto_widen_candidates(
+        raw,
+        worktree,
+        owns_list,
+        max_paths=max_paths,
+        max_lines=max_lines,
+        has_diagnosis=False,
+        reads=reads_list,
+    )
+    if not any(_is_shared_registry_path(p) for p in allowed):
+        return []
+    return allowed
 
 
 STANDDOWN_WAIT = 20.0
@@ -4999,8 +5267,14 @@ class Supervisor:
             task_pre_snap = self.store.read(f"/plan/tasks/{tid}") or {}
             current_owns_pre = list(task_pre_snap.get("owns") or [])
             reads_pre = list(task_pre_snap.get("reads") or [])
+            auto_widened_pre = list(task_pre_snap.get("auto_widened_owns") or [])
+            pre_remaining = max(0, AUTO_WIDEN_MAX_PATHS - len(auto_widened_pre))
             shared_oos_files = _extract_shared_registry_oos_paths(
-                detail, worktree, current_owns_pre, reads=reads_pre
+                detail,
+                worktree,
+                current_owns_pre,
+                max_paths=pre_remaining,
+                reads=reads_pre,
             )
             if not shared_oos_files:
                 pre_gap_patterns = _gap_path_patterns(detail, current_owns_pre, worktree, reads=reads_pre)
@@ -5012,65 +5286,92 @@ class Supervisor:
                         )
                         if synced:
                             shared_oos_files = _extract_shared_registry_oos_paths(
-                                detail, worktree, current_owns_pre, reads=reads_pre
+                                detail,
+                                worktree,
+                                current_owns_pre,
+                                max_paths=pre_remaining,
+                                reads=reads_pre,
                             )
             if shared_oos_files and self._frontier_resolver_available():
-                res_ok, res_findings = self._run_conflict_resolver_subagent(
-                    tid,
-                    worktree,
-                    shared_oos_files,
-                    f"origin/{self._sync_base_branch(level)}",
-                    "out_of_scope_shared_registry",
-                    detail=detail,
+                shared_widened, shared_conflicts = self._widen_unleased_or_collect_conflicts(
+                    tid, shared_oos_files, enforce_agent_cap=True, worktree=worktree
                 )
-                if self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid):
-                    return
-                if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
-                    self._task_update(tid, resume_after=None)
-                    return
-                if res_ok:
-                    updated_owns_res = list(self.store.read(f"/plan/tasks/{tid}/owns") or [])
-                    remaining_gaps = _extract_ownership_gap_findings(
-                        detail, updated_owns_res, worktree, reads=reads_pre
+                allowed_shared_oos = [*shared_widened, *(p for p, _ in shared_conflicts)]
+                if allowed_shared_oos:
+                    res_ok, res_findings = self._run_conflict_resolver_subagent(
+                        tid,
+                        worktree,
+                        allowed_shared_oos,
+                        f"origin/{self._sync_base_branch(level)}",
+                        "out_of_scope_shared_registry",
+                        detail=detail,
                     )
-                    if not remaining_gaps:
-                        pipe_names = [s.name for s in rigor.pipeline(level)]
-                        cur_t = self.store.read(f"/plan/tasks/{tid}") or task
-                        has_acc = "acceptance" in pipe_names and bool(str(cur_t.get("acceptance") or "").strip())
-                        stage_name = "acceptance" if has_acc else "implement"
-                        findings = []
-                        self._task_update(
-                            tid,
-                            findings=[],
-                            resume_after=stage_name,
-                            frontier_escalation_count=0,
-                            frontier_escalate=False,
-                            frontier_escalation_stage=None,
+                    if shared_conflicts:
+                        self._record_agent_auto_widened(
+                            tid, [p for p, _ in shared_conflicts], current_owns_pre
                         )
-                        continue
-                    detail = "\n".join(remaining_gaps)
-                if res_findings:
-                    detail = "\n".join([*res_findings, detail])
+                    if self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid):
+                        return
+                    if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
+                        self._task_update(tid, resume_after=None)
+                        return
+                    if res_ok:
+                        updated_owns_res = list(self.store.read(f"/plan/tasks/{tid}/owns") or [])
+                        remaining_gaps = _extract_ownership_gap_findings(
+                            detail, updated_owns_res, worktree, reads=reads_pre
+                        )
+                        if not remaining_gaps:
+                            pipe_names = [s.name for s in rigor.pipeline(level)]
+                            cur_t = self.store.read(f"/plan/tasks/{tid}") or task
+                            has_acc = "acceptance" in pipe_names and bool(str(cur_t.get("acceptance") or "").strip())
+                            stage_name = "acceptance" if has_acc else "implement"
+                            findings = []
+                            self._task_update(
+                                tid,
+                                findings=[],
+                                resume_after=stage_name,
+                                frontier_escalation_count=0,
+                                frontier_escalate=False,
+                                frontier_escalation_stage=None,
+                            )
+                            continue
+                        detail = "\n".join(remaining_gaps)
+                    if res_findings:
+                        detail = "\n".join([*res_findings, detail])
             task_widen_snap = self.store.read(f"/plan/tasks/{tid}") or {}
             current_owns_widen = list(task_widen_snap.get("owns") or [])
             reads_widen = list(task_widen_snap.get("reads") or [])
+            auto_widened_so_far = list(task_widen_snap.get("auto_widened_owns") or [])
+            widen_remaining = max(0, AUTO_WIDEN_MAX_PATHS - len(auto_widened_so_far))
             candidates = _extract_widenable_paths(
-                detail, worktree, current_owns_widen, repo=self.repo, reads=reads_widen
+                detail,
+                worktree,
+                current_owns_widen,
+                repo=self.repo,
+                max_paths=widen_remaining,
+                reads=reads_widen,
             )
             widened_any = False
             unlisted = _unlisted_owned_gap_paths(
                 detail, current_owns_widen, worktree, reads=reads_widen
             )
             if unlisted:
-                named, _held = self._widen_unleased_or_collect_conflicts(tid, unlisted, name_owned=True)
+                named, _held = self._widen_unleased_or_collect_conflicts(
+                    tid, unlisted, name_owned=True, enforce_agent_cap=True, worktree=worktree
+                )
                 widened_any = bool(named)
             if candidates:
-                _widened, sibling_conflicts = self._widen_unleased_or_collect_conflicts(tid, candidates)
+                _widened, sibling_conflicts = self._widen_unleased_or_collect_conflicts(
+                    tid, candidates, enforce_agent_cap=True, worktree=worktree
+                )
                 if sibling_conflicts:
                     if not self._wait_for_sibling_leases(tid, sibling_conflicts):
                         if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
                             self._task_update(tid, resume_after=None)
                         return
+                    self._record_agent_auto_widened(
+                        tid, [p for p, _ in sibling_conflicts], current_owns_widen
+                    )
                     synced, sync_findings = self._sync_with_origin_base(
                         tid, worktree, self._sync_base_branch(level)
                     )
@@ -5098,10 +5399,13 @@ class Supervisor:
                     if synced:
                         gap_patterns = _gap_path_patterns(detail, current_owns_after, worktree, reads=reads_after)
                         gap_files, gap_refused = _resolve_gap_files(worktree, gap_patterns, current_owns_after)
-                if reads_after and gap_files:
-                    gap_files = [p for p in gap_files if not _candidate_hits_reads(p, current_owns_after, reads_after)]
                 if gap_files:
-                    _granted, gap_conflicts = self._widen_unleased_or_collect_conflicts(tid, gap_files)
+                    capped_refused: list[str] = []
+                    _granted, gap_conflicts = self._widen_unleased_or_collect_conflicts(
+                        tid, gap_files, enforce_agent_cap=True, worktree=worktree, out_refused=capped_refused
+                    )
+                    if capped_refused:
+                        gap_refused = [*gap_refused, *capped_refused]
                     if gap_conflicts:
                         self.store.log(
                             "lease",
@@ -5112,8 +5416,15 @@ class Supervisor:
                             if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
                                 self._task_update(tid, resume_after=None)
                             return
-                    self.store.log("lease", f"{tid}: auto-granted ownership gap: {', '.join(gap_files[:8])}", task=tid)
-                    widened_any = True
+                        self._record_agent_auto_widened(
+                            tid, [p for p, _ in gap_conflicts], current_owns_after
+                        )
+                    granted_all = [*_granted, *(p for p, _ in gap_conflicts)]
+                    if granted_all:
+                        self.store.log(
+                            "lease", f"{tid}: auto-granted ownership gap: {', '.join(granted_all[:8])}", task=tid
+                        )
+                        widened_any = True
                     current_owns_after = self.store.read(f"/plan/tasks/{tid}/owns") or []
             ownership_gaps = _extract_ownership_gap_findings(detail, current_owns_after, worktree, reads=reads_after)
             granted_services: list[str] = []
@@ -6887,81 +7198,247 @@ class Supervisor:
             with self._lock:
                 self._waiting_for_lease.discard(tid)
 
+    def _record_agent_auto_widened(
+        self,
+        tid: str,
+        paths: Iterable[str],
+        prior_owns: Iterable[str],
+        *,
+        exempt_paths: Iterable[str] = (),
+    ) -> None:
+        """Record newly acquired agent-widened paths on `auto_widened_owns` after a sibling wait."""
+        exempt = {str(p).strip() for p in exempt_paths if isinstance(p, str) and str(p).strip()}
+        prior_list = [str(p).strip() for p in prior_owns if isinstance(p, str) and str(p).strip()]
+        lock = getattr(self, "_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            task_doc = self.store.read(f"/plan/tasks/{tid}")
+            if not isinstance(task_doc, dict):
+                return
+            cur_owns = list(task_doc.get("owns") or [])
+            auto_prior = [
+                str(p).strip() for p in (task_doc.get("auto_widened_owns") or ())
+                if isinstance(p, str) and str(p).strip()
+            ]
+            fresh: list[str] = []
+            for raw in paths:
+                try:
+                    norm = tracking_mod.normalize_path(str(raw).strip())
+                except Exception:
+                    continue
+                if norm in exempt or norm in auto_prior or norm in fresh:
+                    continue
+                if wt.path_owned(norm, prior_list):
+                    continue
+                if wt._path_declared(norm, cur_owns) or norm in cur_owns:
+                    fresh.append(norm)
+            if fresh:
+                self.store.commit(
+                    "task.override",
+                    Changes().set("plan", "tasks", tid, "auto_widened_owns", [*auto_prior, *fresh]),
+                    {"task": tid},
+                )
+
     def _widen_unleased_or_collect_conflicts(
-        self, tid: str, candidates: Iterable[str], *, name_owned: bool = False
+        self,
+        tid: str,
+        candidates: Iterable[str],
+        *,
+        name_owned: bool = False,
+        enforce_agent_cap: bool = False,
+        worktree: Path | None = None,
+        out_refused: list[str] | None = None,
+        out_reasons: dict[str, str] | None = None,
     ) -> tuple[list[str], list[tuple[str, str]]]:
         """Widen `owns` for unleased paths and return `(widened, [(path, holder_tid), ...])`.
 
-        `name_owned` also adds a path that a companion rule already covers, so that the brief names it."""
-        with self._lock:
-            current_owns = list(self.store.read(f"/plan/tasks/{tid}/owns") or [])
-            needed: list[str] = []
-            for raw in candidates:
-                try:
-                    norm = tracking_mod.normalize_path(raw)
-                except Exception:
-                    continue
-                if _is_protected_infra_path(norm) or (
-                    norm in current_owns if name_owned else wt.path_owned(norm, current_owns)
-                ):
-                    continue
-                if norm not in needed:
-                    needed.append(norm)
-            if not needed:
+        `name_owned` also adds a path that a companion rule already covers, so that the brief names it.
+        When `enforce_agent_cap=True`, applies the 6-path cap, 2,500-line limit, same-module rule,
+        and `reads` refusal before taking `_lease_turn` and records newly widened paths on
+        `auto_widened_owns`. Host pin refreshers, merge conflicts, lease waits, and diagnosis call
+        this without `enforce_agent_cap`.
+        """
+        cand_list = list(candidates)
+        wt_path = worktree
+        if wt_path is None:
+            run_dir = getattr(self, "run_dir", None)
+            if run_dir is not None:
+                cand_wt = Path(run_dir) / "worktrees" / tid
+                if cand_wt.is_dir():
+                    wt_path = cand_wt
+            if wt_path is None:
+                repo = getattr(self, "repo", None)
+                if repo is not None and Path(repo).is_dir():
+                    wt_path = Path(repo)
+
+        pre_owns: list[str] = []
+        pre_reads: list[str] = []
+        pre_auto: list[str] = []
+        refused: list[str] = []
+        refused_reasons: dict[str, str] = {}
+        pre_needed: list[str] = []
+        if enforce_agent_cap:
+            pre_doc = self.store.read(f"/plan/tasks/{tid}")
+            if isinstance(pre_doc, dict):
+                pre_owns = list(pre_doc.get("owns") or [])
+                pre_reads = [
+                    str(p).strip() for p in (pre_doc.get("reads") or ())
+                    if isinstance(p, str) and str(p).strip()
+                ]
+                pre_auto = [
+                    str(p).strip() for p in (pre_doc.get("auto_widened_owns") or ())
+                    if isinstance(p, str) and str(p).strip()
+                ]
+            pre_remaining = max(0, AUTO_WIDEN_MAX_PATHS - len(pre_auto))
+            pre_needed, refused = _filter_auto_widen_candidates(
+                cand_list,
+                wt_path,
+                pre_owns,
+                max_paths=pre_remaining,
+                max_lines=AUTO_WIDEN_MAX_LINES,
+                has_diagnosis=False,
+                reads=pre_reads,
+                name_owned=name_owned,
+                out_reasons=refused_reasons,
+            )
+            if not pre_needed:
+                if out_refused is not None and refused:
+                    out_refused.extend(p for p in refused if p not in out_refused)
+                if out_reasons is not None and refused_reasons:
+                    for p, r in refused_reasons.items():
+                        out_reasons.setdefault(p, r)
+                if refused:
+                    self.store.log(
+                        "lease",
+                        f"{tid}: automatic widening refused {_format_widen_refusals(refused, refused_reasons)} without diagnosis",
+                        task=tid,
+                    )
                 return [], []
-            additive = self._additive_paths()
-            live_leases = [
-                row for row in self.tracking.fleet()["leases"]
-                if row.get("released_at") is None and row.get("task_id") != tid
-            ]
-            free_paths: list[str] = []
-            conflicts: list[tuple[str, str]] = []
-            for path in needed:
-                holder: str | None = None
-                for lease in live_leases:
-                    if any(tracking_mod.paths_conflict(path, held, additive) for held in (lease.get("owns") or [])):
-                        holder = str(lease["task_id"])
-                        break
-                if holder is not None:
-                    conflicts.append((path, holder))
-                else:
-                    free_paths.append(path)
-            peer_leases = self._peer_monitor.snapshot().active_leases
-            if peer_leases:
-                still_free: list[str] = []
-                for path in free_paths:
-                    peer_hit = peer_coordination.find_peer_lease_conflict([path], peer_leases, additive=additive)
-                    if peer_hit is not None:
-                        conflicts.append((path, f"{peer_hit[0].run_name}:{peer_hit[0].task_id}"))
-                    else:
-                        still_free.append(path)
-                free_paths = still_free
-            widened: list[str] = []
-            if free_paths:
-                combined = tracking_mod.normalize_owns([*current_owns, *free_paths])
-                try:
-                    if self.tracking.get_task(tid) is not None:
-                        combined = self.tracking.widen_lease(tid, combined, additive=additive)["owns"]
-                except tracking_mod.LeaseError:
-                    refreshed = [
-                        row for row in self.tracking.fleet()["leases"]
-                        if row.get("released_at") is None and row.get("task_id") != tid
-                    ]
-                    for path in free_paths:
-                        for lease in refreshed:
-                            if any(tracking_mod.paths_conflict(path, held, additive) for held in (lease.get("owns") or [])):
-                                conflicts.append((path, str(lease["task_id"])))
-                                break
-                else:
-                    widened = list(free_paths)
-                    if self.store.read(f"/plan/tasks/{tid}") is not None:
-                        self.store.commit(
-                            "task.override",
-                            Changes().set("plan", "tasks", tid, "owns", combined),
-                            {"task": tid},
+
+        lease_turn = getattr(self, "_lease_turn", None)
+        with (lease_turn() if callable(lease_turn) else contextlib.nullcontext()):
+            monitor = getattr(self, "_peer_monitor", None)
+            peer_leases = monitor.snapshot(force=True).active_leases if monitor is not None else ()
+            lock = getattr(self, "_lock", None)
+            with lock if lock is not None else contextlib.nullcontext():
+                task_doc = self.store.read(f"/plan/tasks/{tid}")
+                current_owns = list((task_doc or {}).get("owns") or []) if isinstance(task_doc, dict) else list(self.store.read(f"/plan/tasks/{tid}/owns") or [])
+                auto_widened_prior: list[str] = []
+                if enforce_agent_cap:
+                    reads_list = [
+                        str(p).strip() for p in ((task_doc or {}).get("reads") or ())
+                        if isinstance(p, str) and str(p).strip()
+                    ] if isinstance(task_doc, dict) else []
+                    auto_widened_prior = [
+                        str(p).strip() for p in ((task_doc or {}).get("auto_widened_owns") or ())
+                        if isinstance(p, str) and str(p).strip()
+                    ] if isinstance(task_doc, dict) else []
+                    if (
+                        current_owns != pre_owns
+                        or reads_list != pre_reads
+                        or auto_widened_prior != pre_auto
+                    ):
+                        remaining = max(0, AUTO_WIDEN_MAX_PATHS - len(auto_widened_prior))
+                        extra_reasons: dict[str, str] = {}
+                        needed, extra_refused = _filter_auto_widen_candidates(
+                            pre_needed,
+                            wt_path,
+                            current_owns,
+                            max_paths=remaining,
+                            max_lines=AUTO_WIDEN_MAX_LINES,
+                            has_diagnosis=False,
+                            reads=reads_list,
+                            name_owned=name_owned,
+                            out_reasons=extra_reasons,
                         )
-                    self.store.log("lease", f"{tid}: auto-widened owns with {', '.join(widened)}", task=tid)
-            return widened, conflicts
+                        refused = list(dict.fromkeys([*refused, *extra_refused]))
+                        for p, r in extra_reasons.items():
+                            refused_reasons.setdefault(p, r)
+                    else:
+                        needed = list(pre_needed)
+                    if out_refused is not None and refused:
+                        out_refused.extend(p for p in refused if p not in out_refused)
+                    if out_reasons is not None and refused_reasons:
+                        for p, r in refused_reasons.items():
+                            out_reasons.setdefault(p, r)
+                    if refused:
+                        self.store.log(
+                            "lease",
+                            f"{tid}: automatic widening refused {_format_widen_refusals(refused, refused_reasons)} without diagnosis",
+                            task=tid,
+                        )
+                else:
+                    needed = []
+                    for raw in cand_list:
+                        try:
+                            norm = tracking_mod.normalize_path(raw)
+                        except Exception:
+                            continue
+                        if _is_protected_infra_path(norm) or (
+                            norm in current_owns if name_owned else wt.path_owned(norm, current_owns)
+                        ):
+                            continue
+                        if norm not in needed:
+                            needed.append(norm)
+                if not needed:
+                    return [], []
+                additive = self._additive_paths()
+                live_leases = [
+                    row for row in self.tracking.fleet()["leases"]
+                    if row.get("released_at") is None and row.get("task_id") != tid
+                ]
+                free_paths: list[str] = []
+                conflicts: list[tuple[str, str]] = []
+                for path in needed:
+                    holder: str | None = None
+                    for lease in live_leases:
+                        if any(tracking_mod.paths_conflict(path, held, additive) for held in (lease.get("owns") or [])):
+                            holder = str(lease["task_id"])
+                            break
+                    if holder is not None:
+                        conflicts.append((path, holder))
+                    else:
+                        free_paths.append(path)
+                if peer_leases:
+                    still_free: list[str] = []
+                    for path in free_paths:
+                        peer_hit = peer_coordination.find_peer_lease_conflict([path], peer_leases, additive=additive)
+                        if peer_hit is not None:
+                            conflicts.append((path, f"{peer_hit[0].run_name}:{peer_hit[0].task_id}"))
+                        else:
+                            still_free.append(path)
+                    free_paths = still_free
+                widened: list[str] = []
+                if free_paths:
+                    combined = tracking_mod.normalize_owns([*current_owns, *free_paths])
+                    try:
+                        if self.tracking.get_task(tid) is not None:
+                            combined = self.tracking.widen_lease(tid, combined, additive=additive)["owns"]
+                    except tracking_mod.LeaseError:
+                        refreshed = [
+                            row for row in self.tracking.fleet()["leases"]
+                            if row.get("released_at") is None and row.get("task_id") != tid
+                        ]
+                        for path in free_paths:
+                            for lease in refreshed:
+                                if any(tracking_mod.paths_conflict(path, held, additive) for held in (lease.get("owns") or [])):
+                                    conflicts.append((path, str(lease["task_id"])))
+                                    break
+                    else:
+                        widened = list(free_paths)
+                        if task_doc is not None:
+                            ch = Changes().set("plan", "tasks", tid, "owns", combined)
+                            if enforce_agent_cap:
+                                fresh_auto = [
+                                    p for p in widened
+                                    if not wt.path_owned(p, current_owns)
+                                ]
+                                if fresh_auto:
+                                    merged_auto = list(dict.fromkeys([*auto_widened_prior, *fresh_auto]))
+                                    if merged_auto != auto_widened_prior:
+                                        ch.set("plan", "tasks", tid, "auto_widened_owns", merged_auto)
+                            self.store.commit("task.override", ch, {"task": tid})
+                        self.store.log("lease", f"{tid}: auto-widened owns with {', '.join(widened)}", task=tid)
+                return widened, conflicts
 
     def _wait_for_sibling_leases(self, tid: str, conflicts: list[tuple[str, str]]) -> bool:
         try:
@@ -8096,21 +8573,40 @@ class Supervisor:
     def _registry_fix_notes(self, tid: str, detail: str) -> list[str]:
         """Give the task the file that repairs a known registry red, and say what to do there.
 
-        Three tasks each used an attempt or a request to ask for the same file (2026-12-25: C01-B2a, C01-B2d,
-        CAL-B1)."""
+        Enforces the agent widening cap, 2,500-line limit, same-module rule, and `reads`
+        without a diagnosis, and reports refusals accurately. Three tasks each used an attempt
+        or a request to ask for the same file (2026-12-25: C01-B2a, C01-B2d, CAL-B1)."""
         notes = []
-        task_doc = self.store.read(f"/plan/tasks/{tid}") or {}
-        cur_owns = list(task_doc.get("owns") or [])
-        cur_reads = [
-            str(p).strip() for p in (task_doc.get("reads") or ())
-            if isinstance(p, str) and str(p).strip()
-        ]
         for path, do in registry_tests.fixes_for(Path(self.repo), detail, warn=getattr(self, "_warn_policy", None)):
-            if cur_reads and _candidate_hits_reads(path, cur_owns, cur_reads):
-                notes.append(f"{do} File: {path} (read-only; declared in reads).")
-                continue
-            held = self._widen_unleased_or_collect_conflicts(tid, [path], name_owned=True)[1]
-            notes.append(f"{do} File: {path} ({'held by ' + held[0][1] if held else 'you own it'}).")
+            refused: list[str] = []
+            refused_reasons: dict[str, str] = {}
+            _widened, held = self._widen_unleased_or_collect_conflicts(
+                tid,
+                [path],
+                name_owned=True,
+                enforce_agent_cap=True,
+                out_refused=refused,
+                out_reasons=refused_reasons,
+            )
+            task_doc = self.store.read(f"/plan/tasks/{tid}") or {}
+            cur_owns = list(task_doc.get("owns") or [])
+            cur_reads = [
+                str(p).strip() for p in (task_doc.get("reads") or ())
+                if isinstance(p, str) and str(p).strip()
+            ]
+            if refused:
+                if cur_reads and _candidate_hits_reads(path, cur_owns, cur_reads):
+                    status = "read-only; declared in reads"
+                else:
+                    rule = refused_reasons.get(path) or next(iter(refused_reasons.values()), "")
+                    status = f"not widened ({rule}); requires diagnosis" if rule else "not widened; requires diagnosis"
+            elif held:
+                status = "held by " + held[0][1]
+            elif wt.path_owned(path, cur_owns):
+                status = "you own it"
+            else:
+                status = "not widened; requires diagnosis"
+            notes.append(f"{do} File: {path} ({status}).")
         return notes
 
     # ---- merging ---------------------------------------------------------------------
