@@ -7695,9 +7695,10 @@ class Supervisor:
         changed file matches and no kept own covers. Keeps directory owns, glob owns, host pin
         paths, additive paths, companion files, created/modified/deleted/renamed paths
         (`--no-renames --name-status`), host-changed paths, and `.out`/gitignored outputs. Re-reads
-        live `owns` once under `_lock` and drops only checked unedited paths so concurrent additions
-        stay in both `store` and `fleet.db`. When HEAD is dirty, a merge is in progress, or the diff
-        or ignore status fails, prunes nothing. Returns the sorted list of pruned paths.
+        live `owns` once under `_lock`, drops only checked unedited paths, and commits the `owns`
+        list returned by `shrink_lease` so `store` and `fleet.db` agree at every step. When HEAD
+        is dirty, a merge is in progress, or the diff or ignore status fails, prunes nothing.
+        Returns the sorted list of pruned paths.
         """
         if tid == "bootstrap" or not (Path(worktree) / ".git").exists():
             return []
@@ -7823,10 +7824,16 @@ class Supervisor:
             })
             if tracking is not None and tracking.get_task(tid) is not None:
                 try:
-                    tracking.shrink_lease(tid, drop_owns=dropped)
+                    shrunk = tracking.shrink_lease(tid, drop_owns=dropped)
                 except (tracking_mod.LeaseError, tracking_mod.InvalidInput) as exc:
                     self.store.log("lease", f"{tid}: post-implement lease shrink skipped: {exc}", task=tid)
                     return []
+                if isinstance(shrunk, dict) and isinstance(shrunk.get("owns"), list):
+                    kept = list(shrunk["owns"])
+                    if isinstance(shrunk.get("pruned"), list):
+                        dropped = sorted(shrunk["pruned"])
+                    if not dropped and set(kept) == set(live_owns):
+                        return []
             prior_pruned = [
                 str(p).strip() for p in (live_doc.get("pruned_owns") or ())
                 if isinstance(p, str) and str(p).strip()
@@ -7839,11 +7846,12 @@ class Supervisor:
                 .set("plan", "tasks", tid, "pruned_owns", merged_pruned),
                 {"task": tid, "pruned_owns": dropped},
             )
-            self.store.log(
-                "lease",
-                f"{tid}: pruned {len(dropped)} unedited own(s) after implement: {', '.join(dropped[:8])}",
-                task=tid,
-            )
+            if dropped:
+                self.store.log(
+                    "lease",
+                    f"{tid}: pruned {len(dropped)} unedited own(s) after implement: {', '.join(dropped[:8])}",
+                    task=tid,
+                )
         wake = getattr(self, "wake", None)
         if callable(wake):
             wake()
@@ -9602,11 +9610,14 @@ class Supervisor:
             self.control(tid, action or "retry")
 
     def update_task_owns(self, task_id: str, owns: list[str]) -> list[str]:
+        """Update `task_id`'s owned paths in `fleet.db` under `_lock` and return the stored list."""
         from . import tracking as tracking_mod
         normalized = tracking_mod.normalize_owns(owns)
-        if self.tracking.get_task(task_id) is not None:
-            return self.tracking.update_task_owns(task_id, normalized, additive=self._additive_paths())["owns"]
-        return normalized
+        lock = getattr(self, "_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            if self.tracking.get_task(task_id) is not None:
+                return self.tracking.update_task_owns(task_id, normalized, additive=self._additive_paths())["owns"]
+            return normalized
 
     def send_message(self, target: str, text: str, all_sessions: bool = False) -> None:
         """Send to a live agent by its session name or its task id, or to every live agent.
