@@ -1230,3 +1230,79 @@ def test_task_with_no_open_finding_emits_no_extra_merge_or_stage_writes(tmp_path
     finally:
         store.close()
         sup.tracking.close()
+
+
+def test_stale_gate_results_do_not_leak_after_pause_or_commit_failure(tmp_path: Path) -> None:
+    """Finding 2: pause returns and failed commits leave no stale _last_gate_results for the next round."""
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    task_doc = {"id": "T1", "title": "T1", "goal": "Fix app", "deps": [], "owns": ["src/**"], "acceptance": "true"}
+    sup, store = _make_supervisor(tmp_path, repo, [task_doc], rigor_level="high", name="stale-gate-res")
+    try:
+        tree = wt.create_worktree(repo, "T1", "develop", sup.run_dir / "worktrees")
+        (tree / "src").mkdir(parents=True, exist_ok=True)
+        (tree / "src" / "app.ts").write_text("export const v = 1;\n", encoding="utf-8")
+        (tree / "src" / "app.spec.ts").write_text("export const s = 1;\n", encoding="utf-8")
+        head = wt.commit_all(tree, "impl commit")
+        sup._task_update(
+            "T1",
+            commit=head,
+            resume_after="acceptance",
+            open_review_findings=TWO_FINDINGS,
+        )
+        sup._sync_with_origin_base = mock.Mock(return_value=(True, []))
+        sup._review_blocked = mock.Mock(return_value=None)
+
+        # Round 1: review-cascade passes while security is interrupted by pause.
+        def fake_paused_gates(_task, stage, _wt, _findings, **kw):
+            if stage.name == rigor.SECURITY_STAGE:
+                sup._paused_interrupting.add("T1")
+                return False, "paused by operator", "m-sec"
+            return True, "ok", "m-other"
+
+        sup._agent_stage = fake_paused_gates
+        sup._run_task_body("T1")
+        assert store.read("/plan/tasks/T1/open_review_findings") == TWO_FINDINGS
+        assert "T1" not in sup._last_gate_results
+
+        # Round 2: unpause and hit _ci_refused_head (model=None). No stale gate_results leak into metrics or findings.
+        sup._paused_interrupting.discard("T1")
+        recorded_gate_res: list[object] = []
+        orig_record_stage = sup.metrics.record_stage
+
+        def spy_record_stage(*args, **kwargs):
+            if len(args) >= 2 and args[1] == rigor.REVIEW_CASCADE_STAGE:
+                recorded_gate_res.append(kwargs.get("gate_results"))
+            return orig_record_stage(*args, **kwargs)
+
+        sup.metrics.record_stage = spy_record_stage
+        sup._ci_refused_head = mock.Mock(return_value="verdict RED (job 9, PR #12)\nFAIL e2e/login.spec.ts: 500")
+        sup.run_session = _make_impl_session(sup, [], pause_on=1)
+        sup._task_update("T1", status="ready", resume_after="acceptance")
+        sup._run_task_body("T1")
+        assert store.read("/plan/tasks/T1/open_review_findings") == TWO_FINDINGS
+        assert recorded_gate_res == [None], f"stale gate_results leaked into CI refusal round: {recorded_gate_res}"
+        assert "T1" not in sup._last_gate_results
+
+        # Commit failure inside _parallel_gate_fanout also leaves no stale _last_gate_results.
+        sup._ci_refused_head = mock.Mock(return_value=None)
+        sup._agent_stage = mock.Mock(return_value=(True, "ok", "m-gate"))
+        orig_commit = store.commit
+
+        def fail_stage_commit(kind, changes, meta=None):
+            if kind == "task.stage":
+                raise RuntimeError("simulated store commit failure")
+            return orig_commit(kind, changes, meta)
+
+        store.commit = fail_stage_commit
+        try:
+            sup._parallel_gate_fanout(store.read("/plan/tasks/T1"), "high", tree, [])
+            raise AssertionError("expected RuntimeError from store.commit")
+        except RuntimeError:
+            pass
+        finally:
+            store.commit = orig_commit
+        assert "T1" not in sup._last_gate_results
+        assert store.read("/plan/tasks/T1/open_review_findings") == TWO_FINDINGS
+    finally:
+        store.close()
+        sup.tracking.close()

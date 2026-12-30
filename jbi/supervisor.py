@@ -4545,6 +4545,7 @@ class Supervisor:
             escalated_implement = bool(stage.role == "implement" and task.get("frontier_escalate"))
             hit = None if escalated_implement else taskkey.consult(self._task_cache, key, stage, repo=self.repo, worktree=worktree)
             stage_t0 = time.monotonic()
+            gate_res: dict[str, tuple[bool, str]] | None = None
             if hit is not None:
                 ok, detail, model = True, hit.detail, hit.model
                 if stage.name == "implement":
@@ -4631,6 +4632,8 @@ class Supervisor:
                     ok, detail, model = self._run_stage(task, stage, level, worktree, findings)
                 finally:
                     self._drop_reserved_slot(tid)           # a stage that ran no agent did not take it
+                    if stage.name == rigor.REVIEW_CASCADE_STAGE:
+                        gate_res = self.__dict__.setdefault("_last_gate_results", {}).pop(tid, None)
             deferred_gate = getattr(self, "_gate_deferred", {}).pop(tid, None)
             if deferred_gate is not None:
                 self._defer_for_gate_capacity(tid, stage_name, deferred_gate, worktree)
@@ -4663,7 +4666,6 @@ class Supervisor:
                 else:
                     self._task_update(tid, resume_after=stage_name)
                 return
-            gate_res = self._last_gate_results.pop(tid, None) if stage.name == rigor.REVIEW_CASCADE_STAGE else None
             try:
                 self.metrics.record_stage(
                     tid, stage.name, role=stage.role, attempt=int(task.get("attempts", 0) or 0),
@@ -5438,6 +5440,7 @@ class Supervisor:
     def _run_stage(self, task: dict, stage: rigor.Stage, level: str, worktree: Path,
                    findings: list[str]) -> tuple[bool, str, str | None]:
         tid = task["id"]
+        self.__dict__.setdefault("_last_gate_results", {}).pop(tid, None)
         if self.store.read(f"/plan/tasks/{tid}/status") != "paused":
             self._task_update(tid, "task.stage", stage=stage.name, error=None,
                               status=STAGE_STATUS.get(stage.role, "verifying"))
@@ -5629,6 +5632,7 @@ class Supervisor:
         base_branch = self._sync_base_branch(level)
         state = self.store.snapshot()[1]
         tid = task["id"]
+        self.__dict__.setdefault("_last_gate_results", {}).pop(tid, None)
         attempt = task.get("attempts", 0)
         head_rev = wt.head(worktree, "HEAD") or task.get("commit") or ""
         if self._has_empty_diff(worktree, base_branch):
@@ -5665,7 +5669,6 @@ class Supervisor:
         prev_passed: dict[str, str] = dict(task.get("passed_gates") or {})
         if mech_failed:
             mech_detail = "methodology-audit (host): " + "; ".join(mech_findings)
-            self._last_gate_results[tid] = {rigor.METHODOLOGY_AUDIT_STAGE: (False, mech_detail)}
             preserved_passed = {
                 k: v for k, v in prev_passed.items()
                 if head_rev and v == head_rev and k != rigor.METHODOLOGY_AUDIT_STAGE
@@ -5687,6 +5690,10 @@ class Supervisor:
                     .set("plan", "tasks", tid, "review_rounds", review_rounds)
                 )
                 self.store.commit("task.stage", ch, {"task": tid})
+                if not self._is_task_interrupted_by_pause(tid):
+                    self.__dict__.setdefault("_last_gate_results", {})[tid] = {
+                        rigor.METHODOLOGY_AUDIT_STAGE: (False, mech_detail)
+                    }
             self.store.log("task", f"{tid}: mechanical check failed; skipping LLM gates — {mech_detail}", task=tid)
             return False, f"{rigor.METHODOLOGY_AUDIT_STAGE}: {mech_detail}", None
 
@@ -5819,7 +5826,6 @@ class Supervisor:
             mech_detail = "methodology-audit (host): " + "; ".join(mech_findings)
             gate_result_map[rigor.METHODOLOGY_AUDIT_STAGE] = (False, mech_detail)
             new_failed.append(rigor.METHODOLOGY_AUDIT_STAGE)
-        self._last_gate_results[tid] = gate_result_map
         passed = all(ok for ok, _detail, _model in ordered) and not (folded_methodology and mech_failed)
         failing_details = [d for ok, d, _m in ordered if not ok]
         if folded_methodology and mech_failed:
@@ -5917,6 +5923,8 @@ class Supervisor:
                 if next_open != prior_open:
                     ch.set("plan", "tasks", tid, "open_review_findings", next_open)
             self.store.commit("task.stage", ch, {"task": tid})
+            if not self._is_task_interrupted_by_pause(tid):
+                self.__dict__.setdefault("_last_gate_results", {})[tid] = gate_result_map
 
         if advisory_capped:
             detail = f"review cap reached (round {review_rounds}): passed with non-blocking advisory notes"
