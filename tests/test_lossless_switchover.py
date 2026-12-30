@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from jbi import exhaustion, models, rigor, supervisor, worktrees as wt
+from tests.fixtures.fake_supervisor import make_fake_supervisor
 
 
 class LosslessSwitchoverTests(unittest.TestCase):
@@ -55,33 +56,27 @@ class LosslessSwitchoverTests(unittest.TestCase):
             (run_dir / "receipts").mkdir(parents=True)
             (run_dir / "briefs").mkdir(parents=True)
 
-            sup = object.__new__(supervisor.Supervisor)
-            sup.run_dir = run_dir
-            sup.branch = "main"
-            sup.base_branch = "main"
-            sup.provider_pool = None
-            sup.cooldowns = models.ProviderCooldowns()
-            sup._guard_failed = set()
-            sup._zero_work_reroute = set()
-            sup.tracking = SimpleNamespace(record_commit=lambda tid, sha: None)
-            sup._task_update = lambda tid, **kw: None
-            sup._task_lease = lambda tid, w: None
-            sup._store_lite_spec = lambda *a, **kw: None
-            sup._persist_cooldowns = lambda: None
-            sup._stopping = None
-            sup.services_config = None
-            sup.store = SimpleNamespace(
-                snapshot=lambda: (1, {
-                    "config": {
-                        "rigor": "standard",
-                        "provider_cascade": [
-                            {"provider": "claude", "model": "claude-opus-5-5"},
-                            {"provider": "agy", "model": "gemini-4-neon-high"},
-                        ],
-                    }
-                }),
-                read=lambda path: "main" if "branch" in path else None,
-                log=lambda *a, **kw: None,
+            sup = make_fake_supervisor(
+                run_dir=run_dir,
+                tracking=SimpleNamespace(record_commit=lambda tid, sha: None),
+                _task_update=lambda tid, **kw: None,
+                _task_lease=lambda tid, w: None,
+                _store_lite_spec=lambda *a, **kw: None,
+                _persist_cooldowns=lambda: None,
+                store=SimpleNamespace(
+                    snapshot=lambda: (1, {
+                        "config": {
+                            "rigor": "standard",
+                            "profile": "balanced",
+                            "provider_cascade": [
+                                {"provider": "claude", "model": "claude-opus-5-5"},
+                                {"provider": "agy", "model": "gemini-4-neon-high"},
+                            ],
+                        }
+                    }),
+                    read=lambda path: "main" if "branch" in path else None,
+                    log=lambda *a, **kw: None,
+                ),
             )
 
             # Simulate an implement session that edited a.txt, then hit Claude quota limit

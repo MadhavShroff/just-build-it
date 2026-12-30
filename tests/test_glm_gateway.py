@@ -22,6 +22,7 @@ from claude_mux_lite import sandbox
 from jbi import cli, models, providers, supervisor as sup_mod
 from jbi.store import Store
 from jbi.supervisor import Session
+from tests.fixtures.fake_supervisor import make_fake_supervisor
 
 
 def _env_file(folder: Path, text: str, mode: int = 0o600) -> Path:
@@ -192,12 +193,10 @@ class QuotaResetTests(unittest.TestCase):
                          sup_mod.QUOTA_RESET_CEILING_S)
 
     def _cool(self, detail: str) -> models.ProviderCooldowns:
-        fake = mock.Mock()
-        fake.cooldowns = models.ProviderCooldowns()
+        fake = make_fake_supervisor(store=mock.Mock(), _persist_cooldowns=mock.Mock())
         session = Session(sid="s", task="T", role="implement", status_path=Path("/dev/null"), window=None,
                           status={"exit_code": 1, "turns": 0})
-        sup_mod.Supervisor._maybe_cool_lane(fake, "T", models.Choice("agy", "gemini-4-neon-medium", "S"),
-                                            session, detail)
+        fake._maybe_cool_lane("T", models.Choice("agy", "gemini-4-neon-medium", "S"), session, detail)
         return fake.cooldowns
 
     def test_a_quota_failure_cools_the_agy_model_lane_without_blocking_sibling_models(self) -> None:
@@ -215,12 +214,10 @@ class QuotaResetTests(unittest.TestCase):
         self.assertLessEqual(cooldowns.remaining("agy/gemini-4-neon-medium"), 120.0)
 
     def _cool_turns(self, detail: str, turns: int) -> models.ProviderCooldowns:
-        fake = mock.Mock()
-        fake.cooldowns = models.ProviderCooldowns()
+        fake = make_fake_supervisor(store=mock.Mock(), _persist_cooldowns=mock.Mock())
         session = Session(sid="s", task="T", role="implement", status_path=Path("/dev/null"), window=None,
                           status={"exit_code": 2, "turns": turns})
-        sup_mod.Supervisor._maybe_cool_lane(fake, "T", models.Choice("claude", "claude-sonnet-5-5", "S"),
-                                            session, detail)
+        fake._maybe_cool_lane("T", models.Choice("claude", "claude-sonnet-5-5", "S"), session, detail)
         return fake.cooldowns
 
     def test_agent_text_after_the_marker_never_cools_a_lane(self) -> None:
@@ -254,12 +251,10 @@ class Fix3PermanentAndLaneTests(unittest.TestCase):
     """fix3 F2, F3 and LOW-2 (verify3-A MEDIUM-2, LOW-3; verify3-B LOW-2)."""
 
     def _cool(self, detail: str, code: int) -> dict:
-        fake = mock.Mock()
-        fake.cooldowns = models.ProviderCooldowns()
+        fake = make_fake_supervisor(store=mock.Mock(), _persist_cooldowns=mock.Mock())
         session = Session(sid="s", task="T", role="implement", status_path=Path("/dev/null"), window=None,
                           status={"exit_code": code, "turns": 4})
-        sup_mod.Supervisor._maybe_cool_lane(fake, "T", models.Choice("claude", "claude-sonnet-5-5", "S"),
-                                            session, detail)
+        fake._maybe_cool_lane("T", models.Choice("claude", "claude-sonnet-5-5", "S"), session, detail)
         return fake.cooldowns.lanes()
 
     def test_f2_agent_text_naming_invalid_model_retires_nothing(self):

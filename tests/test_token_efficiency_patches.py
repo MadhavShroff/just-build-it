@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from jbi import models, rigor, supervisor, tracking
+from tests.fixtures.fake_supervisor import make_fake_supervisor
 
 
 class _FakeClock:
@@ -85,7 +86,7 @@ def test_circuit_breaker_window_expiry_and_simulator_ignored():
 def test_hard_dispatch_cap_escalates_even_on_provider_outage(tmp_path: Path):
     assert rigor.MAX_TOTAL_DISPATCHES == 25
 
-    sup = object.__new__(supervisor.Supervisor)
+    sup = make_fake_supervisor(run_dir=tmp_path)
     tid = "T-cap"
     task_doc = {
         "id": tid,
@@ -162,7 +163,7 @@ def test_hard_dispatch_cap_escalates_even_on_provider_outage(tmp_path: Path):
 
 
 def test_parallel_gate_fanout_preserves_passed_gates_on_provider_outage():
-    sup = object.__new__(supervisor.Supervisor)
+    sup = make_fake_supervisor()
     tid = "T-outage"
     head_sha = "b" * 40
     task_doc = {
