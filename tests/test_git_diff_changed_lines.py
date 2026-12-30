@@ -199,6 +199,34 @@ class GitDiffChangedLinesTest(unittest.TestCase):
         )
         self.assertEqual(status.returncode, 0, status.stderr)
 
+    def test_textconv_driver_does_not_shift_changed_lines(self) -> None:
+        from jbi import guards, worktrees as wt
+
+        self._edit("async def f(xs):\n    for x in xs:\n        pass\n")
+        _git(self.repo, "add", "app.py")
+        _git(self.repo, "commit", "-q", "-m", "loop")
+        self._edit("async def f(xs):\n    for x in xs:\n        await x\n")
+        _git(self.repo, "config", "diff.pad.textconv", 'sh -c "echo HEADER; cat \\"$1\\"" --')
+
+        # Unpinned wt.git with repository .gitattributes
+        (self.repo / ".gitattributes").write_text("*.py diff=pad\n", encoding="utf-8")
+        self.assertEqual(guards._git_changed_line_numbers(self.repo, "app.py"), {3})
+        self.assertEqual(
+            guards.check_code_quality(self.repo, ["app.py"]),
+            ["app.py:3: await inside loop without 'sequential-ok:' comment"],
+        )
+
+        # Pinned wt.git with .git/info/attributes (not masked by --attr-source)
+        (self.repo / ".gitattributes").unlink()
+        (self.repo / ".git" / "info" / "attributes").write_text("*.py diff=pad\n", encoding="utf-8")
+        wt.pin_git_metadata(self.repo, self.repo)
+        self.addCleanup(wt.unpin_git_metadata, self.repo)
+        self.assertEqual(guards._git_changed_line_numbers(self.repo, "app.py"), {3})
+        self.assertEqual(
+            guards.check_code_quality(self.repo, ["app.py"]),
+            ["app.py:3: await inside loop without 'sequential-ok:' comment"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

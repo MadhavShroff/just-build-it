@@ -186,14 +186,16 @@ def _run_git(argv: list[str], env: dict) -> subprocess.CompletedProcess:
         time.sleep(0.2)
 
 
-def _no_ext_diff_args(args: tuple[str, ...]) -> tuple[str, ...]:
-    """Give each `git diff` the flag `--no-ext-diff`.
+def _safe_diff_args(args: tuple[str, ...]) -> tuple[str, ...]:
+    """Give each `git diff` the flags `--no-ext-diff` and `--no-textconv`.
 
     Each host Git call sets `diff.external` to an empty name, so that no external diff tool of a user runs.
     Without `--no-ext-diff`, Git tries to run that empty name for a patch diff, exits 128 and prints no patch.
-    The guards then read no changed line (2026-12-30: no quality rule fired for a tracked file)."""
-    if args and args[0] == "diff" and "--no-ext-diff" not in args:
-        return ("diff", "--no-ext-diff", *args[1:])
+    Without `--no-textconv`, a repository `diff.<driver>.textconv` filter transforms diff output and shifts hunk lines."""
+    if args and args[0] == "diff":
+        extra = tuple(f for f in ("--no-ext-diff", "--no-textconv") if f not in args)
+        if extra:
+            return ("diff", *extra, *args[1:])
     return args
 
 
@@ -203,7 +205,7 @@ def trusted_git(git_dir: Path, common_dir: Path, workdir: Path, *args: str,
     from claude_mux_lite.harness import host_git_env
     if not common_dir.is_dir() or (common_dir / "objects" == git_dir / "objects" and common_dir != git_dir):
         raise GitError("pinned Git metadata does not name its shared repository")
-    git_args = _no_ext_diff_args(args)
+    git_args = _safe_diff_args(args)
     argv = ["git", *IDENTITY, "--no-replace-objects", "-c", "core.hooksPath=/dev/null",
             "-c", "core.fsmonitor=false", "-c", "diff.external=", "-c", "protocol.file.allow=never",
             "-c", "core.attributesFile=/dev/null", "-c", "core.untrackedCache=false",
@@ -230,7 +232,7 @@ def git(repo: Path | str, *args: str, check: bool = True) -> str:
     pinned = _RUNTIME_GIT.get(Path(repo).resolve())
     if pinned is not None:
         return trusted_git(*pinned, Path(repo).resolve(), *args, check=check)
-    git_args = _no_ext_diff_args(args)
+    git_args = _safe_diff_args(args)
     result = _run_git(["git", *IDENTITY, *HOST_CONFIG, "-C", str(repo), *git_args], _host_env())
     if check and result.returncode != 0:
         raise GitError(f"git {' '.join(args)}: {(result.stderr or result.stdout).strip()}")
