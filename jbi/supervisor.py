@@ -1180,6 +1180,38 @@ def _format_widen_refusals(paths: Iterable[str], reasons: dict[str, str] | None 
     return ", ".join(parts)
 
 
+def _normalize_pruned_set(pruned_owns: Iterable[str]) -> set[str]:
+    """Return normalized exact paths from `pruned_owns`."""
+    out: set[str] = set()
+    for raw in pruned_owns:
+        if isinstance(raw, str) and raw.strip():
+            try:
+                out.add(tracking_mod.normalize_path(raw.strip()))
+            except Exception:
+                pass
+    return out
+
+
+def _is_restorable_pruned_target(worktree: Path, norm: str) -> bool:
+    """True when a pruned plain file path can safely be restored inside `worktree`."""
+    parts = norm.split("/")
+    if not norm or _is_protected_infra_path(norm) or ".." in parts or "node_modules" in parts:
+        return False
+    wt_resolved = Path(worktree).resolve()
+    target = wt_resolved / norm
+    try:
+        if target.is_symlink():
+            return False
+        if target.is_file():
+            return True
+        if target.exists():
+            return False
+        parent = target.parent
+        return parent.is_dir() and not parent.is_symlink() and wt_resolved in (parent, *parent.parents)
+    except OSError:
+        return False
+
+
 def _filter_auto_widen_candidates(
     candidates: Iterable[str],
     worktree: Path | None,
@@ -1188,6 +1220,7 @@ def _filter_auto_widen_candidates(
     max_paths: int | None = AUTO_WIDEN_MAX_PATHS,
     max_lines: int = AUTO_WIDEN_MAX_LINES,
     has_diagnosis: bool = False,
+    pruned_owns: Iterable[str] = (),
     reads: Iterable[str] = (),
     name_owned: bool = False,
     out_reasons: dict[str, str] | None = None,
@@ -1197,11 +1230,14 @@ def _filter_auto_widen_candidates(
     Refuses protected infrastructure paths and `reads` paths. Skips paths already covered by
     `current_owns` without spending a slot or triggering line or module refusals. When
     `name_owned=True`, an unlisted companion already covered by `current_owns` is allowed with
-    zero cap slots spent. Without a diagnosis, enforces `max_paths` (6), `max_lines` (2,500),
-    and the module limit. No host-pin or additive exemption applies here.
+    zero cap slots spent. Previously pruned plain files (`pruned_owns`) return free: they spend
+    no cap slot and get no cap, line-limit, or cross-module refusal. Without a diagnosis, all
+    other paths obey `max_paths` (6), `max_lines` (2,500), and the module limit. No host-pin
+    or additive exemption applies here.
     """
     owns_list = [str(p).strip() for p in current_owns if isinstance(p, str) and str(p).strip()]
     reads_list = [str(p).strip() for p in reads if isinstance(p, str) and str(p).strip()]
+    pruned_set = _normalize_pruned_set(pruned_owns)
     allowed: list[str] = []
     refused: list[str] = []
     seen: set[str] = set()
@@ -1245,7 +1281,8 @@ def _filter_auto_widen_candidates(
             if already_owned:
                 continue
             already_owned_companion = False
-        if not already_owned_companion:
+        is_pruned = norm in pruned_set
+        if not already_owned_companion and not is_pruned:
             if max_paths is not None and new_count >= max_paths:
                 _refuse(norm, f"automatic widening cap ({AUTO_WIDEN_MAX_PATHS} paths)")
                 continue
@@ -1316,12 +1353,13 @@ def _extract_widenable_paths(
     repo: Path | None = None,
     max_paths: int | None = AUTO_WIDEN_MAX_PATHS,
     max_lines: int = AUTO_WIDEN_MAX_LINES,
+    pruned_owns: Iterable[str] = (),
     reads: Iterable[str] = (),
 ) -> list[str]:
     """Extract unowned, safe-widenable repo-relative file paths mentioned in `detail`.
 
     Applies `_filter_auto_widen_candidates` (6-path cap, 2,500-line limit, same-module rule,
-    and `reads` refusal) without a diagnosis bypass.
+    and `reads` refusal) without a diagnosis bypass; previously pruned plain files return free.
     """
     text = str(detail or "")
     if not text or not worktree.is_dir():
@@ -1332,6 +1370,8 @@ def _extract_widenable_paths(
         repo_prefix = str(Path(repo).resolve()) + "/"
         text = text.replace(repo_prefix, "")
     owns_list = list(current_owns)
+    pruned_list = [str(p).strip() for p in pruned_owns if isinstance(p, str) and str(p).strip()]
+    pruned_set = _normalize_pruned_set(pruned_list)
     reads_list = [str(p).strip() for p in reads if isinstance(p, str) and str(p).strip()]
     raw_candidates: list[str] = []
     seen: set[str] = set()
@@ -1377,14 +1417,17 @@ def _extract_widenable_paths(
                     seen.add(out_glob)
                     raw_candidates.append(out_glob)
                     break
+                is_pruned = norm in pruned_set
                 if not explicit_lease_gap and (
-                    not _is_safe_widenable_path(norm)
+                    (not is_pruned and not _is_safe_widenable_path(norm))
                     or any(norm == p or norm.endswith(f"/{p}") for p in passed)
                 ):
                     continue
                 if wt.path_owned(norm, owns_list):
                     continue
-                if not _is_widenable_worktree_target(worktree, norm):
+                if not _is_widenable_worktree_target(worktree, norm) and not (
+                    is_pruned and _is_restorable_pruned_target(worktree, norm)
+                ):
                     continue
                 seen.add(norm)
                 raw_candidates.append(norm)
@@ -1396,6 +1439,7 @@ def _extract_widenable_paths(
         max_paths=max_paths,
         max_lines=max_lines,
         has_diagnosis=False,
+        pruned_owns=pruned_list,
         reads=reads_list,
     )
     return allowed
@@ -1558,19 +1602,27 @@ def _is_new_file_path(root: Path, rel: str) -> bool:
                    for i in range(1, len(parts)))
 
 
-def _resolve_gap_files(worktree: Path, patterns: Iterable[str], owns: Iterable[str] = ()) -> tuple[list[str], list[str]]:
+def _resolve_gap_files(
+    worktree: Path,
+    patterns: Iterable[str],
+    owns: Iterable[str] = (),
+    *,
+    pruned_owns: Iterable[str] = (),
+) -> tuple[list[str], list[str]]:
     """Expand gap patterns against the worktree.
 
-    `owns` lets a package-relative pattern resolve under the package of the owned paths.
-
-    Returns `(files, refused)`. `files` holds repo-relative existing regular files, never a
-    symlink and never a protected infrastructure path. `refused` names each pattern that
-    matched nothing safe, or that matched more than AUTO_GRANT_MAX_FILES files in total.
+    `owns` and `pruned_owns` let a package-relative pattern resolve under the task's packages.
+    Returns `(files, refused)`. `files` holds repo-relative existing regular files, creatable
+    source files, or restorable pruned plain files, never a symlink and never a protected
+    infrastructure path. `refused` names each pattern that matched nothing safe, or that
+    matched more than AUTO_GRANT_MAX_FILES files in total.
     """
     root = Path(worktree).resolve()
     files: list[str] = []
     refused: list[str] = []
-    patterns = _anchor_gap_patterns(worktree, list(patterns), owns)
+    pruned_list = [str(p).strip() for p in pruned_owns if isinstance(p, str) and str(p).strip()]
+    pruned_set = _normalize_pruned_set(pruned_list)
+    patterns = _anchor_gap_patterns(worktree, list(patterns), [*owns, *pruned_list])
     for pattern in patterns:
         if _is_protected_infra_path(pattern):
             refused.append(pattern)
@@ -1582,9 +1634,12 @@ def _resolve_gap_files(worktree: Path, patterns: Iterable[str], owns: Iterable[s
             else:
                 target = root / pattern
                 candidates = [target] if target.is_file() and not target.is_symlink() else []
-                if not candidates and not target.exists() and pattern.endswith(_CREATABLE_SOURCE_SUFFIXES):
-                    parent = target.parent
-                    if parent.is_dir() and not parent.is_symlink():
+                if not candidates and not target.exists():
+                    if pattern.endswith(_CREATABLE_SOURCE_SUFFIXES):
+                        parent = target.parent
+                        if parent.is_dir() and not parent.is_symlink():
+                            matched.append(pattern)
+                    elif pattern in pruned_set and _is_restorable_pruned_target(root, pattern):
                         matched.append(pattern)
         except (OSError, ValueError, NotImplementedError):
             refused.append(pattern)
@@ -1749,15 +1804,17 @@ def _extract_shared_registry_oos_paths(
     *,
     max_paths: int | None = AUTO_WIDEN_MAX_PATHS,
     max_lines: int = AUTO_WIDEN_MAX_LINES,
+    pruned_owns: Iterable[str] = (),
     reads: Iterable[str] = (),
 ) -> list[str]:
     """Return allowed shared-registry/paired file paths from `OUT_OF_SCOPE` after the agent cap."""
     owns_list = list(current_owns)
+    pruned_list = [str(p).strip() for p in pruned_owns if isinstance(p, str) and str(p).strip()]
     reads_list = [str(p).strip() for p in reads if isinstance(p, str) and str(p).strip()]
     patterns = _gap_path_patterns(detail, owns_list, worktree, reads=reads_list)
     if not patterns:
         return []
-    gap_files, _refused = _resolve_gap_files(worktree, patterns, owns_list)
+    gap_files, _refused = _resolve_gap_files(worktree, patterns, owns_list, pruned_owns=pruned_list)
     if not gap_files:
         return []
     if not any(_is_shared_registry_path(p) for p in gap_files):
@@ -1773,6 +1830,7 @@ def _extract_shared_registry_oos_paths(
         max_paths=max_paths,
         max_lines=max_lines,
         has_diagnosis=False,
+        pruned_owns=pruned_list,
         reads=reads_list,
     )
     if not any(_is_shared_registry_path(p) for p in allowed):
@@ -5279,6 +5337,7 @@ class Supervisor:
                 self._task_update(tid, findings=_summarize_findings(detail))
             task_pre_snap = self.store.read(f"/plan/tasks/{tid}") or {}
             current_owns_pre = list(task_pre_snap.get("owns") or [])
+            pruned_owns_pre = list(task_pre_snap.get("pruned_owns") or [])
             reads_pre = list(task_pre_snap.get("reads") or [])
             auto_widened_pre = list(task_pre_snap.get("auto_widened_owns") or [])
             pre_remaining = max(0, AUTO_WIDEN_MAX_PATHS - len(auto_widened_pre))
@@ -5287,12 +5346,15 @@ class Supervisor:
                 worktree,
                 current_owns_pre,
                 max_paths=pre_remaining,
+                pruned_owns=pruned_owns_pre,
                 reads=reads_pre,
             )
             if not shared_oos_files:
                 pre_gap_patterns = _gap_path_patterns(detail, current_owns_pre, worktree, reads=reads_pre)
                 if pre_gap_patterns and any(_is_shared_registry_path(p) for p in pre_gap_patterns):
-                    _pre_files, pre_refused = _resolve_gap_files(worktree, pre_gap_patterns, current_owns_pre)
+                    _pre_files, pre_refused = _resolve_gap_files(
+                        worktree, pre_gap_patterns, current_owns_pre, pruned_owns=pruned_owns_pre
+                    )
                     if pre_refused:
                         synced, _sync_findings = self._sync_with_origin_base(
                             tid, worktree, self._sync_base_branch(level)
@@ -5303,6 +5365,7 @@ class Supervisor:
                                 worktree,
                                 current_owns_pre,
                                 max_paths=pre_remaining,
+                                pruned_owns=pruned_owns_pre,
                                 reads=reads_pre,
                             )
             if shared_oos_files and self._frontier_resolver_available():
@@ -5321,7 +5384,10 @@ class Supervisor:
                     )
                     if shared_conflicts:
                         self._record_agent_auto_widened(
-                            tid, [p for p, _ in shared_conflicts], current_owns_pre
+                            tid,
+                            [p for p, _ in shared_conflicts],
+                            current_owns_pre,
+                            exempt_paths=pruned_owns_pre,
                         )
                     if self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid):
                         return
@@ -5353,6 +5419,7 @@ class Supervisor:
                         detail = "\n".join([*res_findings, detail])
             task_widen_snap = self.store.read(f"/plan/tasks/{tid}") or {}
             current_owns_widen = list(task_widen_snap.get("owns") or [])
+            pruned_owns_widen = list(task_widen_snap.get("pruned_owns") or [])
             reads_widen = list(task_widen_snap.get("reads") or [])
             auto_widened_so_far = list(task_widen_snap.get("auto_widened_owns") or [])
             widen_remaining = max(0, AUTO_WIDEN_MAX_PATHS - len(auto_widened_so_far))
@@ -5362,6 +5429,7 @@ class Supervisor:
                 current_owns_widen,
                 repo=self.repo,
                 max_paths=widen_remaining,
+                pruned_owns=pruned_owns_widen,
                 reads=reads_widen,
             )
             widened_any = False
@@ -5383,7 +5451,10 @@ class Supervisor:
                             self._task_update(tid, resume_after=None)
                         return
                     self._record_agent_auto_widened(
-                        tid, [p for p, _ in sibling_conflicts], current_owns_widen
+                        tid,
+                        [p for p, _ in sibling_conflicts],
+                        current_owns_widen,
+                        exempt_paths=pruned_owns_widen,
                     )
                     synced, sync_findings = self._sync_with_origin_base(
                         tid, worktree, self._sync_base_branch(level)
@@ -5398,10 +5469,13 @@ class Supervisor:
                     widened_any = True
             task_gap_snap = self.store.read(f"/plan/tasks/{tid}") or {}
             current_owns_after = list(task_gap_snap.get("owns") or [])
+            pruned_owns_after = list(task_gap_snap.get("pruned_owns") or [])
             reads_after = list(task_gap_snap.get("reads") or [])
             gap_patterns = _gap_path_patterns(detail, current_owns_after, worktree, reads=reads_after)
             if gap_patterns:
-                gap_files, gap_refused = _resolve_gap_files(worktree, gap_patterns, current_owns_after)
+                gap_files, gap_refused = _resolve_gap_files(
+                    worktree, gap_patterns, current_owns_after, pruned_owns=pruned_owns_after
+                )
                 if gap_refused:
                     # A gap path added on origin/<base> after the worktree branched (e.g. a new
                     # expected-indexes or census file) does not exist in the stale worktree yet.
@@ -5411,7 +5485,9 @@ class Supervisor:
                     )
                     if synced:
                         gap_patterns = _gap_path_patterns(detail, current_owns_after, worktree, reads=reads_after)
-                        gap_files, gap_refused = _resolve_gap_files(worktree, gap_patterns, current_owns_after)
+                        gap_files, gap_refused = _resolve_gap_files(
+                            worktree, gap_patterns, current_owns_after, pruned_owns=pruned_owns_after
+                        )
                 if gap_files:
                     capped_refused: list[str] = []
                     _granted, gap_conflicts = self._widen_unleased_or_collect_conflicts(
@@ -5430,7 +5506,10 @@ class Supervisor:
                                 self._task_update(tid, resume_after=None)
                             return
                         self._record_agent_auto_widened(
-                            tid, [p for p, _ in gap_conflicts], current_owns_after
+                            tid,
+                            [p for p, _ in gap_conflicts],
+                            current_owns_after,
+                            exempt_paths=pruned_owns_after,
                         )
                     granted_all = [*_granted, *(p for p, _ in gap_conflicts)]
                     if granted_all:
@@ -7287,6 +7366,7 @@ class Supervisor:
                     wt_path = Path(repo)
 
         pre_owns: list[str] = []
+        pre_pruned: list[str] = []
         pre_reads: list[str] = []
         pre_auto: list[str] = []
         refused: list[str] = []
@@ -7296,6 +7376,10 @@ class Supervisor:
             pre_doc = self.store.read(f"/plan/tasks/{tid}")
             if isinstance(pre_doc, dict):
                 pre_owns = list(pre_doc.get("owns") or [])
+                pre_pruned = [
+                    str(p).strip() for p in (pre_doc.get("pruned_owns") or ())
+                    if isinstance(p, str) and str(p).strip()
+                ]
                 pre_reads = [
                     str(p).strip() for p in (pre_doc.get("reads") or ())
                     if isinstance(p, str) and str(p).strip()
@@ -7312,6 +7396,7 @@ class Supervisor:
                 max_paths=pre_remaining,
                 max_lines=AUTO_WIDEN_MAX_LINES,
                 has_diagnosis=False,
+                pruned_owns=pre_pruned,
                 reads=pre_reads,
                 name_owned=name_owned,
                 out_reasons=refused_reasons,
@@ -7338,6 +7423,11 @@ class Supervisor:
             with lock if lock is not None else contextlib.nullcontext():
                 task_doc = self.store.read(f"/plan/tasks/{tid}")
                 current_owns = list((task_doc or {}).get("owns") or []) if isinstance(task_doc, dict) else list(self.store.read(f"/plan/tasks/{tid}/owns") or [])
+                pruned_owns = [
+                    str(p).strip() for p in ((task_doc or {}).get("pruned_owns") or ())
+                    if isinstance(p, str) and str(p).strip()
+                ] if isinstance(task_doc, dict) else []
+                pruned_set = _normalize_pruned_set(pruned_owns)
                 auto_widened_prior: list[str] = []
                 if enforce_agent_cap:
                     reads_list = [
@@ -7350,6 +7440,7 @@ class Supervisor:
                     ] if isinstance(task_doc, dict) else []
                     if (
                         current_owns != pre_owns
+                        or pruned_owns != pre_pruned
                         or reads_list != pre_reads
                         or auto_widened_prior != pre_auto
                     ):
@@ -7362,6 +7453,7 @@ class Supervisor:
                             max_paths=remaining,
                             max_lines=AUTO_WIDEN_MAX_LINES,
                             has_diagnosis=False,
+                            pruned_owns=pruned_owns,
                             reads=reads_list,
                             name_owned=name_owned,
                             out_reasons=extra_reasons,
@@ -7443,10 +7535,18 @@ class Supervisor:
                         widened = list(free_paths)
                         if task_doc is not None:
                             ch = Changes().set("plan", "tasks", tid, "owns", combined)
+                            if pruned_owns:
+                                combined_set = set(combined)
+                                remaining_pruned = [
+                                    p for p in pruned_owns
+                                    if p not in combined_set and not wt._path_declared(p, combined)
+                                ]
+                                if remaining_pruned != pruned_owns:
+                                    ch.set("plan", "tasks", tid, "pruned_owns", remaining_pruned)
                             if enforce_agent_cap:
                                 fresh_auto = [
                                     p for p in widened
-                                    if not wt.path_owned(p, current_owns)
+                                    if not wt.path_owned(p, current_owns) and p not in pruned_set
                                 ]
                                 if fresh_auto:
                                     merged_auto = list(dict.fromkeys([*auto_widened_prior, *fresh_auto]))
