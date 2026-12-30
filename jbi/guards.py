@@ -678,6 +678,7 @@ def check_code_quality(
 
 
 _INLINE_CTRL_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]+")
+_INLINE_FILE_PREFIX_RE = re.compile(r"^(?:\S+|[^\s/]+/.+)\.[A-Za-z][A-Za-z0-9]{0,7}$", re.DOTALL)
 _INLINE_QUALITY_RULES = (
     (r"^new file has ", "max-new-file-lines", "split into smaller modules"),
     (r"^appended ", "max-append-to-large-file", "extract new code to a helper module"),
@@ -692,7 +693,7 @@ def _split_inline_finding(raw: str, rel: str) -> tuple[str, str, str, str, str]:
     """Split one raw quality finding into clean single-line `(file, line, detail, rule, hint)` fields.
 
     Findings without a leading `file:line:` prefix keep `rel` with no line number. Control chars
-    collapse to spaces and brackets map to parentheses so names stay one clean line in the block.
+    collapse to spaces while file names keep brackets intact so dynamic route paths stay readable.
     """
     text = str(raw)
     file_raw, lineno, detail_raw = rel, "", text
@@ -701,25 +702,25 @@ def _split_inline_finding(raw: str, rel: str) -> tuple[str, str, str, str, str]:
         m = re.match(r"^(\d+):\s*(.*)$", rest, re.DOTALL)
         lineno, detail_raw = (m.group(1), m.group(2)) if m else ("", rest)
     else:
-        chosen = None
-        for m in re.finditer(r"(?<=[\s\S]):(\d+):\s*", text):
-            cand = " ".join(_INLINE_CTRL_RE.sub(" ", text[m.end():]).split())
-            if any(re.search(pat, cand) for pat, _, _ in _INLINE_QUALITY_RULES):
-                chosen = m
-                break
-        if chosen is not None:
-            file_raw, lineno, detail_raw = text[:chosen.start()], chosen.group(1), text[chosen.end():]
+        prefix = re.match(r"^([^\s:]+\.[A-Za-z][A-Za-z0-9]{0,7}):(\d+):\s+(.*)$", text, re.DOTALL)
+        if prefix is not None:
+            file_raw, lineno, detail_raw = prefix.group(1), prefix.group(2), prefix.group(3)
         else:
-            prefix = re.match(r"^([^\s:]+\.[A-Za-z][A-Za-z0-9]{0,7}):(\d+):\s+(.*)$", text, re.DOTALL)
-            if prefix is not None:
-                file_raw, lineno, detail_raw = prefix.group(1), prefix.group(2), prefix.group(3)
+            for m in re.finditer(r"(?<=[\s\S]):(\d+):\s*", text):
+                cand_path = text[:m.start()]
+                if not _INLINE_FILE_PREFIX_RE.match(cand_path):
+                    continue
+                cand = " ".join(_INLINE_CTRL_RE.sub(" ", text[m.end():]).split())
+                if any(re.search(pat, cand) for pat, _, _ in _INLINE_QUALITY_RULES):
+                    file_raw, lineno, detail_raw = cand_path, m.group(1), text[m.end():]
+                    break
     detail = " ".join(_INLINE_CTRL_RE.sub(" ", detail_raw).split())
     rule, hint = next(
         ((r, h) for pat, r, h in _INLINE_QUALITY_RULES if re.search(pat, detail)),
         ("code-quality", "fix this quality guard finding"),
     )
     detail = detail.replace("[", "(").replace("]", ")")
-    file_name = _INLINE_CTRL_RE.sub(" ", file_raw).strip().replace("[", "(").replace("]", ")") or "?"
+    file_name = _INLINE_CTRL_RE.sub(" ", file_raw).strip() or "?"
     return (file_name, lineno, detail, rule, hint)
 
 

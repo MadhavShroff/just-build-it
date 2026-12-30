@@ -1277,12 +1277,12 @@ class InlineQualityFeedbackTests(unittest.TestCase):
         )
         self.assertEqual(len(block2.splitlines()), 1, block2)
         self.assertTrue(
-            block2.startswith("[quality:max-function-lines] src/app/(id) page.py:4: function 'route_handler' is 201 lines"),
+            block2.startswith("[quality:max-function-lines] src/app/[id] page.py:4: function 'route_handler' is 201 lines"),
             block2,
         )
         self.assertEqual(block2.count("[quality:"), 1, block2)
-        self.assertEqual(block2.count("["), 1, block2)
-        self.assertEqual(block2.count("]"), 1, block2)
+        self.assertIn("src/app/[id] page.py:4:", block2)
+        self.assertNotIn("(id)", block2)
 
     def test_quality_lock_covers_edit_tools_and_rereads_after_digest(self) -> None:
         from claude_mux_lite.harness import ToolError
@@ -1815,6 +1815,68 @@ class InlineQualityFeedbackTests(unittest.TestCase):
         self.assertIn("last_error=[redacted]Error", summary2)
         self.assertNotIn("sumtok_9999", summary2)
         self.assertNotIn("ErrTok8888", summary2)
+
+    def test_nextjs_bracket_paths_and_prefixless_rule_details_stay_intact(self) -> None:
+        # Part 1: tracked Next.js dynamic route keeps [id] intact; only line breaks collapse from names.
+        route_rel = "src/app/projects/[id]/page.tsx"
+        nl_route_rel = "src/app/projects/[slug]\npage.tsx"
+        base_tsx = "export async function load(ids: string[]) {\n  return ids;\n}\n"
+        bad_tsx = (
+            "export async function load(ids: string[]) {\n"
+            "  for (const id of ids) {\n"
+            "    await fetch(id);\n"
+            "  }\n"
+            "  return ids;\n"
+            "}\n"
+        )
+        for rel in (route_rel, nl_route_rel):
+            p = self.repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(base_tsx, encoding="utf-8")
+        _git(self.repo, "add", route_rel, nl_route_rel)
+        _git(self.repo, "commit", "-q", "-m", "track nextjs bracket routes")
+
+        res1, tr1 = self._run(
+            reply(use("n1", "edit_file", path=route_rel, old_text=base_tsx, new_text=bad_tsx)),
+            reply(use("n2", "edit_file", path=nl_route_rel, old_text=base_tsx, new_text=bad_tsx)),
+            reply(text("BRIEF t1 | uncommitted | PASS\nDID: nextjs bracket routes")),
+        )
+        self.assertEqual(res1.exit_code, 0, res1.final_text)
+        b1 = self._appended_block(self._turn_results(tr1, 1)[0]["content"], f"OK: edited {route_rel}")
+        self.assertEqual(len(b1.splitlines()), 1, b1)
+        self.assertTrue(b1.startswith("[quality:no-await-in-loop] src/app/projects/[id]/page.tsx:3: await inside loop"), b1)
+        self.assertNotIn("(id)", b1)
+
+        b2 = self._appended_block(self._turn_results(tr1, 2)[0]["content"], f"OK: edited {nl_route_rel}")
+        self.assertEqual(len(b2.splitlines()), 1, b2)
+        self.assertTrue(b2.startswith("[quality:no-await-in-loop] src/app/projects/[slug] page.tsx:3: await inside loop"), b2)
+        self.assertNotIn("(slug)", b2)
+
+        # Part 2: prefixless findings with `:<digits>: <rule>` stay unsplit; prefixed route findings still split.
+        raw_findings = [
+            "note about x:10: await inside loop",
+            "warning:4: new file has 500 lines (max 400)",
+            "see src/x.py:12: await inside loop",
+            "detail item:8: function 'big' is 201 lines (max 200)",
+            "app/projects/[id]/page.tsx:10: await inside loop",
+        ]
+        with mock.patch.object(guards, "check_code_quality", return_value=raw_findings):
+            res2, tr2 = self._run(
+                reply(use("n3", "write_file", path="src/a.py", content="z = 1\n")),
+                reply(text("BRIEF t1 | uncommitted | PASS\nDID: prefixless rule scan")),
+            )
+        self.assertEqual(res2.exit_code, 0, res2.final_text)
+        block = self._appended_block(self._turn_results(tr2, 1)[0]["content"], "OK: wrote 6 chars to src/a.py")
+        lines = block.splitlines()
+        self.assertEqual(len(lines), 5, block)
+        self.assertTrue(lines[0].startswith("[quality:code-quality] src/a.py: note about x:10: await inside loop."), lines[0])
+        self.assertTrue(lines[1].startswith("[quality:code-quality] src/a.py: warning:4: new file has 500 lines (max 400)."), lines[1])
+        self.assertTrue(lines[2].startswith("[quality:code-quality] src/a.py: see src/x.py:12: await inside loop."), lines[2])
+        self.assertTrue(
+            lines[3].startswith("[quality:code-quality] src/a.py: detail item:8: function 'big' is 201 lines (max 200)."),
+            lines[3],
+        )
+        self.assertTrue(lines[4].startswith("[quality:no-await-in-loop] app/projects/[id]/page.tsx:10: await inside loop."), lines[4])
 
     def test_inline_quality_helpers_pass_complexity_and_length_guards(self) -> None:
         from claude_mux_lite import harness as harness_mod
