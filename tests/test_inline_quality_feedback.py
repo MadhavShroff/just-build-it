@@ -1684,6 +1684,29 @@ class InlineQualityFeedbackTests(unittest.TestCase):
         self.assertEqual(stderr_with_progress.getvalue(), "")
         self.assertEqual(len([ln for ln in progress_out if "inline_quality" in ln]), 1)
 
+    def test_inline_quality_helpers_pass_complexity_and_length_guards(self) -> None:
+        from claude_mux_lite import harness as harness_mod
+
+        inline_names = {
+            "_bound_inline_quality_block",
+            "_get_quality_lock",
+            "_emit_quality_diagnostic",
+            "_report_quality_error",
+            "_emit_quality_error_summary",
+            "_quality_target",
+            "_store_quality_digest",
+            "_run_inline_quality_check",
+            "_inline_quality_note",
+            "_split_inline_finding",
+            "_cap_inline_line",
+            "check_file_quality_block",
+        }
+        for mod, rel in ((harness_mod, "claude_mux_lite/harness.py"), (guards, "jbi/guards.py")):
+            src = Path(mod.__file__).read_text(encoding="utf-8")
+            findings = guards._check_python_quality(rel, src, is_test=False)
+            bad = [f for f in findings if any(f"function '{name}'" in f for name in inline_names)]
+            self.assertEqual(bad, [], bad)
+
 
 if __name__ == "__main__":
     unittest.main()

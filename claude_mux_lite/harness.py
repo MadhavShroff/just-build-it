@@ -2124,26 +2124,25 @@ class ToolExecutor:
         if not owns or not hasattr(self, "root"):
             return None
         target = self._resolve(raw_path)
-        candidate = self.root / Path(raw_path)
-        if candidate.is_symlink() or not target.is_file():
+        if (self.root / Path(raw_path)).is_symlink() or not target.is_file():
             return None
         if target.suffix.lower() not in INLINE_QUALITY_SUFFIXES:
             return None
         rel = _strip_dot_slash(target.relative_to(self.root).as_posix())
-        if rel in ("", ".", ".git") or rel.startswith(".git/"):
+        if rel.split("/", 1)[0] in ("", ".", ".git"):
             return None
         guard = getattr(self, "guard", None)
         if guard is not None and guard.is_read_only(rel):
             return None
         if not (_path_declared(rel, owns) or path_matches(rel, owns)):
             return None
-        checked = self.__dict__.get("_quality_checked")
-        if not (checked and rel in checked):
-            try:
-                if importlib.import_module("jbi.guards")._is_test_source(rel):
-                    return None
-            except Exception:
-                return (target, rel)
+        if rel in self.__dict__.setdefault("_quality_checked", {}):
+            return (target, rel)
+        try:
+            if importlib.import_module("jbi.guards")._is_test_source(rel):
+                return None
+        except Exception:
+            return (target, rel)
         return (target, rel)
 
     def _store_quality_digest(self, target: Path, rel: str, digest: bytes, checked: dict[str, bytes]) -> None:
