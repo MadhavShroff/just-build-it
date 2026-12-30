@@ -613,3 +613,90 @@ def test_host_pin_paths_stay_cross_module_for_every_agent_door_and_after_host_re
     finally:
         sup.tracking.close()
         store.close()
+
+
+def test_repo_root_files_are_cross_module_for_module_tasks_and_bounded_for_root_tasks(tmp_path: Path) -> None:
+    """Repo-root files are cross-module for module tasks and bounded to the root scope for root-file tasks."""
+    repo = tmp_path / "repo"
+    wt.init_repo(repo)
+    auth_own = "tangram-backend/nest-backend/src/modules/auth/auth.service.ts"
+    billing_file = "tangram-backend/nest-backend/src/modules/billing/b.ts"
+    root_src_file = "src/auth/login.ts"
+    tsconfig = "tsconfig.json"
+    jest_cfg = "jest.config.ts"
+    pkg_json = "package.json"
+    for rel, body in (
+        (auth_own, "export const auth = 1;\n"),
+        (billing_file, "export const billing = 1;\n"),
+        (root_src_file, "export const login = 1;\n"),
+        (tsconfig, '{"compilerOptions":{}}\n'),
+        (jest_cfg, "export default {};\n"),
+        (pkg_json, '{"name":"repo"}\n'),
+    ):
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+    base = wt.commit_all(repo, "init")
+    assert base is not None
+
+    # 1. Tasks owning module paths cannot widen repo-root files via OUT_OF_SCOPE without diagnosis.
+    for owns_case in ([auth_own], [root_src_file]):
+        assert _extract_widenable_paths(
+            "OUT_OF_SCOPE [./tsconfig.json, ./jest.config.ts]: root config\n", repo, owns_case
+        ) == []
+
+    # 2. A task owning a repo-root file cannot widen into any module, but can widen another unprotected root file.
+    assert _extract_widenable_paths(
+        f"OUT_OF_SCOPE [{billing_file}, {root_src_file}]: module files\n", repo, [tsconfig]
+    ) == []
+    assert _extract_widenable_paths(
+        "OUT_OF_SCOPE [./jest.config.ts, ./package.json]: root config\n", repo, [tsconfig]
+    ) == [jest_cfg]
+
+    # 3. Real supervisor widening (`enforce_agent_cap=True`) enforces the exact same rule, while `_diagnose` still overrides.
+    sup, store = _make_sup(tmp_path, repo, [
+        {"id": "A", "title": "Auth", "goal": "Auth", "deps": [], "owns": [auth_own], "acceptance": "true"},
+        {"id": "R", "title": "Root", "goal": "Root", "deps": [], "owns": [tsconfig], "acceptance": "true"},
+    ], name="repo-root-cap")
+    try:
+        wt_a = wt.create_worktree(repo, "A", base, sup.run_dir / "worktrees")
+        wt.pin_git_metadata(wt_a, repo)
+        sup._task_lease("A", wt_a)
+        wt_r = wt.create_worktree(repo, "R", base, sup.run_dir / "worktrees")
+        wt.pin_git_metadata(wt_r, repo)
+        sup._task_lease("R", wt_r)
+
+        refused_a: list[str] = []
+        reasons_a: dict[str, str] = {}
+        w_a, _c_a = sup._widen_unleased_or_collect_conflicts(
+            "A", ["./tsconfig.json", "./jest.config.ts"],
+            enforce_agent_cap=True, worktree=wt_a, out_refused=refused_a, out_reasons=reasons_a,
+        )
+        assert w_a == []
+        assert set(refused_a) == {tsconfig, jest_cfg}
+        assert reasons_a[tsconfig] == "cross-module path"
+        assert reasons_a[jest_cfg] == "cross-module path"
+
+        refused_r: list[str] = []
+        reasons_r: dict[str, str] = {}
+        w_r, _c_r = sup._widen_unleased_or_collect_conflicts(
+            "R", [billing_file, root_src_file, "./jest.config.ts"],
+            enforce_agent_cap=True, worktree=wt_r, out_refused=refused_r, out_reasons=reasons_r,
+        )
+        assert w_r == [jest_cfg]
+        assert set(refused_r) == {billing_file, root_src_file}
+        assert reasons_r[billing_file] == "cross-module path"
+        assert reasons_r[root_src_file] == "cross-module path"
+        assert billing_file not in (store.read("/plan/tasks/R/owns") or [])
+        assert jest_cfg in (store.read("/plan/tasks/R/owns") or [])
+
+        # Real `_diagnose` can grant a repo-root file to A and a module file to R.
+        sup._agent_stage = lambda *a, **k: (
+            True, f"ACTION: fix\nOWNS [{billing_file}]: need billing\nGUIDANCE: edit billing", "m"
+        )
+        sup._open_request("R", 8, [f"OUT_OF_SCOPE [{billing_file}]: need billing"])
+        sup._diagnose("R", {**store.read("/plan/tasks/R"), "id": "R"}, wt_r)
+        assert billing_file in (store.read("/plan/tasks/R/owns") or [])
+    finally:
+        sup.tracking.close()
+        store.close()

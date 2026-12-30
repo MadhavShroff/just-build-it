@@ -1076,14 +1076,17 @@ def _file_exceeds_line_limit(worktree: Path, norm: str, max_lines: int) -> bool:
 def _path_module_scope(path: str, worktree: Path | None = None) -> tuple[str, str | None]:
     """Return `(package_root, module_root)` for a repo-relative path.
 
-    Normalized directory owns keep their trailing directory segment. Direct child files of
-    `<pkg>/src` (such as `src/mikro-orm.config.ts`) receive `<pkg>/src/.` so they do not match
-    submodules under `<pkg>/src/*`. Paths under `<pkg>/test` receive a concrete test scope so a
-    `test/` own never disables cross-module limits across `<pkg>/src/*`.
+    Normalized directory owns keep their trailing directory segment. Direct child files of the
+    repository root (such as `tsconfig.json` and `jest.config.ts`) receive `(".", ".")`, so the
+    cap treats them as cross-module for tasks outside the root and as a bounded root scope for
+    tasks that own a root file. Direct child files of `<pkg>/src` (such as
+    `src/mikro-orm.config.ts`) receive `<pkg>/src/.` so they do not match submodules under
+    `<pkg>/src/*`. Paths under `<pkg>/test` receive a concrete test scope so a `test/` own never
+    disables cross-module limits across `<pkg>/src/*`.
     """
     raw_text = str(path or "").strip().replace("\\", "/")
     clean = wt._strip_dot_slash(raw_text).rstrip("/")
-    if not clean:
+    if not clean or clean == ".":
         return "", None
     raw_parts = [p for p in clean.split("/") if p]
     had_glob = False
@@ -1091,6 +1094,8 @@ def _path_module_scope(path: str, worktree: Path | None = None) -> tuple[str, st
         raw_parts.pop()
         had_glob = True
     if not raw_parts:
+        if not raw_text.endswith("/") and "/" not in clean and clean not in ("*", "**"):
+            return ".", "."
         return "", None
     is_dir = raw_text.endswith("/") or had_glob
     if not is_dir:
@@ -1107,7 +1112,7 @@ def _path_module_scope(path: str, worktree: Path | None = None) -> tuple[str, st
             is_dir = "." not in last and last not in _EXTENSIONLESS_FILENAMES and not last.endswith("-paths")
     dirs = raw_parts if is_dir else raw_parts[:-1]
     if not dirs:
-        return "", None
+        return ".", "."
     for idx, seg in enumerate(dirs):
         if seg in _SRC_ROOT_SEGS:
             pkg = "/".join(dirs[:idx])
@@ -1153,7 +1158,9 @@ def _is_cross_module(
 
     Host-refreshed pin paths (`HOST_REFRESHED_PIN_PATHS`) sit in another module for every task:
     agents never widen them without diagnosis, and a host-refreshed pin in `current_owns` never
-    opens its directory or module to cross-module agent widening.
+    opens its directory or module to cross-module agent widening. Direct child files of the
+    repository root carry scope `(".", ".")`, so tasks outside the root cannot widen them and
+    tasks owning a root file cannot widen into repository subdirectories without diagnosis.
     """
     cand_clean = wt._strip_dot_slash(str(candidate or "").strip().replace("\\", "/")).rstrip("/")
     if not cand_clean:
@@ -7726,9 +7733,10 @@ class Supervisor:
         changed file matches and no kept own covers. Keeps directory owns, glob owns, host pin
         paths, additive paths, companion files, created/modified/deleted/renamed paths
         (`--no-renames --name-status`), host-changed paths, and `.out`/gitignored outputs. Re-reads
-        live `owns` once under `_lock` and drops only checked unedited paths so concurrent additions
-        stay in both `store` and `fleet.db`. When HEAD is dirty, a merge is in progress, or the diff
-        or ignore status fails, prunes nothing. Returns the sorted list of pruned paths.
+        live `owns` once under `_lock`, drops only checked unedited paths, and commits the `owns`
+        list returned by `shrink_lease` so `store` and `fleet.db` agree at every step. When HEAD
+        is dirty, a merge is in progress, or the diff or ignore status fails, prunes nothing.
+        Returns the sorted list of pruned paths.
         """
         if tid == "bootstrap" or not (Path(worktree) / ".git").exists():
             return []
@@ -7854,10 +7862,16 @@ class Supervisor:
             })
             if tracking is not None and tracking.get_task(tid) is not None:
                 try:
-                    tracking.shrink_lease(tid, drop_owns=dropped)
+                    shrunk = tracking.shrink_lease(tid, drop_owns=dropped)
                 except (tracking_mod.LeaseError, tracking_mod.InvalidInput) as exc:
                     self.store.log("lease", f"{tid}: post-implement lease shrink skipped: {exc}", task=tid)
                     return []
+                if isinstance(shrunk, dict) and isinstance(shrunk.get("owns"), list):
+                    kept = list(shrunk["owns"])
+                    if isinstance(shrunk.get("pruned"), list):
+                        dropped = sorted(shrunk["pruned"])
+                    if not dropped and set(kept) == set(live_owns):
+                        return []
             prior_pruned = [
                 str(p).strip() for p in (live_doc.get("pruned_owns") or ())
                 if isinstance(p, str) and str(p).strip()
@@ -7870,11 +7884,12 @@ class Supervisor:
                 .set("plan", "tasks", tid, "pruned_owns", merged_pruned),
                 {"task": tid, "pruned_owns": dropped},
             )
-            self.store.log(
-                "lease",
-                f"{tid}: pruned {len(dropped)} unedited own(s) after implement: {', '.join(dropped[:8])}",
-                task=tid,
-            )
+            if dropped:
+                self.store.log(
+                    "lease",
+                    f"{tid}: pruned {len(dropped)} unedited own(s) after implement: {', '.join(dropped[:8])}",
+                    task=tid,
+                )
         wake = getattr(self, "wake", None)
         if callable(wake):
             wake()
@@ -8957,7 +8972,11 @@ class Supervisor:
         return code == 0 and not changed
 
     def _commit_census_pins(self, tid: str, worktree: Path) -> bool:
-        """Commit the pins that a census tool wrote, skipping and reverting `reads` paths. True when a pin changed."""
+        """Commit the pins that a census tool wrote, skipping and reverting `reads` paths.
+
+        Returns True when any census pin changed, including a read-only pin reverted because
+        `reads` forbids committing it, so `_refresh_p02_snapshot` never marks a drifted pin proven.
+        """
         dirty_pins = [
             p for p in wt.dirty_paths(worktree)
             if p in (
@@ -8993,7 +9012,7 @@ class Supervisor:
             # (2026-12-24: #1362 was red because only the registry was new).
             self._widen_host_additive_owns(tid, dirty_pins)
             self._maybe_refresh_derived_pins(tid, worktree, pinned)
-        return bool(dirty_pins)
+        return bool(dirty_pins or ro_blocked)
 
     def _run_registry_tests(self, tid: str, worktree: Path, merge_base: str) -> tuple[bool, list[str]]:
         """Run the repository-wide tests of the list file (audit R4). CI runs them again."""
@@ -9629,11 +9648,14 @@ class Supervisor:
             self.control(tid, action or "retry")
 
     def update_task_owns(self, task_id: str, owns: list[str]) -> list[str]:
+        """Update `task_id`'s owned paths in `fleet.db` under `_lock` and return the stored list."""
         from . import tracking as tracking_mod
         normalized = tracking_mod.normalize_owns(owns)
-        if self.tracking.get_task(task_id) is not None:
-            return self.tracking.update_task_owns(task_id, normalized, additive=self._additive_paths())["owns"]
-        return normalized
+        lock = getattr(self, "_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            if self.tracking.get_task(task_id) is not None:
+                return self.tracking.update_task_owns(task_id, normalized, additive=self._additive_paths())["owns"]
+            return normalized
 
     def send_message(self, target: str, text: str, all_sessions: bool = False) -> None:
         """Send to a live agent by its session name or its task id, or to every live agent.

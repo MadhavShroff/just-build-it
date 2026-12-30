@@ -8,6 +8,7 @@ and returns at once. Model calls run on a worker thread and show progress in
 
 from __future__ import annotations
 
+import contextlib
 import json
 import threading
 import time
@@ -618,36 +619,45 @@ class Engine:
             self.runtime.wake()
 
     def _task_override(self, ctype: str, payload: dict) -> None:
+        """Apply per-task overrides. Hold the runtime lock across lease and store writes for `owns`."""
         self._task(payload["task"])
         override = {k: payload[k] for k in ("rigor", "profile", "model", "pin") if payload.get(k)}
         # A task field write uses set (a JSON-patch add): a plan built before the field
         # existed has no such key, and a replace of a missing key fails the command.
         changes = Changes()
         parts = [f"{k} {v}" for k, v in override.items()]
-        # Validate services first: a refusal must leave owns and every other field unchanged.
+        # Validate services and service_overrides first: a refusal must leave owns and every other field unchanged.
         names = (self._task_services_override(payload["task"], payload["services"])
                  if "services" in payload else None)
-        if "owns" in payload:
-            owns = list(payload["owns"])
-            if self.runtime and callable(getattr(self.runtime, "update_task_owns", None)):
-                try:
-                    owns = self.runtime.update_task_owns(payload["task"], owns)
-                except Exception as exc:
-                    raise ProtocolError("conflict", str(exc), task=payload["task"]) from exc
-            changes.set("plan", "tasks", payload["task"], "owns", owns)
-            parts.append(f"owns ({len(owns)} paths)")
-        if "services" in payload:
-            changes.set("plan", "tasks", payload["task"], "services", names)
-            parts.append(f"services ({', '.join(names) or 'none'})")
         if "service_overrides" in payload:
             self._check_service_overrides(payload["service_overrides"])
-            changes.set("plan", "tasks", payload["task"], "service_overrides", payload["service_overrides"])
-            parts.append(f"service settings for {', '.join(sorted(payload['service_overrides'])) or 'none'}")
-        if override or not ({"owns", "services", "service_overrides"} & set(payload)):
-            changes.set("plan", "tasks", payload["task"], "override", override)
-        text = ", ".join(parts) or "defaults"
-        self.store.log("config", f"{payload['task']}: {text}",
-                       extra=changes, etype="task.override", task=payload["task"])
+        rt_lock = getattr(self.runtime, "_lock", None) if ("owns" in payload and self.runtime) else None
+        lock_ctx = (
+            rt_lock
+            if rt_lock is not None and hasattr(rt_lock, "__enter__") and hasattr(rt_lock, "__exit__")
+            else contextlib.nullcontext()
+        )
+        with lock_ctx:
+            if "owns" in payload:
+                owns = list(payload["owns"])
+                if self.runtime and callable(getattr(self.runtime, "update_task_owns", None)):
+                    try:
+                        owns = self.runtime.update_task_owns(payload["task"], owns)
+                    except Exception as exc:
+                        raise ProtocolError("conflict", str(exc), task=payload["task"]) from exc
+                changes.set("plan", "tasks", payload["task"], "owns", owns)
+                parts.append(f"owns ({len(owns)} paths)")
+            if "services" in payload:
+                changes.set("plan", "tasks", payload["task"], "services", names)
+                parts.append(f"services ({', '.join(names) or 'none'})")
+            if "service_overrides" in payload:
+                changes.set("plan", "tasks", payload["task"], "service_overrides", payload["service_overrides"])
+                parts.append(f"service settings for {', '.join(sorted(payload['service_overrides'])) or 'none'}")
+            if override or not ({"owns", "services", "service_overrides"} & set(payload)):
+                changes.set("plan", "tasks", payload["task"], "override", override)
+            text = ", ".join(parts) or "defaults"
+            self.store.log("config", f"{payload['task']}: {text}",
+                           extra=changes, etype="task.override", task=payload["task"])
         if self.runtime and self.store.read("/run/phase") == "execute":
             self.runtime.wake()
 

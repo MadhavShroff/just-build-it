@@ -17,7 +17,9 @@ class PassedSuite(unittest.TestCase):
             for rel in (SPEC, OTHER):
                 (Path(tmp) / rel).parent.mkdir(parents=True, exist_ok=True)
                 (Path(tmp) / rel).write_text("x\n")
-            return _extract_widenable_paths(detail.replace("ROOT", str(Path(tmp).resolve())), Path(tmp), ["a.ts"])
+            return _extract_widenable_paths(
+                detail.replace("ROOT", str(Path(tmp).resolve())), Path(tmp), ["be/src/lib/a.ts", "be/src/mem/a.ts"]
+            )
 
     def test_the_stack_trace_of_a_passed_suite_gives_no_file(self):
         trace = f"Error: ECONNREFUSED minio\n    at Object.<anonymous> (ROOT/{SPEC}:2363:17)\n"

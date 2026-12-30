@@ -407,9 +407,27 @@ def test_uncapped_widening_host_refreshers_and_merge_never_own_lease_or_commit_r
     tier2_rel = "scripts/lib/ci-tier2-paths"
     derived_pin = "tangram-backend/nest-backend/docs/runbooks/a02-auth-deployment.rc.json"
     p02_pin = "tangram-backend/nest-backend/src/projects/storage/project-store-paths.ts"
+    p02_spec = "tangram-backend/nest-backend/src/projects/storage/__tests__/p02-source-census.spec.ts"
+    jest_rel = "tangram-backend/nest-backend/node_modules/.bin/jest"
     conflict_ro = "tangram-backend/nest-backend/src/modules/billing/shared-contract.ts"
     refresh_script = "scripts/lib/ops/refresh-a02-pin.mjs"
 
+    p02_jest = (
+        "#!/bin/sh\n"
+        "rc=0\n"
+        "want=v0\n"
+        "if grep -q '// moved' src/modules/auth/auth.service.ts; then want=v1; fi\n"
+        "for t in \"$@\"; do case \"$t\" in --*) continue;; esac\n"
+        "  if [ \"$P02_WRITE_PATH_SNAPSHOT\" = 1 ]; then\n"
+        "    printf \"export const PATHS = ['%s'];\\n\" \"$want\" > src/projects/storage/project-store-paths.ts\n"
+        "  elif ! grep -q \"'$want'\" src/projects/storage/project-store-paths.ts; then\n"
+        "    echo \"FAIL $t\"\n"
+        "    echo \"project-store-paths.ts drifted\"\n"
+        "    rc=1\n"
+        "  fi\n"
+        "done\n"
+        "exit $rc\n"
+    )
     files = {
         auth_own: "import { Cron } from '@nestjs/schedule';\nexport class AuthSvc {\n  @Cron('* * * * *')\n  tick() {}\n}\n",
         census_rel: (
@@ -420,6 +438,8 @@ def test_uncapped_widening_host_refreshers_and_merge_never_own_lease_or_commit_r
         tier2_rel: "# tier2\ntangram-backend/nest-backend/src/a.expected-indexes.ts\n",
         derived_pin: '{"hash":"v0"}\n',
         p02_pin: "export const PATHS = ['v0'];\n",
+        p02_spec: "// p02 source census\n",
+        jest_rel: p02_jest,
         conflict_ro: "export const CONTRACT = 'base';\n",
         refresh_script: (
             "import fs from 'node:fs';\n"
@@ -430,10 +450,18 @@ def test_uncapped_widening_host_refreshers_and_merge_never_own_lease_or_commit_r
         p = repo / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(body, encoding="utf-8")
+    (repo / jest_rel).chmod(0o755)
     (repo / ".jbi").mkdir(exist_ok=True)
     (repo / ".jbi/additive-paths.json").write_text(
         json.dumps({"lease_only": [census_rel, tier2_rel, derived_pin, p02_pin]}), encoding="utf-8"
     )
+    (repo / ".jbi/registry-tests.json").write_text(json.dumps({"groups": [{
+        "cwd": "tangram-backend/nest-backend",
+        "runner": "node_modules/.bin/jest",
+        "when": ["tangram-backend/nest-backend/"],
+        "tests": ["src/projects/storage/__tests__/p02-source-census.spec.ts"],
+        "fixes": [{"test": "p02-source-census.spec.ts", "file": p02_pin, "do": "Refresh p02 snapshot."}],
+    }]}), encoding="utf-8")
     base2 = wt.commit_all(repo, "seed")
     assert base2 is not None
     subprocess.run(
@@ -494,8 +522,13 @@ def test_uncapped_widening_host_refreshers_and_merge_never_own_lease_or_commit_r
 
         pinned = wt._RUNTIME_GIT.get(wt_a.resolve())
         assert sup._maybe_refresh_derived_pins("A", wt_a, pinned) == []
-        (wt_a / p02_pin).write_text("export const PATHS = ['v1'];\n", encoding="utf-8")
-        assert sup._commit_census_pins("A", wt_a) is False
+        with mock.patch.object(registry_tests, "LOCK_FILE", sup.run_dir / "registry.lock"):
+            registry_tests._BASE_RED.clear()
+            assert sup._refresh_p02_snapshot("A", wt_a) is False
+            reg_ok, reg_notes = sup._run_registry_tests("A", wt_a, "develop")
+        assert reg_ok is False
+        assert any("p02-source-census.spec.ts" in line for line in reg_notes)
+        assert any("read-only; declared in reads" in line for line in reg_notes)
 
         assert wt.head(wt_a, "HEAD") == head_before_refresh
         assert wt.dirty_paths(wt_a) == []
@@ -541,5 +574,97 @@ def test_uncapped_widening_host_refreshers_and_merge_never_own_lease_or_commit_r
             assert ro not in owns_a
             assert ro not in lease_a
     finally:
+        registry_tests._BASE_RED.clear()
+        sup.tracking.close()
+        store.close()
+
+
+def test_refresh_p02_snapshot_never_marks_reverted_reads_pin_proven(tmp_path: Path) -> None:
+    """`_refresh_p02_snapshot` returns False on a reverted `reads` pin and True only when the pin already matches."""
+    from tests.test_autonomous_recovery import _make_repo_with_origin, _make_supervisor
+
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    auth_own = "tangram-backend/nest-backend/src/modules/auth/auth.service.ts"
+    p02_pin = "tangram-backend/nest-backend/src/projects/storage/project-store-paths.ts"
+    p02_spec = "tangram-backend/nest-backend/src/projects/storage/__tests__/p02-source-census.spec.ts"
+    jest_rel = "tangram-backend/nest-backend/node_modules/.bin/jest"
+    p02_jest = (
+        "#!/bin/sh\n"
+        "rc=0\n"
+        "want=v0\n"
+        "if grep -q 'changed' src/modules/auth/auth.service.ts; then want=v1; fi\n"
+        "for t in \"$@\"; do case \"$t\" in --*) continue;; esac\n"
+        "  if [ \"$P02_WRITE_PATH_SNAPSHOT\" = 1 ]; then\n"
+        "    printf \"export const PATHS = ['%s'];\\n\" \"$want\" > src/projects/storage/project-store-paths.ts\n"
+        "  elif ! grep -q \"'$want'\" src/projects/storage/project-store-paths.ts; then\n"
+        "    echo \"FAIL $t\"\n"
+        "    echo \"snapshot mismatch\"\n"
+        "    rc=1\n"
+        "  fi\n"
+        "done\n"
+        "exit $rc\n"
+    )
+    for rel, body in (
+        (auth_own, "export const auth = 'base';\n"),
+        (p02_pin, "export const PATHS = ['v0'];\n"),
+        (p02_spec, "// p02\n"),
+        (jest_rel, p02_jest),
+    ):
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+    (repo / jest_rel).chmod(0o755)
+    (repo / ".jbi").mkdir(exist_ok=True)
+    (repo / ".jbi/registry-tests.json").write_text(json.dumps({"groups": [{
+        "cwd": "tangram-backend/nest-backend",
+        "runner": "node_modules/.bin/jest",
+        "when": ["tangram-backend/nest-backend/"],
+        "tests": ["src/projects/storage/__tests__/p02-source-census.spec.ts"],
+        "fixes": [{"test": "p02-source-census.spec.ts", "file": p02_pin, "do": "Refresh p02 snapshot."}],
+    }]}), encoding="utf-8")
+    base = wt.commit_all(repo, "seed")
+    assert base is not None
+    subprocess.run(
+        ["git", "-C", str(repo), "push", "-q", "origin", "develop:develop"],
+        check=True, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+    )
+
+    sup, store = _make_supervisor(
+        tmp_path,
+        repo,
+        [{
+            "id": "A", "title": "Task A", "goal": "Auth work", "deps": [],
+            "owns": [auth_own], "reads": [p02_pin], "acceptance": "true",
+        }],
+        rigor_level="vibe",
+        name="p02-reads-proven",
+        base_branch="develop",
+        enable_agy=False,
+    )
+    try:
+        wt_a = wt.create_worktree(repo, "A", base, sup.run_dir / "worktrees")
+        wt.pin_git_metadata(wt_a, repo)
+        sup._task_lease("A", wt_a)
+
+        with mock.patch.object(registry_tests, "LOCK_FILE", sup.run_dir / "registry.lock"):
+            registry_tests._BASE_RED.clear()
+            # When the committed pin already matches, no revert happens and `_refresh_p02_snapshot` proves it.
+            assert sup._refresh_p02_snapshot("A", wt_a) is True
+
+            # After source drifts past the read-only pin, `_refresh_p02_snapshot` reverts the write and returns False.
+            (wt_a / auth_own).write_text("export const auth = 'changed';\n", encoding="utf-8")
+            head_drifted = wt.commit_all(wt_a, "drift auth")
+            assert sup._refresh_p02_snapshot("A", wt_a) is False
+            assert wt.head(wt_a, "HEAD") == head_drifted
+            assert (wt_a / p02_pin).read_text(encoding="utf-8") == "export const PATHS = ['v0'];\n"
+            assert p02_pin not in (store.read("/plan/tasks/A/owns") or [])
+
+            # `_run_registry_tests` must NOT mark `p02-source-census.spec.ts` as proven; it must run and fail red.
+            ok, notes = sup._run_registry_tests("A", wt_a, "develop")
+            assert ok is False
+            assert any("p02-source-census.spec.ts" in line for line in notes)
+            assert any("read-only; declared in reads" in line for line in notes)
+    finally:
+        registry_tests._BASE_RED.clear()
         sup.tracking.close()
         store.close()

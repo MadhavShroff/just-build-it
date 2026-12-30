@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ from claude_mux_lite.__main__ import parent_fence
 from claude_mux_lite.harness import BashGuard, ToolError
 from claude_mux_lite.mcp_tools import build_executor
 from jbi import guards, peer_coordination as pc, protocol, site_census, tracking as tracking_mod, waves, worktrees as wt
+from jbi.engine import Engine
 from jbi.store import Changes, Store, now
 from jbi.supervisor import Supervisor
 
@@ -304,7 +306,7 @@ def test_after_prune_write_checks_and_lease_agree_and_refuse_pruned_file(tmp_pat
 
 
 def test_prune_keeps_concurrent_task_override_and_glob_coverage_under_lock(tmp_path: Path) -> None:
-    """Paths added concurrently while prune checks gitignore stay in store and fleet.db, and drop_owns shrinks atomically."""
+    """Real `Engine._task_override` and `_prune_unedited_owns` serialize under `_lock` and keep glob coverage."""
     repo = tmp_path / "repo"
     wt.init_repo(repo)
     files = {
@@ -320,10 +322,17 @@ def test_prune_keeps_concurrent_task_override_and_glob_coverage_under_lock(tmp_p
     base = wt.commit_all(repo, "init")
     assert base is not None
 
-    sup, store = _make_sup(tmp_path, repo, [{
-        "id": "A", "title": "Task A", "goal": "Edit a", "deps": [],
-        "owns": ["src/a.ts", "src/b.ts", "src/covered/plain.ts"], "acceptance": "true",
-    }], name="concurrent-prune")
+    sup, store = _make_sup(tmp_path, repo, [
+        {
+            "id": "A", "title": "Task A", "goal": "Edit a", "deps": [],
+            "owns": ["src/a.ts", "src/b.ts", "src/covered/plain.ts"], "acceptance": "true",
+        },
+        {
+            "id": "B", "title": "Task B", "goal": "Edit b", "deps": [],
+            "owns": ["src/b.ts"], "acceptance": "true",
+        },
+    ], name="concurrent-prune")
+    engine = Engine(store, completer=None, runtime=sup)
     try:
         wt_a = wt.create_worktree(repo, "A", base, sup.run_dir / "worktrees")
         wt.pin_git_metadata(wt_a, repo)
@@ -332,31 +341,63 @@ def test_prune_keeps_concurrent_task_override_and_glob_coverage_under_lock(tmp_p
         (wt_a / "src/a.ts").write_text("export const a = 2;\n", encoding="utf-8")
         wt.commit_all(wt_a, "edit a only")
 
+        git_done = threading.Event()
+        db_updated = threading.Event()
+        prune_ready_to_lock = threading.Event()
+        prune_done = threading.Event()
+        interleaved_mid_override = {"hit": False}
+        errors: list[BaseException] = []
+        pruned_box: dict[str, list[str]] = {}
+
         real_git_ignored = sup._git_ignored_paths
-        injected = {"done": False}
+        real_update_owns = sup.update_task_owns
 
         def racy_git_ignored(worktree: Path, paths: list[str]) -> set[str] | None:
             result = real_git_ignored(worktree, paths)
-            if not injected["done"]:
-                injected["done"] = True
-                # Concurrent task.override + widen_lease adds plain `src/extra.ts` and glob `src/covered/*.ts`.
-                sup.tracking.widen_lease("A", ["src/a.ts", "src/b.ts", "src/covered/plain.ts", "src/extra.ts", "src/covered/*.ts"])
-                store.commit(
-                    "task.override",
-                    Changes().set(
-                        "plan", "tasks", "A", "owns",
-                        ["src/a.ts", "src/b.ts", "src/covered/plain.ts", "src/extra.ts", "src/covered/*.ts"],
-                    ),
-                    {"task": "A"},
-                )
+            git_done.set()
+            assert db_updated.wait(timeout=5.0)
+            prune_ready_to_lock.set()
             return result
 
-        sup._git_ignored_paths = racy_git_ignored
-        pruned = sup._prune_unedited_owns("A", wt_a, "vibe")
+        def synchronized_update_owns(task_id: str, owns: list[str]) -> list[str]:
+            assert git_done.wait(timeout=5.0)
+            updated = real_update_owns(task_id, owns)
+            db_updated.set()
+            assert prune_ready_to_lock.wait(timeout=5.0)
+            # If `engine._task_override` runs unlocked between `update_task_owns` and `store.log`,
+            # prune finishes here and desyncs `fleet.db` from `store`.
+            if prune_done.wait(timeout=0.15):
+                interleaved_mid_override["hit"] = True
+            return updated
 
-        # Only `src/b.ts` left: concurrent `src/extra.ts`, `src/covered/*.ts`, and covered `src/covered/plain.ts` all stayed.
-        assert injected["done"] is True
-        assert pruned == ["src/b.ts"]
+        sup._git_ignored_paths = racy_git_ignored
+        sup.update_task_owns = synchronized_update_owns
+
+        def run_prune() -> None:
+            try:
+                pruned_box["paths"] = sup._prune_unedited_owns("A", wt_a, "vibe")
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                prune_done.set()
+
+        t_prune = threading.Thread(target=run_prune, daemon=True)
+        t_prune.start()
+        engine.submit({
+            "id": "c-ovr-concurrent",
+            "type": "task.override",
+            "payload": {
+                "task": "A",
+                "owns": ["src/a.ts", "src/b.ts", "src/covered/plain.ts", "src/extra.ts", "src/covered/*.ts"],
+            },
+        })
+        t_prune.join(timeout=5.0)
+        assert not t_prune.is_alive()
+        assert errors == []
+
+        # Prune must not interleave between `update_task_owns` and `store.log`, and both stores agree.
+        assert interleaved_mid_override["hit"] is False
+        assert pruned_box["paths"] == ["src/b.ts"]
         owns_after = set(store.read("/plan/tasks/A/owns") or [])
         lease_after = set(
             [r for r in sup.tracking.fleet()["leases"] if r["task_id"] == "A" and r["released_at"] is None][0]["owns"]
@@ -365,12 +406,120 @@ def test_prune_keeps_concurrent_task_override_and_glob_coverage_under_lock(tmp_p
         assert lease_after == owns_after
         assert store.read("/plan/tasks/A/pruned_owns") == ["src/b.ts"]
 
+        # `authorize_write` agrees with `store` on every path, and sibling B leases pruned `src/b.ts`.
+        assert sup.tracking.authorize_write("A", "src/extra.ts") == "src/extra.ts"
+        assert sup.tracking.authorize_write("A", "src/covered/plain.ts") == "src/covered/plain.ts"
+        with pytest.raises(tracking_mod.LeaseError):
+            sup.tracking.authorize_write("A", "src/b.ts")
+        wt_b = wt.create_worktree(repo, "B", base, sup.run_dir / "worktrees")
+        wt.pin_git_metadata(wt_b, repo)
+        assert sup._task_lease("B", wt_b)["owns"] == ["src/b.ts"]
+
         # Direct Tracking.shrink_lease(drop_owns=...) drops only the requested path and refuses emptying a lease.
         res = sup.tracking.shrink_lease("A", drop_owns=["src/extra.ts"])
         assert res["pruned"] == ["src/extra.ts"]
         assert set(res["owns"]) == {"src/a.ts", "src/covered/*.ts", "src/covered/plain.ts"}
         with pytest.raises(tracking_mod.LeaseError):
             sup.tracking.shrink_lease("A", drop_owns=["src/a.ts", "src/covered/*.ts", "src/covered/plain.ts"])
+    finally:
+        sup.tracking.close()
+        store.close()
+
+
+def test_prune_adopts_shrink_lease_owns_and_never_interleaves_engine_task_override(tmp_path: Path) -> None:
+    """`_prune_unedited_owns` writes the `owns` returned by `shrink_lease` and serializes with `engine._task_override`."""
+    repo = tmp_path / "repo"
+    wt.init_repo(repo)
+    for rel, body in (
+        ("src/a.ts", "export const a = 1;\n"),
+        ("src/b.ts", "export const b = 1;\n"),
+        ("src/extra.ts", "export const extra = 1;\n"),
+        ("src/fleet-only.ts", "export const f = 1;\n"),
+    ):
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+    base = wt.commit_all(repo, "init")
+    assert base is not None
+
+    sup, store = _make_sup(tmp_path, repo, [
+        {"id": "A", "title": "Task A", "goal": "Edit a", "deps": [], "owns": ["src/a.ts", "src/b.ts"], "acceptance": "true"},
+        {"id": "B", "title": "Task B", "goal": "Edit b", "deps": [], "owns": ["src/b.ts"], "acceptance": "true"},
+    ], name="shrink-return-and-override")
+    engine = Engine(store, completer=None, runtime=sup)
+    try:
+        wt_a = wt.create_worktree(repo, "A", base, sup.run_dir / "worktrees")
+        wt.pin_git_metadata(wt_a, repo)
+        sup._task_lease("A", wt_a)
+        (wt_a / "src/a.ts").write_text("export const a = 2;\n", encoding="utf-8")
+        wt.commit_all(wt_a, "edit a")
+
+        # 1. If `fleet.db` already holds an extra leased path, `_prune_unedited_owns` writes `shrink_lease`'s returned owns.
+        sup.tracking.widen_lease("A", ["src/fleet-only.ts"])
+        pruned = sup._prune_unedited_owns("A", wt_a, "vibe")
+        assert pruned == ["src/b.ts"]
+        store_owns = set(store.read("/plan/tasks/A/owns") or [])
+        lease_owns = set(
+            [r for r in sup.tracking.fleet()["leases"] if r["task_id"] == "A" and r["released_at"] is None][0]["owns"]
+        )
+        assert store_owns == {"src/a.ts", "src/fleet-only.ts"}
+        assert lease_owns == store_owns
+
+        # 2. Reverse order: `engine._task_override` waiting while prune holds `_lock` runs cleanly after prune commits.
+        engine.submit({
+            "id": "c-restore-b",
+            "type": "task.override",
+            "payload": {"task": "A", "owns": ["src/a.ts", "src/b.ts"]},
+        })
+        in_shrink = threading.Event()
+        override_started = threading.Event()
+        override_done = threading.Event()
+        override_interleaved = {"hit": False}
+        errors: list[BaseException] = []
+        real_shrink = sup.tracking.shrink_lease
+
+        def paused_shrink(task_id: str, *args, **kwargs):
+            res = real_shrink(task_id, *args, **kwargs)
+            in_shrink.set()
+            assert override_started.wait(timeout=5.0)
+            if override_done.wait(timeout=0.15):
+                override_interleaved["hit"] = True
+            return res
+
+        sup.tracking.shrink_lease = paused_shrink
+
+        def run_override() -> None:
+            try:
+                assert in_shrink.wait(timeout=5.0)
+                override_started.set()
+                engine.submit({
+                    "id": "c-after-prune",
+                    "type": "task.override",
+                    "payload": {"task": "A", "owns": ["src/a.ts", "src/extra.ts"]},
+                })
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                override_done.set()
+
+        t_ovr = threading.Thread(target=run_override, daemon=True)
+        t_ovr.start()
+        pruned2 = sup._prune_unedited_owns("A", wt_a, "vibe")
+        t_ovr.join(timeout=5.0)
+        assert not t_ovr.is_alive()
+        assert errors == []
+        assert pruned2 == ["src/b.ts"]
+        assert override_interleaved["hit"] is False
+
+        final_store = set(store.read("/plan/tasks/A/owns") or [])
+        final_lease = set(
+            [r for r in sup.tracking.fleet()["leases"] if r["task_id"] == "A" and r["released_at"] is None][0]["owns"]
+        )
+        assert final_store == {"src/a.ts", "src/extra.ts"}
+        assert final_lease == final_store
+        assert sup.tracking.authorize_write("A", "src/extra.ts") == "src/extra.ts"
+        with pytest.raises(tracking_mod.LeaseError):
+            sup.tracking.authorize_write("A", "src/b.ts")
     finally:
         sup.tracking.close()
         store.close()
