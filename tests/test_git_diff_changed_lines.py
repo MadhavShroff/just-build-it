@@ -136,6 +136,32 @@ class GitDiffChangedLinesTest(unittest.TestCase):
         self.assertEqual(shell_out.returncode, 0, shell_out.stderr)
         self.assertIn("+    return 2", shell_out.stdout)
 
+    def test_quality_findings_checks_uncommitted_and_committed_edits_on_tracked_files(self) -> None:
+        from claude_mux_lite import __main__ as lite_main
+
+        (self.repo / "extra.py").write_text("def h():\n    return 1\n", encoding="utf-8")
+        _git(self.repo, "add", "extra.py")
+        _git(self.repo, "commit", "-q", "-m", "extra")
+        base_sha = _git(self.repo, "rev-parse", "HEAD").strip()
+
+        self._edit("async def f(xs):\n    for x in xs:\n        await x\n")
+        spec = {"workdir": str(self.repo), "owns": ["app.py", "extra.py"], "task_id": "t1", "quality_base": base_sha}
+        self.assertEqual(
+            lite_main.quality_findings(spec),
+            ["app.py:3: await inside loop without 'sequential-ok:' comment"],
+        )
+
+        _git(self.repo, "add", "app.py")
+        _git(self.repo, "commit", "-q", "-m", "wip")
+        (self.repo / "extra.py").write_text("async def h(ys):\n    for y in ys:\n        await y\n", encoding="utf-8")
+        self.assertEqual(
+            lite_main.quality_findings(spec),
+            [
+                "app.py:3: await inside loop without 'sequential-ok:' comment",
+                "extra.py:3: await inside loop without 'sequential-ok:' comment",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

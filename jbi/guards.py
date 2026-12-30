@@ -595,12 +595,9 @@ _FINDING_LINE_RE = re.compile(r"^[^:]+:(\d+):")
 
 
 def _git_changed_line_numbers(worktree: Path, rel: str, base_ref: str = "HEAD") -> set[int] | None:
-    """Return 1-based line numbers added or modified vs `base_ref` for `rel`, or None if unavailable."""
+    """Return 1-based working-tree line numbers added or modified vs `base_ref` for `rel`, or None if unavailable."""
     try:
-        if base_ref == "HEAD":
-            diff = wt.git(worktree, "diff", "-U0", "HEAD", "--", rel, check=False)
-        else:
-            diff = wt.git(worktree, "diff", "-U0", base_ref, "HEAD", "--", rel, check=False)
+        diff = wt.git(worktree, "diff", "-U0", base_ref, "--", rel, check=False)
     except Exception:
         return None
     if not diff:
