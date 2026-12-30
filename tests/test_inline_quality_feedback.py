@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -520,6 +521,108 @@ class InlineQualityFeedbackTests(unittest.TestCase):
             self.assertEqual(guards.check_file_quality_block(self.repo, "src/foo.spec.ts"), "")
         self.assertEqual(direct_q.call_count, 0)
         self.assertEqual(direct_sub.call_count, 0)
+
+    def test_quality_counter_is_thread_safe_across_concurrent_tool_calls(self) -> None:
+        bad1 = "async def r1(xs):\n    for x in xs:\n        await go(x, 1)\n"
+        bad2 = "async def r2(xs):\n    for x in xs:\n        await go(x, 2)\n"
+
+        def _run_concurrent_pair(harness: _FakeToolsHarness) -> tuple[list[dict], list[BaseException]]:
+            barrier = threading.Barrier(2, timeout=5)
+            orig_target = harness._quality_target
+
+            def _sync_target(raw_path):
+                res = orig_target(raw_path)
+                if raw_path in ("src/t1.py", "src/t2.py"):
+                    barrier.wait()
+                return res
+
+            results: list[dict] = []
+            errors: list[BaseException] = []
+
+            def _worker(uid: str, rel: str, content: str) -> None:
+                try:
+                    out = harness._tool_result(
+                        {"type": "tool_use", "id": uid, "name": "write_file", "input": {"path": rel, "content": content}},
+                        float("inf"),
+                    )
+                    results.append(out)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            with mock.patch.object(harness, "_quality_target", side_effect=_sync_target):
+                t1 = threading.Thread(target=_worker, args=("c1", "src/t1.py", bad1))
+                t2 = threading.Thread(target=_worker, args=("c2", "src/t2.py", bad2))
+                t1.start()
+                t2.start()
+                t1.join(timeout=10)
+                t2.join(timeout=10)
+            return results, errors
+
+        # Case 1: 39 edits through the real tool loop, then 2 concurrent edits racing at check 39 -> 40.
+        turns = [
+            reply(use(f"u{i}", "write_file", path="src/a.py", content=f"async def f{i}(xs):\n    for x in xs:\n        await go(x, {i})\n"))
+            for i in range(39)
+        ]
+        turns.append(reply(text("BRIEF t1 | uncommitted | PASS\nDID: cap race")))
+        race1_out: dict[str, object] = {}
+
+        class _RaceAt39Script(Script):
+            def __call__(self, payload: dict) -> dict:
+                if len(self.payloads) == 39:
+                    race1_out["results"], race1_out["errors"] = _run_concurrent_pair(harness1)
+                return super().__call__(payload)
+
+        harness1 = _FakeToolsHarness(
+            workdir=self.repo,
+            model="m",
+            task_id="t1",
+            tracking=self.tr,
+            owns=("src",),
+            transport=_RaceAt39Script(*turns),
+            sleep=lambda _: None,
+        )
+        with mock.patch.object(guards, "check_code_quality", wraps=guards.check_code_quality) as spy1:
+            res1 = harness1.run("race at 39")
+        self.assertEqual(res1.exit_code, 0, res1.final_text)
+        self.assertEqual(race1_out["errors"], [])
+        pair1 = race1_out["results"]
+        assert isinstance(pair1, list)
+        self.assertEqual(len(pair1), 2)
+        self.assertEqual(spy1.call_count, 40)
+        self.assertEqual(harness1._quality_checks, 40)
+        with_block = [r for r in pair1 if "[quality:no-await-in-loop]" in r["content"]]
+        without_block = [r for r in pair1 if "[quality:no-await-in-loop]" not in r["content"]]
+        self.assertEqual(len(with_block), 1, pair1)
+        self.assertEqual(len(without_block), 1, pair1)
+
+        # Case 2: 2 concurrent edits racing at check 0 -> 2 (no lost increment).
+        race2_out: dict[str, object] = {}
+
+        class _RaceAt0Script(Script):
+            def __call__(self, payload: dict) -> dict:
+                if len(self.payloads) == 0:
+                    race2_out["results"], race2_out["errors"] = _run_concurrent_pair(harness2)
+                return super().__call__(payload)
+
+        harness2 = _FakeToolsHarness(
+            workdir=self.repo,
+            model="m",
+            task_id="t1",
+            tracking=self.tr,
+            owns=("src",),
+            transport=_RaceAt0Script(reply(text("BRIEF t1 | uncommitted | PASS\nDID: zero race"))),
+            sleep=lambda _: None,
+        )
+        with mock.patch.object(guards, "check_code_quality", wraps=guards.check_code_quality) as spy2:
+            res2 = harness2.run("race at 0")
+        self.assertEqual(res2.exit_code, 0, res2.final_text)
+        self.assertEqual(race2_out["errors"], [])
+        pair2 = race2_out["results"]
+        assert isinstance(pair2, list)
+        self.assertEqual(len(pair2), 2)
+        self.assertEqual(spy2.call_count, 2)
+        self.assertEqual(harness2._quality_checks, 2)
+        self.assertTrue(all("[quality:no-await-in-loop]" in r["content"] for r in pair2), pair2)
 
 
 if __name__ == "__main__":

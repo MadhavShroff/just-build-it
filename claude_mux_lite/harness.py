@@ -26,6 +26,7 @@ import signal
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -2026,6 +2027,7 @@ class ToolExecutor:
         self._finalized = False
         self._shell_rejected: list[str] = []
         self._slept_sec = 0.0
+        self._quality_lock = threading.Lock()
         self._quality_checks = 0
         self._quality_checked: dict[str, bytes] = {}
 
@@ -2102,26 +2104,39 @@ class ToolExecutor:
         except Exception:
             return None
 
-    def _inline_quality_note(self, raw_path: Any) -> str:
-        """Run bounded inline quality checks after one edit tool call, returning '' on any error."""
+    def _claim_quality_slot(self, lock: threading.Lock, rel: str, text: str) -> bool:
+        """Read, check, and update the quality counter and digest under one lock; return False on any error."""
         try:
-            checks = getattr(self, "_quality_checks", 0)
-            if checks >= INLINE_QUALITY_MAX_CHECKS:
-                return ""
+            too_large = len(text.splitlines()) > INLINE_QUALITY_MAX_LINES
+            digest = b"" if too_large else hashlib.sha256(text.encode("utf-8")).digest()
+            with lock:
+                checked = self.__dict__.setdefault("_quality_checked", {})
+                if too_large:
+                    checked.pop(rel, None)
+                    return False
+                checks = getattr(self, "_quality_checks", 0)
+                if checks >= INLINE_QUALITY_MAX_CHECKS or checked.get(rel) == digest:
+                    return False
+                checked[rel] = digest
+                self._quality_checks = checks + 1
+                return True
+        except Exception:
+            return False
+
+    def _inline_quality_note(self, raw_path: Any) -> str:
+        """Run bounded, thread-safe inline quality checks after one edit tool call, returning '' on any error."""
+        try:
+            lock = self.__dict__.get("_quality_lock") or self.__dict__.setdefault("_quality_lock", threading.Lock())
+            with lock:
+                if getattr(self, "_quality_checks", 0) >= INLINE_QUALITY_MAX_CHECKS:
+                    return ""
             resolved = self._quality_target(raw_path)
             if resolved is None:
                 return ""
             target, rel = resolved
             text = target.read_text(encoding="utf-8")
-            checked = self.__dict__.setdefault("_quality_checked", {})
-            if len(text.splitlines()) > INLINE_QUALITY_MAX_LINES:
-                checked.pop(rel, None)
+            if not self._claim_quality_slot(lock, rel, text):
                 return ""
-            digest = hashlib.sha256(text.encode("utf-8")).digest()
-            if checked.get(rel) == digest:
-                return ""
-            checked[rel] = digest
-            self._quality_checks = checks + 1
             guards = importlib.import_module("jbi.guards")
             secrets = getattr(self, "_secrets", ())
             used_redact = False
