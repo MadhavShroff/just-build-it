@@ -35,6 +35,7 @@ class Fix1SmartRetryAllPassTests(RunFixture):
             (worktree / "scripts" / "lib" / "ci-tier2-paths").write_text("auth/\n", encoding="utf-8")
             (worktree / "auth").mkdir(parents=True, exist_ok=True)
             (worktree / "auth" / "guard.py").write_text("ok = True\n", encoding="utf-8")
+            (worktree / "auth" / "test_guard.py").write_text("assert True\n", encoding="utf-8")
         (worktree / "a.txt").write_text("v1\n", encoding="utf-8")
         gate_base = wt.commit_all(worktree, "gate base")
         assert gate_base is not None
@@ -47,7 +48,7 @@ class Fix1SmartRetryAllPassTests(RunFixture):
         return worktree, gate_base, new_head
 
     def test_all_pass_ci_delta_non_tier2_runs_only_delta_review_cascade(self) -> None:
-        t_doc = {**task("a"), "tier": 2}
+        t_doc = {**task("a", owns=["a.txt"]), "tier": 2}
         sup = self.make([t_doc], rigor="high")
         worktree, gate_base, new_head = self._setup_worktree_with_delta(sup, "a", tier2=False)
         passed_map = {s.name: gate_base for s in rigor.PARALLEL_GATE_STAGES}
@@ -56,7 +57,7 @@ class Fix1SmartRetryAllPassTests(RunFixture):
 
         calls: list[tuple[str, str | None]] = []
 
-        def fake_agent_stage(task_, stage, wt_path, findings, *, discard=True, forced_choice=None, delta_from=None):
+        def fake_agent_stage(task_, stage, wt_path, findings, *, discard=True, forced_choice=None, delta_from=None, **kw):
             calls.append((stage.name, delta_from))
             return True, "ok", "sim-l"
 
@@ -70,7 +71,7 @@ class Fix1SmartRetryAllPassTests(RunFixture):
         self.assertEqual(stages["methodology-audit"]["provider"], "reused")
 
     def test_all_pass_ci_delta_tier2_runs_delta_review_and_security(self) -> None:
-        t_doc = {**task("a"), "tier": 2}
+        t_doc = {**task("a", owns=["a.txt", "scripts/lib/ci-tier2-paths", "auth/**"]), "tier": 2}
         sup = self.make([t_doc], rigor="high")
         worktree, gate_base, new_head = self._setup_worktree_with_delta(sup, "a", tier2=True)
         passed_map = {s.name: gate_base for s in rigor.PARALLEL_GATE_STAGES}
@@ -79,7 +80,7 @@ class Fix1SmartRetryAllPassTests(RunFixture):
 
         calls: list[tuple[str, str | None]] = []
 
-        def fake_agent_stage(task_, stage, wt_path, findings, *, discard=True, forced_choice=None, delta_from=None):
+        def fake_agent_stage(task_, stage, wt_path, findings, *, discard=True, forced_choice=None, delta_from=None, **kw):
             calls.append((stage.name, delta_from))
             return True, "ok", "sim-l"
 
@@ -92,7 +93,7 @@ class Fix1SmartRetryAllPassTests(RunFixture):
         )
 
     def test_all_pass_ci_delta_undetermined_changed_files_falls_back_to_delta_security(self) -> None:
-        t_doc = {**task("a"), "tier": 2}
+        t_doc = {**task("a", owns=["a.txt"]), "tier": 2}
         sup = self.make([t_doc], rigor="high")
         worktree, gate_base, new_head = self._setup_worktree_with_delta(sup, "a", tier2=False)
         passed_map = {s.name: gate_base for s in rigor.PARALLEL_GATE_STAGES}
@@ -101,7 +102,7 @@ class Fix1SmartRetryAllPassTests(RunFixture):
 
         calls: list[tuple[str, str | None]] = []
 
-        def fake_agent_stage(task_, stage, wt_path, findings, *, discard=True, forced_choice=None, delta_from=None):
+        def fake_agent_stage(task_, stage, wt_path, findings, *, discard=True, forced_choice=None, delta_from=None, **kw):
             calls.append((stage.name, delta_from))
             return True, "ok", "sim-l"
 
@@ -420,7 +421,14 @@ class Fix5SharedCachedPrefixAndFoldedMethodologyTests(unittest.TestCase):
         xlarge = {"id": "t5", "size": "XL"}
         epic = {"id": "t6", "epic": True}
 
-        for task in (std_s, std_m, tier2, large, xlarge, epic):
+        # Commit 4652af6 folds methodology-audit on standard S/M non-tier-2 tasks
+        # and runs it as a separate 4th gate on tier-2, L/XL, epic, and touches_tier2 tasks.
+        for task in (std_s, std_m):
+            self.assertEqual(
+                [s.name for s in rigor.parallel_gate_stages("high", task=task)],
+                ["review-cascade", "security", "test-audit"],
+            )
+        for task in (tier2, large, xlarge, epic):
             self.assertEqual(
                 [s.name for s in rigor.parallel_gate_stages("high", task=task)],
                 ["review-cascade", "security", "test-audit", "methodology-audit"],

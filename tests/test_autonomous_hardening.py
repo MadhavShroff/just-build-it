@@ -1015,8 +1015,8 @@ class SimulatorDefaultDisabledAndAgyBootRetryTests(unittest.TestCase):
             [
                 # Pass 1: implement, acceptance, parallel barrier (review-cascade), dry-run, merge (fails)
                 "implement", "acceptance", "review-cascade", "dry-run", "merge",
-                # Pass 2: non-tier-2 delta -> implement, acceptance, merge (fails)
-                "implement", "acceptance", "merge",
+                # Pass 2: commit b507257 runs stateful delta review-cascade on any new fix commit and skips dry-run
+                "implement", "acceptance", "review-cascade", "merge",
                 # Pass 3: tier-2 delta -> implement, acceptance, review-cascade, merge (passes)
                 "implement", "acceptance", "review-cascade", "merge",
             ],

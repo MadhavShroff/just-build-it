@@ -663,61 +663,81 @@ class ReviewerDiversityTest(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.sup = Supervisor(self.store, _NoopHooks(), self.run_dir, self.repo, use_tmux=False)
         self.addCleanup(self.sup.tracking.close)
+        self.worktree = wt.create_worktree(self.repo, "T1", self.base, self.run_dir / "worktrees")
+        (self.worktree / "src").mkdir(exist_ok=True)
+        (self.worktree / "src" / "a.txt").write_text("changed\n")
+        head = wt.commit_all(self.worktree, "T1: change")
+        self.sup._task_update("T1", commit=head)
         self.task = self.store.read("/plan/tasks/T1")
 
     def test_configured_reviewers_force_distinct_models(self):
+        # Commit f48a8a0 replaced _review_fanout (review-ds-1..3) with _parallel_gate_fanout + role_cascades.
+        per_stage = {
+            "review-cascade": [{"provider": "agy", "model": "gemini-4-neon-high"}],
+            "security": [{"provider": "claude", "model": "claude-opus-5-5"}],
+            "test-audit": [{"provider": "glm", "model": "anthropic-glm-5-4"}],
+            "methodology-audit": [{"provider": "agy", "model": "gemini-4-hydrogen-high"}],
+        }
+        self.store.commit("cfg", Changes().set("config", "role_cascades", per_stage), {})
+        t_tier2 = {**self.task, "tier": 2}
         ran: list[tuple[str, str, str]] = []
 
-        def fake_agent_stage(task, stage, worktree, findings, *, discard=True, forced_choice=None):
+        def fake_agent_stage(task, stage, worktree, findings, *, discard=True, forced_choice=None, delta_from=None, **kw):
             choice = forced_choice or models.Choice("agy", "gemini-4-argon-high", "S")
             ran.append((stage.name, choice.provider, choice.model))
             return True, "clean", choice.model
+
         with mock.patch.object(self.sup, "_agent_stage", fake_agent_stage):
-            ok, _detail, joined = self.sup._review_fanout(self.task, self.repo, [])
+            ok, _detail, joined = self.sup._parallel_gate_fanout(t_tier2, "high", self.worktree, [])
         self.assertTrue(ok)
         by_name = {name: (provider, model) for name, provider, model in ran}
-        configured = models.reviewer_overrides()
-        self.assertEqual(set(by_name), set(configured) | {"review-cascade"})
+        self.assertEqual(set(by_name), set(per_stage))
         models_run = [model for _p, model in by_name.values()]
         self.assertEqual(len(models_run), len(set(models_run)),
                          f"two reviewers ran the same model: {models_run}")
-        for name, want in configured.items():
-            self.assertEqual(by_name[name], want, f"{name} ignored its configured reviewer model")
+        for name, entries in per_stage.items():
+            want = (entries[0]["provider"], entries[0]["model"])
+            self.assertEqual(by_name[name], want, f"{name} ignored its configured stage cascade")
             self.assertIn(want[1], joined)
 
     def test_a_duplicate_reviewer_is_skipped_and_its_record_says_so(self):
-        empty_catalog = dict(models.catalog())
-        empty_catalog["reviewers"] = {}
+        # Commits f48a8a0 and 4652af6 replaced 3 identical DeepSeek passes with 4 specialized gates
+        # and fold methodology-audit onto the host on standard non-tier-2 tasks, recording provider='host'.
         ran: list[str] = []
 
-        def fake_agent_stage(task, stage, worktree, findings, *, discard=True, forced_choice=None):
+        def fake_agent_stage(task, stage, worktree, findings, *, discard=True, forced_choice=None, delta_from=None, **kw):
             ran.append(stage.name)
             return True, "clean", (forced_choice.model if forced_choice else "m")
-        with mock.patch.object(models, "catalog", lambda: empty_catalog), \
-                mock.patch.object(models, "reviewer_overrides", lambda: {}), \
-                mock.patch.object(self.sup, "_agent_stage", fake_agent_stage):
-            ok, detail, _joined = self.sup._review_fanout(self.task, self.repo, [])
+
+        with mock.patch.object(self.sup, "_agent_stage", fake_agent_stage):
+            ok, _detail, _joined = self.sup._parallel_gate_fanout(self.task, "high", self.worktree, [])
         self.assertTrue(ok)
-        self.assertEqual(len(ran), 1, f"four identical reviews ran: {ran}")
+        self.assertEqual(sorted(ran), ["review-cascade", "security", "test-audit"])
         stages = self.store.read("/plan/tasks/T1/stages")
-        for name in ("review-ds-1", "review-ds-2", "review-ds-3"):
-            self.assertEqual(stages[name]["status"], "passed")
-            self.assertIn("skipped", stages[name]["detail"], f"{name} hid its skip")
-        self.assertEqual(detail, "all four reviews passed")
+        self.assertEqual(stages["methodology-audit"]["status"], "passed")
+        self.assertEqual(stages["methodology-audit"]["provider"], "host")
+        self.assertIn("folded", stages["methodology-audit"]["detail"])
 
     def test_a_configured_reviewer_on_a_dead_provider_is_never_forced(self):
-        configured = dict(models.reviewer_overrides())
-        configured["review-ds-1"] = ("codex", "gpt-6.1-sol")   # codex has no dispatch bridge
+        per_stage = {
+            "review-cascade": [{"provider": "agy", "model": "gemini-4-neon-high"}],
+            "security": [
+                {"provider": "codex", "model": "gpt-6.1-sol"},  # codex has no dispatch bridge
+                {"provider": "claude", "model": "claude-opus-5-5"},
+            ],
+            "test-audit": [{"provider": "agy", "model": "gemini-4-neon-high"}],
+        }
+        self.store.commit("cfg", Changes().set("config", "role_cascades", per_stage), {})
         ran: list[tuple[str, str]] = []
 
-        def fake_agent_stage(task, stage, worktree, findings, *, discard=True, forced_choice=None):
+        def fake_agent_stage(task, stage, worktree, findings, *, discard=True, forced_choice=None, delta_from=None, **kw):
             choice = forced_choice or models.Choice("agy", "gemini-4-argon-high", "S")
             ran.append((stage.name, choice.model))
             return True, "clean", choice.model
-        with mock.patch.object(models, "reviewer_overrides", lambda: configured), \
-                mock.patch.object(models, "usable", lambda s: ["agy", "claude"]), \
+
+        with mock.patch.object(models, "usable", lambda s: ["agy", "claude"]), \
                 mock.patch.object(self.sup, "_agent_stage", fake_agent_stage):
-            ok, _detail, _joined = self.sup._review_fanout(self.task, self.repo, [])
+            ok, _detail, _joined = self.sup._parallel_gate_fanout(self.task, "high", self.worktree, [])
         self.assertTrue(ok)
         models_run = [model for _name, model in ran]
         self.assertNotIn("gpt-6.1-sol", models_run,
@@ -852,9 +872,10 @@ class ReadonlyStageAndIdempotentMergeTest(unittest.TestCase):
         spec_path = self.sup._store_lite_spec("T1", "review", self.worktree, "m", 1, brief, receipt,
                                               self.run_dir / "sessions/s-T1-review-ds-1-2", 1800, provider="agy")
         spec = json.loads(spec_path.read_text())
+        # Commit 5b41fab removed max_turns (0) and the 1080s review timeout cap.
         self.assertFalse(spec["continuation"])
-        self.assertEqual(spec["max_turns"], 16)
-        self.assertEqual(spec["timeout_sec"], 1080.0)
+        self.assertEqual(spec["max_turns"], 0)
+        self.assertEqual(spec["timeout_sec"], 1800.0)
         self.assertEqual(spec["role"], "review")
 
     def test_non_receipt_json_reply_nudges_and_recovers(self):

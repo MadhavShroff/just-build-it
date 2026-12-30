@@ -132,9 +132,14 @@ class StopWhenTheTaskLeavesRunning(TaskServicesBase):
                 pids["merge_live"] = self.gate.live_pids()
                 store.commit("task.merged", Changes().set("plan", "tasks", "T1", "status", "merged"), {"task": "T1"})
                 return True, "merged", None
+            # Commit f48a8a0 stops task services before diff-only review/security stages.
+            if stage.role in ("review", "security") and stage.name != "dry-run":
+                self.assertEqual(self.gate.live_pids(), [])
+                return outcome(task, stage)
             pids.setdefault("pids", self.gate.live_pids())
-            seen = pids.setdefault("reach", self.reach(sup))
-            self.assertIn(b"api-ok", seen)
+            if "reach" not in pids:
+                pids["reach"] = self.reach(sup)
+            self.assertIn(b"api-ok", pids["reach"])
             return outcome(task, stage)
 
         sup._run_stage = fake_stage
