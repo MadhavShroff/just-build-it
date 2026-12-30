@@ -435,14 +435,16 @@ class Tracking:
 
     def _task(self, task_id: str, db: sqlite3.Connection | None = None) -> dict:
         _check_id(task_id, "task")
-        row = (db or self._db).execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        with self._lock:
+            row = (db or self._db).execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
         if row is None:
             raise LeaseError(f"task {task_id} is unknown")
         return self._task_dict(row)
 
     def _live_lease(self, task_id: str, db: sqlite3.Connection | None = None) -> dict | None:
-        row = (db or self._db).execute(
-            "SELECT * FROM leases WHERE task_id=? AND released_at IS NULL", (task_id,)).fetchone()
+        with self._lock:
+            row = (db or self._db).execute(
+                "SELECT * FROM leases WHERE task_id=? AND released_at IS NULL", (task_id,)).fetchone()
         if row is None:
             return None
         out = dict(row)

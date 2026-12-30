@@ -85,6 +85,46 @@ class RuntimeLifecycleFixesTest(unittest.TestCase):
         sup._scheduler.join(timeout=3.0)
         self.assertFalse(sup._scheduler.is_alive(), "scheduler thread kept spinning after stop('finish') and store.close()")
 
+    def test_tracking_task_and_live_lease_hold_lock(self) -> None:
+        from jbi.tracking import Tracking
+        tmp = Path(tempfile.mkdtemp(prefix="jbi-track-lock-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        tr = Tracking(tmp / "fleet.db")
+        self.addCleanup(tr.close)
+        tr.create_task(title="t", owns=["a.txt"], branch="jbi/t", worktree=tmp, base_commit="a" * 40, task_id="t")
+        seen_locked: list[bool] = []
+        orig_lock = tr._lock
+
+        class _ProbeLock:
+            def __init__(self) -> None:
+                self.depth = 0
+
+            def __enter__(self):
+                orig_lock.acquire()
+                self.depth += 1
+                return self
+
+            def __exit__(self, *args):
+                self.depth -= 1
+                orig_lock.release()
+
+        probe = _ProbeLock()
+        tr._lock = probe
+        orig_db = tr._db
+
+        class _CheckingDB:
+            def execute(self, *args, **kwargs):
+                seen_locked.append(probe.depth > 0)
+                return orig_db.execute(*args, **kwargs)
+
+            def close(self):
+                return orig_db.close()
+
+        tr._db = _CheckingDB()
+        tr._task("t")
+        tr._live_lease("t")
+        self.assertEqual(seen_locked, [True, True])
+
 
 if __name__ == "__main__":
     unittest.main()
