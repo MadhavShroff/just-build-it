@@ -701,22 +701,70 @@ class ReviewerDiversityTest(unittest.TestCase):
         self.assertIn(by_name[rigor.REVIEW_CASCADE_STAGE][1], joined)
 
     def test_a_duplicate_reviewer_is_skipped_and_its_record_says_so(self):
-        # Commits f48a8a0 and 4652af6 replaced 3 identical DeepSeek passes with 4 specialized gates
-        # and fold methodology-audit onto the host on standard non-tier-2 tasks, recording provider='host'.
-        ran: list[str] = []
+        # Commit f48a8a0 removed the 3 identical DeepSeek passes (review-ds-1..3) and their
+        # duplicate_of model-skip because the 4 parallel gates inspect distinct defect classes.
+        # In f48a8a0, redundant-pass skipping moved to smart-retry gate reuse: unchanged passed
+        # gates are skipped on retry and recorded with provider='reused' and 'reused from <sha>'.
+        self.assertEqual(rigor.REVIEW_DEEPSEEK_STAGES, ())
+        self.assertEqual(
+            [s.name for s in rigor.PARALLEL_GATE_STAGES],
+            ["review-cascade", "security", "test-audit", "methodology-audit"],
+        )
+        empty_catalog = dict(models.catalog())
+        empty_catalog["reviewers"] = {}
+        self.sup._task_update("T1", tier=2)
+        head1 = self.store.read("/plan/tasks/T1/commit")
+        ran_pass1: list[tuple[str, str, str | None]] = []
 
-        def fake_agent_stage(task, stage, worktree, findings, *, discard=True, forced_choice=None, delta_from=None, **kw):
-            ran.append(stage.name)
-            return True, "clean", (forced_choice.model if forced_choice else "m")
+        def fake_pass1(task, stage, worktree, findings, *, discard=True, forced_choice=None, delta_from=None, **kw):
+            choice = forced_choice or models.Choice("agy", "gemini-4-argon-high", "S")
+            ran_pass1.append((stage.name, choice.model, delta_from))
+            if stage.name == rigor.TEST_AUDIT_STAGE:
+                return False, "HIGH: missing edge-case test", choice.model
+            return True, "clean", choice.model
 
-        with mock.patch.object(self.sup, "_agent_stage", fake_agent_stage):
-            ok, _detail, _joined = self.sup._parallel_gate_fanout(self.task, "high", self.worktree, [])
-        self.assertTrue(ok)
-        self.assertEqual(sorted(ran), ["review-cascade", "security", "test-audit"])
+        with mock.patch.object(models, "catalog", lambda: empty_catalog), \
+                mock.patch.object(models, "reviewer_overrides", lambda: {}), \
+                mock.patch.object(self.sup, "_agent_stage", fake_pass1):
+            ok1, _detail1, _joined1 = self.sup._parallel_gate_fanout(
+                self.store.read("/plan/tasks/T1"), "high", self.worktree, []
+            )
+        self.assertFalse(ok1)
+        self.assertEqual(
+            sorted(name for name, _m, _d in ran_pass1),
+            ["methodology-audit", "review-cascade", "security", "test-audit"],
+        )
+        self.assertEqual(len({model for _n, model, _d in ran_pass1}), 1, ran_pass1)
+
+        (self.worktree / "src" / "a.txt").write_text("fixed\n")
+        head2 = wt.commit_all(self.worktree, "T1: fix")
+        self.assertNotEqual(head2, head1)
+        self.sup._task_update("T1", commit=head2)
+        ran_pass2: list[tuple[str, str, str | None]] = []
+
+        def fake_pass2(task, stage, worktree, findings, *, discard=True, forced_choice=None, delta_from=None, **kw):
+            choice = forced_choice or models.Choice("agy", "gemini-4-argon-high", "S")
+            ran_pass2.append((stage.name, choice.model, delta_from))
+            return True, "clean", choice.model
+
+        with mock.patch.object(models, "catalog", lambda: empty_catalog), \
+                mock.patch.object(models, "reviewer_overrides", lambda: {}), \
+                mock.patch.object(self.sup, "_agent_stage", fake_pass2):
+            ok2, detail2, _joined2 = self.sup._parallel_gate_fanout(
+                self.store.read("/plan/tasks/T1"), "high", self.worktree, []
+            )
+        self.assertTrue(ok2)
+        self.assertEqual(detail2, "all parallel gates passed")
+        by_name2 = {name: delta for name, _m, delta in ran_pass2}
+        self.assertEqual(set(by_name2), {rigor.REVIEW_CASCADE_STAGE, rigor.TEST_AUDIT_STAGE},
+                         f"unchanged passed gates re-ran instead of skipping: {ran_pass2}")
+        self.assertEqual(by_name2[rigor.REVIEW_CASCADE_STAGE], head1)
         stages = self.store.read("/plan/tasks/T1/stages")
-        self.assertEqual(stages["methodology-audit"]["status"], "passed")
-        self.assertEqual(stages["methodology-audit"]["provider"], "host")
-        self.assertIn("folded", stages["methodology-audit"]["detail"])
+        for name in (rigor.SECURITY_STAGE, rigor.METHODOLOGY_AUDIT_STAGE):
+            self.assertEqual(stages[name]["status"], "passed")
+            self.assertEqual(stages[name]["provider"], "reused")
+            self.assertIsNone(stages[name]["model"])
+            self.assertIn(f"reused from {head1[:9]}", stages[name]["detail"], f"{name} hid its reuse skip")
 
     def test_a_configured_reviewer_on_a_dead_provider_is_never_forced(self):
         per_stage = {
