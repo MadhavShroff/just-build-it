@@ -132,6 +132,13 @@ HOST_WRITTEN_PATHS = frozenset({
     "tangram-backend/nest-backend/docs/runbooks/a02-auth-deployment.rc.json",
     "tangram-backend/nest-backend/src/projects/storage/project-store-paths.ts",
 })
+_CENSUS_PIN_PATHS = frozenset({
+    "tangram-backend/nest-backend/src/projects/storage/project-store-paths.ts",
+    "tangram-backend/nest-backend/src/platform-direct/native/__tests__/header-census.ts",
+    "tangram-backend/nest-backend/src/platform-direct/native/__tests__/header-census-registration.body.ts",
+    "tangram-backend/nest-backend/src/platform-direct/native/__tests__/header-census.spec.ts",
+})
+HOST_REFRESHED_PIN_PATHS = HOST_WRITTEN_PATHS | _CENSUS_PIN_PATHS | frozenset({site_census.CENSUS})
 P02_CENSUS = "src/projects/storage/__tests__/p02-source-census.spec.ts"
 # The answers to a defect request. "split" and "change spec" pause the task until the plan has changed.
 DEFECT_CHOICES = {
@@ -5098,12 +5105,18 @@ class Supervisor:
                     return
                 if stage.name == "implement" and not hit and (worktree / ".git").exists():
                     pinned_impl = wt._RUNTIME_GIT.get(Path(worktree).resolve())
-                    self._maybe_refresh_derived_pins(tid, worktree, pinned_impl)
+                    refreshed_after = self._maybe_refresh_derived_pins(tid, worktree, pinned_impl)
+                    if refreshed_after:
+                        self._note_host_touched(tid, refreshed_after)
                 self._record_hit(tid, key, stage, ok, detail, model, worktree)
                 if stage.name == "implement" and not hit:
                     made = wt.head(worktree, "HEAD")
                     if made:
                         implement_commits.add(made)
+                if stage.name == "implement" and (worktree / ".git").exists():
+                    prune_fn = getattr(self, "_prune_unedited_owns", None)
+                    if callable(prune_fn):
+                        prune_fn(tid, worktree, level)
                 # Parallel post-acceptance gates run together inside the review-cascade
                 # barrier, so advance past the whole parallel group on pass.
                 stage_name, findings = stage.name, []
@@ -6808,6 +6821,7 @@ class Supervisor:
                         source_root=wt.deps_source_root(self.repo),
                     )
                     if fixed_files:
+                        self._note_host_touched(tid, fixed_files)
                         self.store.log(
                             "task",
                             f"{tid}: host autofix formatted {len(fixed_files)} owned file(s): {', '.join(fixed_files[:5])}",
@@ -6818,6 +6832,7 @@ class Supervisor:
                         reads=reads,
                         source_root=wt.deps_source_root(self.repo))
                     if plain:
+                        self._note_host_touched(tid, plain)
                         self.store.log("task", f"{tid}: removed whole-file reformatting from {len(plain)} old "
                                        f"file(s): {', '.join(plain[:5])}", task=tid)
                     guard_errors = guards.validate_worktree_edits(worktree, owns, reads=reads)
@@ -6852,6 +6867,7 @@ class Supervisor:
                     pinned_impl = wt._RUNTIME_GIT.get(Path(worktree).resolve())
                     refreshed = self._maybe_refresh_derived_pins(tid, worktree, pinned_impl)
                     if refreshed:
+                        self._note_host_touched(tid, refreshed)
                         refreshed_sha = wt.head(worktree, "HEAD")
                         if refreshed_sha:
                             wip_sha = refreshed_sha
@@ -7439,6 +7455,205 @@ class Supervisor:
                             self.store.commit("task.override", ch, {"task": tid})
                         self.store.log("lease", f"{tid}: auto-widened owns with {', '.join(widened)}", task=tid)
                 return widened, conflicts
+
+    def _note_host_touched(self, tid: str, paths: Iterable[str]) -> None:
+        """Record paths changed by host autofix, formatting, or pin refresh so prune keeps them."""
+        touched = self.__dict__.setdefault("_host_touched_paths", {})
+        bucket = touched.setdefault(tid, set())
+        for raw in paths:
+            if isinstance(raw, str) and raw.strip():
+                bucket.add(wt._strip_dot_slash(raw.strip().replace("\\", "/")).rstrip("/"))
+
+    @staticmethod
+    def _diff_touched_paths(worktree: Path, base_ref: str) -> set[str] | None:
+        """Return every path with a non-unmodified status in `base_ref...HEAD`, or None on git error."""
+        try:
+            raw = wt.git(
+                worktree,
+                "-c", "core.quotepath=false",
+                "diff", "--no-renames", "--name-status", "-z",
+                f"{base_ref}...HEAD",
+                check=True,
+            )
+        except (wt.GitError, OSError):
+            return None
+        touched: set[str] = set()
+        tokens = raw.split("\0")
+        i = 0
+        while i < len(tokens):
+            status = tokens[i]
+            if not status:
+                i += 1
+                continue
+            code = status[0]
+            if code in ("R", "C"):
+                if i + 2 < len(tokens):
+                    if tokens[i + 1]:
+                        touched.add(wt._strip_dot_slash(tokens[i + 1]))
+                    if tokens[i + 2]:
+                        touched.add(wt._strip_dot_slash(tokens[i + 2]))
+                i += 3
+            else:
+                if i + 1 < len(tokens) and tokens[i + 1]:
+                    touched.add(wt._strip_dot_slash(tokens[i + 1]))
+                i += 2
+        return touched
+
+    @staticmethod
+    def _git_ignored_paths(worktree: Path, paths: list[str]) -> set[str] | None:
+        """Return the subset of `paths` matched by gitignore rules, or None on git error."""
+        if not paths:
+            return set()
+        wt_root = Path(worktree).resolve()
+        args = ("-C", str(wt_root), "-c", "core.quotepath=false", "check-ignore", "--no-index", "--", *paths)
+        pinned = wt._RUNTIME_GIT.get(wt_root)
+        try:
+            if pinned is not None:
+                proc = wt.trusted_git(*pinned, wt_root, *args, check=False, result=True)
+            else:
+                proc = wt._run_git(["git", *wt.IDENTITY, *wt.HOST_CONFIG, *args], wt._host_env())
+        except (wt.GitError, OSError):
+            return None
+        if proc.returncode == 1:
+            return set()
+        if proc.returncode != 0:
+            return None
+        return {wt._strip_dot_slash(line.strip()) for line in proc.stdout.splitlines() if line.strip()}
+
+    def _prune_unedited_owns(self, tid: str, worktree: Path, level: str | None = None) -> list[str]:
+        """Drop plain untouched file owns after implement commits a clean HEAD, recording them on `pruned_owns`.
+
+        A path leaves the claim only when HEAD is clean and the own is a plain file path that no
+        changed file matches and no kept own covers. Keeps directory owns, glob owns, host pin
+        paths, additive paths, companion files, created/modified/deleted/renamed paths
+        (`--no-renames --name-status`), host-changed paths, and `.out`/gitignored outputs. When
+        HEAD is dirty, a merge is in progress, or the diff or ignore status fails, prunes nothing.
+        Returns the sorted list of pruned paths.
+        """
+        if tid == "bootstrap" or not (Path(worktree) / ".git").exists():
+            return []
+        if wt.merge_in_progress(worktree):
+            return []
+        task_doc = self.store.read(f"/plan/tasks/{tid}")
+        if not isinstance(task_doc, dict):
+            return []
+        raw_owns = [str(p).strip() for p in (task_doc.get("owns") or ()) if isinstance(p, str) and str(p).strip()]
+        if len(raw_owns) <= 1 or raw_owns == ["*"]:
+            return []
+        sync_base = getattr(self, "_sync_base_branch", None)
+        base_branch = sync_base(level) if callable(sync_base) else getattr(self, "base_branch", "")
+        base_candidates: list[str] = []
+        if base_branch:
+            base_candidates.extend([f"origin/{base_branch}", str(base_branch)])
+        tracking = getattr(self, "tracking", None)
+        tracked_task = tracking.get_task(tid) if tracking is not None else None
+        if isinstance(tracked_task, dict) and tracked_task.get("base_commit"):
+            base_candidates.append(str(tracked_task["base_commit"]))
+        base_ref = next((ref for ref in base_candidates if wt.head(worktree, ref)), None)
+        if not base_ref:
+            return []
+        diff_touched = self._diff_touched_paths(worktree, base_ref)
+        if diff_touched is None:
+            return []
+        try:
+            dirty = wt.dirty_paths(worktree)
+        except (wt.GitError, OSError):
+            return []
+        if dirty:
+            return []
+        host_map = getattr(self, "_host_touched_paths", None)
+        host_touched = set(host_map.get(tid, ())) if isinstance(host_map, dict) else set()
+        touched = set(diff_touched) | host_touched
+        if not touched:
+            return []
+        add_fn = getattr(self, "_additive_paths", None)
+        additive = tuple(add_fn()) if callable(add_fn) else ()
+        wt_root = Path(worktree).resolve()
+
+        kept_indices: set[int] = set()
+        cleaned_owns: list[str] = []
+        for idx, own in enumerate(raw_owns):
+            clean = wt._strip_dot_slash(own.replace("\\", "/")).rstrip("/")
+            cleaned_owns.append(clean)
+            target = wt_root / clean if clean else wt_root
+            is_dir_own = (
+                own.endswith("/")
+                or target.is_dir()
+                or (not target.is_file() and not target.is_symlink() and "." not in Path(clean).name)
+            )
+            is_glob_own = any(ch in own for ch in "*?[{}")
+            is_out_path = ".out" in Path(clean).parts
+            is_host_pin = clean in HOST_REFRESHED_PIN_PATHS
+            is_additive = tracking_mod.is_additive_path(clean, additive)
+            is_touched = (
+                any(wt.path_owned(ch, [own]) for ch in touched)
+                or wt._companion_owned(clean, touched)
+            )
+            if is_dir_own or is_glob_own or is_out_path or is_host_pin or is_additive or is_touched:
+                kept_indices.add(idx)
+
+        remaining_pairs = [(idx, cleaned_owns[idx]) for idx in range(len(raw_owns)) if idx not in kept_indices]
+        if remaining_pairs:
+            ignored = self._git_ignored_paths(wt_root, [c for _i, c in remaining_pairs if c])
+            if ignored is None:
+                return []
+            for idx, clean in remaining_pairs:
+                if clean in ignored:
+                    kept_indices.add(idx)
+
+        changed_keep = True
+        while changed_keep:
+            changed_keep = False
+            kept_raw_now = [raw_owns[i] for i in kept_indices if raw_owns[i]]
+            for idx, clean in enumerate(cleaned_owns):
+                if idx not in kept_indices and clean and wt.path_owned(clean, kept_raw_now):
+                    kept_indices.add(idx)
+                    changed_keep = True
+
+        kept_raw = [raw_owns[i] for i in range(len(raw_owns)) if i in kept_indices]
+        dropped_raw = [raw_owns[i] for i in range(len(raw_owns)) if i not in kept_indices]
+        if not kept_raw or not dropped_raw:
+            return []
+        try:
+            kept = tracking_mod.normalize_owns(kept_raw)
+        except tracking_mod.InvalidInput:
+            return []
+        dropped = sorted({
+            tracking_mod.normalize_path(p) if p != "*" else p
+            for p in dropped_raw
+        })
+        lock = getattr(self, "_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            if tracking is not None and tracking.get_task(tid) is not None:
+                try:
+                    res = tracking.shrink_lease(tid, kept)
+                    kept = list(res["owns"])
+                    if res["pruned"]:
+                        dropped = sorted(set(dropped) | set(res["pruned"]))
+                except tracking_mod.LeaseError as exc:
+                    self.store.log("lease", f"{tid}: post-implement lease shrink skipped: {exc}", task=tid)
+                    return []
+            prior_pruned = [
+                str(p).strip() for p in (self.store.read(f"/plan/tasks/{tid}/pruned_owns") or ())
+                if isinstance(p, str) and str(p).strip()
+            ]
+            merged_pruned = [p for p in sorted(set(prior_pruned) | set(dropped)) if p not in set(kept)]
+            self.store.commit(
+                "task.override",
+                Changes()
+                .set("plan", "tasks", tid, "owns", kept)
+                .set("plan", "tasks", tid, "pruned_owns", merged_pruned),
+                {"task": tid, "pruned_owns": dropped},
+            )
+            self.store.log(
+                "lease",
+                f"{tid}: pruned {len(dropped)} unedited own(s) after implement: {', '.join(dropped[:8])}",
+                task=tid,
+            )
+        wake = getattr(self, "wake", None)
+        if callable(wake):
+            wake()
+        return dropped
 
     def _wait_for_sibling_leases(self, tid: str, conflicts: list[tuple[str, str]]) -> bool:
         try:

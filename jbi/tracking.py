@@ -1018,6 +1018,35 @@ class Tracking:
             lease = self._live_lease(task_id, db)
             return lease if lease is not None else self._task(task_id, db)
 
+    def shrink_lease(self, task_id: str, keep_owns: Iterable[str]) -> dict:
+        """Drop unedited paths from `task_id` and its live lease without releasing the lease.
+
+        Every kept path must already belong to the task's owned paths; widening stays in
+        `widen_lease`. Returns `{"owns": kept, "pruned": dropped, "lease": live_lease_or_none}`.
+        """
+        _check_id(task_id, "task")
+        wanted = normalize_owns(keep_owns)
+        stamp = _now()
+        with self._tx() as db:
+            task = self._task(task_id, db)
+            if task["state"] == "merged":
+                raise LeaseError(f"task {task_id} is merged and keeps its owned paths")
+            current = list(task["owns"])
+            current_set = set(current)
+            extra = [p for p in wanted if p not in current_set]
+            if extra:
+                raise LeaseError(
+                    f"shrink_lease for task {task_id} cannot add unowned path(s): {', '.join(extra)}"
+                )
+            kept = sorted(wanted)
+            dropped = [p for p in current if p not in set(kept)]
+            if dropped:
+                raw_owns = json.dumps(kept)
+                db.execute("UPDATE tasks SET owns=?, updated_at=? WHERE id=?", (raw_owns, stamp, task_id))
+                db.execute("UPDATE leases SET owns=? WHERE task_id=? AND released_at IS NULL", (raw_owns, task_id))
+            lease = self._live_lease(task_id, db)
+            return {"owns": kept, "pruned": dropped, "lease": lease}
+
     def renew_dispatch(self, task_id: str, *, model: str | None = None,
                        brief_digest: str | None = None, verdict: str | None = None,
                        receipt: str | None = None, continuation: bool = True,
