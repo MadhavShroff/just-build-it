@@ -677,6 +677,55 @@ def check_code_quality(
     return findings
 
 
+def check_file_quality_block(
+    worktree: Path,
+    rel: str,
+    *,
+    max_lines: int = 8,
+    max_chars: int = 1200,
+) -> str:
+    """Run `check_code_quality` on one file and format bounded inline finding lines."""
+    if max_chars <= 0:
+        return ""
+    findings = check_code_quality(worktree, [rel])
+    if not findings:
+        return ""
+    rules = (
+        (r"^new file has ", "max-new-file-lines", "split into smaller modules"),
+        (r"^appended ", "max-append-to-large-file", "extract new code to a helper module"),
+        (r"^function '[^']+' has cyclomatic complexity ", "max-cyclomatic-complexity", "simplify branches or extract helpers"),
+        (r"^function '[^']+' is \d+ lines \(max ", "max-function-lines", "split into smaller helpers"),
+        (r"^await inside loop", "no-await-in-loop", "batch awaits or add sequential-ok:"),
+        (r"^Mongoose \.find\(\)", "mongoose-find-limit", "add .limit() or a limit option"),
+        (r"^duplicated ", "no-copy-paste", "extract a shared helper"),
+    )
+    lines: list[str] = []
+    used = 0
+    for raw in findings:
+        if len(lines) >= max_lines:
+            break
+        clean = " ".join(str(raw).split())
+        if not clean:
+            continue
+        match = re.match(r"^(.+?:\d+):\s*(.*)$", clean)
+        loc, detail = (match.group(1), match.group(2)) if match else (f"{rel}:1", clean)
+        rule, hint = next(
+            ((r, h) for pat, r, h in rules if re.search(pat, detail)),
+            ("code-quality", "fix this quality guard finding"),
+        )
+        line = f"[quality:{rule}] {loc}: {detail}. Hint: {hint}."
+        sep = 1 if lines else 0
+        if used + sep + len(line) > max_chars:
+            if lines:
+                break
+            prefix, suffix = f"[quality:{rule}] {loc}: ", f"... Hint: {hint}."
+            room = max_chars - len(prefix) - len(suffix)
+            line = (prefix + detail[:room] + suffix) if room >= 1 else line[:max_chars]
+        lines.append(line)
+        used += sep + len(line)
+    return "\n".join(lines)
+
+
 _AUTOFIX_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".json"})
 _ESLINT_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx"})
 _SOURCE_CODE_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".rs"})

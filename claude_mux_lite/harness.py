@@ -15,6 +15,7 @@ import contextlib
 import copy
 import fnmatch
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -75,6 +76,12 @@ EARLY_FAIL_ORDER = ("Your receipt says FAIL, but nothing ended this session: you
                     "edit now with edit_file or write_file, then continue until the acceptance command passes. If a fact outside "
                     "your files blocks the work, name that fact and send the complete receipt again; line 1 is ")
 QUALITY_ROUNDS = 2          # times that the host rules send an implementer back to work in one session
+INLINE_QUALITY_EDIT_TOOLS = frozenset({"write_file", "edit_file"})
+INLINE_QUALITY_SUFFIXES = frozenset({".ts", ".tsx", ".py"})
+INLINE_QUALITY_MAX_LINES = 4000
+INLINE_QUALITY_MAX_CHECKS = 40
+INLINE_QUALITY_MAX_FINDING_LINES = 8
+INLINE_QUALITY_MAX_FINDING_CHARS = 1200
 COMPACT_PROMPT = (
     "Create a factual technical checkpoint of the work completed in the turns above so execution can continue "
     "cleanly after context compaction without re-reading unchanged files.\n"
@@ -1975,6 +1982,8 @@ class ToolExecutor:
         self._finalized = False
         self._shell_rejected: list[str] = []
         self._slept_sec = 0.0
+        self._quality_checks = 0
+        self._quality_checked: dict[str, bytes] = {}
 
     def _finish(self, result: HarnessResult) -> HarnessResult:
         """Accept only valid owned private commits. Destroy all other private Git operations."""
@@ -2000,6 +2009,7 @@ class ToolExecutor:
         return authorize_lease_write(self.tracking, self.task_id, rel)
 
     def _tool_result(self, block: dict, deadline: float) -> dict:
+        """Run one tool call and append bounded inline quality findings after owned source edits."""
         name, inp = block.get("name"), block.get("input")
         if not isinstance(inp, dict):
             text = f"ERROR: tool input for {name!r} must be an object"
@@ -2015,7 +2025,69 @@ class ToolExecutor:
         out = {"type": "tool_result", "tool_use_id": block["id"], "content": _tool_text(text)}
         if text.startswith("ERROR"):
             out["is_error"] = True
+        elif name in INLINE_QUALITY_EDIT_TOOLS and isinstance(inp, dict):
+            note = self._inline_quality_note(inp.get("path"))
+            if note:
+                out["content"] = f"{out['content']}\n\n{note}"
         return out
+
+    def _quality_target(self, raw_path: Any) -> tuple[Path, str] | None:
+        """Return (target, rel) when `raw_path` is an owned source file inside the workspace."""
+        owns = getattr(self, "owns", ())
+        if not owns or not hasattr(self, "root"):
+            return None
+        try:
+            target = self._resolve(raw_path)
+        except ToolError:
+            return None
+        candidate = Path(raw_path)
+        if not candidate.is_absolute():
+            candidate = self.root / candidate
+        if candidate.is_symlink() or not target.is_file():
+            return None
+        if target.suffix.lower() not in INLINE_QUALITY_SUFFIXES:
+            return None
+        rel = _strip_dot_slash(target.relative_to(self.root).as_posix())
+        if rel in ("", ".", ".git") or rel.startswith(".git/"):
+            return None
+        guard = getattr(self, "guard", None)
+        if guard is not None and guard.is_read_only(rel):
+            return None
+        return (target, rel) if (_path_declared(rel, owns) or path_matches(rel, owns)) else None
+
+    def _inline_quality_note(self, raw_path: Any) -> str:
+        """Run bounded inline quality checks after one edit tool call."""
+        checks = getattr(self, "_quality_checks", 0)
+        if checks >= INLINE_QUALITY_MAX_CHECKS:
+            return ""
+        resolved = self._quality_target(raw_path)
+        if resolved is None:
+            return ""
+        target, rel = resolved
+        try:
+            text = target.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return ""
+        checked = self.__dict__.setdefault("_quality_checked", {})
+        if len(text.splitlines()) > INLINE_QUALITY_MAX_LINES:
+            checked.pop(rel, None)
+            return ""
+        digest = hashlib.sha256(text.encode("utf-8")).digest()
+        if checked.get(rel) == digest:
+            return ""
+        checked[rel] = digest
+        self._quality_checks = checks + 1
+        try:
+            guards = importlib.import_module("jbi.guards")
+            note = guards.check_file_quality_block(
+                self.root,
+                rel,
+                max_lines=INLINE_QUALITY_MAX_FINDING_LINES,
+                max_chars=INLINE_QUALITY_MAX_FINDING_CHARS,
+            )
+            return redact(note, getattr(self, "_secrets", ())) if note else ""
+        except Exception:
+            return ""
 
     def _resolve(self, raw: Any) -> Path:
         if not isinstance(raw, str) or not raw.strip() or "\0" in raw:

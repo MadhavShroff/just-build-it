@@ -1,0 +1,363 @@
+"""Tests for inline quality guard feedback in the harness tool loop."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from claude_mux_lite.harness import LiteHarness
+from jbi import guards
+from tests.test_claude_mux_lite import FakeTracking, Script, reply, text, use
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t.invalid", *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+
+
+def _long_py_func(name: str = "big", body_lines: int = 199, marker: int = 0) -> str:
+    """Return a Python function of `body_lines + 2` lines (201 lines when `body_lines == 199`)."""
+    body = "\n".join(f"    x += {i + marker}" for i in range(body_lines))
+    return f"def {name}(x):\n{body}\n    return x\n"
+
+
+def _complex_py_func(name: str, branches: int = 17) -> str:
+    body = "\n".join(f"    if x == {i}:\n        return {i}" for i in range(branches))
+    return f"def {name}(x):\n{body}\n    return -1\n"
+
+
+class _FakeToolsHarness(LiteHarness):
+    """Real `LiteHarness` tool loop backed by a lightweight fake tool set."""
+
+    def _t_write_file(self, inp: dict, deadline: float) -> str:
+        rel = str(inp["path"])
+        content = str(inp["content"])
+        target = self.root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        return f"OK: wrote {len(content)} chars to {rel}"
+
+    def _t_edit_file(self, inp: dict, deadline: float) -> str:
+        rel = str(inp["path"])
+        old_text = str(inp["old_text"])
+        new_text = str(inp["new_text"])
+        target = self.root / rel
+        if not target.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(new_text, encoding="utf-8")
+        else:
+            src = target.read_text(encoding="utf-8")
+            target.write_text(src.replace(old_text, new_text, 1), encoding="utf-8")
+        return f"OK: edited {rel}"
+
+    def _t_read_file(self, inp: dict, deadline: float) -> str:
+        rel = str(inp["path"])
+        return (self.root / rel).read_text(encoding="utf-8")
+
+    def _t_bash(self, inp: dict, deadline: float) -> str:
+        cmd = str(inp["command"])
+        if cmd.startswith("WRITE:"):
+            _, rel, marker = cmd.split(":", 2)
+            target = self.root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(_long_py_func("from_bash", 199, int(marker)), encoding="utf-8")
+        return "[exit_code=0]\nok"
+
+
+class InlineQualityFeedbackTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="jbi-inline-q-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.repo = self.tmp / "repo"
+        (self.repo / "src").mkdir(parents=True)
+        (self.repo / "other").mkdir(parents=True)
+        (self.repo / "src" / "a.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+        (self.repo / "src" / "complex.py").write_text("def base(x):\n    return x\n", encoding="utf-8")
+        (self.repo / "src" / "service.ts").write_text("export function ok() { return 1; }\n", encoding="utf-8")
+        (self.repo / "src" / "large.ts").write_text(
+            "\n".join(f"export const v{i} = {i};" for i in range(810)) + "\n",
+            encoding="utf-8",
+        )
+        (self.repo / "other" / "outside.py").write_text("def ext():\n    return 1\n", encoding="utf-8")
+        _git(self.repo, "init", "-q", "-b", "main")
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-q", "-m", "base")
+        self.tr = FakeTracking(["src"])
+
+    def _run(self, *answers, owns=("src",), reads=(), cls=_FakeToolsHarness):
+        transport = Script(*answers)
+        harness = cls(
+            workdir=self.repo,
+            model="m",
+            task_id="t1",
+            tracking=self.tr,
+            owns=owns,
+            reads=reads,
+            transport=transport,
+            sleep=lambda _: None,
+        )
+        result = harness.run("apply edit")
+        return result, transport
+
+    @staticmethod
+    def _turn_results(transport: Script, payload_idx: int) -> list[dict]:
+        return transport.payloads[payload_idx]["messages"][-1]["content"]
+
+    @staticmethod
+    def _appended_block(content: str, base_text: str) -> str:
+        prefix = base_text + "\n\n"
+        if not content.startswith(prefix):
+            return ""
+        return content[len(prefix):]
+
+    def test_tracked_edit_adding_201_line_function_gives_block(self) -> None:
+        new_code = "def ok():\n    return 1\n\n" + _long_py_func("too_long", 199)
+        result, transport = self._run(
+            reply(use("u1", "edit_file", path="src/a.py", old_text="def ok():\n    return 1\n", new_text=new_code)),
+            reply(text("BRIEF t1 | uncommitted | PASS\nDID: edited")),
+        )
+        self.assertEqual(result.exit_code, 0, result.final_text)
+        res = self._turn_results(transport, 1)[0]
+        self.assertFalse(res.get("is_error"))
+        block = self._appended_block(res["content"], "OK: edited src/a.py")
+        self.assertTrue(block, f"expected appended quality block, got: {res['content']!r}")
+        self.assertIn("[quality:max-function-lines]", block)
+        self.assertIn("src/a.py:4:", block)
+        self.assertIn("201 lines (max 200)", block)
+        self.assertIn("Hint:", block)
+
+        # Also verify the real default tool set on LiteHarness behaves identically.
+        _git(self.repo, "checkout", "--", "src/a.py")
+        real_result, real_transport = self._run(
+            reply(use("r1", "edit_file", path="src/a.py", old_text="def ok():\n    return 1\n", new_text=new_code)),
+            reply(text("BRIEF t1 | uncommitted | PASS\nDID: edited")),
+            cls=LiteHarness,
+        )
+        self.assertEqual(real_result.exit_code, 0)
+        real_res = self._turn_results(real_transport, 1)[0]
+        self.assertEqual(real_res["content"], res["content"])
+
+    def test_clean_edit_returns_byte_for_byte_old_result(self) -> None:
+        (self.repo / "src" / "legacy.py").write_text(
+            "async def old(xs):\n    for x in xs:\n        await x\n\ndef keep():\n    return 1\n",
+            encoding="utf-8",
+        )
+        _git(self.repo, "add", "src/legacy.py")
+        _git(self.repo, "commit", "-q", "-m", "legacy")
+        bad_code = "def ok():\n    return 2\n\n" + _long_py_func("too_long", 199)
+        result, transport = self._run(
+            reply(use("u1", "edit_file", path="src/a.py", old_text="return 1", new_text="return 2")),
+            reply(use("u2", "edit_file", path="src/legacy.py", old_text="return 1", new_text="return 2")),
+            reply(use("u3", "edit_file", path="src/a.py", old_text="def ok():\n    return 2\n", new_text=bad_code)),
+            reply(use("u4", "edit_file", path="src/a.py", old_text=bad_code, new_text="def ok():\n    return 3\n")),
+            reply(text("BRIEF t1 | uncommitted | PASS\nDID: clean")),
+        )
+        self.assertEqual(result.exit_code, 0)
+        res1 = self._turn_results(transport, 1)[0]
+        self.assertEqual(res1["content"].encode("utf-8"), b"OK: edited src/a.py")
+        self.assertNotIn("is_error", res1)
+        res2 = self._turn_results(transport, 2)[0]
+        self.assertEqual(res2["content"].encode("utf-8"), b"OK: edited src/legacy.py")
+        self.assertNotIn("is_error", res2)
+        res3 = self._turn_results(transport, 3)[0]
+        self.assertTrue(self._appended_block(res3["content"], "OK: edited src/a.py"), res3["content"])
+        res4 = self._turn_results(transport, 4)[0]
+        self.assertEqual(res4["content"].encode("utf-8"), b"OK: edited src/a.py")
+        self.assertNotIn("is_error", res4)
+
+    def test_eight_line_and_1200_char_caps_hold(self) -> None:
+        twelve_awaits = "async def run(items):\n    for x in items:\n" + "".join(
+            f"        await fetch({i})\n" for i in range(12)
+        )
+        eight_long_funcs = "\n".join(
+            _complex_py_func(f"very_long_function_name_{i}_" + ("a" * 105), branches=17)
+            for i in range(8)
+        )
+        one_huge_func = _complex_py_func("huge_" + ("z" * 1300), branches=17)
+
+        result, transport = self._run(
+            reply(use("u1", "write_file", path="src/many.py", content=twelve_awaits)),
+            reply(use("u2", "write_file", path="src/long_names.py", content=eight_long_funcs)),
+            reply(use("u3", "write_file", path="src/single_huge.py", content=one_huge_func)),
+            reply(text("BRIEF t1 | uncommitted | PASS\nDID: capped")),
+        )
+        self.assertEqual(result.exit_code, 0)
+
+        res1 = self._turn_results(transport, 1)[0]
+        block1 = self._appended_block(res1["content"], f"OK: wrote {len(twelve_awaits)} chars to src/many.py")
+        lines1 = block1.splitlines()
+        self.assertEqual(len(lines1), 8, block1)
+        self.assertLessEqual(len(block1), 1200)
+        for ln in lines1:
+            self.assertTrue(ln.startswith("[quality:no-await-in-loop] src/many.py:"), ln)
+            self.assertIn("Hint:", ln)
+
+        res2 = self._turn_results(transport, 2)[0]
+        block2 = self._appended_block(res2["content"], f"OK: wrote {len(eight_long_funcs)} chars to src/long_names.py")
+        lines2 = block2.splitlines()
+        self.assertTrue(1 <= len(lines2) < 8, block2)
+        self.assertLessEqual(len(block2), 1200)
+        for ln in lines2:
+            self.assertTrue(ln.startswith("[quality:max-cyclomatic-complexity] src/long_names.py:"), ln)
+            self.assertIn("Hint:", ln)
+
+        res3 = self._turn_results(transport, 3)[0]
+        block3 = self._appended_block(res3["content"], f"OK: wrote {len(one_huge_func)} chars to src/single_huge.py")
+        lines3 = block3.splitlines()
+        self.assertEqual(len(lines3), 1, block3)
+        self.assertLessEqual(len(block3), 1200)
+        self.assertIn("[quality:max-cyclomatic-complexity]", block3)
+        self.assertIn("src/single_huge.py:1:", block3)
+        self.assertIn("Hint:", block3)
+
+    def test_size_cap_4000_lines_holds(self) -> None:
+        func = _long_py_func("too_long", 199)  # 201 lines
+        at_limit = func + "\n".join(f"x_{i} = {i}" for i in range(4000 - 201)) + "\n"
+        over_limit = func + "\n".join(f"x_{i} = {i}" for i in range(4001 - 201)) + "\n"
+        self.assertEqual(len(at_limit.splitlines()), 4000)
+        self.assertEqual(len(over_limit.splitlines()), 4001)
+
+        with mock.patch.object(guards, "check_code_quality", wraps=guards.check_code_quality) as spy:
+            result, transport = self._run(
+                reply(use("u1", "write_file", path="src/at_limit.py", content=at_limit)),
+                reply(use("u2", "write_file", path="src/over_limit.py", content=over_limit)),
+                reply(text("BRIEF t1 | uncommitted | PASS\nDID: size cap")),
+            )
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(spy.call_count, 1)
+        res1 = self._turn_results(transport, 1)[0]
+        self.assertTrue(
+            self._appended_block(res1["content"], f"OK: wrote {len(at_limit)} chars to src/at_limit.py"),
+            res1["content"],
+        )
+        res2 = self._turn_results(transport, 2)[0]
+        self.assertEqual(res2["content"], f"OK: wrote {len(over_limit)} chars to src/over_limit.py")
+
+    def test_count_cap_40_checks_per_session_holds(self) -> None:
+        turns = []
+        contents = []
+        for idx in range(42):
+            body = f"async def run_{idx}(xs):\n    for x in xs:\n        await go(x, {idx})\n"
+            contents.append(body)
+            turns.append(reply(use(f"u{idx}", "write_file", path="src/a.py", content=body)))
+        turns.append(reply(text("BRIEF t1 | uncommitted | PASS\nDID: count cap")))
+
+        with mock.patch.object(guards, "check_code_quality", wraps=guards.check_code_quality) as spy:
+            result, transport = self._run(*turns)
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(spy.call_count, 40)
+        for idx in range(40):
+            res = self._turn_results(transport, idx + 1)[0]
+            base = f"OK: wrote {len(contents[idx])} chars to src/a.py"
+            self.assertIn("[quality:no-await-in-loop]", self._appended_block(res["content"], base))
+        for idx in (40, 41):
+            res = self._turn_results(transport, idx + 1)[0]
+            self.assertEqual(res["content"], f"OK: wrote {len(contents[idx])} chars to src/a.py")
+
+    def test_same_file_checked_again_only_after_new_edit(self) -> None:
+        v1 = "async def run(xs):\n    for x in xs:\n        await go(x, 1)\n"
+        v2 = "async def run(xs):\n    for x in xs:\n        await go(x, 2)\n"
+        with mock.patch.object(guards, "check_code_quality", wraps=guards.check_code_quality) as spy:
+            result, transport = self._run(
+                reply(use("u1", "write_file", path="src/a.py", content=v1)),
+                # Same content written again: no new change -> no re-check.
+                reply(use("u2", "write_file", path="src/a.py", content=v1)),
+                # Non-edit read tool: no re-check.
+                reply(use("u3", "read_file", path="src/a.py")),
+                # Editing another file checks only that file, never src/a.py.
+                reply(use("u4", "write_file", path="src/clean.py", content="x = 1\n")),
+                # New edit to src/a.py changes content -> checked again.
+                reply(use("u5", "edit_file", path="src/a.py", old_text="go(x, 1)", new_text="go(x, 2)")),
+                reply(text("BRIEF t1 | uncommitted | PASS\nDID: same file")),
+            )
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(spy.call_count, 3)
+        self.assertEqual([list(c.args[1]) for c in spy.call_args_list], [["src/a.py"], ["src/clean.py"], ["src/a.py"]])
+
+        res1 = self._turn_results(transport, 1)[0]
+        self.assertIn("[quality:no-await-in-loop]", self._appended_block(res1["content"], f"OK: wrote {len(v1)} chars to src/a.py"))
+        res2 = self._turn_results(transport, 2)[0]
+        self.assertEqual(res2["content"], f"OK: wrote {len(v1)} chars to src/a.py")
+        res3 = self._turn_results(transport, 3)[0]
+        self.assertEqual(res3["content"], v1)
+        res4 = self._turn_results(transport, 4)[0]
+        self.assertEqual(res4["content"], "OK: wrote 6 chars to src/clean.py")
+        res5 = self._turn_results(transport, 5)[0]
+        self.assertIn("[quality:no-await-in-loop]", self._appended_block(res5["content"], "OK: edited src/a.py"))
+        self.assertEqual((self.repo / "src" / "a.py").read_text(encoding="utf-8"), v2)
+
+    def test_unowned_file_reads_file_and_bash_get_no_block(self) -> None:
+        bad = _long_py_func("too_long", 199)
+        with mock.patch.object(guards, "check_code_quality", wraps=guards.check_code_quality) as spy:
+            result, transport = self._run(
+                reply(use("u1", "write_file", path="src/a.py", content=bad)),
+                reply(use("u2", "write_file", path="other/outside.py", content=bad)),
+                reply(use("u3", "write_file", path="src/readonly.py", content=bad)),
+                reply(use("u4", "bash", command="WRITE:src/from_bash.py:1")),
+                reply(text("BRIEF t1 | uncommitted | PASS\nDID: scope")),
+                owns=("src/a.py", "src/from_bash.py"),
+                reads=("src/readonly.py",),
+            )
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(spy.call_count, 1)
+        self.assertEqual(list(spy.call_args_list[0].args[1]), ["src/a.py"])
+        res1 = self._turn_results(transport, 1)[0]
+        self.assertIn("[quality:max-function-lines]", self._appended_block(res1["content"], f"OK: wrote {len(bad)} chars to src/a.py"))
+        res2 = self._turn_results(transport, 2)[0]
+        self.assertEqual(res2["content"], f"OK: wrote {len(bad)} chars to other/outside.py")
+        res3 = self._turn_results(transport, 3)[0]
+        self.assertEqual(res3["content"], f"OK: wrote {len(bad)} chars to src/readonly.py")
+        res4 = self._turn_results(transport, 4)[0]
+        self.assertEqual(res4["content"], "[exit_code=0]\nok")
+
+    def test_block_names_rule_file_line_and_hint_across_rules(self) -> None:
+        ts_bad = (
+            "export async function run(items: string[], model: any) {\n"
+            "  for (const id of items) {\n"
+            "    await fetchItem(id);\n"
+            "  }\n"
+            "  return model.find({ tenantId: 't1' });\n"
+            "}\n"
+        )
+        new_big_ts = "\n".join(f"export const n{i} = {i};" for i in range(460)) + "\n"
+        append_ts = "\n".join(f"export const e{i} = {i};" for i in range(160)) + "\n"
+        large_updated = (self.repo / "src" / "large.ts").read_text(encoding="utf-8") + append_ts
+        complex_py = _complex_py_func("branchy", 17)
+
+        result, transport = self._run(
+            reply(use("u1", "write_file", path="src/complex.py", content=complex_py)),
+            reply(use("u2", "write_file", path="src/service.ts", content=ts_bad)),
+            reply(use("u3", "write_file", path="src/huge_new.ts", content=new_big_ts)),
+            reply(use("u4", "write_file", path="src/large.ts", content=large_updated)),
+            reply(text("BRIEF t1 | uncommitted | PASS\nDID: rules")),
+        )
+        self.assertEqual(result.exit_code, 0)
+
+        b1 = self._appended_block(self._turn_results(transport, 1)[0]["content"], f"OK: wrote {len(complex_py)} chars to src/complex.py")
+        self.assertIn("[quality:max-cyclomatic-complexity] src/complex.py:1:", b1)
+        self.assertIn("Hint:", b1)
+
+        b2 = self._appended_block(self._turn_results(transport, 2)[0]["content"], f"OK: wrote {len(ts_bad)} chars to src/service.ts")
+        self.assertIn("[quality:no-await-in-loop] src/service.ts:3:", b2)
+        self.assertIn("[quality:mongoose-find-limit] src/service.ts:5:", b2)
+        self.assertEqual(len(b2.splitlines()), 2)
+
+        b3 = self._appended_block(self._turn_results(transport, 3)[0]["content"], f"OK: wrote {len(new_big_ts)} chars to src/huge_new.ts")
+        self.assertIn("[quality:max-new-file-lines] src/huge_new.ts:1:", b3)
+        self.assertIn("Hint:", b3)
+
+        b4 = self._appended_block(self._turn_results(transport, 4)[0]["content"], f"OK: wrote {len(large_updated)} chars to src/large.ts")
+        self.assertIn("[quality:max-append-to-large-file] src/large.ts:1:", b4)
+        self.assertIn("Hint:", b4)
+
+
+if __name__ == "__main__":
+    unittest.main()
