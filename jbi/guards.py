@@ -722,16 +722,13 @@ def _cap_inline_line(
     redact_fn: Callable[[str], str] | None,
 ) -> str:
     """Trim one already-redacted finding line to at most `max_chars` characters."""
-    try:
-        red_prefix = _INLINE_CTRL_RE.sub(" ", redact_fn(raw_prefix)) if redact_fn is not None else raw_prefix
-        red_tail = _INLINE_CTRL_RE.sub(" ", redact_fn(raw_tail)) if redact_fn is not None else raw_tail
-        keep_tail = f"...{red_tail}"
-        head_len = max_chars - len(keep_tail)
-        if line.startswith(red_prefix) and line.endswith(red_tail) and head_len > len(red_prefix):
-            return line[:head_len] + keep_tail
-        return line[:max_chars]
-    except Exception:
-        return line[:max_chars]
+    red_prefix = _INLINE_CTRL_RE.sub(" ", redact_fn(raw_prefix)) if redact_fn is not None else raw_prefix
+    red_tail = _INLINE_CTRL_RE.sub(" ", redact_fn(raw_tail)) if redact_fn is not None else raw_tail
+    keep_tail = f"...{red_tail}"
+    head_len = max_chars - len(keep_tail)
+    if line.startswith(red_prefix) and line.endswith(red_tail) and head_len > len(red_prefix):
+        return line[:head_len] + keep_tail
+    return line[:max_chars]
 
 
 def check_file_quality_block(
@@ -742,37 +739,34 @@ def check_file_quality_block(
     max_chars: int = 1200,
     redact_fn: Callable[[str], str] | None = None,
 ) -> str:
-    """Run `check_code_quality` on one non-test file, format clean single-line redacted entries, and return '' on any error."""
-    try:
-        if max_lines <= 0 or max_chars <= 0 or _is_test_source(rel):
-            return ""
-        findings = check_code_quality(worktree, [rel])
-        if not findings:
-            return ""
-        lines: list[str] = []
-        used = 0
-        for raw in findings:
-            if len(lines) >= max_lines:
-                break
-            file_name, lineno, detail, rule, hint = _split_inline_finding(str(raw), rel)
-            if not detail:
-                continue
-            loc = f"{file_name}:{lineno}" if lineno else file_name
-            raw_prefix = f"[quality:{rule}] {loc}: "
-            raw_tail = f" Hint: {hint}."
-            line = f"{raw_prefix}{detail}.{raw_tail}"
-            if redact_fn is not None:
-                line = _INLINE_CTRL_RE.sub(" ", redact_fn(line))
-            sep = 1 if lines else 0
-            if used + sep + len(line) > max_chars:
-                if lines:
-                    break
-                line = _cap_inline_line(line, raw_prefix, raw_tail, max_chars, redact_fn)
-            lines.append(line)
-            used += sep + len(line)
-        return "\n".join(lines)
-    except Exception:
+    """Run `check_code_quality` on one non-test file and format clean, bounded, redacted finding lines."""
+    if max_lines <= 0 or max_chars <= 0 or _is_test_source(rel):
         return ""
+    findings = check_code_quality(worktree, [rel])
+    if not findings:
+        return ""
+    lines: list[str] = []
+    used = 0
+    for raw in findings:
+        if len(lines) >= max_lines:
+            break
+        file_name, lineno, detail, rule, hint = _split_inline_finding(str(raw), rel)
+        if not detail:
+            continue
+        loc = f"{file_name}:{lineno}" if lineno else file_name
+        raw_prefix = f"[quality:{rule}] {loc}: "
+        raw_tail = f" Hint: {hint}."
+        line = f"{raw_prefix}{detail}.{raw_tail}"
+        if redact_fn is not None:
+            line = _INLINE_CTRL_RE.sub(" ", redact_fn(line))
+        sep = 1 if lines else 0
+        if used + sep + len(line) > max_chars:
+            if lines:
+                break
+            line = _cap_inline_line(line, raw_prefix, raw_tail, max_chars, redact_fn)
+        lines.append(line)
+        used += sep + len(line)
+    return "\n".join(lines)
 
 
 _AUTOFIX_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".json"})

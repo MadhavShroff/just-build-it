@@ -165,24 +165,21 @@ def _format_fence_detail(
 
 def _bound_inline_quality_block(note: str, max_lines: int, max_chars: int) -> str:
     """Cap a formatted inline quality block at `max_lines` lines and `max_chars` characters."""
-    try:
-        if not note or max_lines <= 0 or max_chars <= 0:
-            return ""
-        kept: list[str] = []
-        used = 0
-        for line in note.splitlines():
-            if len(kept) >= max_lines:
-                break
-            sep = 1 if kept else 0
-            if used + sep + len(line) > max_chars:
-                if kept:
-                    break
-                line = line[:max_chars]
-            kept.append(line)
-            used += sep + len(line)
-        return "\n".join(kept)
-    except Exception:
+    if not note or max_lines <= 0 or max_chars <= 0:
         return ""
+    kept: list[str] = []
+    used = 0
+    for line in note.splitlines():
+        if len(kept) >= max_lines:
+            break
+        sep = 1 if kept else 0
+        if used + sep + len(line) > max_chars:
+            if kept:
+                break
+            line = line[:max_chars]
+        kept.append(line)
+        used += sep + len(line)
+    return "\n".join(kept)
 
 
 def _value_chars(obj: Any) -> int:
@@ -2039,8 +2036,24 @@ class ToolExecutor:
             lock = self.__dict__.setdefault("_quality_lock", threading.RLock())
         return lock
 
+    def _report_quality_error(self, raw_path: Any, exc: Exception) -> None:
+        """Write one clean, redacted progress line when an inline quality check fails."""
+        progress = getattr(self, "on_progress", None)
+        if progress is None:
+            return
+        secrets = getattr(self, "_secrets", ())
+        task_raw = str(getattr(self, "task_id", "") or "?")
+        file_raw = str(raw_path if raw_path is not None else "?")
+        clean_task = " ".join(re.sub(r"[\x00-\x1f\x7f\x85\u2028\u2029]+", " ", redact(task_raw, secrets)).split()) or "?"
+        clean_file = " ".join(re.sub(r"[\x00-\x1f\x7f\x85\u2028\u2029]+", " ", redact(file_raw, secrets)).split()) or "?"
+        line = f"[jbi.lite] task={clean_task} inline_quality error={type(exc).__name__} file={clean_file[:200]}"
+        try:
+            progress(line)
+        except Exception:
+            pass
+
     def _tool_result(self, block: dict, deadline: float) -> dict:
-        """Run one tool call and append bounded inline quality findings after owned source edits; ignore hook errors."""
+        """Run one tool call and append bounded inline quality findings after owned source edits."""
         name, inp = block.get("name"), block.get("input")
         is_edit = name in INLINE_QUALITY_EDIT_TOOLS and isinstance(inp, dict)
         edit_lock = self._get_quality_lock() if is_edit else contextlib.nullcontext()
@@ -2064,38 +2077,35 @@ class ToolExecutor:
                     note = self._inline_quality_note(inp.get("path"))
                     if note:
                         out["content"] = f"{out['content']}\n\n{note}"
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self._report_quality_error(inp.get("path"), exc)
             return out
 
     def _quality_target(self, raw_path: Any) -> tuple[Path, str] | None:
         """Return (target, rel) for an owned non-test source file using `jbi.guards._is_test_source`, or None."""
-        try:
-            owns = getattr(self, "owns", ())
-            if not owns or not hasattr(self, "root"):
-                return None
-            target = self._resolve(raw_path)
-            candidate = self.root / Path(raw_path)
-            if candidate.is_symlink() or not target.is_file():
-                return None
-            if target.suffix.lower() not in INLINE_QUALITY_SUFFIXES:
-                return None
-            rel = _strip_dot_slash(target.relative_to(self.root).as_posix())
-            if rel in ("", ".", ".git") or rel.startswith(".git/"):
-                return None
-            guard = getattr(self, "guard", None)
-            if guard is not None and guard.is_read_only(rel):
-                return None
-            if not (_path_declared(rel, owns) or path_matches(rel, owns)):
-                return None
-            if importlib.import_module("jbi.guards")._is_test_source(rel):
-                return None
-            return (target, rel)
-        except Exception:
+        owns = getattr(self, "owns", ())
+        if not owns or not hasattr(self, "root"):
             return None
+        target = self._resolve(raw_path)
+        candidate = self.root / Path(raw_path)
+        if candidate.is_symlink() or not target.is_file():
+            return None
+        if target.suffix.lower() not in INLINE_QUALITY_SUFFIXES:
+            return None
+        rel = _strip_dot_slash(target.relative_to(self.root).as_posix())
+        if rel in ("", ".", ".git") or rel.startswith(".git/"):
+            return None
+        guard = getattr(self, "guard", None)
+        if guard is not None and guard.is_read_only(rel):
+            return None
+        if not (_path_declared(rel, owns) or path_matches(rel, owns)):
+            return None
+        if importlib.import_module("jbi.guards")._is_test_source(rel):
+            return None
+        return (target, rel)
 
     def _run_inline_quality_check(self, target: Path, rel: str) -> str:
-        """Read, hash, claim, and check one file while holding `_quality_lock`."""
+        """Read, hash, check, and then claim the quality slot for one file while holding `_quality_lock`."""
         text = target.read_text(encoding="utf-8")
         checked = self.__dict__.setdefault("_quality_checked", {})
         if len(text.splitlines()) > INLINE_QUALITY_MAX_LINES:
@@ -2104,8 +2114,6 @@ class ToolExecutor:
         digest = hashlib.sha256(text.encode("utf-8")).digest()
         if checked.get(rel) == digest:
             return ""
-        checked[rel] = digest
-        self._quality_checks = getattr(self, "_quality_checks", 0) + 1
         guards = importlib.import_module("jbi.guards")
         secrets = getattr(self, "_secrets", ())
         used_redact = False
@@ -2122,24 +2130,27 @@ class ToolExecutor:
             max_chars=INLINE_QUALITY_MAX_FINDING_CHARS,
             redact_fn=_redact if secrets else None,
         )
+        if note and secrets and not used_redact:
+            note = redact(note, secrets)
+        bound = _bound_inline_quality_block(
+            note,
+            INLINE_QUALITY_MAX_FINDING_LINES,
+            INLINE_QUALITY_MAX_FINDING_CHARS,
+        ) if note else ""
         try:
             after_digest = hashlib.sha256(target.read_text(encoding="utf-8").encode("utf-8")).digest()
         except (OSError, UnicodeDecodeError):
             after_digest = b""
-        if after_digest != digest:
+        if after_digest == digest:
+            checked[rel] = digest
+        else:
             checked.pop(rel, None)
-        if not note:
-            return ""
-        if secrets and not used_redact:
-            note = redact(note, secrets)
-        return _bound_inline_quality_block(
-            note,
-            INLINE_QUALITY_MAX_FINDING_LINES,
-            INLINE_QUALITY_MAX_FINDING_CHARS,
-        )
+        self._quality_checks = getattr(self, "_quality_checks", 0) + 1
+        return bound
 
     def _inline_quality_note(self, raw_path: Any) -> str:
-        """Run bounded, locked inline quality checks after one edit tool call, returning '' on any error."""
+        """Run bounded, locked inline quality checks; report any error to `on_progress` without burning budget."""
+        error_path: Any = raw_path
         try:
             with self._get_quality_lock():
                 if getattr(self, "_quality_checks", 0) >= INLINE_QUALITY_MAX_CHECKS:
@@ -2147,8 +2158,10 @@ class ToolExecutor:
                 resolved = self._quality_target(raw_path)
                 if resolved is None:
                     return ""
+                error_path = resolved[1]
                 return self._run_inline_quality_check(resolved[0], resolved[1])
-        except Exception:
+        except Exception as exc:
+            self._report_quality_error(error_path, exc)
             return ""
 
     def _resolve(self, raw: Any) -> Path:

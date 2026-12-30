@@ -421,11 +421,12 @@ class InlineQualityFeedbackTests(unittest.TestCase):
         )
         self.addCleanup(lambda: (harness._private_git.__exit__(), shutil.rmtree(harness._shell_root, ignore_errors=True)))
         with mock.patch.object(Path, "is_symlink", side_effect=OSError("stat boom")):
-            self.assertIsNone(harness._quality_target("src/a.py"))
+            self.assertEqual(harness._inline_quality_note("src/a.py"), "")
         with mock.patch.object(harness, "_quality_target", side_effect=RuntimeError("target boom")):
             self.assertEqual(harness._inline_quality_note("src/a.py"), "")
         with mock.patch.object(guards, "check_code_quality", side_effect=RuntimeError("guard boom")):
-            self.assertEqual(guards.check_file_quality_block(self.repo, "src/a.py"), "")
+            self.assertEqual(harness._inline_quality_note("src/a.py"), "")
+        self.assertEqual(harness._quality_checks, 0)
 
     def test_redacted_block_never_exceeds_8_lines_and_1200_chars(self) -> None:
         one_huge = _complex_py_func("huge_" + ("z" * 1300), branches=17)
@@ -954,6 +955,183 @@ class InlineQualityFeedbackTests(unittest.TestCase):
         self.assertEqual(big_errors, [])
         self.assertEqual(checked_line_counts, [3])
         self.assertEqual(harness2._quality_checks, 1)
+
+    def test_inline_quality_errors_report_to_progress_and_keep_budget(self) -> None:
+        import importlib as _importlib
+
+        bad = _long_py_func("too_long", 199)
+
+        # 1. Missing git (FileNotFoundError) reports to on_progress and burns 0 checks.
+        progress1: list[str] = []
+        transport1 = Script(
+            reply(use("e1", "write_file", path="src/a.py", content=bad)),
+            reply(text("BRIEF t1 | uncommitted | PASS\nDID: git missing")),
+        )
+        harness1 = _FakeToolsHarness(
+            workdir=self.repo,
+            model="m",
+            task_id="t1",
+            tracking=self.tr,
+            owns=("src",),
+            transport=transport1,
+            on_progress=progress1.append,
+            sleep=lambda _: None,
+        )
+        orig_sub_run = subprocess.run
+
+        def _missing_git_show(cmd, *args, **kwargs):
+            if isinstance(cmd, (list, tuple)) and "show" in cmd:
+                raise FileNotFoundError("git missing")
+            return orig_sub_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(subprocess, "run", side_effect=_missing_git_show):
+            res1 = harness1.run("git missing")
+        self.assertEqual(res1.exit_code, 0, res1.final_text)
+        tool_res1 = self._turn_results(transport1, 1)[0]
+        self.assertEqual(tool_res1["content"], f"OK: wrote {len(bad)} chars to src/a.py")
+        self.assertNotIn("is_error", tool_res1)
+        self.assertEqual(harness1._quality_checks, 0)
+        err_lines1 = [ln for ln in progress1 if "inline_quality" in ln]
+        self.assertEqual(len(err_lines1), 1, progress1)
+        self.assertEqual(len(err_lines1[0].splitlines()), 1, err_lines1[0])
+        self.assertIn("FileNotFoundError", err_lines1[0])
+        self.assertIn("src/a.py", err_lines1[0])
+
+        # 2. Broken jbi.guards import (ModuleNotFoundError) reports to on_progress and burns 0 checks.
+        progress2: list[str] = []
+        transport2 = Script(
+            reply(use("e2", "write_file", path="src/a.py", content=bad)),
+            reply(text("BRIEF t1 | uncommitted | PASS\nDID: import missing")),
+        )
+        harness2 = _FakeToolsHarness(
+            workdir=self.repo,
+            model="m",
+            task_id="t1",
+            tracking=self.tr,
+            owns=("src",),
+            transport=transport2,
+            on_progress=progress2.append,
+            sleep=lambda _: None,
+        )
+        orig_import = _importlib.import_module
+
+        def _broken_import(name: str, package=None):
+            if name == "jbi.guards":
+                raise ModuleNotFoundError("no jbi.guards")
+            return orig_import(name, package)
+
+        with mock.patch.object(_importlib, "import_module", side_effect=_broken_import):
+            res2 = harness2.run("broken import")
+        self.assertEqual(res2.exit_code, 0, res2.final_text)
+        tool_res2 = self._turn_results(transport2, 1)[0]
+        self.assertEqual(tool_res2["content"], f"OK: wrote {len(bad)} chars to src/a.py")
+        self.assertNotIn("is_error", tool_res2)
+        self.assertEqual(harness2._quality_checks, 0)
+        err_lines2 = [ln for ln in progress2 if "inline_quality" in ln]
+        self.assertEqual(len(err_lines2), 1, progress2)
+        self.assertIn("ModuleNotFoundError", err_lines2[0])
+        self.assertIn("src/a.py", err_lines2[0])
+
+        # 3. Non-string owns entry (TypeError in path_matches) reports to on_progress and burns 0 checks.
+        progress3: list[str] = []
+        transport3 = Script(
+            reply(use("e3", "write_file", path="src/a.py", content=bad)),
+            reply(text("BRIEF t1 | uncommitted | PASS\nDID: bad owns")),
+        )
+        harness3 = _FakeToolsHarness(
+            workdir=self.repo,
+            model="m",
+            task_id="t1",
+            tracking=self.tr,
+            owns=("other", 123),  # type: ignore[arg-type]
+            transport=transport3,
+            on_progress=progress3.append,
+            sleep=lambda _: None,
+        )
+        res3 = harness3.run("bad owns")
+        self.assertEqual(res3.exit_code, 0, res3.final_text)
+        tool_res3 = self._turn_results(transport3, 1)[0]
+        self.assertEqual(tool_res3["content"], f"OK: wrote {len(bad)} chars to src/a.py")
+        self.assertNotIn("is_error", tool_res3)
+        self.assertEqual(harness3._quality_checks, 0)
+        err_lines3 = [ln for ln in progress3 if "inline_quality" in ln]
+        self.assertEqual(len(err_lines3), 1, progress3)
+        self.assertIn("TypeError", err_lines3[0])
+        self.assertIn("src/a.py", err_lines3[0])
+
+        # 4. At check 39, two failing checks burn 0 budget so the next working edit still gets check 40.
+        progress4: list[str] = []
+        turns4 = [
+            reply(use(f"u{i}", "write_file", path="src/a.py", content=f"async def f{i}(xs):\n    for x in xs:\n        await go(x, {i})\n"))
+            for i in range(39)
+        ]
+        fail_body1 = "async def fail1(xs):\n    for x in xs:\n        await go(x, 100)\n"
+        fail_body2 = "async def fail2(xs):\n    for x in xs:\n        await go(x, 101)\n"
+        last_body = "async def last_ok(xs):\n    for x in xs:\n        await go(x, 102)\n"
+        turns4.extend([
+            reply(use("f1", "write_file", path="src/a.py", content=fail_body1)),
+            reply(use("f2", "write_file", path="src/a.py", content=fail_body2)),
+            reply(use("ok40", "write_file", path="src/a.py", content=last_body)),
+            reply(text("BRIEF t1 | uncommitted | PASS\nDID: budget kept")),
+        ])
+        orig_check = guards.check_code_quality
+        fail_remaining = [2]
+
+        def _flaky_check(worktree, changed_paths, **kwargs):
+            if harness4._quality_checks == 39 and fail_remaining[0] > 0:
+                fail_remaining[0] -= 1
+                raise FileNotFoundError("git unavailable")
+            return orig_check(worktree, changed_paths, **kwargs)
+
+        transport4 = Script(*turns4)
+        harness4 = _FakeToolsHarness(
+            workdir=self.repo,
+            model="m",
+            task_id="t1",
+            tracking=self.tr,
+            owns=("src",),
+            transport=transport4,
+            on_progress=progress4.append,
+            sleep=lambda _: None,
+        )
+        with mock.patch.object(guards, "check_code_quality", side_effect=_flaky_check):
+            res4 = harness4.run("budget kept")
+        self.assertEqual(res4.exit_code, 0, res4.final_text)
+        self.assertEqual(harness4._quality_checks, 40)
+        err_lines4 = [ln for ln in progress4 if "inline_quality" in ln]
+        self.assertEqual(len(err_lines4), 2, err_lines4)
+        self.assertEqual(self._turn_results(transport4, 40)[0]["content"], f"OK: wrote {len(fail_body1)} chars to src/a.py")
+        self.assertEqual(self._turn_results(transport4, 41)[0]["content"], f"OK: wrote {len(fail_body2)} chars to src/a.py")
+        res40 = self._turn_results(transport4, 42)[0]
+        self.assertIn("[quality:no-await-in-loop]", self._appended_block(res40["content"], f"OK: wrote {len(last_body)} chars to src/a.py"))
+
+        # 5. Progress error line stays single-line and redacts secrets in file names.
+        progress5: list[str] = []
+        secret_path = "src/sec_zzzz\nb.py"
+        with mock.patch.dict(os.environ, {"CLAUDE_MUX_API_KEY": "zzzz"}, clear=False):
+            transport5 = Script(
+                reply(use("e5", "write_file", path=secret_path, content=bad)),
+                reply(text("BRIEF t1 | uncommitted | PASS\nDID: redact progress")),
+            )
+            harness5 = _FakeToolsHarness(
+                workdir=self.repo,
+                model="m",
+                task_id="t1",
+                tracking=self.tr,
+                owns=("src",),
+                transport=transport5,
+                on_progress=progress5.append,
+                sleep=lambda _: None,
+            )
+            with mock.patch.object(guards, "check_code_quality", side_effect=RuntimeError("boom")):
+                res5 = harness5.run("redact progress")
+        self.assertEqual(res5.exit_code, 0, res5.final_text)
+        err_lines5 = [ln for ln in progress5 if "inline_quality" in ln]
+        self.assertEqual(len(err_lines5), 1, progress5)
+        self.assertEqual(len(err_lines5[0].splitlines()), 1, err_lines5[0])
+        self.assertIn("RuntimeError", err_lines5[0])
+        self.assertIn("[redacted]", err_lines5[0])
+        self.assertNotIn("zzzz", err_lines5[0])
 
 
 if __name__ == "__main__":
