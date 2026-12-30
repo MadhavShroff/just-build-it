@@ -689,7 +689,11 @@ _INLINE_QUALITY_RULES = (
 
 
 def _split_inline_finding(raw: str, rel: str) -> tuple[str, str, str, str, str]:
-    """Split one raw quality finding into clean single-line `(file, line, detail, rule, hint)` fields."""
+    """Split one raw quality finding into clean single-line `(file, line, detail, rule, hint)` fields.
+
+    Findings without a leading `file:line:` prefix keep `rel` with no line number. Control chars
+    collapse to spaces and brackets map to parentheses so names stay one clean line in the block.
+    """
     text = str(raw)
     file_raw, lineno, detail_raw = rel, "", text
     if rel and text.startswith(rel + ":"):
@@ -702,15 +706,20 @@ def _split_inline_finding(raw: str, rel: str) -> tuple[str, str, str, str, str]:
             cand = " ".join(_INLINE_CTRL_RE.sub(" ", text[m.end():]).split())
             if any(re.search(pat, cand) for pat, _, _ in _INLINE_QUALITY_RULES):
                 chosen = m
-        chosen = chosen or re.search(r"(?<=[\s\S]):(\d+):\s+", text)
+                break
         if chosen is not None:
             file_raw, lineno, detail_raw = text[:chosen.start()], chosen.group(1), text[chosen.end():]
+        else:
+            prefix = re.match(r"^([^\s:]+\.[A-Za-z][A-Za-z0-9]{0,7}):(\d+):\s+(.*)$", text, re.DOTALL)
+            if prefix is not None:
+                file_raw, lineno, detail_raw = prefix.group(1), prefix.group(2), prefix.group(3)
     detail = " ".join(_INLINE_CTRL_RE.sub(" ", detail_raw).split())
     rule, hint = next(
         ((r, h) for pat, r, h in _INLINE_QUALITY_RULES if re.search(pat, detail)),
         ("code-quality", "fix this quality guard finding"),
     )
-    file_name = _INLINE_CTRL_RE.sub(" ", file_raw).strip() or "?"
+    detail = detail.replace("[", "(").replace("]", ")")
+    file_name = _INLINE_CTRL_RE.sub(" ", file_raw).strip().replace("[", "(").replace("]", ")") or "?"
     return (file_name, lineno, detail, rule, hint)
 
 

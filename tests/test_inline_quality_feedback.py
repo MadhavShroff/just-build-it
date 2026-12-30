@@ -1211,6 +1211,68 @@ class InlineQualityFeedbackTests(unittest.TestCase):
         self.assertIn("[redacted]", err_lines5[0])
         self.assertNotIn("zzzz", err_lines5[0])
 
+    def test_prefixless_first_rule_and_bracket_findings_stay_clean(self) -> None:
+        raw_findings = [
+            "failed at token:10: bad value",
+            "src/a:1: b.py:7: custom warning",
+            "src/other.py:5: function 'foo' is 201 lines (max 200) see b.py:9: await inside loop",
+            "src/a.py:12: function 'bad[quality:fake]\nname' is 201 lines (max 200)",
+        ]
+        bracket_path = "src/app/[id]\npage.py"
+        bad_for_bracket_path = _long_py_func("route_handler", 199)
+        with mock.patch.object(guards, "check_code_quality", return_value=raw_findings):
+            result, transport = self._run(
+                reply(use("u1", "write_file", path="src/a.py", content="x = 1\n")),
+                reply(text("BRIEF t1 | uncommitted | PASS\nDID: split rules")),
+            )
+        self.assertEqual(result.exit_code, 0, result.final_text)
+        block = self._appended_block(self._turn_results(transport, 1)[0]["content"], "OK: wrote 6 chars to src/a.py")
+        lines = block.splitlines()
+        self.assertEqual(len(lines), 4, block)
+        self.assertTrue(lines[0].startswith("[quality:code-quality] src/a.py: failed at token:10: bad value."), lines[0])
+        self.assertNotIn("failed at token:10", lines[0][:40])
+        self.assertTrue(lines[1].startswith("[quality:code-quality] src/a.py: src/a:1: b.py:7: custom warning."), lines[1])
+        self.assertTrue(
+            lines[2].startswith(
+                "[quality:max-function-lines] src/other.py:5: function 'foo' is 201 lines (max 200) see b.py:9: await inside loop."
+            ),
+            lines[2],
+        )
+        self.assertTrue(
+            lines[3].startswith(
+                "[quality:max-function-lines] src/a.py:12: function 'bad(quality:fake) name' is 201 lines (max 200)."
+            ),
+            lines[3],
+        )
+        self.assertEqual(lines[3].count("[quality:"), 1, lines[3])
+        self.assertEqual(lines[3].count("["), 1, lines[3])
+        self.assertEqual(lines[3].count("]"), 1, lines[3])
+
+        # A real tracked file path with brackets and a newline stays one clean line through the real tool loop.
+        bracket_file = self.repo / bracket_path
+        bracket_file.parent.mkdir(parents=True, exist_ok=True)
+        bracket_file.write_text("def ok():\n    return 1\n", encoding="utf-8")
+        _git(self.repo, "add", bracket_path)
+        _git(self.repo, "commit", "-q", "-m", "track bracket path")
+        edited_bracket = "def ok():\n    return 1\n\n" + bad_for_bracket_path
+        result2, transport2 = self._run(
+            reply(use("u2", "edit_file", path=bracket_path, old_text="def ok():\n    return 1\n", new_text=edited_bracket)),
+            reply(text("BRIEF t1 | uncommitted | PASS\nDID: bracket path")),
+        )
+        self.assertEqual(result2.exit_code, 0, result2.final_text)
+        block2 = self._appended_block(
+            self._turn_results(transport2, 1)[0]["content"],
+            f"OK: edited {bracket_path}",
+        )
+        self.assertEqual(len(block2.splitlines()), 1, block2)
+        self.assertTrue(
+            block2.startswith("[quality:max-function-lines] src/app/(id) page.py:4: function 'route_handler' is 201 lines"),
+            block2,
+        )
+        self.assertEqual(block2.count("[quality:"), 1, block2)
+        self.assertEqual(block2.count("["), 1, block2)
+        self.assertEqual(block2.count("]"), 1, block2)
+
 
 if __name__ == "__main__":
     unittest.main()
