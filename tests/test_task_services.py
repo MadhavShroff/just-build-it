@@ -125,21 +125,26 @@ class StartBeforeTheFirstStage(TaskServicesBase):
 
 class StopWhenTheTaskLeavesRunning(TaskServicesBase):
     def started(self, sup, store, outcome):
-        pids = {}
+        pids: dict = {"reached_stages": [], "review_stopped": []}
 
         def fake_stage(task, stage, level, worktree, findings):
             if stage.role == "merge":
                 pids["merge_live"] = self.gate.live_pids()
                 store.commit("task.merged", Changes().set("plan", "tasks", "T1", "status", "merged"), {"task": "T1"})
                 return True, "merged", None
-            # Commit f48a8a0 stops task services before diff-only review/security stages.
+            # Commit b290567 (following f48a8a0) stops task services before diff-only review/security stages.
             if stage.role in ("review", "security") and stage.name != "dry-run":
                 self.assertEqual(self.gate.live_pids(), [])
+                self.assertIsNone(sup.services.sock_dir("T1"))
+                self.assertFalse(pids["sock_path"].exists())
+                pids["review_stopped"].append(stage.name)
                 return outcome(task, stage)
             pids.setdefault("pids", self.gate.live_pids())
-            if "reach" not in pids:
-                pids["reach"] = self.reach(sup)
-            self.assertIn(b"api-ok", pids["reach"])
+            pids.setdefault("sock_path", sup.services.sock_dir("T1") / "api.sock")
+            seen = self.reach(sup)
+            self.assertIn(b"api-ok", seen)
+            pids["reach"] = seen
+            pids["reached_stages"].append(stage.name)
             return outcome(task, stage)
 
         sup._run_stage = fake_stage
@@ -158,6 +163,8 @@ class StopWhenTheTaskLeavesRunning(TaskServicesBase):
         pids = self.started(sup, store, lambda task, stage: (True, "ok", "sim"))
         sup._run_task("T1")
         self.assertEqual(store.read("/plan/tasks/T1/status"), "merged")
+        self.assertEqual(pids["reached_stages"], ["implement", "acceptance"])
+        self.assertEqual(pids["review_stopped"], ["review-1"])
         self.assertEqual(pids["merge_live"], [])
         self.assert_down(store, pids)
 
