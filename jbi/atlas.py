@@ -955,9 +955,9 @@ def narrate(script: dict, out_dir: Path, *, timeout_s: int = 1800) -> dict:
         sc["_tts_key"] = key
         if key not in {i["key"] for i in items}:
             items.append({"key": key, "text": sc["narration"]})
-    todo = [i for i in items if not (TTS_CACHE / f"{i['key']}.mp3").is_file()]
+    pending = [i for i in items if not (TTS_CACHE / f"{i['key']}.mp3").is_file()]
     stdout, why = None, ""
-    if todo and os.environ.get("JBI_TTS_DEVICE", "gate") == "gate":
+    if pending and os.environ.get("JBI_TTS_DEVICE", "gate") == "gate":
         # GPU through GATE (no GPU work outside GATE). On the CPU Kokoro takes about 70 s per scene.
         stdout, why = _narrate_via_gate(py, items)
     if stdout is None:

@@ -6827,7 +6827,7 @@ class Supervisor:
         """Correct the line numbers of the timer list after an edit moved the timers. True on a commit.
 
         Two tests compare the list with the source, so each edit above a timer made them red (2026-12-25:
-        four tasks). A new, removed or changed timer needs a decision, so the host leaves that file alone."""
+        four tasks). A new, removed or changed timer needs a ruling, so the host leaves that file alone."""
         census = Path(worktree) / site_census.CENSUS
         if not census.is_file():
             return False

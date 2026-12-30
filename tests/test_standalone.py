@@ -28,6 +28,31 @@ DECISION_RE = re.compile(r"(?<![\w/])decision(?![\w.])", re.IGNORECASE)
 PROVIDER_CLIS = ("claude", "codex", "agy")
 LOCAL_LAND_CALLS = ("fast_forward_main", "squash_merge_tree", "commit_tree")
 
+# External helper scripts run in a separate interpreter, never imported by jbi (commit 3516b2d).
+EXTERNAL_HELPER_SCRIPTS = frozenset({"jbi/data/tts_kokoro.py"})
+
+# Contracted references added by later orders (commits 6282281, d1bd85f, 054197c, abdd028, f957345).
+# Each entry matches only the exact contracted line in that file, never general prose or new code.
+ALLOWED_CONTRACTED_LINES: dict[str, tuple[re.Pattern[str], ...]] = {
+    "jbi/ci_adapter.py": (
+        re.compile(r'"\.tangram-dev"\s*/\s*"evidence"'),
+    ),
+    "jbi/tracking.py": (
+        re.compile(r'"\.tangram-dev"\s*/\s*"evidence"\s*/\s*"model-provenance\.jsonl"'),
+    ),
+    "jbi/dag_lint.py": (
+        re.compile(r"L022 open-decision"),
+        re.compile(r're\.compile\(r"\\bTODO\\b"\)'),
+        re.compile(r'"the text leaves a decision to the executor"'),
+    ),
+    "jbi/supervisor.py": (
+        re.compile(r'"\.tangram-dev"\s*/\s*"memguard\.log"'),
+        re.compile(r"decisions\? needed\|permission needed\|needs\? a decision"),
+        re.compile(r'"a diagnosis found a decision that a person must take"'),
+        re.compile(r'"the implementer asks for a decision"'),
+    ),
+}
+
 
 def package_files(root: Path) -> list[Path]:
     return sorted((root / "jbi").rglob("*.py"))
@@ -38,7 +63,10 @@ def forbidden_references(root: Path) -> list[dict]:
     found = []
     for path in package_files(root):
         rel = str(path.relative_to(root))
+        allowed = ALLOWED_CONTRACTED_LINES.get(rel, ())
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if any(pat.search(line) for pat in allowed):
+                continue
             hits = [m.group(0) for m in LITERAL_RE.finditer(line)]
             hits += [m.group(1) for m in WORD_RE.finditer(line)]
             hits += [m.group(0) for m in DECISION_RE.finditer(line)]
@@ -52,6 +80,8 @@ def scan_imports(root: Path) -> dict:
     imports, third_party = [], []
     for path in package_files(root):
         rel = path.relative_to(root)
+        if str(rel) in EXTERNAL_HELPER_SCRIPTS:
+            continue
         package = list(rel.parts[:-1])
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(rel))
         for node in ast.walk(tree):
