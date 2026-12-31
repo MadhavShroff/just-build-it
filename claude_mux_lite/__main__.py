@@ -800,11 +800,12 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
             followup_until += time.monotonic() - started
             answer = "NO ANSWER"
             if final is not None:
+                result.rewrite_usage = {"model": REWRITE_MODEL, **vars(_cli_usage(final.get("usage")))}
                 answer = "ERROR" if final.get("is_error") else str(final.get("result") or reply).strip()
             verdict = answer if answer in ("PASS", "FAIL") else ""
             if progress is not None:
                 progress(f"[jbi.lite] task={spec['task_id']} receipt rewrite by {REWRITE_MODEL}: "
-                         f"{verdict or 'no verdict, the follow-up runs'}")
+                         f"{verdict or 'no verdict, the follow-up runs'} {json.dumps(result.rewrite_usage)}")
             return f"BRIEF {spec['task_id']} | {commit} | {verdict}\n{text}" if verdict else ""
 
         receipt_path = Path(spec["receipt"]) if spec.get("receipt") else None
@@ -984,6 +985,8 @@ def main(arguments: list[str]) -> int:
                  "output_tokens": result.usage.output_tokens, "cache_read": result.usage.cache_read,
                  "cache_write": result.usage.cache_write, "exit_code": result.exit_code,
                  "final_text": result.final_text, "turns": result.turns, "ended_at": now()}
+        if result.rewrite_usage:
+            usage["rewrite_usage"] = result.rewrite_usage   # another model, so never in the cost row of this dispatch
         usage_path.write_text(json.dumps(usage, separators=(",", ":")))
         if result.exit_code != 0 and result.final_text:
             print(result.final_text, file=sys.stderr, flush=True)

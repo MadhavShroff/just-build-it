@@ -265,6 +265,7 @@ class HarnessResult:
     timed_out: bool = False
     turns: int = 0
     usage: Usage = field(default_factory=Usage)
+    rewrite_usage: dict = field(default_factory=dict)      # the model and the tokens of the small receipt call
 
 
 # ---- errors and redaction ----------------------------------------------------------------

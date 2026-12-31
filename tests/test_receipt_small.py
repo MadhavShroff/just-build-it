@@ -172,6 +172,24 @@ class TheFallback(SmallBase):
         self.assertFalse((self.receipts / "t1-implement-1.txt").exists())
 
 
+class TheUsage(SmallBase):
+    def test_it_is_recorded_under_its_own_model_and_not_in_the_cost_row(self) -> None:
+        fake = self.fake("PASS")
+        spec, path = self.cli_spec(receipt=str(self.receipts / "t1-implement-1.txt"))
+        proc = self.run_main(path, fake)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        usage = json.loads(Path(spec["usage_path"]).read_text())
+        self.assertEqual((usage["rewrite_usage"]["model"], usage["rewrite_usage"]["input_tokens"]), (SMALL, 1000))
+        self.assertEqual(usage["input_tokens"], 10)
+        self.assertIn(f"receipt rewrite by {SMALL}: PASS", proc.stdout + proc.stderr)
+
+    def test_no_small_call_leaves_the_usage_file_as_it_was(self) -> None:
+        fake = self.fake("PASS", report=LIVE)
+        spec, path = self.cli_spec(receipt=str(self.receipts / "t1-implement-1.txt"))
+        self.run_main(path, fake)
+        self.assertNotIn("rewrite_usage", json.loads(Path(spec["usage_path"]).read_text()))
+
+
 class AfterUnclear:
     """The old follow-up tests, with no change of an assertion, behind a small call that says UNCLEAR."""
 
