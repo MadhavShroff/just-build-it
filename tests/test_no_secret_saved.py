@@ -90,6 +90,31 @@ class Safe(Probe):
         self.assertTrue(wt.commit_owned(self.tree, "m", ["x*.txt"]))
         self.assertEqual([wt.git(self.tree, "show", f"HEAD:{f}") for f in ("x?.txt", "x1.txt")], ["mine", "one"])
 
+    def test_an_owed_name_that_looks_like_a_pattern_holds_no_other_file(self):
+        self.begin()
+        self.sup._task_update("a", reverts_owed=["x?.txt"])
+        write(self.tree, {"x?.txt": "owed\n", "x1.txt": "mine\n"})
+        self.assertTrue(wt.commit_all(self.tree, "m"))
+        self.assertEqual(self.held(wt.head(self.tree, "HEAD")) & {"x?.txt", "x1.txt"}, {"x1.txt"})
+        self.sup._task_update("a", reverts_owed=["x1.txt"])
+        write(self.tree, {"x1.txt": "owed\n"})
+        paths = ["x?.txt"]
+        self.assertTrue(self.sup._host_commit_paths(self.tree, wt.task_git(self.tree), paths, "m"))
+        self.assertEqual((paths, wt.git(self.tree, "show", "HEAD:x1.txt")), (["x?.txt"], "mine"))
+
+    def test_a_conflict_in_a_name_that_looks_like_a_pattern_adds_no_other_file(self):
+        self.begin()
+        for tree, text in ((self.repo, "base\n"), (self.tree, "mine\n")):
+            write(tree, {"c?.txt": text})
+            wt.commit_all(tree, "both")
+        write(self.tree, {"c1.txt": "stray\n"})
+        self.sup._sync_with_origin_base = supervisor.Supervisor._sync_with_origin_base.__get__(self.sup)
+        self.sup._frontier_resolver_available = lambda: False
+        self.sup._widen_unleased_or_collect_conflicts = lambda *a, **k: ([], [])
+        wt.git(self.repo, "remote", "add", "origin", str(self.repo))
+        self.sup._sync_with_origin_base("a", self.tree, "main")
+        self.assertEqual(self.held(wt.head(self.tree, "HEAD")) & {"c?.txt", "c1.txt"}, {"c?.txt"})
+
     def merge_open(self):
         write(self.repo, {"base.txt": "b\n", "keep.pem": FAKE})
         wt.commit_all(self.repo, "base with an invented certificate")
@@ -178,6 +203,8 @@ class Safe(Probe):
         self.sup._task_update("a", reverts_owed=["x.txt"])
         other = Store(self.sup.run_dir / "other.db", initial={"run": {"id": "invented-other"}})
         wt.OWED[self.sup.run_dir / "elsewhere"] = other
+        mine = (self.sup.run_dir / "worktrees").resolve()
+        wt.OWED[mine] = wt.OWED.pop(mine)       # the other run is the first in the list
         self.store.close()
         self.store.close = lambda: None         # the end of the test closes it too
         self.assertEqual(wt.not_to_commit(self.tree), [])
@@ -212,6 +239,16 @@ class Safe(Probe):
                     self.assertEqual(self.lost(), [f"a: not saved, removed: credential file {', '.join(sorted(NAMES))}"] if goes else [])
                     self.assertEqual(self.err.getvalue().count("not saved, removed"), int(goes))
                     self.doCleanups()
+
+    def test_a_credential_file_alone_gives_no_copy_and_one_that_is_gone_gives_no_name(self):
+        self.begin()
+        write(self.tree, {".env": FAKE})
+        self.assertIsNone(wt.save_work(self.tree, "s"))
+        self.assertEqual(wt.saved_refs(self.tree), [])
+        wt.git(self.tree, "add", ".env")
+        (self.tree / ".env").unlink()
+        wt.discard_changes(self.tree)
+        self.assertEqual(self.lost(), [])
 
     def test_a_failed_save_stops_the_deletion_and_names_nothing(self):
         self.begin()
