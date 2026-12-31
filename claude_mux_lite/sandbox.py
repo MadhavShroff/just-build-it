@@ -391,7 +391,7 @@ def _registered_git_dirs(worktree: Path) -> list[Path]:
         if not text.startswith("gitdir:"):
             return []
         own = Path(os.path.realpath(worktree / text.split(":", 1)[1].strip()))
-        back = os.path.realpath((own / "gitdir").read_text(encoding="utf-8").strip())
+        back = os.path.realpath(own / (own / "gitdir").read_text(encoding="utf-8").strip())     # git also writes a relative path
         common = Path(os.path.realpath(own / (own / "commondir").read_text(encoding="utf-8").strip()))
     except (OSError, ValueError):
         return []
@@ -437,7 +437,7 @@ def acceptance_argv(command: str, workdir: Path, *,
         (git_objects / "info").mkdir(parents=True, exist_ok=True)
         (git_objects / "info" / "alternates").write_text(GIT_OBJECTS_MOUNT + "\n", encoding="utf-8")
         argv += ["--ro-bind", str(objects), GIT_OBJECTS_MOUNT, "--bind", str(git_objects), str(objects)]
-    if lock_git_file and (resolved / ".git").is_file():
+    if lock_git_file and (resolved / ".git").exists():
         argv += ["--ro-bind", str(resolved / ".git"), str(resolved / ".git")]
     prelude = ""
     if services_dir is not None:

@@ -9,7 +9,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Iterable
 
+from claude_mux_lite.sandbox import SandboxError
+
+from . import tool_fence
 from .agents import child_env
 from .shim import Groups, run_command
 
@@ -73,8 +77,9 @@ def render_brief(state: dict, receipt: Path) -> str:
                                f"Write {receipt}.")
 
 
-def check(repo: Path, *, parent_pid: int | None = None, groups: Groups | None = None) -> tuple[bool, str]:
-    """Run the recorded `build` and `lint` commands. A missing command is a FAIL."""
+def check(repo: Path, *, parent_pid: int | None = None, groups: Groups | None = None,
+          home_allow: Iterable[str] | None = None) -> tuple[bool, str]:
+    """Run the recorded `build` and `lint` commands in the fence, because an agent wrote them. A missing command is a FAIL."""
     path = Path(repo) / COMMANDS_FILE
     try:
         commands = json.loads(path.read_text())
@@ -89,7 +94,11 @@ def check(repo: Path, *, parent_pid: int | None = None, groups: Groups | None = 
         command = commands.get(key)
         if not isinstance(command, str) or not command.strip():
             return False, f"{key}: no command recorded in {COMMANDS_FILE}; {key} must exit 0."
-        result = run_command(command, cwd=Path(repo), env=child_env(None), timeout=CHECK_TIMEOUT,
+        try:
+            fenced = tool_fence.shell(command, Path(repo), home_allow)
+        except SandboxError as error:
+            return False, f"{key} did not run: the fence did not start: {error}"
+        result = run_command(fenced, cwd=Path(repo), env=child_env(None), timeout=CHECK_TIMEOUT,
                              parent_pid=parent_pid, groups=groups)
         if result.timed_out:
             return False, f"{key} timed out after {CHECK_TIMEOUT} seconds."

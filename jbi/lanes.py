@@ -6,6 +6,9 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
+from claude_mux_lite.sandbox import SandboxError
+
+from . import tool_fence
 from .shim import Groups, run_command
 from .agents import child_env
 
@@ -20,7 +23,7 @@ class CheckResult:
 
 def run_checks(checks: tuple[str, ...], tree_dir: Path, *, parent_pid: int | None = None,
                groups: Groups | None = None) -> CheckResult:
-    """Run a repository's declared CI commands. Never land a commit."""
+    """Run a repository's declared CI commands in the fence, because an agent can write them. Never land a commit."""
     if not checks:
         return CheckResult(True, ["no lane checks for this rigor level"])
     path = tree_dir / ".jbi" / "commands.json"
@@ -37,7 +40,11 @@ def run_checks(checks: tuple[str, ...], tree_dir: Path, *, parent_pid: int | Non
         line = commands.get(name)
         if not isinstance(line, str) or not line.strip():
             return CheckResult(False, [f"{name} failed (missing command in .jbi/commands.json)"])
-        result = run_command(line, cwd=tree_dir, env=child_env(None),
+        try:
+            fenced = tool_fence.shell(line, tree_dir)
+        except SandboxError as error:
+            return CheckResult(False, [f"{name} did not run: the fence did not start: {error}"])
+        result = run_command(fenced, cwd=tree_dir, env=child_env(None),
                              timeout=CHECK_TIMEOUT, parent_pid=parent_pid, groups=groups)
         if result.returncode:
             return CheckResult(False, [f"{name} failed ({result.returncode}): {result.output[-500:]}"])

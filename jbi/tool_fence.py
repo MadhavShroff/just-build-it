@@ -38,6 +38,12 @@ def _program(name: str, worktree: Path) -> list[str]:
     return [real] if os.path.isfile(real) and not Path(real).is_relative_to(worktree) else []
 
 
+def shell(command: str, tree: Path, home_allow: Iterable[str] | None = None) -> list[str]:
+    """The argv that runs one shell line of a repository in the fence. The line cannot change the Git folder: the
+    host runs git there later, and a filter in its config is a command."""
+    return sandbox.acceptance_argv(command, Path(tree), home_allow=home_allow, lock_git_file=True)
+
+
 def run(argv: list[str], worktree: Path, *, cwd: Path, env: Mapping[str, str], timeout: float,
         source_root: Path | str | None = None, places: Iterable[str] = (), text: bool = True,
         stdin: str | None = None, new_objects: bool = False) -> subprocess.CompletedProcess:
@@ -63,7 +69,7 @@ def run(argv: list[str], worktree: Path, *, cwd: Path, env: Mapping[str, str], t
             try:
                 fenced = sandbox.acceptance_argv(command, root, cwd=folder, git_objects=Path(scratch) if new_objects else None,
                                                  read_only=[*program, *packages],
-                                                 lock_git_file=True)
+                                                 lock_git_file=(root / ".git").is_file())
                 given = {"stdin": subprocess.DEVNULL} if stdin is None else {"input": stdin}
                 result = subprocess.run(fenced, env=dict(env), capture_output=True, text=text, timeout=timeout,
                                         pass_fds=(done,), check=False, **given)
