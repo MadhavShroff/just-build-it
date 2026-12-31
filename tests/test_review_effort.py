@@ -37,6 +37,11 @@ def test_the_roles_that_review_no_change_keep_their_effort_on_opus() -> None:
     assert got == {"diagnosis": "medium", "plan": "xhigh", "bootstrap": "medium", "": "medium"}
 
 
+@pytest.mark.parametrize("role", ("DIAGNOSIS", "bootstrap ", " Plan", "Review-Cascade ", "IMPLEMENT"))
+def test_the_case_and_the_spaces_of_a_role_do_not_change_its_effort(role: str) -> None:
+    assert rigor.effort_for(role, model=OPUS) == rigor.effort_for(role.strip().lower(), model=OPUS)
+
+
 def test_a_task_override_wins_over_the_review_effort() -> None:
     assert rigor.effort_for("review-cascade", {"override": {"effort": "low"}}, model=OPUS) == "low"
 

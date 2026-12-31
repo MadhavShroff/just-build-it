@@ -312,6 +312,7 @@ def effort_for(role: str, task: dict | None = None, attempts: int = 0, model: st
         return override["effort"].strip()
     if str(model or "").startswith("anthropic-local-"):
         return "xhigh"
+    role = str(role or "").strip().lower()     # the same form as `role_group`
     base = EFFORT_BY_ROLE.get(role, "medium")
     if role == "implement" and model == "claude-opus-5-6":
         return "medium"                        # founder order 2026-12-24, also on a retry
