@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from claude_mux_lite import __main__ as lite
-from jbi import briefs, guards, models, rigor, services, site_census, worktrees as wt
+from jbi import briefs, guards, models, rigor, services, site_census, tool_fence, worktrees as wt
 from tests.test_host_env import HEAP, SECRET, write
 from tests.test_runtime import RunFixture, task
 
@@ -322,7 +322,9 @@ class HostSteps(RunFixture):
         self.sup._maybe_refresh_derived_pins("a", self.tree)
         self.assertEqual(ran.read_text(), "x")
         self.put({}, link="scripts/lib/ops")
-        self.sup._maybe_refresh_derived_pins("a", self.tree)
+        # The fence hides the host folder, so the record alone cannot show that JBI called the tool.
+        with mock.patch.object(tool_fence, "run", side_effect=AssertionError("a tool started")):
+            self.sup._maybe_refresh_derived_pins("a", self.tree)
         self.assertEqual(ran.read_text(), "x")
 
     def test_a_path_behind_a_link_is_reverted_and_not_read(self):

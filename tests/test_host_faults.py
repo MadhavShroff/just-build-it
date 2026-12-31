@@ -1,0 +1,291 @@
+"""A fence that does not start is a fault of the host, and an agent reaches no host shell (review of the tool fence, 2026-12-31)."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from claude_mux_lite import sandbox
+from jbi import bootstrap, briefs, guards, lanes, models, registry_tests, rigor, supervisor, tool_fence, worktrees as wt
+from tests.test_host_env import write
+from tests.test_real_place import RealPlace
+from tests.test_runtime import RunFixture, task
+
+BACKEND = "tangram-backend/nest-backend"
+WHY = "a check of the host did not run: the fence did not start: bwrap: no user namespace"
+FAULT = "host check did not run"
+LAST = rigor.PIPELINES["high"][-2].name            # each stage before the merge passed
+
+
+class NoFence(RunFixture):
+    def start(self, files, **kw):
+        self.sup = self.make([{**task("a", owns=["*"]), **kw}], rigor="high", use_tmux=False)
+        lock = mock.patch.object(registry_tests, "LOCK_FILE", self.run_dir / "registry.lock")
+        lock.start()
+        self.addCleanup(lock.stop)
+        self.tree = wt.create_worktree(self.repo, "a", "main", self.run_dir / "worktrees")
+        write(self.tree, files)
+        self.head = wt.commit_all(self.tree, "reviewed work")
+        self.sup._task_update("a", commit=self.head)
+        bad = self.tmp / "bin/bwrap"
+        write(self.tmp, {"bin/bwrap": "#!/bin/sh\necho 'bwrap: no user namespace' >&2; exit 1\n"})
+        bad.chmod(0o755)
+        return mock.patch.dict(os.environ, {"PATH": f"{bad.parent}:{os.environ['PATH']}"})
+
+    def registry(self, test="exit 0\n"):
+        write(self.repo, {".jbi/registry-tests.json": json.dumps({"groups": [
+            {"cwd": BACKEND, "runner": "sh", "when": [BACKEND], "tests": ["t.sh"]}]})})
+        return {f"{BACKEND}/t.sh": test}
+
+    def doc(self):
+        return self.store.read("/plan/tasks/a")
+
+    def merge(self):
+        """Run the task from its merge stage, and record each stage that starts."""
+        self.sup._task_update("a", status="ready", resume_after=LAST)
+        seen, real = [], self.sup._run_stage
+        self.sup._run_stage = lambda t, stage, *a: seen.append(stage.name) or (
+            real(t, stage, *a) if stage.role == "merge" else (False, "stopped by the test", "m"))
+        self.sup._run_task("a")
+        return seen
+
+    def assert_deferred(self, faults=1, attempts=0):
+        doc = self.doc()
+        self.assertEqual((int(doc.get("attempts") or 0), doc["infra_faults"], doc["resume_after"], doc["commit"]),
+                         (attempts, faults, LAST, self.head))
+        self.assertGreater(doc["infra_retry_at"], time.time() + 30)
+        self.assertEqual(doc["infra_history"][-1]["fault"], FAULT)
+
+    def assert_waits(self, fence):
+        with fence:
+            self.assertEqual(self.merge(), ["merge"])
+        self.assert_deferred()
+        self.assertEqual(self.doc()["status"], "ready")
+        self.assertIn(WHY, self.doc()["infra_history"][-1]["detail"])
+
+    def test_a_reviewed_task_waits_for_a_script_and_keeps_its_attempt(self):
+        self.assert_waits(self.start({f"{BACKEND}/src/a.ts": "a\n", f"{BACKEND}/scripts/e01-census.mjs": "\n"}))
+
+    def test_a_reviewed_task_waits_for_the_registry_tests_and_keeps_its_attempt(self):
+        fence = self.start({f"{BACKEND}/t.sh": "exit 0\n"})
+        self.registry()
+        self.assert_waits(fence)
+
+    def test_the_usual_limit_opens_a_request(self):
+        fence = self.start({f"{BACKEND}/src/a.ts": "a\n", f"{BACKEND}/scripts/e01-census.mjs": "\n"})
+        self.sup._task_update("a", infra_faults=rigor.INFRA_FAULT_LIMIT - 1, attempts=2)
+        with fence:
+            self.merge()
+        self.assert_deferred(rigor.INFRA_FAULT_LIMIT, 2)
+        (request,) = self.store.read("/requests").values()
+        self.assertEqual((self.doc()["status"], request["kind"], request["reason"]), ("request", "infrastructure", FAULT))
+
+    def test_a_link_of_the_task_is_no_fault_of_the_host(self):
+        self.start({f"{BACKEND}/src/a.ts": "a\n", f"{BACKEND}/scripts/e01-census.mjs": "\n"})
+        (self.tree / "tangram-backend").rename(self.tmp / "away")
+        (self.tree / "tangram-backend").symlink_to(self.tmp / "away")
+        ok, notes = self.sup._run_host_pre_merge_checks("a", self.tree, "main")
+        self.assertFalse(ok)
+        self.assertIn("a link that leaves the worktree", notes[0])
+        self.assertIsNone(supervisor._infra_fault("merge", notes[0]))
+
+    def test_acceptance_does_not_pass_without_the_registry_tests(self):
+        fence = self.start({f"{BACKEND}/t.sh": "exit 0\n"})
+        self.registry()
+        stage = rigor.stage("high", "acceptance")
+        for green, want in ((True, WHY), (False, "exit 1\nred")):
+            self.sup._run_acceptance_command = lambda *a: (green, "exit 0" if green else "exit 1\nred")
+            with fence:
+                self.assertEqual(self.sup._run_stage(self.doc(), stage, "high", self.tree, [])[:2], (False, want))
+        self.assertEqual(supervisor._infra_fault("acceptance", WHY), FAULT)
+        self.assertIsNone(supervisor._infra_fault("acceptance", "exit 1\n" + WHY), "a test printed the words")
+        self.assertIsNone(supervisor._infra_fault("implement", WHY), "an agent wrote the words")
+
+    def test_a_diagnosis_waits_for_the_registry_tests(self):
+        fence = self.start({f"{BACKEND}/t.sh": "exit 0\n"})
+        self.registry()
+        self.sup._agent_stage = mock.Mock(side_effect=AssertionError("a model started"))
+        with fence:
+            self.sup._diagnose("a", self.doc(), self.tree)
+        self.assertEqual((self.doc()["infra_history"][-1]["stage"], self.doc()["infra_history"][-1]["fault"]),
+                         (rigor.DIAGNOSIS.name, FAULT))
+
+    def test_a_missing_bwrap_is_the_same_fault(self):
+        self.start({f"{BACKEND}/t.sh": "exit 0\n"})
+        self.registry()
+        real = sandbox.shutil.which
+        with mock.patch.object(sandbox.shutil, "which", lambda n, **k: None if n == "bwrap" else real(n, **k)):
+            ok, notes = self.sup._run_registry_tests("a", self.tree, "main")
+        self.assertEqual((ok, supervisor._infra_fault("merge", notes[0])), (False, FAULT))
+
+    def test_a_test_that_prints_the_words_of_the_fence_is_red(self):
+        self.start({f"{BACKEND}/t.sh": "echo 'bwrap: no user namespace'; echo 'FAIL t.sh'; exit 1\n"})
+        self.registry()
+        ok, notes = self.sup._run_registry_tests("a", self.tree, "main")
+        self.assertFalse(ok)
+        self.assertTrue(notes[0].startswith("registry tests failed (exit 1)"), notes)
+
+
+class Bootstrap(RunFixture):
+    def test_the_check_gets_the_home_folders_of_the_operator(self):
+        sup = self.make([task("a")], use_tmux=False)
+        sup.services_config = SimpleNamespace(home_allow=(".tools",))
+        sup.run_session = lambda *a, **k: None
+        with mock.patch.object(bootstrap, "check", return_value=(True, "ok")) as check, \
+             mock.patch.object(models, "select", return_value=models.Choice("simulator", "sim", "S")), \
+             mock.patch.object(bootstrap, "render_brief", return_value="x"), \
+             mock.patch.object(self.hooks, "bootstrap_finished", create=True):
+            sup._bootstrap()
+        self.assertEqual(check.call_args.kwargs["home_allow"], (".tools",))
+
+
+class Implementer(RunFixture):
+    def test_the_words_of_an_implementer_are_no_review_state(self):
+        sup = self.make([task("a")], use_tmux=False)
+        tree = wt.create_worktree(self.repo, "a", "main", sup.run_dir / "worktrees")
+        said, runs = "review not done: the PASS names commit 1234567", []
+
+        def session(tid, stage, *a, **k):
+            runs.append(stage)
+            path = briefs.receipt_path(sup.run_dir, "a", stage, 0)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"BRIEF a | {wt.head(tree, 'HEAD')} | FAIL\n{said}\n")
+            return SimpleNamespace(status={"exit_code": 0}, sid="s")
+        sup.run_session = session
+        sup._select_with_slot = lambda *a, **k: (models.Choice("glm", "glm-5-4", "S"), mock.Mock())
+        ok, detail, _ = sup._agent_stage(self.store.read("/plan/tasks/a"), rigor.Stage("implement", "implement", "i"), tree, [])
+        self.assertEqual((ok, detail, runs), (False, said, ["implement"]))
+        self.assertIsNone(supervisor._infra_fault("implement", detail))
+        self.assertIsNone(supervisor._infra_fault("implement", " " + detail + " (exit 1)"))
+        self.assertEqual(supervisor._infra_fault("review", detail), "review outage")
+
+
+class Commands(unittest.TestCase):
+    """`.jbi/commands.json`: the bootstrap agent writes it, and a task can change it."""
+
+    def setUp(self):
+        self.top = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.repo, self.host = self.top / "repo", self.top / "host"
+        self.host.mkdir()
+        write(self.repo, {"a.txt": "a\n"})
+        wt.init_repo(self.repo)
+        wt.commit_all(self.repo, "base")
+
+    def results(self, line, **kw):
+        write(self.repo, {".jbi/commands.json": json.dumps({"build": line, "lint": "true"})})
+        ok, detail = bootstrap.check(self.repo, **kw)
+        lane = lanes.run_checks(("build",), self.repo)
+        return [(ok, detail), (lane.ok, lane.notes[-1])]
+
+    def test_a_command_writes_only_in_the_repository(self):
+        self.assertEqual([ok for ok, _ in self.results(f"echo x > built; echo x > {self.host}/ran; true")], [True, True])
+        self.assertTrue((self.repo / "built").is_file())
+        self.assertEqual(list(self.host.iterdir()), [])
+
+    def test_a_command_does_not_change_the_git_folder(self):
+        before = (self.repo / ".git/config").read_text()
+        self.assertEqual([ok for ok, _ in self.results("git log -1 && echo '[core]' >> .git/config")], [False, False])
+        self.assertEqual((self.repo / ".git/config").read_text(), before)
+
+    def test_no_fence_is_no_run_and_a_clear_text(self):
+        with mock.patch.object(sandbox.shutil, "which", lambda *_a, **_k: None):
+            for ok, detail in self.results("echo x > built"):
+                self.assertFalse(ok)
+                self.assertIn("build did not run: the fence did not start: bwrap is required", detail)
+        self.assertFalse((self.repo / "built").exists())
+
+    def test_the_bootstrap_shows_the_home_folders_that_the_operator_allows(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory(dir=Path.home(), prefix=".jbi-fence-test-")))
+        write(home, {"tool.txt": "x"})
+        line = f"test -f {home}/tool.txt"
+        self.assertEqual([ok for ok, _ in self.results(line, home_allow=[home.name])], [True, False])
+
+    def test_the_conflict_search_runs_no_command_of_a_forged_git_file(self):
+        tree = wt.create_worktree(self.repo, "t", "main", self.top / "trees")
+        write(tree, {"a.txt": "<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n"})
+        wt.commit_all(tree, "conflict")
+        forged = tree / ".forged"
+        subprocess.run(["git", "init", "-q", "--bare", str(forged)], check=True)
+        (forged / "config").write_text(f"[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tfsmonitor = echo x > {self.host}/ran;\n")
+        find = supervisor.Supervisor._unresolved_conflict_files
+        self.assertEqual(find(tree), ["a.txt"])
+        pinned = wt.pin_git_metadata(tree, self.repo)
+        self.addCleanup(wt._RUNTIME_GIT.pop, tree, None)
+        (tree / ".git").write_text(f"gitdir: {forged}\n")
+        self.assertEqual(find(tree), ["a.txt"], "the registered Git folder decides")
+        self.assertTrue(pinned)
+        wt._RUNTIME_GIT.pop(tree)
+        find(tree)
+        self.assertEqual(list(self.host.iterdir()), [])
+
+
+class Places(RealPlace):
+    def test_a_folder_that_moves_during_the_reformat_check_opens_no_unowned_file(self):
+        old = "".join(f"let a{i} = {i}; let b{i} = {i};\nplain{i}();\n" for i in range(60))
+        write(self.tree, {"mine/x/a.ts": old})
+        base = wt.commit_all(self.tree, "old")
+        for target, rules in (("audit", {}), ("ro", {"reads": ["ro/"]}), ("node_modules", {}), ("mine/z", {})):
+            with self.subTest(target):
+                write(self.tree, {f"{target}/a.ts": "kept\n", "mine/x/a.ts": old.replace("; ", ";\n") + "let c = 1;\n"})
+                write(self.deps, {"node_modules/.bin/prettier": f"""#!/usr/bin/env python3
+import os, pathlib, sys
+n = pathlib.Path({str(self.tree / 'count')!r}); n.write_text(n.read_text() + "x" if n.exists() else "x")
+sys.stdout.write(sys.stdin.read().replace("; ", ";\\n"))
+if len(n.read_text()) == 3: os.rename({str(self.tree / 'mine/x')!r}, {str(self.tree / 'mine/y')!r}); os.symlink({str(self.tree / target)!r}, {str(self.tree / 'mine/x')!r})
+"""})
+                got = guards.undo_reformatting(self.tree, base, ["mine/"], source_root=self.deps, **rules)
+                owned = target == "mine/z"
+                self.assertEqual((got, (self.tree / target / "a.ts").read_text() == "kept\n"),
+                                 (["mine/x/a.ts"], False) if owned else ([], True))
+                (self.tree / "mine/x").unlink()
+                (self.tree / "mine/y").rename(self.tree / "mine/x")
+                (self.tree / "count").unlink()
+
+    def test_no_generated_or_git_folder_is_formatted(self):
+        for folder in ("node_modules/p", "pkg/dist", ".git/x"):
+            write(self.tree, {f"{folder}/a.ts": "a\n"})
+            self.assertEqual(self.fix(f"{folder}/a.ts"), [], folder)
+            self.assertEqual((self.tree / folder / "a.ts").read_text(), "a\n")
+        (self.tree / "src").symlink_to(self.tree / "pkg/dist")
+        self.assertEqual(self.fix("src/a.ts"), [])
+        write(self.tree, {"distant/a.ts": "a\n"})
+        self.assertEqual(self.fix("distant/a.ts"), ["distant/a.ts"])
+
+    def test_the_given_name_and_the_real_place_must_both_pass(self):
+        write(self.tree, {"audit/tracked.ts": "old\n", "scripts/a.ts": "a\n", "mine/new/tracked.ts": "new\n", "mine/new/b.ts": "b\n"})
+        wt.git(self.tree, "add", "audit/tracked.ts")
+        wt.git(self.tree, "commit", "-qm", "tracked")
+        write(self.tree, {"pkg/tsconfig.json": "// a comment, so a check of the JSON does not put the file back\n{}\n"})
+        self.assertEqual(self.fix("pkg/tsconfig.json"), [])
+        (self.tree / "other").symlink_to("mine/new")
+        self.assertEqual(self.fix("other/b.ts", owns=["mine/"]), [], "the name is not owned")
+        (self.tree / "audit").rename(self.top / "away")
+        (self.tree / "audit").symlink_to("mine/new")
+        self.assertEqual(self.fix("audit/tracked.ts"), [], "HEAD has a file with this name")
+
+    def test_a_source_root_that_holds_the_worktree_gives_no_tsc(self):
+        write(self.top, {"node_modules/.bin/tsc": "#!/bin/sh\n"})
+        (self.top / "node_modules/.bin/tsc").chmod(0o755)
+        self.assertIsNone(wt._find_tsc_executable(self.tree, self.tree / "pkg", self.top))
+
+    def test_a_relative_git_record_opens_the_repository(self):
+        tree = wt.create_worktree(self.tree, "rel", "main", self.top / "trees")
+        own = Path((tree / ".git").read_text().split(":", 1)[1].strip())
+        (tree / ".git").write_text(f"gitdir: {os.path.relpath(own, tree)}\n")
+        (own / "gitdir").write_text(os.path.relpath(tree / ".git", own) + "\n")
+        self.assertEqual(sandbox._registered_git_dirs(tree), [own, self.tree / ".git"])
+        got = tool_fence.run(["git", "log", "-1", "--format=%s"], tree, cwd=tree, env=wt._host_env(), timeout=20)
+        self.assertEqual(got.stdout, "base\n")
+
+
+del RealPlace, RunFixture
+
+if __name__ == "__main__":
+    sys.exit(unittest.main())

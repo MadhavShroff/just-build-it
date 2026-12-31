@@ -397,6 +397,9 @@ class F5HomeAllowReachesAgentBash(Base):
         self.assertIn('spec["home_allow"]', sup_src)
 
 
+NO_TOOL = mock.patch("jbi.tool_fence.run", side_effect=AssertionError("a tool started"))
+
+
 class F6HostNeverRunsWorktreeTsc(Base):
     def _planted(self):
         repo = make_repo(self.tmp)
@@ -416,17 +419,19 @@ class F6HostNeverRunsWorktreeTsc(Base):
 
     def test_a_planted_worktree_tsc_is_never_executed(self):
         repo, marker = self._planted()
-        wt.refresh_linked_workspace_dists(repo)
-        self.assertFalse(marker.exists(), "the host ran a tsc from the worktree")
-        wt.refresh_linked_workspace_dists(repo, source_root=repo)
-        self.assertFalse(marker.exists(), "the host ran a tsc from the worktree as its source root")
+        with NO_TOOL:                       # the fence hides the marker, so it cannot show that JBI called the tool
+            wt.refresh_linked_workspace_dists(repo)
+            self.assertFalse(marker.exists(), "the host ran a tsc from the worktree")
+            wt.refresh_linked_workspace_dists(repo, source_root=repo)
+            self.assertFalse(marker.exists(), "the host ran a tsc from the worktree as its source root")
 
     def test_a_link_from_the_source_root_into_the_worktree_is_refused(self):
         repo, marker = self._planted()
         source = self.home_fixture("src")
         (source / "node_modules" / ".bin").mkdir(parents=True)
         os.symlink(repo / "node_modules" / ".bin" / "tsc", source / "node_modules" / ".bin" / "tsc")
-        wt.refresh_linked_workspace_dists(repo, source_root=source)
+        with NO_TOOL:
+            wt.refresh_linked_workspace_dists(repo, source_root=source)
         self.assertFalse(marker.exists())
 
     def test_a_tsc_under_the_deps_source_root_still_rebuilds(self):
