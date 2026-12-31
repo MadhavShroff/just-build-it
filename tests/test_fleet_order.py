@@ -688,3 +688,62 @@ def test_the_slots_belong_to_the_jbi_home(fleet, monkeypatch, capsys) -> None:
     assert cli.main(["fleet", "rank", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)[0]["why"] == "waits for a slot of qwen"
     held.release()
+
+
+# ---- review of the first branch, round 2
+
+@pytest.mark.parametrize("why", ["turn-held", "higher-waiter"])
+def test_a_merge_of_a_run_that_finishes_waits_for_its_turn(world, why) -> None:
+    peer, cls, name, _waiter, mine = _landing(world, 0)
+    if why == "turn-held":
+        assert world.sup._take_turn("T1", world.tree, "develop")
+    else:
+        assert peer._landing_line.may_go(name, TPH, "TPH-B2", 5)
+    peer._stopping, got = "finish", []
+    waiter = threading.Thread(target=lambda: got.append(cls._take_turn(peer, "LOW", world.tree, "develop")), daemon=True)
+    waiter.start()
+    time.sleep(0.5)
+    assert waiter.is_alive() and mine() and got == []
+    world.sup._drop_turn("T1")
+    peer._landing_line.leave(name, TPH, "TPH-B2")
+    waiter.join(5)
+    assert got == [True] and "LOW" in peer._turns
+    cls._drop_turn(peer, "LOW")
+
+
+def test_a_chosen_run_puts_a_file_holder_before_the_task_that_waits_for_it(fleet) -> None:
+    sup = fleet(TPH, [_task("TPH-B", owns=[FILE]), _task("TPH-H", owns=[FILE]), _task("OTHER")])
+    _hold(sup, "TPH-H")
+    _put(fleet, (TPH, ""))
+    rows = pc.fleet_rank_rows(fleet.home / "runs", entries=fp.Reader(fleet.home).entries())
+    assert [(r["task"], r["priority"]) for r in rows] == [("TPH-H", "user"), ("TPH-B", "user"), ("OTHER", "user")]
+
+
+def test_of_two_merges_with_one_file_the_chosen_one_goes_first(fleet) -> None:
+    other = fleet("r-oth", [_task("OTH-M", owns=[FILE])])
+    tph = fleet(TPH, [_task("TPH-B1", owns=[FILE])])
+    for sup, tid in ((other, "OTH-M"), (tph, "TPH-B1")):
+        sup._task_update(tid, stage="merge", resume_after="implement")
+    assert _pass(other) == ["OTH-M"]                   # equal scores: no task waits
+    _put(fleet, (TPH, "TPH-B1"))
+    assert _pass(other) == [] and _reason(other, "OTH-M").startswith(f"yields {FILE} to {TPH}:TPH-B1")
+    assert _pass(tph) == ["TPH-B1"]
+
+
+def test_a_changed_record_with_the_old_size_and_time_is_read_again(fleet) -> None:
+    _put(fleet, ("r-own", "A"))
+    record, reader = fleet.home / fp.RECORD, fp.Reader(fleet.home)
+    assert [e.task for e in reader.entries()] == ["A"]
+    stat, text = record.stat(), record.read_text()
+    time.sleep(0.02)
+    record.write_text(text.replace('"task": "A"', '"task": "B"'))
+    os.utime(record, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert (record.stat().st_size, record.stat().st_mtime_ns) == (stat.st_size, stat.st_mtime_ns)
+    assert [e.task for e in reader.entries()] == ["B"]
+
+
+def test_a_busy_record_is_no_fault(fleet) -> None:
+    _put(fleet, ("r-own", "A"))
+    with fp._locked(fleet.home):
+        assert fp.drop_ended(fleet.home, {("r-own", "A")}) == ""
+    assert fp.drop_ended(fleet.home, {("r-own", "A")}) == "" and fp.Reader(fleet.home).entries() == []

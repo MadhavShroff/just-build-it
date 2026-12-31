@@ -49,7 +49,7 @@ class Entry:
 class Mark:
     entry: Entry
     place: int                      # the place of the entry in the user's order
-    needed_by: Node | None = None   # set for a prerequisite: the task that needs it
+    needed_by: Node | None = None   # set for a prerequisite: a task that needs it
     chosen: bool = False            # the user named this task or its run
 
     @property
@@ -263,7 +263,9 @@ def marks(entries: Iterable[Entry], runs: Iterable[pc.RunView], merged_in: Itera
                     if other not in seen and is_open.get(other):
                         seen.add(other)
                         stack.append(other)
-                        out.setdefault(other, Mark(entry, place, root, other in everyone))
+                        mark = Mark(entry, place, root, other in everyone)
+                        if out.setdefault(other, mark).place == place and out[other].needed_by is None:
+                            out[other] = mark           # a task of a chosen run that another task of it waits for
     return out
 
 
