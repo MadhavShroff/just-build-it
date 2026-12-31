@@ -4425,7 +4425,9 @@ class Supervisor:
         scores, _ranks, _marks = peer_coordination.work_order(
             runs, peer_snap.merged_in, leases, self._priority_entries(plan), additive=additive,
             more_paths={(name, tid): tuple(paths) for tid, paths in list(self._lease_waits.items())})
-        self._scores = {tid: score for (run, tid), score in scores.items() if run == name}
+        # A stopped task that still waits in a line keeps only its wait there, whoever stopped it.
+        self._scores = {tid: score for (run, tid), score in scores.items() if run == name
+                        and plan["tasks"][tid].get("status") not in ("paused", "request")}
         return peer_coordination.start_claims(runs, scores, leases, additive=additive) if peer_snap.runs else []
 
     def _may_yield(self, tid: str) -> bool:
