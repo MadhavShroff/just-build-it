@@ -6273,6 +6273,8 @@ class Supervisor:
             return False, (f"exit timeout\nJBI stopped the acceptance command at its limit of {acc_timeout:g} s. The step "
                            "that ran at that moment did not finish. The lines below are the last output before the stop: "
                            f"they are not a failure by themselves.\n{_acceptance_output(out)}")
+        if code == 0 and self.store.read(f"/plan/tasks/{tid}") is not None:
+            self._task_update(tid, acceptance_head=wt.head(worktree, "HEAD"))
         return code == 0, "\n".join([f"exit {code}", *problems, _acceptance_output(out)])
 
     def _ci_refused_head(self, tid: str, worktree: Path) -> str | None:
@@ -9634,8 +9636,12 @@ class Supervisor:
                         self._merge_failed(job, pre_findings)
                         return False
                     head_after = wt.head(worktree, "HEAD")
-                    if head_after and (owed or head_after != head_before):
-                        task_for_acc = self.store.read(f"/plan/tasks/{tid}") or {}
+                    task_for_acc = self.store.read(f"/plan/tasks/{tid}") or {}
+                    # CI tests only what the diff selects. A sync before this step, a wait for GATE or a restart can
+                    # leave a head that acceptance did not test, so the head that passed decides too.
+                    untested = (task_for_acc.get("acceptance_head") != head_after
+                                and any(s.role == "acceptance" for s in rigor.pipeline(level)))
+                    if head_after and (owed or untested or head_after != head_before):
                         if str(task_for_acc.get("acceptance") or "").strip():
                             acc_ok, acc_detail = self._run_acceptance_command(task_for_acc, worktree)
                             if not acc_ok:

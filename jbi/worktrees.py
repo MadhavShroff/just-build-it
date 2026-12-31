@@ -68,6 +68,21 @@ def pin_git_metadata(worktree: Path, repository: Path | None = None) -> tuple[Pa
     return _RUNTIME_GIT[key]
 
 
+def registered_git(worktree: Path) -> tuple[Path, Path] | None:
+    """The Git folder and the shared folder of `worktree`: the pinned pair, or the pair that the repository registered.
+
+    An agent can write the `.git` entry, so None says that the entry leads to a folder that is not registered."""
+    from claude_mux_lite.sandbox import _registered_git_dirs
+    root = Path(worktree).resolve()
+    if root in _RUNTIME_GIT:
+        return _RUNTIME_GIT[root]
+    entry = root / ".git"
+    if entry.is_dir() and not entry.is_symlink():
+        return entry, entry
+    found = _registered_git_dirs(root)
+    return (found[0], found[1]) if found else None
+
+
 def unpin_git_metadata(worktree: Path) -> None:
     _RUNTIME_GIT.pop(Path(worktree).resolve(), None)
 
@@ -177,13 +192,15 @@ def clear_dead_locks(worktrees_dir: Path) -> list[str]:
     process can own stays (2026-12-25: a restart left one, and D06-B4h failed after three retries)."""
     cleared: list[str] = []
     for tree in sorted(p for p in Path(worktrees_dir).glob("*") if (p / ".git").exists()):
-        entry = tree / ".git"
         try:
-            git_dir = entry if entry.is_dir() else Path(entry.read_text().split("gitdir:", 1)[1].strip())
+            own = registered_git(tree)
+            if own is None:
+                continue
+            git_dir = own[0]
             if (git_dir / "index.lock").is_file() and not _git_runs_on(git_dir.resolve(), tree.resolve()):
                 (git_dir / "index.lock").unlink()
                 cleared.append(tree.name)
-        except (OSError, IndexError):
+        except OSError:
             continue
     return cleared
 
@@ -1697,8 +1714,8 @@ def squash_merge_tree(repo: Path, base: str, branch: str, tmp: Path) -> str:
     remove_worktree(repo, tmp)
     tmp.parent.mkdir(parents=True, exist_ok=True)
     git(repo, "worktree", "add", "-q", "--detach", str(tmp), base)
-    merged = subprocess.run(["git", *IDENTITY, "-C", str(tmp), "merge", "-q", "--squash", branch],
-                            capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    merged = subprocess.run(["git", *IDENTITY, *HOST_CONFIG, "-C", str(tmp), "merge", "-q", "--squash", branch],
+                            capture_output=True, text=True, stdin=subprocess.DEVNULL, env=_host_env())
     if merged.returncode != 0:
         raise GitError(f"squash merge of {branch} onto {base[:10]} conflicts: "
                        f"{(merged.stdout + merged.stderr).strip()}")

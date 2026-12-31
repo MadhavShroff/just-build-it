@@ -13,7 +13,7 @@ from typing import Iterable
 
 from claude_mux_lite.sandbox import SandboxError
 
-from . import tool_fence
+from . import tool_fence, worktrees as wt
 from .agents import child_env
 from .shim import Groups, run_command
 
@@ -85,6 +85,8 @@ def check(repo: Path, *, parent_pid: int | None = None, groups: Groups | None = 
           home_allow: Iterable[str] | None = None) -> tuple[bool, str]:
     """Run the recorded `build` and `lint` commands in the fence, because an agent wrote them. A missing command is a FAIL."""
     path = Path(repo) / COMMANDS_FILE
+    if not wt.inside(Path(repo), path):
+        return False, f"{COMMANDS_FILE} is a link that leaves the repository."
     try:
         commands = json.loads(path.read_text())
     except FileNotFoundError:
