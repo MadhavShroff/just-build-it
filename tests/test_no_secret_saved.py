@@ -191,6 +191,19 @@ class Safe(Probe):
         wt.discard_changes(self.tree)
         self.assertEqual(wt.git(self.tree, "show", f"{wt.saved_refs(self.tree)[0]}:t.pem"), "SECOND")
 
+    def test_a_credential_name_that_looks_like_a_pattern_hides_no_tracked_file(self):
+        self.begin()
+        write(self.tree, {"t.pem": FAKE})
+        wt.git(self.tree, "add", "-f", "t.pem")
+        wt.git(self.tree, "commit", "-qm", "invented")
+        write(self.tree, {"t.pem": "SECOND\n", "?.pem": FAKE})
+        wt.git(self.tree, "add", "-A")
+        self.assertEqual(wt.secrets(self.tree), ["?.pem"])
+        self.assertEqual(wt.git(self.tree, "diff", "--cached", "--name-only"), "t.pem")
+        ref = wt.save_work(self.tree, "s")
+        self.assertEqual(wt.git(self.tree, "show", f"{ref}:t.pem"), "SECOND")
+        self.assert_nowhere(["?.pem"])
+
     def test_the_example_names(self):
         for name in (".env.example", "a/.env.SAMPLE", "x.key.template", ".claude/a.template"):
             self.assertFalse(is_credential(name), name)
