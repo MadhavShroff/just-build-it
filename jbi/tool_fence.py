@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Iterable, Mapping
 
 from claude_mux_lite import sandbox
+from . import open_files
 
 
 class FenceError(sandbox.SandboxError):
@@ -86,8 +87,15 @@ def run(argv: list[str], worktree: Path, *, cwd: Path, env: Mapping[str, str], t
     if home and not any(Path(home).is_relative_to(p) for p in packages):
         # Without its packages, eslint ends with exit 1, and that is also its exit for a usual finding.
         raise FenceError(f"the fence did not start: it may not show the packages of {Path(argv[0]).name} in {home}")
-    with tempfile.TemporaryDirectory(prefix="jbi-objects-") as scratch:
-        mark, done = os.pipe()
+    try:
+        folder_of_objects = tempfile.TemporaryDirectory(prefix="jbi-objects-", ignore_cleanup_errors=True)
+    except OSError as error:
+        raise FenceError(f"the fence did not start: {error}") from error
+    with folder_of_objects as scratch:
+        try:
+            mark, done = open_files.pipe()
+        except OSError as error:
+            raise FenceError(f"the fence did not start: {error}") from error
         try:
             # The mark tells a fence that did not start from a tool that failed: bwrap uses exit 1 for its own faults.
             # A tool can end with 127 and print the words of bash, so a second mark says that `exec` failed. The tool

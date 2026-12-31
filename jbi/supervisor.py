@@ -10,6 +10,7 @@ A refusal preserves the lease and uncommitted work.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import fnmatch
 import hashlib
@@ -9389,6 +9390,8 @@ def _acceptance_changed(task: dict) -> bool:
         except SandboxError as error:
             self.store.log("ci", f"{tid}: registry tests did not run: {error}"[:400], task=tid)
             return False, [f"{HOST_CHECK_FAULT}{error}"]
+            if getattr(error, "errno", None) in (errno.EMFILE, errno.ENFILE):       # the host is full: no test gave a result
+                return False, [f"{HOST_CHECK_FAULT}{type(error).__name__}: {error}"]
         except (OSError, ValueError, KeyError, RuntimeError) as error:
             self.store.log("ci", f"{tid}: registry tests did not run: {type(error).__name__}: {error}"[:400], task=tid)
             return True, []

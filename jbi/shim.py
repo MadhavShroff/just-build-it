@@ -227,7 +227,10 @@ def run_command(command: str | list[str], *, cwd: Path, env: dict, timeout: floa
     parent = int(parent_pid or os.getpid())
     start = process_start(parent)
     use_shell = isinstance(command, str)
-    read_end, write_end = os.pipe() if life else (None, None)
+    try:
+        read_end, write_end = open_files.pipe() if life else (None, None)
+    except OSError as error:
+        return CompletedResult(127, f"cannot start the command: {error}", started=False)
     if life:
         env = {**env, "JBI_LIFE_FD": str(write_end)}
     try:

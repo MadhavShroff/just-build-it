@@ -6,6 +6,8 @@ no lease can start. The kernel hard limit is 500000, so a run raises its own sof
 from __future__ import annotations
 
 import contextlib
+import fcntl
+import os
 import resource
 
 SOFT = 65536
@@ -35,3 +37,19 @@ def restore(soft: int | None = None) -> None:
     if soft is not None:
         hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft if hard == resource.RLIM_INFINITY else min(soft, hard), hard))
+
+
+def pipe() -> tuple[int, int]:
+    """`os.pipe()` with both ends above 2. A child gets its own 0, 1 and 2, and they replace a pipe end there."""
+    low, high = os.pipe(), []
+    try:
+        for fd in low:
+            high.append(fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3))
+        return high[0], high[1]
+    except OSError:
+        for fd in high:
+            os.close(fd)
+        raise
+    finally:
+        for fd in low:
+            os.close(fd)
