@@ -435,6 +435,7 @@ def reclaim_worktrees(repo: Path | None, run_dir: Path, report: OrphanReport) ->
     if not root.is_dir():
         return
     leased = _leased_worktrees(Path(run_dir), root)
+    wt.know_repository(repo)
     if leased is None:
         report.notes.append("lease store unreadable; no worktree removed")
         for child in sorted(root.iterdir()):
@@ -448,7 +449,7 @@ def reclaim_worktrees(repo: Path | None, run_dir: Path, report: OrphanReport) ->
         if lease is not None:
             kind, task_id = lease
             if kind == "merged":
-                if not (child / ".git").exists() or wt.dirty_paths(child):
+                if wt.task_git(child) is None or wt.dirty_paths(child):
                     report.worktrees_kept.append({"path": str(child), "reason": f"dirty merged worktree for task {task_id}"})
                     continue
                 try:

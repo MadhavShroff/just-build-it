@@ -8,6 +8,7 @@ The configured CI service performs every merge. Host functions synchronize only 
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import fcntl
 import fnmatch
@@ -24,6 +25,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
+from claude_mux_lite.sandbox import GIT_RECORD, _registered_git_dirs, discover_git
 from . import open_files, tool_fence
 
 MAIN = "main"
@@ -57,7 +59,66 @@ def inside(worktree: Path, path: Path) -> bool:
         return False
 
 
-_RUNTIME_GIT: dict[Path, tuple[Path, Path]] = {}
+_RUNTIME_GIT = GIT_RECORD                 # the record of each task worktree. No agent can write it
+_REPOSITORIES: dict[Path, Path] = {}     # each main repository that a caller named, and its shared Git folder
+
+
+def know_repository(repository: Path | None) -> None:
+    """Remember a main repository, so that `task_git` finds the record of a worktree that has no pin."""
+    with contextlib.suppress(OSError, RuntimeError, TypeError):         # None is no repository
+        _REPOSITORIES[Path(repository).resolve()] = discover_git(Path(repository))[1].resolve()
+
+
+def _record_in(common: Path, root: Path) -> Path | None:
+    """The Git folder that the repository `common` registered for the worktree `root`. It reads nothing in `root`."""
+    linked = common / "worktrees"
+    for own in (linked / root.name, *(linked.iterdir() if linked.is_dir() else ())):    # git adds a number to a used name
+        with contextlib.suppress(OSError, ValueError):
+            back = own / (own / "gitdir").read_text(encoding="utf-8").strip()
+            if (back.name == ".git" and os.path.realpath(back.parent) == str(root) and not own.is_symlink()
+                    and (own / "commondir").read_text(encoding="utf-8").strip() == "../.." and (own / "HEAD").is_file()):
+                return own
+    return None
+
+
+def task_git(worktree: Path | str) -> tuple[Path, Path] | None:
+    """The record of a task worktree: its pin, or what a known main repository registered. It never reads `.git`."""
+    root = Path(worktree).resolve()
+    if root in _RUNTIME_GIT:
+        return _RUNTIME_GIT[root]
+    if root not in _REPOSITORIES and os.path.lexists(root / ".git"):
+        for common in set(_REPOSITORIES.values()):
+            if own := _record_in(common, root):
+                return own, common
+    return None
+
+
+def task_env(worktree: Path | str) -> dict[str, str]:
+    """The environment of a host git command in `worktree`. The record decides the repository, not the `.git` entry."""
+    own = task_git(worktree)
+    return _host_env() if own is None else {**_host_env(), "GIT_DIR": str(own[0]), "GIT_COMMON_DIR": str(own[1]),
+                                            "GIT_WORK_TREE": str(Path(worktree).resolve())}
+
+
+def _names_record(root: Path, own: Path) -> bool:
+    """True when the `.git` entry of the worktree still leads to its record `own`."""
+    entry = root / ".git"
+    with contextlib.suppress(OSError, ValueError):
+        if entry.is_file() and not entry.is_symlink():
+            word, _, name = entry.read_text(encoding="utf-8").partition(":")
+            return word == "gitdir" and os.path.realpath(root / name.strip()) == os.path.realpath(own)
+    return entry == own and entry.is_dir() and not entry.is_symlink()
+
+
+def _git_stays_inside(git_dir: Path, common: Path) -> bool:
+    """False when the index or the objects lead out of the Git folder, or when it names another object store."""
+    objects = common / "objects"
+    other = objects / "info/alternates"
+    with contextlib.suppress(OSError):
+        found = objects.glob("**/*" if git_dir == common else "*")      # an agent can write only a folder of its own
+        return (inside(git_dir, git_dir / "index") and all(inside(common, p) for p in (objects, *found))
+                and not (other.exists() and other.read_bytes().strip()))
+    return False
 
 
 def pin_git_metadata(worktree: Path, repository: Path | None = None) -> tuple[Path, Path]:
@@ -65,22 +126,21 @@ def pin_git_metadata(worktree: Path, repository: Path | None = None) -> tuple[Pa
     key = Path(worktree).resolve()
     if key not in _RUNTIME_GIT:
         _RUNTIME_GIT[key] = trusted_git_metadata(worktree, repository)
+        know_repository(repository)
     return _RUNTIME_GIT[key]
 
 
 def registered_git(worktree: Path) -> tuple[Path, Path] | None:
     """The Git folder and the shared folder of `worktree`: the pinned pair, or the pair that the repository registered.
 
-    An agent can write the `.git` entry, so None says that the entry leads to a folder that is not registered."""
-    from claude_mux_lite.sandbox import _registered_git_dirs
+    None says that the `.git` entry does not lead to the record, or that the Git folder reads files outside."""
     root = Path(worktree).resolve()
-    if root in _RUNTIME_GIT:
-        return _RUNTIME_GIT[root]
-    entry = root / ".git"
-    if entry.is_dir() and not entry.is_symlink():
-        return entry, entry
-    found = _registered_git_dirs(root)
-    return (found[0], found[1]) if found else None
+    entry, own = root / ".git", task_git(root)
+    if own is None:             # no caller named the repository of this worktree
+        own = (entry, entry) if entry.is_dir() and not entry.is_symlink() else tuple(_registered_git_dirs(root))
+    elif root not in _RUNTIME_GIT and not _names_record(root, own[0]):
+        return None
+    return own if own and _git_stays_inside(*own) else None
 
 
 def unpin_git_metadata(worktree: Path) -> None:
@@ -129,7 +189,6 @@ class GitError(RuntimeError):
 
 def trusted_git_metadata(workdir: Path, repository: Path | None = None) -> tuple[Path, Path]:
     """Pin trusted paths without Git. Repositories supply their trusted task registrations."""
-    from claude_mux_lite.sandbox import discover_git
     path = Path(workdir).resolve()
     if repository is not None:
         root, common = discover_git(Path(repository).resolve())
@@ -140,29 +199,10 @@ def trusted_git_metadata(workdir: Path, repository: Path | None = None) -> tuple
             return root, common
         if not entry.is_file() or entry.is_symlink():
             raise GitError(f"cannot pin linked worktree {workdir}: its .git file is irregular")
-        linked = (common / "worktrees").resolve()
-        owner = linked / path.name
-        record = owner / "gitdir"
-        try:
-            if owner.is_symlink() or not record.is_file() or record.is_symlink():
-                raise GitError(f"no trusted registration for task worktree {workdir}")
-            if owner.resolve().parent != linked or os.path.realpath(record.read_text().strip()) != str(entry):
-                raise GitError(f"worktree registration mismatch for {workdir}")
-        except OSError as exc:
-            raise GitError(f"cannot inspect task worktree registrations: {exc}") from exc
-        git_dir = owner.resolve()
-        pointer = git_dir / "commondir"
-        try:
-            if pointer.read_text(encoding="utf-8").strip() != "../..":
-                raise GitError(f"worktree {workdir} leaves repository metadata {repository}")
-        except OSError as exc:
-            raise GitError(f"cannot read the registered worktree commondir: {exc}") from exc
-        current_common = common
-        if not (git_dir / "HEAD").is_file():
-            raise GitError(f"the registered worktree {workdir} has no HEAD")
-        if current_common != common:
-            raise GitError(f"worktree {workdir} resolves outside repository {repository}")
-        return git_dir, current_common
+        own = _record_in(common.resolve(), path)
+        if own is None:
+            raise GitError(f"repository {repository} has no valid registration for task worktree {workdir}")
+        return own, common
     raise GitError("trusted Git storage requires the repository path")
 
 
@@ -185,12 +225,13 @@ def _git_runs_on(git_dir: Path, workdir: Path) -> bool:
     return False
 
 
-def clear_dead_locks(worktrees_dir: Path) -> list[str]:
+def clear_dead_locks(worktrees_dir: Path, repository: Path | None = None) -> list[str]:
     """Remove each `index.lock` that a killed git command left in a task worktree of this run.
 
     Only a resume calls this, before a task starts: the earlier supervisor is gone then. A lock that a live
     process can own stays (2026-12-25: a restart left one, and D06-B4h failed after three retries)."""
     cleared: list[str] = []
+    know_repository(repository)
     for tree in sorted(p for p in Path(worktrees_dir).glob("*") if (p / ".git").exists()):
         try:
             own = registered_git(tree)
@@ -277,7 +318,7 @@ def trusted_git(git_dir: Path, common_dir: Path, workdir: Path, *args: str,
 
 
 def git(repo: Path | str, *args: str, check: bool = True) -> str:
-    pinned = _RUNTIME_GIT.get(Path(repo).resolve())
+    pinned = task_git(repo)
     if pinned is not None:
         return trusted_git(*pinned, Path(repo).resolve(), *args, check=check)
     git_args = _safe_diff_args(args)
@@ -367,7 +408,7 @@ def is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
     """Check ancestry without changing the repository."""
     result = subprocess.run(["git", *IDENTITY, *HOST_CONFIG, "-C", str(repo), "merge-base",
                              "--is-ancestor", ancestor, descendant], capture_output=True,
-                            stdin=subprocess.DEVNULL, env=_host_env())
+                            stdin=subprocess.DEVNULL, env=task_env(repo))
     if result.returncode == 1:
         return False
     if result.returncode != 0:
@@ -542,7 +583,7 @@ def base_change_matters(worktree: Path, base_ref: str, owns: Iterable[str]) -> s
 def base_conflicts(worktree: Path, base_ref: str) -> bool:
     """True when a merge of `base_ref` into HEAD has conflicts. The worktree does not change."""
     done = subprocess.run(["git", *HOST_CONFIG, "-C", str(worktree), "merge-tree", "--write-tree", "--name-only",
-                           "HEAD", base_ref], capture_output=True, text=True, stdin=subprocess.DEVNULL, env=_host_env())
+                           "HEAD", base_ref], capture_output=True, text=True, stdin=subprocess.DEVNULL, env=task_env(worktree))
     return done.returncode == 1         # 0 is clean; another number is an error and proves nothing
 
 
@@ -711,8 +752,7 @@ INTERRUPTED_MERGE = "interrupted merge"
 
 def _index_git(path: Path, index: Path, *args: str) -> str:
     """Run git on `path` with a scratch index, so the real index never changes."""
-    pinned = _RUNTIME_GIT.get(Path(path).resolve())
-    git_dir, common = pinned or (Path(git(path, "rev-parse", "--absolute-git-dir")),
+    git_dir, common = task_git(path) or (Path(git(path, "rev-parse", "--absolute-git-dir")),
                                  Path(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")))
     env = {**_host_env(), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_DIR": str(git_dir), "GIT_COMMON_DIR": str(common),
            "GIT_WORK_TREE": str(Path(path).resolve()), "GIT_INDEX_FILE": str(index)}
@@ -846,7 +886,7 @@ def has_conflict_markers(worktree: Path, files: Iterable[str] | None = None) -> 
         try:
             proc = subprocess.run(
                 ["git", *HOST_CONFIG, "-C", str(root), "grep", "-l", "-I", "-E", "^<<<<<<< "],
-                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60, env=_host_env(),
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60, env=task_env(root),
             )
             for line in (proc.stdout or "").splitlines():
                 cleaned = _path_text(line)
@@ -894,7 +934,7 @@ def start_merge_no_commit(worktree: Path, base_ref: str) -> tuple[bool, list[str
         proc = subprocess.run(
             ["git", *IDENTITY, *HOST_CONFIG, "-c", "commit.gpgSign=false",
              "-C", str(wt_root), "merge", "--no-commit", "--no-ff", base_ref],
-            capture_output=True, text=True, stdin=subprocess.DEVNULL, env=_host_env(),
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, env=task_env(wt_root),
         )
     if proc.returncode == 0:
         return True, []
@@ -941,7 +981,7 @@ def finalize_merge_commit(worktree: Path, message: str, *, paths: Iterable[str] 
     else:
         add_proc = subprocess.run(
             ["git", *IDENTITY, *HOST_CONFIG, "-C", str(wt_root), *add_args],
-            capture_output=True, text=True, stdin=subprocess.DEVNULL, env=_host_env(),
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, env=task_env(wt_root),
         )
     if add_proc.returncode != 0:
         raise GitError(f"git add failed during merge finalize: {(add_proc.stderr or add_proc.stdout).strip()}")
@@ -958,7 +998,7 @@ def finalize_merge_commit(worktree: Path, message: str, *, paths: Iterable[str] 
         commit_proc = subprocess.run(
             ["git", *IDENTITY, *HOST_CONFIG, "-c", "commit.gpgSign=false",
              "-C", str(wt_root), "commit", "--no-verify", "--no-edit", "-m", message],
-            capture_output=True, text=True, stdin=subprocess.DEVNULL, env=_host_env(),
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, env=task_env(wt_root),
         )
     if commit_proc.returncode != 0:
         raise GitError(f"git commit failed during merge finalize: {(commit_proc.stderr or commit_proc.stdout).strip()}")
@@ -1690,7 +1730,7 @@ def resolve_additive_conflicts(
                 else:
                     add_proc = subprocess.run(
                         ["git", *IDENTITY, *HOST_CONFIG, "-C", str(wt_root), "add", "--", rel],
-                        capture_output=True, text=True, stdin=subprocess.DEVNULL, env=_host_env(),
+                        capture_output=True, text=True, stdin=subprocess.DEVNULL, env=task_env(wt_root),
                     )
                 if add_proc.returncode != 0:
                     put(orig_bytes)
@@ -1715,7 +1755,7 @@ def squash_merge_tree(repo: Path, base: str, branch: str, tmp: Path) -> str:
     tmp.parent.mkdir(parents=True, exist_ok=True)
     git(repo, "worktree", "add", "-q", "--detach", str(tmp), base)
     merged = subprocess.run(["git", *IDENTITY, *HOST_CONFIG, "-C", str(tmp), "merge", "-q", "--squash", branch],
-                            capture_output=True, text=True, stdin=subprocess.DEVNULL, env=_host_env())
+                            capture_output=True, text=True, stdin=subprocess.DEVNULL, env=task_env(tmp))
     if merged.returncode != 0:
         raise GitError(f"squash merge of {branch} onto {base[:10]} conflicts: "
                        f"{(merged.stdout + merged.stderr).strip()}")
@@ -1741,7 +1781,9 @@ def fast_forward_main(repo: Path, sha: str, expected: str, branch: str = MAIN) -
 
 
 def remove_worktree(repo: Path, path: Path) -> None:
-    save_work(path, "removed worktree")
+    know_repository(repo)
+    if task_git(path) is not None:          # else git removes nothing below, and `.git` can name another repository
+        save_work(path, "removed worktree")
     unpin_git_metadata(path)
     if path.exists():
         git(repo, "worktree", "remove", "--force", str(path), check=False)
@@ -1906,7 +1948,7 @@ def _link_ignored_deps(repo_root: Path, wt_root: Path, linked: list[str], marker
             # when git ignores the path, without ever touching real installed packages.
             chk_stale = subprocess.run(
                 ["git", *HOST_CONFIG, "-C", str(wt_root), "check-ignore", "-q", rel.as_posix() + "/"],
-                capture_output=True, stdin=subprocess.DEVNULL, env=_host_env(),
+                capture_output=True, stdin=subprocess.DEVNULL, env=task_env(wt_root),
             )
             if chk_stale.returncode == 0 and _is_stale_symlink_dir(dst):
                 try:
@@ -1919,7 +1961,7 @@ def _link_ignored_deps(repo_root: Path, wt_root: Path, linked: list[str], marker
             else:
                 continue
         chk = subprocess.run(["git", *HOST_CONFIG, "-C", str(wt_root), "check-ignore", "-q", rel.as_posix() + "/"],
-                             capture_output=True, stdin=subprocess.DEVNULL, env=_host_env())
+                             capture_output=True, stdin=subprocess.DEVNULL, env=task_env(wt_root))
         if chk.returncode != 0:
             continue
         try:
@@ -1954,7 +1996,7 @@ def _link_ignored_deps(repo_root: Path, wt_root: Path, linked: list[str], marker
                                 dchk = subprocess.run(
                                     ["git", *HOST_CONFIG, "-C", str(wt_root), "check-ignore", "-q",
                                      (rel_target / "dist").as_posix() + "/"],
-                                    capture_output=True, stdin=subprocess.DEVNULL, env=_host_env())
+                                    capture_output=True, stdin=subprocess.DEVNULL, env=task_env(wt_root))
                                 if dchk.returncode == 0:
                                     try:
                                         shutil.copytree(src_dist, dst_dist, copy_function=os.link, symlinks=True)
@@ -2085,7 +2127,7 @@ def refresh_linked_workspace_dists(worktree: Path, *, timeout: int = 120,
             continue
         chk = subprocess.run(
             ["git", *HOST_CONFIG, "-C", str(wt_root), "check-ignore", "-q", f"{pkg_dir.name}/dist/"],
-            capture_output=True, stdin=subprocess.DEVNULL, env=_host_env(),
+            capture_output=True, stdin=subprocess.DEVNULL, env=task_env(wt_root),
         )
         if chk.returncode != 0:
             continue
@@ -2226,7 +2268,7 @@ def _find_broken_linked_node_modules(worktree: Path, repo: Path | None) -> list[
                         rel_nm = (rel_base / "node_modules" if depth > 0 else Path("node_modules")).as_posix() + "/"
                         chk = subprocess.run(
                             ["git", *HOST_CONFIG, "-C", str(wt_root), "check-ignore", "-q", rel_nm],
-                            capture_output=True, stdin=subprocess.DEVNULL, env=_host_env(),
+                            capture_output=True, stdin=subprocess.DEVNULL, env=task_env(wt_root),
                         )
                         if chk.returncode == 0 and dst not in seen:
                             seen.add(dst)
@@ -2305,18 +2347,19 @@ def preflight_worktree(
     wt_root = Path(worktree).resolve()
     repo_root = Path(repo).resolve() if repo is not None else None
 
-    # 1. Verify actual on-disk `.git` worktree validity (bypassing cached `_RUNTIME_GIT` pins)
-    #    and auto-restore if broken.
+    # 1. Verify that the `.git` entry on the disk still leads to the record, and auto-restore if it is broken.
     git_ok = False
-    if wt_root.is_dir() and (wt_root / ".git").exists():
+    know_repository(repo_root)
+    own = task_git(wt_root)
+    if wt_root.is_dir() and (wt_root / ".git").exists() and (own is None or _names_record(wt_root, own[0])):
         chk_dir = subprocess.run(
             ["git", *HOST_CONFIG, "-C", str(wt_root), "rev-parse", "--git-dir"],
-            capture_output=True, text=True, stdin=subprocess.DEVNULL, env=_host_env(),
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, env=task_env(wt_root),
         )
         if chk_dir.returncode == 0:
             chk_head = subprocess.run(
                 ["git", *HOST_CONFIG, "-C", str(wt_root), "rev-parse", "--verify", "-q", "HEAD^{commit}"],
-                capture_output=True, text=True, stdin=subprocess.DEVNULL, env=_host_env(),
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, env=task_env(wt_root),
             )
             git_ok = chk_head.returncode == 0 and bool(chk_head.stdout.strip())
 
@@ -2334,11 +2377,13 @@ def preflight_worktree(
             common_dir = Path(common)
             if not common_dir.is_absolute():
                 common_dir = (repo_root / common_dir).resolve()
-            reg_dir = common_dir / "worktrees" / wt_root.name
-            if wt_root.is_dir() and reg_dir.is_dir() and (reg_dir / "HEAD").is_file() and wt_root != repo_root:
+            reg_dir = _record_in(common_dir.resolve(), wt_root)
+            if wt_root.is_dir() and reg_dir is not None and wt_root != repo_root:
                 dot_git = wt_root / ".git"
                 if dot_git.is_symlink() or dot_git.is_file():
                     dot_git.unlink(missing_ok=True)
+                else:                   # git never makes a `.git` folder in a linked worktree
+                    shutil.rmtree(dot_git, ignore_errors=True)
                 if not dot_git.exists():
                     dot_git.write_text(f"gitdir: {reg_dir.resolve()}\n", encoding="utf-8")
                     git(wt_root, "rev-parse", "--git-dir")
@@ -2384,7 +2429,7 @@ def preflight_worktree(
                 rel_nm = nm.relative_to(wt_root).as_posix() + "/"
                 chk = subprocess.run(
                     ["git", *HOST_CONFIG, "-C", str(wt_root), "check-ignore", "-q", rel_nm],
-                    capture_output=True, stdin=subprocess.DEVNULL, env=_host_env(),
+                    capture_output=True, stdin=subprocess.DEVNULL, env=task_env(wt_root),
                 )
                 if chk.returncode == 0 and (nm.is_symlink() or (nm / ".jbi-linked-deps").is_file() or _is_stale_symlink_dir(nm)):
                     try:

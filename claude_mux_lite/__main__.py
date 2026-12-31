@@ -21,7 +21,7 @@ from .harness import (DEFAULT_MAX_OUTPUT_TOKENS, FINAL_ORDER, RECEIPT_LINE, SYST
                       LiteHarness, QUALITY_ROUNDS, Usage, add_usage, agent_text_block, authorize_lease_write, build_system,
                       build_user_content, fence_env, missing_sections, quality_message, redact, section_refusal, strip_marks,
                       write_receipt)
-from .mcp_tools import child_pids, is_child_subreaper, set_child_subreaper, set_parent_death_signal
+from .mcp_tools import adopt_git_record, child_pids, is_child_subreaper, set_child_subreaper, set_parent_death_signal
 from jbi.store import now
 from jbi.tracking import Tracking
 
@@ -908,6 +908,7 @@ def main(arguments: list[str]) -> int:
         print("usage: python -m claude_mux_lite [--bootstrap] SPEC.json", file=sys.stderr)
         return 2
     spec = json.loads(Path(arguments[0]).read_text(encoding="utf-8"))
+    adopt_git_record(spec)
     tracking_path = Path(spec["tracking"])
     usage_path = Path(spec["usage_path"])
     if not tracking_path.is_file():

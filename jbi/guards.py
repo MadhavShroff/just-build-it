@@ -378,7 +378,7 @@ def _git_head_line_count(worktree: Path, rel: str, ref: str = "HEAD") -> int | N
     proc = subprocess.run(
         ["git", *wt.HOST_CONFIG, "-C", str(worktree), "show", f"{ref}:{rel}"],
         capture_output=True, text=True, stdin=subprocess.DEVNULL, check=False,
-        env=wt._host_env(),
+        env=wt.task_env(worktree),
     )
     if proc.returncode != 0:
         return None
@@ -1068,7 +1068,7 @@ def undo_reformatting(worktree: Path, base_ref: str, owns: Iterable[str] = (), *
         pkg = _enclosing_package_dir(root, path)
         prettier = _find_autofix_bin(root, pkg, "prettier", source_root=source_root)
         show = subprocess.run(["git", *wt.HOST_CONFIG, "-C", str(root), "show", f"{base}:{rel}"],
-                              capture_output=True, stdin=subprocess.DEVNULL, env=wt._host_env(), check=False)
+                              capture_output=True, stdin=subprocess.DEVNULL, env=wt.task_env(root), check=False)
         if not prettier or show.returncode:
             continue
         try:

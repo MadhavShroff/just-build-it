@@ -138,13 +138,14 @@ def run_gc(
             # 1. Remove detached worktrees of already-merged tasks (even in live runs)
             wt_root = run_dir / "worktrees"
             if has_repo and wt_root.is_dir():
+                wt.know_repository(repo_path)
                 for tid in sorted(run_merged):
                     if tid in run_live_leases:
                         continue
                     candidate = wt_root / tid
                     if not candidate.exists():
                         continue
-                    if not (candidate / ".git").exists() or wt.dirty_paths(candidate):
+                    if wt.task_git(candidate) is None or wt.dirty_paths(candidate):
                         continue
                     if dry_run:
                         summary["merged_worktrees_removed"].append(str(candidate))

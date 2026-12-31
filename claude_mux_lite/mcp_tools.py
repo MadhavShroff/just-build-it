@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .harness import TOOL_NAMES, TOOLS, HarnessResult, ToolExecutor
+from .sandbox import adopt_git_record
 
 try:                                            # resolve prctl before any fork (as jbi/shim.py does)
     _PRCTL = ctypes.CDLL(None, use_errno=True).prctl if sys.platform.startswith("linux") else None
@@ -196,6 +197,7 @@ def main(arguments: list[str]) -> int:
         return 2
     from jbi.tracking import Tracking
     spec = json.loads(Path(arguments[0]).read_text(encoding="utf-8"))
+    adopt_git_record(spec)
     tracking = Tracking(Path(spec["tracking"]))
     executor = build_executor(spec, tracking, Path(arguments[1]) if len(arguments) == 2 else None)
     server = McpServer(executor, float(spec.get("timeout_sec", 0.0)))

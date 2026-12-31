@@ -2105,7 +2105,6 @@ class TaskHalted(Exception):
     """A pause, a skip, a merge or a request came during a wait, so the session does not start."""
 
 
-class Supervisor:
 def _command_hash(command: object) -> str:
     return hashlib.sha256(str(command or "").encode("utf-8", "surrogateescape")).hexdigest()
 
@@ -2117,6 +2116,7 @@ def _acceptance_changed(task: dict) -> bool:
     return any("acceptance" in (a.get("after") or {}) for a in task.get("amendments") or [])
 
 
+class Supervisor:
     _briefed: dict[str, dict] = {}              # session id -> the operator fields that its brief holds
     _gate_paused: set[str] | frozenset = frozenset()    # tasks whose start a new status refused
     _keyed: dict[str, dict] = {}                # task -> the cache key of its implement stage, and what the key describes
@@ -2515,12 +2515,9 @@ def _acceptance_changed(task: dict) -> bool:
             return []
         try:
             # An agent can write the `.git` file, and the config that it names can hold a command.
-            env, pinned = wt._host_env(), wt._RUNTIME_GIT.get(Path(worktree).resolve())
-            if pinned is not None:
-                env.update(GIT_DIR=str(pinned[0]), GIT_COMMON_DIR=str(pinned[1]), GIT_WORK_TREE=str(Path(worktree).resolve()))
             proc = subprocess.run(
                 ["git", *wt.HOST_CONFIG, "-C", str(worktree), "grep", "-l", "-I", "-E", "^<<<<<<< "],
-                env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+                env=wt.task_env(worktree), capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
         except (OSError, subprocess.TimeoutExpired):
             return []
         found = []
@@ -3177,6 +3174,8 @@ def _acceptance_changed(task: dict) -> bool:
                 "repo_context": json.dumps(self.store.read("/plan/prd") or {}, sort_keys=True),
                 "frozen_contracts": json.dumps(task.get("contracts") or [], sort_keys=True),
                 "usage_path": str(base / "usage.json")}
+        if own := wt.task_git(cwd):
+            spec["git_record"] = [str(p) for p in own]          # the session is a new process: it has no pin
         if provider:
             spec["provider"] = provider
         if small := rigor.rewrite_model(provider, model):
@@ -8037,7 +8036,7 @@ def _acceptance_changed(task: dict) -> bool:
             if pinned is not None:
                 proc = wt.trusted_git(*pinned, wt_root, *args, check=False, result=True)
             else:
-                proc = wt._run_git(["git", *wt.IDENTITY, *wt.HOST_CONFIG, *args], wt._host_env())
+                proc = wt._run_git(["git", *wt.IDENTITY, *wt.HOST_CONFIG, *args], wt.task_env(wt_root))
         except (wt.GitError, OSError):
             return None
         if proc.returncode == 1:
@@ -8298,14 +8297,14 @@ def _acceptance_changed(task: dict) -> bool:
         else:
             add_proc = subprocess.run(
                 ["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-C", str(wt_root), "add", "--", *paths],
-                capture_output=True, text=True, stdin=subprocess.DEVNULL, env=wt._host_env(),
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, env=wt.task_env(wt_root),
             )
             if add_proc.returncode != 0:
                 return None
             commit_proc = subprocess.run(
                 ["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-c", "commit.gpgSign=false",
                  "-C", str(wt_root), "commit", "--no-verify", "--only", "-m", message, "--", *paths],
-                capture_output=True, text=True, stdin=subprocess.DEVNULL, env=wt._host_env(),
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, env=wt.task_env(wt_root),
             )
             if commit_proc.returncode != 0:
                 return None
@@ -8964,7 +8963,7 @@ def _acceptance_changed(task: dict) -> bool:
             ["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-c", "protocol.file.allow=always",
              "-C", str(worktree), "fetch", "--quiet", "origin",
              f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}"],
-            capture_output=True, text=True, stdin=subprocess.DEVNULL, env=wt._host_env(),
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, env=wt.task_env(worktree),
         )
         if fetch_proc.returncode != 0:
             return True, []
@@ -9100,12 +9099,12 @@ def _acceptance_changed(task: dict) -> bool:
         else:
             add_proc = subprocess.run(
                 ["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-C", str(worktree), "add", "--", *conflicted],
-                capture_output=True, text=True, stdin=subprocess.DEVNULL, env=wt._host_env(),
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, env=wt.task_env(worktree),
             )
             commit_proc = subprocess.run(
                 ["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-c", "commit.gpgSign=false",
                  "-C", str(worktree), "commit", "--no-verify", "-m", commit_title],
-                capture_output=True, text=True, stdin=subprocess.DEVNULL, env=wt._host_env(),
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, env=wt.task_env(worktree),
             )
         if add_proc.returncode != 0 or commit_proc.returncode != 0:
             wt.abort_merge(worktree)
@@ -9335,10 +9334,10 @@ def _acceptance_changed(task: dict) -> bool:
                 wt.trusted_git(*pinned, Path(worktree).resolve(), "commit", "--no-verify", "-m", commit_msg, check=False)
             else:
                 subprocess.run(["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-C", str(worktree), "add", "--", *dirty_pins],
-                               capture_output=True, stdin=subprocess.DEVNULL, env=wt._host_env())
+                               capture_output=True, stdin=subprocess.DEVNULL, env=wt.task_env(worktree))
                 subprocess.run(["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-c", "commit.gpgSign=false", "-C", str(worktree),
                                 "commit", "--no-verify", "-m", commit_msg],
-                               capture_output=True, stdin=subprocess.DEVNULL, env=wt._host_env())
+                               capture_output=True, stdin=subprocess.DEVNULL, env=wt.task_env(worktree))
             new_head = wt.head(worktree, "HEAD")
             if new_head:
                 self._task_update(tid, commit=new_head)
@@ -9390,9 +9389,9 @@ def _acceptance_changed(task: dict) -> bool:
         except SandboxError as error:
             self.store.log("ci", f"{tid}: registry tests did not run: {error}"[:400], task=tid)
             return False, [f"{HOST_CHECK_FAULT}{error}"]
+        except (OSError, ValueError, KeyError, RuntimeError) as error:
             if getattr(error, "errno", None) in (errno.EMFILE, errno.ENFILE):       # the host is full: no test gave a result
                 return False, [f"{HOST_CHECK_FAULT}{type(error).__name__}: {error}"]
-        except (OSError, ValueError, KeyError, RuntimeError) as error:
             self.store.log("ci", f"{tid}: registry tests did not run: {type(error).__name__}: {error}"[:400], task=tid)
             return True, []
         finally:

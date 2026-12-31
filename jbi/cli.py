@@ -440,7 +440,7 @@ def prepare_resume(store: Store, *, offline: bool = False) -> list[str]:
         raise SystemExit(f"jbi: {not_ours}.")
     _reclaim_orphans_on_resume(store, resume_mod)
     from . import worktrees as worktrees_mod
-    for tree in worktrees_mod.clear_dead_locks(Path(store.path).parent / "worktrees"):
+    for tree in worktrees_mod.clear_dead_locks(Path(store.path).parent / "worktrees", store.read("/run/target")):
         store.log("git", f"{tree}: removed the index lock that a stopped git command left", task=tree)
     cascade = store.read("/config/provider_cascade")
     if isinstance(cascade, list) and cascade:

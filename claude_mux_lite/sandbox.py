@@ -380,11 +380,23 @@ SVC_PRELUDE = (f"/usr/bin/python3 -I {SVC_HELPER} --all --quiet\n"
 GIT_OBJECTS_MOUNT = "/run/jbi-git-objects"
 
 
+# The Git folder and the shared folder of each task worktree. JBI writes them here, and a session gets them in its spec.
+GIT_RECORD: dict[Path, tuple[Path, Path]] = {}
+
+
+def adopt_git_record(spec: dict) -> None:
+    """Take the Git record of the worktree from the spec that JBI wrote. An older spec has none."""
+    if own := spec.get("git_record"):
+        GIT_RECORD[Path(os.path.realpath(spec["workdir"]))] = (Path(own[0]), Path(own[1]))
+
+
 def _registered_git_dirs(worktree: Path) -> list[Path]:
     """The Git folder of a linked worktree and its repository, or [] when Git did not register this worktree there.
 
     An agent can write the `.git` file. A name in it is no proof: the fence showed each host folder that it named
     (2026-12-31). The record that `git worktree add` writes in the repository must point back to this worktree."""
+    if worktree in GIT_RECORD:
+        return list(GIT_RECORD[worktree]) if len(set(GIT_RECORD[worktree])) > 1 else []
     entry = worktree / ".git"
     try:
         text = entry.read_text(encoding="utf-8", errors="replace").strip() if entry.is_file() else ""
@@ -396,7 +408,7 @@ def _registered_git_dirs(worktree: Path) -> list[Path]:
     except (OSError, ValueError):
         return []
     # The agent can make a record of its own in the worktree, so a record there is no proof.
-    if own.is_relative_to(worktree) or back != str(entry) or not (common / "objects").is_dir():
+    if own.is_relative_to(worktree) or back != str(entry) or own.parent != common / "worktrees" or not (common / "objects").is_dir():
         return []
     return [own, common]
 
@@ -456,6 +468,8 @@ def discover_git(workdir: Path) -> tuple[Path, Path]:
 
     Call this before an agent runs. The agent can rewrite the `.git` file afterward."""
     entry = Path(os.path.realpath(workdir)) / ".git"
+    if entry.parent in GIT_RECORD:
+        return GIT_RECORD[entry.parent]
     if entry.is_dir():
         return entry, entry
     text = entry.read_text(encoding="utf-8").strip()
