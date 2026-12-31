@@ -66,8 +66,8 @@ MAX_CPUS = 8.0
 MAX_READY = 1800.0
 LOG_TAIL = 6000
 # The connections of one service at one time. A container has 512 processes and threads at most. A connection uses
-# one for its relay, and a database can use one more. The most that one service had on 2026-12-31 was 70.
-MAX_CONNECTIONS = 200
+# one for its relay. On 2026-12-31 one Redis had 144: two backends with 71 each.
+MAX_CONNECTIONS = 400
 CLIENT_GONE_S = 5.0                 # the relay of a client that went away gets this long to deliver its last bytes
 LABEL_RUN, LABEL_TASK, LABEL_SERVICE, LABEL_LEASE = "ai.jbi.run", "ai.jbi.task", "ai.jbi.service", "ai.jbi.lease"
 # The capabilities an official database image needs to drop to its own user. Nothing else.
