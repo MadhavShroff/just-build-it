@@ -38,24 +38,35 @@ def _program(name: str, worktree: Path) -> list[str]:
     return [real] if os.path.isfile(real) and not Path(real).is_relative_to(worktree) else []
 
 
-def shell(command: str, tree: Path, home_allow: Iterable[str] | None = None) -> list[str]:
-    """The argv that runs one shell line of a repository in the fence. The line cannot change the Git folder: the
-    host runs git there later, and a filter in its config is a command.
+# The first line of a guarded fence. The write fails when there is no pipe and when JBI is gone: then nothing starts.
+_GUARD = '{ printf s >&"$JBI_LIFE_FD"; } 2>/dev/null || exit 143; exec {JBI_LIFE_FD}>&-; unset JBI_LIFE_FD\n'
+
+
+def guarded(argv: list[str]) -> list[str]:
+    """The argv of `sandbox.acceptance_argv` for `run_command(life=True)`: it gives the start mark for `require_start`.
 
     bwrap needs about 50 ms for its mounts. When JBI ended in that time, the inner bwrap lived on and started the
-    line (2026-12-31). So the line first looks at the pipe of `run_command(life=True)`: at its end, JBI is gone."""
-    alive = ('if [ -n "$JBI_LIFE_FD" ]; then read -t 0 -u "$JBI_LIFE_FD" && exit 143; exec {JBI_LIFE_FD}<&-; '
-             'unset JBI_LIFE_FD; fi; ')
-    return sandbox.acceptance_argv(alive + command, Path(tree), home_allow=home_allow, lock_git_file=True)
+    command (2026-12-31). Now the mark comes first, and it needs a live JBI."""
+    return [*argv[:-1], _GUARD + argv[-1]]
 
 
-def require_start(result, probe) -> None:
-    """Raise `FenceError` when `result` is red because bwrap did not start. A command can print the text of bwrap
-    too, so `probe` runs an empty command in the same fence, and only its result decides."""
-    if result.returncode and result.output.startswith("bwrap: "):
-        empty = probe()
-        if empty.returncode:
-            raise FenceError(f"the fence did not start: {empty.output.strip()[:300]}")
+def shell(command: str, tree: Path, home_allow: Iterable[str] | None = None) -> list[str]:
+    """The guarded argv that runs one shell line of a repository in the fence. The line cannot change the Git folder:
+    the host runs git there later, and a filter in its config is a command."""
+    return guarded(sandbox.acceptance_argv(command, Path(tree), home_allow=home_allow, lock_git_file=True))
+
+
+def require_start(result, probe=None) -> None:
+    """Raise `FenceError` when the fence did not start. The start mark decides, never the output of the command.
+
+    A result of a run without `life` has no mark. Then `probe` runs an empty command in the same fence, and it decides."""
+    if result.started is None and probe and result.returncode and result.output.startswith("bwrap: "):
+        result = probe()
+        if not result.returncode:
+            return
+    elif result.started is not False:
+        return
+    raise FenceError(f"the fence did not start: {result.output.strip()[:300] or f'exit {result.returncode}'}")
 
 
 def run(argv: list[str], worktree: Path, *, cwd: Path, env: Mapping[str, str], timeout: float,
@@ -79,7 +90,9 @@ def run(argv: list[str], worktree: Path, *, cwd: Path, env: Mapping[str, str], t
         mark, done = os.pipe()
         try:
             # The mark tells a fence that did not start from a tool that failed: bwrap uses exit 1 for its own faults.
-            command = f"printf s >&{done}; exec {shlex.join(argv)} {done}>&-"
+            # A tool can end with 127 and print the words of bash, so bash looks for the program before the start.
+            command = (f"command -v {shlex.quote(argv[0])} >/dev/null || {{ printf n >&{done}; exit 127; }}; "
+                       f"printf s >&{done}; exec {shlex.join(argv)} {done}>&-")
             try:
                 fenced = sandbox.acceptance_argv(command, root, cwd=folder, git_objects=Path(scratch) if new_objects else None,
                                                  read_only=[*program, *packages],
@@ -99,7 +112,7 @@ def run(argv: list[str], worktree: Path, *, cwd: Path, env: Mapping[str, str], t
     note = result.stderr if text else result.stderr.decode("utf-8", "replace")
     if not said:
         raise FenceError(f"the fence did not start: {note.strip()[:300] or f'exit {result.returncode}'}")
-    if result.returncode in (126, 127) and note.startswith("bash: line 1: "):        # bash found no program to start
+    if said == b"n":
         raise FileNotFoundError(argv[0])
     if result.returncode > 128 and result.returncode - 128 < 65:      # bwrap reports a signal as 128 + its number
         result.returncode = 128 - result.returncode

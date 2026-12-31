@@ -12,7 +12,6 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import fnmatch
-import functools
 import hashlib
 import json
 import math
@@ -6221,9 +6220,9 @@ class Supervisor:
             result = None
             while result is None:
                 command = self._fresh(task)["acceptance"]
-                fence = functools.partial(acceptance_argv, workdir=worktree, services_dir=services_dir,
-                                          home_allow=self.services_config.home_allow if self.services_config else None)
-                acc_argv = fence(command)
+                acc_argv = tool_fence.guarded(acceptance_argv(
+                    command, worktree, services_dir=services_dir,
+                    home_allow=self.services_config.home_allow if self.services_config else None))
                 with heavy.slot(command, stopped=lambda: bool(self._stopping)) as ready:
                     if not ready:
                         return False, "exit 1\nthe run stopped before acceptance started"
@@ -6231,10 +6230,9 @@ class Supervisor:
                         return False, f"exit 1\n{self._refuse_start(tid)}"
                     if self._fresh(task)["acceptance"] == command:      # else it changed during the wait
                         result = run_command(acc_argv, cwd=worktree, env=agents.child_env(None, extra=extra),
-                                             timeout=acc_timeout, parent_pid=self.parent_pid, groups=self.groups)
-                        tool_fence.require_start(result, lambda: run_command(
-                            fence("exit 0"), cwd=worktree, env=agents.child_env(None, extra=extra), timeout=60,
-                            parent_pid=self.parent_pid, groups=self.groups))
+                                             timeout=acc_timeout, parent_pid=self.parent_pid, groups=self.groups,
+                                             life=True)
+                        tool_fence.require_start(result)
             problems: list[str] = []
             if names and result.returncode != 0:
                 said = self.services.problem_lines(tid)

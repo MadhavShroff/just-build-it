@@ -77,6 +77,10 @@ def render_brief(state: dict, receipt: Path) -> str:
                                f"Write {receipt}.")
 
 
+FENCE_LIMITS = ("This check runs with no network, no tools from HOME except the allowed folders, "
+                "and a read-only Git folder.")
+
+
 def check(repo: Path, *, parent_pid: int | None = None, groups: Groups | None = None,
           home_allow: Iterable[str] | None = None) -> tuple[bool, str]:
     """Run the recorded `build` and `lint` commands in the fence, because an agent wrote them. A missing command is a FAIL."""
@@ -96,13 +100,16 @@ def check(repo: Path, *, parent_pid: int | None = None, groups: Groups | None = 
             return False, f"{key}: no command recorded in {COMMANDS_FILE}; {key} must exit 0."
         try:
             fenced = tool_fence.shell(command, Path(repo), home_allow)
+            result = run_command(fenced, cwd=Path(repo), env=child_env(None), timeout=CHECK_TIMEOUT,
+                                 parent_pid=parent_pid, groups=groups, life=True)
+            tool_fence.require_start(result)
+        except tool_fence.FenceError as error:
+            return False, f"{key} did not run: {error}"
         except SandboxError as error:
             return False, f"{key} did not run: the fence did not start: {error}"
-        result = run_command(fenced, cwd=Path(repo), env=child_env(None), timeout=CHECK_TIMEOUT,
-                             parent_pid=parent_pid, groups=groups, life=True)
         if result.timed_out:
-            return False, f"{key} timed out after {CHECK_TIMEOUT} seconds."
+            return False, f"{key} timed out after {CHECK_TIMEOUT} seconds. {FENCE_LIMITS}"
         if result.returncode != 0:
-            return False, f"{key} exited {result.returncode}: {result.output.strip()[-400:]}"
+            return False, f"{key} exited {result.returncode}: {result.output.strip()[-400:]}\n{FENCE_LIMITS}"
         notes.append(f"{key}: exit 0")
     return True, "; ".join(notes)

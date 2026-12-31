@@ -121,10 +121,9 @@ def run_fenced(root: Path, group: Group, tests: Iterable[str], *, prefix: str = 
     tests = list(tests)
     command = f"cd {group.cwd} && {prefix}{group.runner} {' '.join(tests)}"
     with _host_slot(tests):
-        result = run_command(acceptance_argv(command, root), cwd=root, env=agents.child_env(None),
-                             timeout=group.timeout_sec, **kw)
-        tool_fence.require_start(result, lambda: run_command(
-            acceptance_argv("exit 0", root), cwd=root, env=agents.child_env(None), timeout=60, **kw))
+        result = run_command(tool_fence.guarded(acceptance_argv(command, root)), cwd=root, env=agents.child_env(None),
+                             timeout=group.timeout_sec, life=True, **kw)
+        tool_fence.require_start(result)
     return result.returncode, result.output
 
 

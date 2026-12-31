@@ -196,6 +196,49 @@ class NoFence(RunFixture):
         self.assertEqual(self.merge(), [])
         self.assert_deferred()
 
+    def bwrap(self, text):
+        """A `bwrap` that starts nothing."""
+        path = self.tmp / "bin/bwrap"
+        write(self.tmp, {"bin/bwrap": text})
+        path.chmod(0o755)
+        return mock.patch.dict(os.environ, {"PATH": f"{path.parent}:{os.environ['PATH']}"})
+
+    def test_the_start_mark_decides_for_each_caller(self):
+        self.start({f"{BACKEND}/t.sh": "exit 0\n"})
+        self.registry()
+        self.sup._task_update("a", acceptance="true")
+        for name, text in {"no words": "#!/bin/sh\nexit 1\n", "other words": "#!/bin/sh\necho setup failed; exit 1\n",
+                           "green": "#!/bin/sh\nexit 0\n", "OSError": "no program"}.items():
+            with self.subTest(name), self.bwrap(text):
+                self.assertTrue(self.sup._run_acceptance_command(self.doc(), self.tree)[1].startswith(supervisor.HOST_CHECK_FAULT))
+                ok, notes = self.sup._run_registry_tests("a", self.tree, "main")
+                self.assertEqual((ok, notes[0].startswith(supervisor.HOST_CHECK_FAULT)), (False, True), notes)
+                write(self.tree, {".jbi/commands.json": json.dumps({"build": "true", "lint": "true"})})
+                for ok, said in (bootstrap.check(self.tree), (lambda r: (r.ok, r.notes[0]))(lanes.run_checks(("build",), self.tree))):
+                    self.assertFalse(ok)
+                    self.assertTrue(said.startswith("build did not run: the fence did not start: "), said)
+
+    def test_no_output_of_a_command_looks_like_a_fence_that_did_not_start(self):
+        words = "echo 'bash: line 1: x' >&2; echo 'bwrap: x' >&2; exit "
+        for code in (126, 127, 143):
+            with self.subTest(code):
+                self.start({f"{BACKEND}/t.sh": words + f"{code}\n", f"{BACKEND}/src/a.ts": "a\n", f"{BACKEND}/scripts/e01-census.mjs":
+                            f"process.stderr.write('bash: line 1: x\\n'); process.exit({code});\n"})
+                self.sup._run_registry_tests = lambda *a: (True, [])
+                ok, notes = self.sup._run_host_pre_merge_checks("a", self.tree, "main")
+                self.assertEqual((ok, supervisor._infra_fault("merge", "\n".join(notes))), (False, None), notes)
+                self.assertIn("e01-census.mjs failed", notes[0])
+                del self.sup._run_registry_tests
+                self.registry()
+                notes = self.sup._run_registry_tests("a", self.tree, "main")[1]
+                self.assertIn(f"(exit {code})", notes[0])
+                self.sup._task_update("a", acceptance=words + str(code))
+                self.assertEqual(self.sup._run_acceptance_command(self.doc(), self.tree)[1].splitlines()[0], f"exit {code}")
+                got = tool_fence.run(["bash", "-c", words + str(code)], self.tree, cwd=self.tree, env=wt._host_env(), timeout=20)
+                self.assertEqual(got.returncode if code < 128 else 128 - got.returncode, code)
+                self.doCleanups()
+                self.setUp()
+
     def test_a_diagnosis_waits_for_the_registry_tests(self):
         fence = self.start({f"{BACKEND}/t.sh": "exit 0\n"})
         self.registry()
@@ -312,6 +355,34 @@ class Commands(unittest.TestCase):
         self.assertEqual(shim.run_command("true", cwd=self.repo, env=dict(os.environ), timeout=20, life=True).returncode, 0)
         self.assertEqual(shim.run_command(["/no/such"], cwd=self.repo, env={}, timeout=20, life=True).returncode, 127)
         self.assertEqual(sorted(os.listdir("/proc/self/fd")), before)
+
+    def test_a_fence_without_its_pipes_starts_nothing(self):
+        argv = tool_fence.shell("echo x > ran", self.repo)
+        seen, mark = os.pipe()
+        gone, dead = os.pipe()
+        os.close(gone)
+        self.addCleanup(lambda: [os.close(fd) for fd in (seen, mark, dead)])
+        for name, fd, given in (("no name", None, ()), ("closed", mark, ()), ("JBI is gone", dead, (dead,)), ("good", mark, (mark,))):
+            with self.subTest(name):
+                env = {**wt._host_env(), **({"JBI_LIFE_FD": str(fd)} if fd else {})}
+                done = subprocess.run(argv, env=env, pass_fds=given, cwd=self.repo, capture_output=True, timeout=20)
+                works = name == "good"
+                self.assertEqual((done.returncode == 0, (self.repo / "ran").exists()), (works, works))
+
+    def test_a_process_that_keeps_the_pipe_blocks_nothing(self):
+        began = time.monotonic()
+        got = shim.run_command("setsid sleep 6 >/dev/null 2>&1 & sleep 0.5", cwd=self.repo, env=dict(os.environ), timeout=20, life=True)
+        self.assertEqual((got.returncode, got.started), (0, False))
+        self.assertLess(time.monotonic() - began, 4)
+
+    def test_a_red_bootstrap_check_names_the_limits_of_the_fence(self):
+        (_, red), _ = self.results("echo why; exit 3")
+        self.assertEqual(red, f"build exited 3: why\n{bootstrap.FENCE_LIMITS}")
+        for word in ("no network", "HOME", "read-only Git folder"):
+            self.assertIn(word, bootstrap.FENCE_LIMITS)
+        with mock.patch.object(bootstrap, "CHECK_TIMEOUT", 1):
+            self.assertIn(bootstrap.FENCE_LIMITS, self.results("sleep 5")[0][1])
+        self.assertNotIn(bootstrap.FENCE_LIMITS, self.results("true")[0][1])
 
     def test_no_fence_is_no_run_and_a_clear_text(self):
         with mock.patch.object(sandbox.shutil, "which", lambda *_a, **_k: None):
