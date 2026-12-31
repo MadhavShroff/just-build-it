@@ -293,7 +293,9 @@ class NearStage(RunFixture):
 
     def test_an_owned_red_suite_needs_no_request(self):
         sup, tree = self.start({"changed": "red\n"}, base={"changed": "green\n"}, owns=[f"{BACKEND}/src/**"])
-        self.assertNotIn("OUT_OF_SCOPE", self.accept(sup, tree)[1])
+        detail = self.accept(sup, tree)[1]
+        self.assertIn("near tests failed", detail)
+        self.assertNotIn("OUT_OF_SCOPE", detail)
 
     def test_one_run_at_a_time_and_no_model_slot_during_the_wait(self):
         sup, tree = self.start({"changed": "green 2\n"})
