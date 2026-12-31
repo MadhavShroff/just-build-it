@@ -2105,6 +2105,17 @@ class TaskHalted(Exception):
 
 
 class Supervisor:
+def _command_hash(command: object) -> str:
+    return hashlib.sha256(str(command or "").encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def _acceptance_changed(task: dict) -> bool:
+    """True when the acceptance command is not the one that passed. Without a hash (older JBI), an amendment counts."""
+    if task.get("acceptance_hash"):
+        return task["acceptance_hash"] != _command_hash(task.get("acceptance"))
+    return any("acceptance" in (a.get("after") or {}) for a in task.get("amendments") or [])
+
+
     _briefed: dict[str, dict] = {}              # session id -> the operator fields that its brief holds
     _gate_paused: set[str] | frozenset = frozenset()    # tasks whose start a new status refused
     _keyed: dict[str, dict] = {}                # task -> the cache key of its implement stage, and what the key describes
@@ -6268,7 +6279,7 @@ class Supervisor:
                            "that ran at that moment did not finish. The lines below are the last output before the stop: "
                            f"they are not a failure by themselves.\n{_acceptance_output(out)}")
         if code == 0 and self.store.read(f"/plan/tasks/{tid}") is not None:
-            self._task_update(tid, acceptance_head=wt.head(worktree, "HEAD"))
+            self._task_update(tid, acceptance_head=wt.head(worktree, "HEAD"), acceptance_hash=_command_hash(command))
         return code == 0, "\n".join([f"exit {code}", *problems, _acceptance_output(out)])
 
     def _ci_refused_head(self, tid: str, worktree: Path) -> str | None:
@@ -9531,7 +9542,7 @@ class Supervisor:
                     task_for_acc = self.store.read(f"/plan/tasks/{tid}") or {}
                     # CI tests only what the diff selects. A sync before this step, a wait for GATE or a restart can
                     # leave a head that acceptance did not test, so the head that passed decides too.
-                    untested = (task_for_acc.get("acceptance_head") != head_after
+                    untested = ((task_for_acc.get("acceptance_head") != head_after or _acceptance_changed(task_for_acc))
                                 and any(s.role == "acceptance" for s in rigor.pipeline(level)))
                     if head_after and (owed or untested or head_after != head_before):
                         if str(task_for_acc.get("acceptance") or "").strip():
