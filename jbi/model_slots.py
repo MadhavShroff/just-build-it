@@ -159,6 +159,7 @@ class ModelSlotPool:
         env_dir = (os.environ.get("JBI_MODEL_SLOTS_DIR") or "").strip()
         self.slots_dir = Path(slots_dir) if slots_dir is not None else (Path(env_dir) if env_dir else DEFAULT_SLOTS_DIR)
         self._last_places: dict[tuple[str, str], dict[str, float]] = {}
+        self._last_scores: dict[tuple[str, str], int] = {}
         self.caps_file = Path(caps_file) if caps_file is not None else None
         self.caps_override = {k.strip().lower(): int(v) for k, v in caps_override.items()} if caps_override is not None else None
 
@@ -191,15 +192,15 @@ class ModelSlotPool:
         return None
 
     def try_acquire(self, provider: str, model: str, *, task_id: str = "", run_id: str = "",
-                    role: str = "") -> ModelSlotLease | None:
+                    role: str = "", score: int = 0) -> ModelSlotLease | None:
         """Acquire one non-blocking slot for `provider`/`model`, or return None when all slots are held."""
         entry = self.cap_for(provider, model, role)
         if entry is None:
             return ModelSlotLease(provider=provider, model=model, slot=None, fd=None, path=None)
         canon_key, cap = entry
-        ahead = self._waiters_ahead(canon_key, run_id, task_id)
+        ahead = self._waiters_ahead(canon_key, run_id, task_id, score)
         if ahead and self._free_slots(canon_key, cap) <= ahead:
-            return None                     # each free slot belongs to a task that waits longer
+            return None                     # each free slot belongs to a task with a higher score or a longer wait
         try:
             self.slots_dir.mkdir(parents=True, exist_ok=True)
         except OSError:
@@ -251,6 +252,7 @@ class ModelSlotPool:
         task_id: str = "",
         run_id: str = "",
         role: str = "",
+        score: int = 0,
     ) -> tuple[int, ModelSlotLease] | None:
         """Atomically acquire a slot on the first available `(provider, model)` in priority order.
 
@@ -259,17 +261,20 @@ class ModelSlotPool:
         with a free slot (or no cap), or `None` when every candidate is currently at cap.
         """
         candidates = list(candidates)
+        self._last_scores[(run_id, task_id)] = score
         for idx, (provider, model) in enumerate(candidates):
-            lease = self.try_acquire(provider, model, task_id=task_id, run_id=run_id, role=role)
+            lease = self.try_acquire(provider, model, task_id=task_id, run_id=run_id, role=role, score=score)
             if lease is not None:
                 self._leave_line(run_id, task_id, self.cap_for(provider, model, role))
                 return idx, lease
         for key in {e[0] for p, m in candidates if (e := self.cap_for(p, m, role)) is not None}:
-            self._join_line(key, run_id, task_id)
+            self._join_line(key, run_id, task_id, score)
         return None
 
     # The waiting line. Without it each waiter polled for a free slot and the winner was chance: S04-B3b waited
     # for four hours while later tasks took the one Qwen slot twice (2026-12-27).
+    # The score of the task (`Supervisor._order_of_work`) goes before the wait (founder, 2026-12-31). A record of
+    # older code has no score and counts as 0. Older code reads `since` only.
     def _line_dir(self, key: str) -> Path:
         return self.slots_dir / "waiting" / _safe_key(key)
 
@@ -285,18 +290,28 @@ class ModelSlotPool:
         except (OSError, ValueError, KeyError, TypeError):
             return None
 
-    def _join_line(self, key: str, run_id: str, task_id: str) -> None:
+    @staticmethod
+    def _score(path: Path) -> int:
+        try:
+            score = json.loads(path.read_text(encoding="utf-8")).get("score")
+        except (OSError, ValueError, AttributeError):
+            return 0
+        return score if type(score) is int else 0
+
+    def _join_line(self, key: str, run_id: str, task_id: str, score: int = 0) -> None:
         if not task_id:
             return
         path = self._line_dir(key) / self._ticket_name(run_id, task_id)
         old = self._ticket(path)
         try:
-            if old is not None and old[1] < WAIT_KEEP_SEC:
+            kept = old is not None and old[1] < WAIT_KEEP_SEC
+            if kept and self._score(path) == score:
                 os.utime(path)
                 return
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_name(f"{path.name}.tmp{os.getpid()}-{threading.get_ident()}")
-            tmp.write_text(json.dumps({"since": time.time(), "run": run_id, "task": task_id}), encoding="utf-8")
+            tmp.write_text(json.dumps({"since": old[0] if kept else time.time(), "run": run_id, "task": task_id,
+                                       "score": score}), encoding="utf-8")
             os.replace(tmp, path)
         except OSError:
             pass
@@ -321,22 +336,40 @@ class ModelSlotPool:
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = path.with_name(f"{path.name}.tmp{os.getpid()}-{threading.get_ident()}")
-                tmp.write_text(json.dumps({"since": since, "run": run_id, "task": task_id}), encoding="utf-8")
+                tmp.write_text(json.dumps({"since": since, "run": run_id, "task": task_id,
+                                           "score": self._last_scores.get((run_id, task_id), 0)}), encoding="utf-8")
                 os.replace(tmp, path)
             except OSError:
                 pass
 
-    def _waiters_ahead(self, key: str, run_id: str, task_id: str) -> int:
+    def _waiters_ahead(self, key: str, run_id: str, task_id: str, score: int = 0) -> int:
         if not task_id:
             return 0
         own_path = self._line_dir(key) / self._ticket_name(run_id, task_id)
         own = self._ticket(own_path)
-        mine = (own[0] if own is not None and own[1] < WAIT_KEEP_SEC else time.time(), own_path.name)
+        mine = (-score, own[0] if own is not None and own[1] < WAIT_KEEP_SEC else time.time(), own_path.name)
         ahead = 0
         for path in self._line_dir(key).glob("*.json"):
             other = self._ticket(path) if path.name != own_path.name else None
-            ahead += other is not None and other[1] < WAIT_LIVE_SEC and (other[0], path.name) < mine
+            ahead += other is not None and other[1] < WAIT_LIVE_SEC and (-self._score(path), other[0], path.name) < mine
         return ahead
+
+    def waits_of(self, run_id: str, task_id: str) -> list[str]:
+        """The lines in which a task waits now. It writes nothing."""
+        found = (self.slots_dir / "waiting").glob(f"*/{self._ticket_name(run_id, task_id)}")
+        return sorted(p.parent.name for p in found if (t := self._ticket(p)) is not None and t[1] < WAIT_LIVE_SEC)
+
+    # A line for a lock that is not a model slot. The caller owns the lock and asks at least every 30 seconds.
+    def may_go(self, key: str, run_id: str, task_id: str, score: int) -> bool:
+        """Take or keep a place in the line `key`. True when no other live request comes first."""
+        self._join_line(key, run_id, task_id, score)
+        return self._waiters_ahead(key, run_id, task_id, score) == 0
+
+    def leave(self, key: str, run_id: str, task_id: str) -> None:
+        try:
+            (self._line_dir(key) / self._ticket_name(run_id, task_id)).unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def _free_slots(self, key: str, cap: int) -> int:
         free = 0

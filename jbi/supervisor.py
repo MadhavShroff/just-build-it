@@ -38,6 +38,7 @@ from . import (
     ci_adapter as ci_mod,
     exhaustion as exhaustion_mod,
     guards,
+    fleet_priority,
     host_paths,
     metrics as metrics_mod,
     model_slots,
@@ -1898,6 +1899,7 @@ def _extract_shared_registry_oos_paths(
 
 STANDDOWN_WAIT = 20.0
 TICK = 1.0
+YIELD_MAX_S = 600.0                # a ready task leaves its paths free for a higher task of a peer run for this long
 MODEL_WAIT_LEASE_S = 3600.0        # a task that waits longer for a model releases its paths
 CLOSE_WAIT = 10.0                 # a window close is verified within this time, not assumed
 STAGE_STATUS = {"implement": "running", "merge": "queued"}
@@ -2095,6 +2097,10 @@ class Supervisor:
         self._task_cache = taskkey.WorkCache(self.run_dir, str(run_id or "run"))
         self._peer_monitor = peer_coordination.PeerFleetMonitor(self.run_dir.parent, self.run_dir, self.repo)
         self._peer_lease_logged: set[tuple[str, str, str]] = set()
+        self._priority = fleet_priority.Reader(self.run_dir.parent.parent)       # the user's order of all runs
+        self._landing_line = model_slots.ModelSlotPool(self.run_dir.parent.parent / "landing-line", caps_override={})
+        self._scores: dict[str, int] = {}                        # task -> its place in the order of work, high first
+        self._yielded: dict[str, tuple[float, float]] = {}       # task -> (seconds of yield, time of the last one)
         self._service_up_lock = threading.Lock()
         self._gate_retry_interval: float = 20.0
         self._gate_retry_backoffs: tuple[float, ...] = GATE_RETRY_BACKOFFS
@@ -2599,7 +2605,7 @@ class Supervisor:
                 return                      # `_agent_stage` reports a cascade with no healthy model
             acquired = self.model_slots.try_acquire_priority(
                 [(c.provider, c.model) for c in candidates], task_id=tid,
-                run_id=str((state.get("run") or {}).get("id") or ""), role=stage.role,
+                run_id=str((state.get("run") or {}).get("id") or ""), role=stage.role, score=self._score_of(tid),
             )
             if acquired is not None:
                 self._reserved_slots[tid] = (stage.name, candidates[acquired[0]], acquired[1])
@@ -4265,13 +4271,18 @@ class Supervisor:
         name = hashlib.sha256(self._peer_monitor.repo_id.encode()).hexdigest()[:12]
         handle = open(self.run_dir.parent / f".landing-turn-{name}.lock", "a+", encoding="utf-8")
         waited = False
+        line, place = getattr(self, "_landing_line", None) if wait else None, (name, self.run_dir.name, tid)
         while True:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                pass
+            # The order of work decides who lands next. Each task here is finished, so the merge part does not count.
+            if line is None or line.may_go(*place, getattr(self, "_scores", {}).get(tid, 0) % waves.MERGE_FIRST):
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    pass
             if not wait or self._stopping or self.store.read(f"/plan/tasks/{tid}/status") == "paused":
+                if line is not None:
+                    line.leave(*place)
                 handle.close()
                 return not wait
             if not waited:
@@ -4281,6 +4292,8 @@ class Supervisor:
                                f"lands a change of {paths[0]} first", task=tid)
                 self._release_services_for_wait(tid)
             self.store.wait(self.store.seq, self.sibling_lease_poll_interval)
+        if line is not None:
+            line.leave(*place)
         handle.seek(0)
         handle.truncate()
         handle.write(tid)
@@ -4383,7 +4396,53 @@ class Supervisor:
         return (self._is_task_interrupted_by_pause(tid)
                 or bool(tid) and self.store.read(f"/plan/tasks/{tid}/status") == "paused")
 
+    def _score_of(self, tid: str) -> int:
+        """The place of `tid` in the order of work of all runs. Each scheduler pass computes it again."""
+        return getattr(self, "_scores", {}).get(tid, 0)
+
+    def _priority_entries(self, plan: dict) -> list[fleet_priority.Entry]:
+        """Read the user's order. The entry of an ended task of this run goes away."""
+        reader = getattr(self, "_priority", None)
+        entries = reader.entries(lambda text: self.store.log("order", text)) if reader is not None else []
+        ended = {(e.run, e.task) for e in entries if e.run == self.run_dir.name
+                 and (plan["tasks"].get(e.task) or {}).get("status") in ("merged", "skipped")}
+        fault = fleet_priority.drop_ended(reader.path.parent, ended) if ended else ""
+        if fault and fault != self.__dict__.get("_priority_fault"):
+            self.store.log("order", fault)
+        self._priority_fault = fault
+        return entries
+
+    def _order_of_work(self, state: dict, plan: dict, peer_snap: peer_coordination.PeerSnapshot,
+                       fleet_leases: list[dict]) -> list[peer_coordination.StartClaim]:
+        """Give each open task of this run its score, and return the tasks of all runs that others leave a file to."""
+        name, additive, lease = self.run_dir.name, self._additive_paths(), peer_coordination.PeerLease
+        runs = [peer_coordination.run_view(name, {**state, "plan": plan}), *peer_snap.runs]
+        leases = [*peer_snap.active_leases,
+                  *(lease(name, t, tuple((plan["tasks"].get(t) or {}).get("owns") or ()))
+                    for t, thread in list(self._running.items()) if thread.is_alive() and t not in self._waiting_for_lease),
+                  *(lease(name, str(row.get("task_id") or ""), tuple(row.get("owns") or ())) for row in fleet_leases
+                    if row.get("released_at") is None)]
+        scores, _ranks, _marks = peer_coordination.work_order(
+            runs, peer_snap.merged_in, leases, self._priority_entries(plan), additive=additive,
+            more_paths={(name, tid): tuple(paths) for tid, paths in list(self._lease_waits.items())})
+        self._scores = {tid: score for (run, tid), score in scores.items() if run == name}
+        return peer_coordination.start_claims(runs, scores, leases, additive=additive) if peer_snap.runs else []
+
+    def _may_yield(self, tid: str) -> bool:
+        """Count the time that `tid` yields. False after YIELD_MAX_S: a peer that never starts blocks nobody.
+
+        One wait of `tid` for its start has one total, and only `_take_lease` clears it."""
+        now_s = time.monotonic()
+        spent, last = self._yielded.get(tid, (0.0, now_s))
+        spent += min(now_s - last, 60.0)            # a longer gap was mostly another wait
+        self._yielded[tid] = (spent, now_s)
+        return spent < YIELD_MAX_S
+
     def _admit(self) -> None:
+        if self._stopping == "finish" and not self._operator_paused:
+            with self._lock:                        # no task starts, but the order for slots and merges must change
+                state = self.store.snapshot()[1]
+                self._order_of_work(state, state["plan"], self._peer_monitor.snapshot(), self.tracking.fleet()["leases"])
         if self._stopping or self._operator_paused:
             return
         with self._lock:
@@ -4460,7 +4519,9 @@ class Supervisor:
             ready_candidates = waves.prioritize_ready(
                 plan, ready_ids, config=config, lease_waiters=lease_waiters
             )
-            candidates = list(dict.fromkeys([*awaiting_candidates, *ready_candidates]))
+            claims = self._order_of_work(state, plan, peer_snap, fleet_leases)
+            # The score decides. For equal scores the order above stays: a review first, then the ready tasks.
+            candidates = sorted(dict.fromkeys([*awaiting_candidates, *ready_candidates]), key=lambda t: -self._score_of(t))
             for tid in ready_ids:
                 if tid not in candidates:
                     waits[tid] = "an earlier wave is not finished"
@@ -4521,6 +4582,12 @@ class Supervisor:
                             )
                         waits[tid] = f"{lease.run_name}:{lease.task_id} holds {held}"
                         continue
+                ahead = None if merge_only else peer_coordination.yields_to(
+                    claims, task_doc.get("owns") or [], self._score_of(tid), additive=additive, not_run=self.run_dir.name)
+                if ahead is not None and self._may_yield(tid):
+                    waits[tid] = (f"{peer_coordination.YIELD_REASON}{ahead[1]} to {ahead[0].run_name}:{ahead[0].task_id}, "
+                                  "which goes first")
+                    continue
                 if not merge_only and not is_awaiting_review:
                     level_cand, _ = rigor.effective(task_doc, config)
                     nxt_cand = rigor.next_stage(level_cand, task_doc.get("resume_after"))
@@ -6645,6 +6712,7 @@ class Supervisor:
                 task_id=tid,
                 run_id=run_id,
                 role="implement",
+                score=self._score_of(tid),
             )
             if acquired is not None:
                 idx, lease = acquired
@@ -6711,6 +6779,7 @@ class Supervisor:
                 task_id=tid,
                 run_id=run_id,
                 role=role,
+                score=self._score_of(tid),
             )
             if acquired is not None:
                 idx, lease = acquired
@@ -6742,7 +6811,7 @@ class Supervisor:
         elif forced_choice is not None:
             slot_lease = self.model_slots.try_acquire(
                 forced_choice.provider, forced_choice.model, task_id=tid, run_id=run_id,
-                role=stage.role,
+                role=stage.role, score=self._score_of(tid),
             )
             if slot_lease is not None:
                 choice = forced_choice
@@ -7339,6 +7408,7 @@ class Supervisor:
                                    f"took {hit[2]!r} first", task=tid)
                     return False
             self._task_lease(tid, worktree)
+            self.__dict__.setdefault("_yielded", {}).pop(tid, None)
             if task.get("status") == "ready":
                 self._task_update(tid, status="running")
         return True
