@@ -178,4 +178,4 @@ def test_reviews_and_implementation_of_one_model_have_separate_slots(tmp_path) -
 
 def test_opus_implements_at_medium_effort_on_each_attempt() -> None:
     assert {rigor.effort_for("implement", attempts=n, model=LANE[1]) for n in (0, 2, 7)} == {"medium"}
-    assert rigor.effort_for("review", model=LANE[1]) == "high"
+    assert rigor.effort_for("review", model=LANE[1]) == "xhigh"
