@@ -1062,12 +1062,14 @@ _EXTENSIONLESS_FILENAMES = frozenset({
 
 
 def _file_exceeds_line_limit(worktree: Path, norm: str, max_lines: int) -> bool:
-    """True when `worktree / norm` is an existing regular file with more than `max_lines` lines."""
+    """True when `worktree / norm` is an existing regular file with more than `max_lines` lines.
+
+    The host reads no link and no file outside the worktree."""
     if max_lines <= 0:
         return False
     target = Path(worktree).resolve() / norm
     try:
-        if target.is_symlink() or not target.is_file():
+        if target.is_symlink() or not wt.inside(Path(worktree), target) or not target.is_file():
             return False
         lines = 0
         with target.open("rb") as fh:
@@ -2093,6 +2095,7 @@ class Supervisor:
     _briefed: dict[str, dict] = {}              # session id -> the operator fields that its brief holds
     _gate_paused: set[str] | frozenset = frozenset()    # tasks whose start a new status refused
     _keyed: dict[str, dict] = {}                # task -> the cache key of its implement stage, and what the key describes
+    _stage_slots: dict[tuple[str, str], model_slots.ModelSlotLease] = {}     # (task, stage) -> the slot that the stage holds
     _model_wait_from: dict[str, float] = {}     # task -> when this process first saw it wait for a model
 
     def __init__(self, store: Store, hooks: Hooks, run_dir: Path, repo: Path | None = None, *,
@@ -2136,6 +2139,7 @@ class Supervisor:
         self._persisted_cooldowns_sig: str = ""
         self.model_slots = model_slots.ModelSlotPool()
         self._reserved_slots: dict[str, tuple[str, models.Choice, model_slots.ModelSlotLease]] = {}
+        self._stage_slots = {}
         raw_pool = store.read("/config/provider_pool") or []
         self.provider_pool = models.ProviderPool(
             (item.get("provider"), item.get("model"))
@@ -6980,6 +6984,7 @@ class Supervisor:
             )
         if slot_lease is None:
             return False, self._refuse_start(tid), None
+        self._stage_slots[tid, stage.name] = slot_lease
         try:
             extra_kw = (
                 {"prior_review_findings": prior_review_findings}
@@ -7008,7 +7013,13 @@ class Supervisor:
                 self.store.log("task", f"{tid}: {stage.name} {detail[:300]}; no attempt counted", task=tid)
             return ok, detail, model
         finally:
-            slot_lease.release()
+            self._end_model_use(tid, stage.name)
+
+    def _end_model_use(self, tid: str, stage_name: str) -> None:
+        """Give the model slot of this stage back. No session of the stage runs after this call."""
+        lease = self._stage_slots.pop((tid, stage_name), None)
+        if lease is not None:
+            lease.release()
 
     def _threat_model(self, stage: rigor.Stage, worktree: Path, base_branch: str) -> str | None:
         """The threat model for a review of the code. It comes from the base branch, so a task cannot edit
@@ -7215,6 +7226,8 @@ class Supervisor:
                         ckpt_path.unlink(missing_ok=True)
             else:
                 if check_syntax:
+                    # The lint can take 90 s and needs no model, so another task gets the slot now.
+                    self._end_model_use(tid, stage.name)
                     dirty_for_fix = wt.dirty_paths(worktree)
                     fixed_files = guards.autofix_worktree_edits(
                         worktree,

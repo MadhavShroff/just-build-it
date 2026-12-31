@@ -164,7 +164,7 @@ _SUBPACKAGE_HELPER_DIRS: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 def _load_matching_exemplars(root: Path, owns: list[str], *, limit: int = 3) -> list[str]:
     cfg = root / ".jbi" / "exemplars.json"
-    if not cfg.is_file():
+    if not cfg.is_file() or not wt.inside(root, cfg):
         return []
     try:
         raw = json.loads(cfg.read_text(encoding="utf-8"))
@@ -182,7 +182,7 @@ def _load_matching_exemplars(root: Path, owns: list[str], *, limit: int = 3) -> 
         for rel in paths:
             if not isinstance(rel, str) or not rel.strip():
                 continue
-            if (root / rel).is_file() and rel not in matched:
+            if rel not in matched and wt.inside(root, root / rel) and (root / rel).is_file():
                 matched.append(rel)
                 if len(matched) >= limit:
                     return matched
@@ -216,10 +216,10 @@ def discover_shared_helpers(repo: Path | None,
 
     for rel_dir in dirs:
         base = root / rel_dir
-        if not base.is_dir():
+        if not wt.inside(root, base) or not base.is_dir():        # an agent can replace a folder with a link
             continue
         for path in sorted(base.rglob("*")):
-            if not path.is_file():
+            if not wt.inside(root, path) or not path.is_file():
                 continue
             if any(part.startswith(".") or part == "node_modules" or part == "__pycache__" for part in path.parts):
                 continue
