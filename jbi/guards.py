@@ -176,14 +176,7 @@ def _balanced_delimiters(text: str) -> str | None:
     return None
 
 
-def _inside(worktree: Path, path: Path) -> bool:
-    """True when `path` stays in `worktree` after each link, also a link of a parent directory.
-
-    A finding can quote a line of a file, so JBI reads no file of the host through a link of an agent."""
-    try:
-        return path.resolve().is_relative_to(worktree.resolve())
-    except (OSError, RuntimeError):
-        return False
+_inside = wt.inside
 
 
 def check_syntax(path: Path) -> str | None:
@@ -212,7 +205,8 @@ def check_syntax(path: Path) -> str | None:
     if suffix in (".js", ".mjs", ".cjs"):
         node = shutil.which("node")
         if node:
-            proc = subprocess.run([node, "--check", str(path)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            proc = subprocess.run([node, "--check", str(path)], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                                  env=wt.host_tool_env())
             if proc.returncode != 0:
                 first = (proc.stderr or proc.stdout).strip().splitlines()[:3]
                 return f"{path.name}: JS syntax error: {' | '.join(first)}"
@@ -790,6 +784,7 @@ def check_file_quality_block(
 
 
 _AUTOFIX_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".json"})
+ESLINT_TIMEOUT = 90          # the backend lint needs 28 s on an idle machine (2026-12-31)
 _ESLINT_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx"})
 _SOURCE_CODE_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".rs"})
 
@@ -854,6 +849,38 @@ def _find_autofix_bin(
     return None
 
 
+def _run_fixer(argv: list[str], wt_root: Path, pkg_dir: Path, rels: list[str], *, timeout: int, env: dict[str, str],
+               finished: tuple[int, ...], log: Callable[[str], None]) -> bool:
+    """Run one tool that writes to `rels`. False when it did not finish: `log` then gets one line without tool output."""
+    name = Path(argv[0]).name
+    # The last step before the start of the tool. Put no other work between this check and the call.
+    safe = [str((wt_root / r).relative_to(pkg_dir)) for r in rels if _inside(wt_root, wt_root / r)]
+    if not safe or not _inside(wt_root, pkg_dir):
+        return True
+    try:
+        code = subprocess.run([*argv, *safe], cwd=str(pkg_dir), capture_output=True, stdin=subprocess.DEVNULL,
+                              timeout=timeout, env=env, check=False).returncode
+    except subprocess.TimeoutExpired:
+        log(f"host autofix: {name} passed its limit of {timeout} s on {len(safe)} file(s); the task continues without it")
+        return False
+    except OSError as error:
+        log(f"host autofix: {name} did not start ({type(error).__name__}); the task continues without it")
+        return False
+    if code not in finished:
+        log(f"host autofix: {name} stopped with exit {code} on {len(safe)} file(s); the task continues without it")
+    return code in finished
+
+
+def _put_back(wt_root: Path, texts: dict[str, bytes]) -> None:
+    for rel, data in texts.items():
+        target = wt_root / rel
+        try:
+            if _inside(wt_root, target) and target.read_bytes() != data:
+                target.write_bytes(data)
+        except OSError:
+            pass
+
+
 def autofix_worktree_edits(
     worktree: Path,
     dirty_paths: Iterable[str],
@@ -861,13 +888,16 @@ def autofix_worktree_edits(
     *,
     reads: Iterable[str] = (),
     timeout: int = 30,
+    eslint_timeout: int = ESLINT_TIMEOUT,
     source_root: Path | None = None,
+    log: Callable[[str], None] = lambda _line: None,
 ) -> list[str]:
     """Run local `eslint --fix` and `prettier --write` on owned dirty JS/TS/JSON files.
 
     Strictly scoped to owned dirty `.ts`/`.tsx`/`.js`/`.jsx`/`.json` regular non-protected
     files that are not declared read-only in `reads`. Fail-safe and non-blocking when a
-    binary is absent, times out, or exits non-zero.
+    binary is absent, times out, or exits non-zero. `log` gets one line for a tool that did not finish.
+    Each path is checked again immediately before each tool: a folder can become a link at any time.
     Returns sorted repository-relative paths whose contents changed.
     """
     wt_root = Path(worktree).resolve()
@@ -893,7 +923,7 @@ def autofix_worktree_edits(
         if reads_list and is_read_only_path(rel, owns_list, reads_list):
             continue
         target = wt_root / rel
-        if not target.is_file() or target.is_symlink():
+        if not target.is_file() or target.is_symlink() or not _inside(wt_root, target):
             continue
         if target.suffix.lower() not in _AUTOFIX_SUFFIXES:
             continue
@@ -914,6 +944,8 @@ def autofix_worktree_edits(
         valid_json_before: dict[str, bool] = {}
         for rel in rels:
             target = wt_root / rel
+            if not _inside(wt_root, target):
+                continue
             try:
                 data = target.read_bytes()
             except OSError:
@@ -934,40 +966,18 @@ def autofix_worktree_edits(
         prettier_bin = _find_autofix_bin(wt_root, pkg_dir, "prettier", source_root=source_root)
 
         eslint_rels = [r for r in active_rels if (wt_root / r).suffix.lower() in _ESLINT_SUFFIXES]
-        if eslint_bin and eslint_rels:
-            rel_args = [str((wt_root / r).relative_to(pkg_dir)) for r in eslint_rels]
-            try:
-                subprocess.run(
-                    [eslint_bin, "--fix", *rel_args],
-                    cwd=str(pkg_dir),
-                    capture_output=True,
-                    text=True,
-                    stdin=subprocess.DEVNULL,
-                    timeout=timeout,
-                    env=wt._host_env(),
-                    check=False,
-                )
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-
+        # An abort or a timeout can leave a part of a file, so the text from before the lint comes back.
+        if eslint_bin and not _run_fixer([eslint_bin, "--fix"], wt_root, pkg_dir, eslint_rels, timeout=eslint_timeout,
+                                         env=wt.host_tool_env(), finished=(0, 1), log=log):
+            _put_back(wt_root, {r: before_bytes[r] for r in eslint_rels})
         if prettier_bin:
-            rel_args = [str((wt_root / r).relative_to(pkg_dir)) for r in active_rels]
-            try:
-                subprocess.run(
-                    [prettier_bin, "--write", *rel_args],
-                    cwd=str(pkg_dir),
-                    capture_output=True,
-                    text=True,
-                    stdin=subprocess.DEVNULL,
-                    timeout=timeout,
-                    env=wt._host_env(),
-                    check=False,
-                )
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+            _run_fixer([prettier_bin, "--write"], wt_root, pkg_dir, active_rels, timeout=timeout,
+                       env=wt._host_env(), finished=(0, 1, 2), log=log)
 
         for rel in active_rels:
             target = wt_root / rel
+            if not _inside(wt_root, target):
+                continue
             try:
                 after = target.read_bytes()
             except OSError:
@@ -982,10 +992,7 @@ def autofix_worktree_edits(
                 except Exception:
                     broken = True
             if broken:
-                try:
-                    target.write_bytes(before_bytes[rel])
-                except OSError:
-                    pass
+                _put_back(wt_root, {rel: before_bytes[rel]})
                 continue
             modified.append(rel)
 
@@ -1020,7 +1027,7 @@ def undo_reformatting(worktree: Path, base_ref: str, owns: Iterable[str] = (), *
         added, rel = line.split("\t")[0], line.split("\t")[-1]
         path = root / rel
         if (not added.isdigit() or int(added) <= 40 or path.suffix.lower() not in {".ts", ".tsx"}
-                or is_protected(rel) or path.is_symlink() or not path.is_file()
+                or is_protected(rel) or path.is_symlink() or not path.is_file() or not _inside(root, path)
                 or (owns_list and not wt.path_owned(rel, owns_list))
                 or (reads_list and is_read_only_path(rel, owns_list, reads_list))):
             continue
@@ -1045,7 +1052,7 @@ def undo_reformatting(worktree: Path, base_ref: str, owns: Iterable[str] = (), *
                                     capture_output=True, text=True, check=False).stdout
         before = len(new.splitlines()) - len(old.splitlines())
         if (merged and merged != new and len(merged.splitlines()) - len(old.splitlines()) < before
-                and _format_text(prettier, pkg, path, merged) == new_fmt):
+                and _format_text(prettier, pkg, path, merged) == new_fmt and _inside(root, path)):
             path.write_text(merged, encoding="utf-8")
             done.append(rel)
     return done
