@@ -241,6 +241,15 @@ class NearStage(RunFixture):
         self.assertIn("without a proof", detail)
         self.assertEqual(sup._near_passes, set())
 
+    def test_a_run_that_was_killed_after_a_red_of_the_base_is_not_complete(self):
+        sup, tree = self.start({"changed": "green 2\n", "second": "green 2\n"})
+        killed = (137, "FAIL unit src/changed.spec.ts\nKilled")
+        with mock.patch.object(rt, "_run_near", side_effect=lambda *a, **k: killed):
+            ok, detail, _ = self.accept(sup, tree)
+        self.assertTrue(ok, detail)
+        self.assertIn("not complete: 1 of 2 suites ran", detail)
+        self.assertEqual(sup._near_passes, set())
+
     def test_a_base_check_without_a_result_never_blocks(self):
         sup, tree = self.start({"changed": "green 2\n"})
         fail = (1, "FAIL unit src/changed.spec.ts\nTest Suites: 1 failed\n")
@@ -322,7 +331,10 @@ class NearStage(RunFixture):
         with open(rt.LOCK_FILE.with_suffix(".near"), "w") as other:
             fcntl.flock(other, fcntl.LOCK_EX)
             threading.Timer(1.0, lambda: sup._task_update("a", status="paused")).start()
+            end = threading.Timer(10.0, lambda: fcntl.flock(other, fcntl.LOCK_UN))      # a wait without an end fails here
+            end.start()
             ok, detail, _ = self.accept(sup, tree)
+            end.cancel()
         self.assertFalse(ok)
         self.assertIn("a", sup._gate_paused)            # `_run_task_body` then counts no attempt
         self.assertNotIn("near tests failed", detail)
@@ -376,6 +388,19 @@ class NearStage(RunFixture):
         with self.runs() as seen:
             self.assertFalse(self.accept(sup, tree)[0])
         self.assertEqual(seen, [])
+
+    def test_a_red_acceptance_after_a_refreshed_pin_runs_no_near_suite(self):
+        sup, tree = self.start({"changed": "red\n"})
+        sup._run_acceptance_command = mock.Mock(side_effect=[(True, "exit 0"), (False, "exit 1\nred after the pin")])
+
+        def refresh(*_a):
+            if sup._run_acceptance_command.call_count == 1:
+                (tree / "pin").write_text("new")
+                wt.commit_all(tree, "pin")
+            return True, []
+        with self.runs() as seen, mock.patch.object(sup, "_run_registry_tests", refresh):
+            ok, detail, _ = self.accept(sup, tree)
+        self.assertEqual((ok, detail, seen), (False, "exit 1\nred after the pin", []))
 
 
 def test_a_lease_takes_only_a_warm_container_and_asks_gate_for_nothing(tmp_path) -> None:

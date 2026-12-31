@@ -1404,7 +1404,7 @@ class ServiceManager:
                 return None
             for name in names:
                 spec = config.services.get(name)
-                if spec is None or not _is_poolable(spec) or name in lease.running:
+                if spec is None or name in lease.running:
                     continue
                 pooled = self._checkout_pooled(lease, spec)
                 if pooled is not None:
