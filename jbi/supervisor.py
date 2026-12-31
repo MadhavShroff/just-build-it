@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import fnmatch
+import functools
 import hashlib
 import json
 import math
@@ -5217,6 +5218,10 @@ class Supervisor:
                 if self._halted(tid):
                     self._task_update(tid, resume_after=stage_name)
                     return
+                broken = "" if synced else _host_fault_of(sync_findings)
+                if broken:
+                    self._defer_infra_fault(tid, stage_name, "sync", str(_infra_fault("merge", broken)), broken)
+                    return
                 if not synced:
                     findings = [*sync_findings, *[f for f in findings if f not in sync_findings]][:100]
                     stage_name = None
@@ -6216,9 +6221,9 @@ class Supervisor:
             result = None
             while result is None:
                 command = self._fresh(task)["acceptance"]
-                acc_argv = acceptance_argv(command, worktree, services_dir=services_dir,
-                                           home_allow=(self.services_config.home_allow
-                                                       if self.services_config else None))
+                fence = functools.partial(acceptance_argv, workdir=worktree, services_dir=services_dir,
+                                          home_allow=self.services_config.home_allow if self.services_config else None)
+                acc_argv = fence(command)
                 with heavy.slot(command, stopped=lambda: bool(self._stopping)) as ready:
                     if not ready:
                         return False, "exit 1\nthe run stopped before acceptance started"
@@ -6227,6 +6232,9 @@ class Supervisor:
                     if self._fresh(task)["acceptance"] == command:      # else it changed during the wait
                         result = run_command(acc_argv, cwd=worktree, env=agents.child_env(None, extra=extra),
                                              timeout=acc_timeout, parent_pid=self.parent_pid, groups=self.groups)
+                        tool_fence.require_start(result, lambda: run_command(
+                            fence("exit 0"), cwd=worktree, env=agents.child_env(None, extra=extra), timeout=60,
+                            parent_pid=self.parent_pid, groups=self.groups))
             problems: list[str] = []
             if names and result.returncode != 0:
                 said = self.services.problem_lines(tid)
@@ -6237,6 +6245,8 @@ class Supervisor:
                 if killed:
                     return False, (f"exit {result.returncode}\n{SERVICE_MEMORY_KILL}: {', '.join(killed)}\n"
                                    f"{_acceptance_output(result.output)}")
+        except SandboxError as error:
+            return False, f"{HOST_CHECK_FAULT}{error}"
         finally:
             if lease is not None:
                 lease.in_use = False
@@ -8903,6 +8913,9 @@ class Supervisor:
                         f"{tid}: conflict merge finalized at {(new_head or '')[:10]} but acceptance failed",
                         task=tid,
                     )
+                    if acc_detail.startswith(HOST_CHECK_FAULT):
+                        self._task_update(tid, acceptance_owed=True)
+                        return False, [acc_detail]
                     said = _summarize_findings(turn_detail or "") if solved else []
                     return False, [*said, *_summarize_findings(acc_detail)][:100]
             self.store.log(
@@ -9507,17 +9520,25 @@ class Supervisor:
                         self._merge_failed(job, sync_findings)
                         return False
                     pre_ok, pre_findings = self._run_host_pre_merge_checks(tid, worktree, merge_base)
+                    # A fault of the host ends this try, and the next try sees no new head. So the task keeps the debt.
+                    owed = bool((self.store.read(f"/plan/tasks/{tid}") or {}).get("acceptance_owed"))
+                    if not owed and _host_fault_of(pre_findings) and wt.head(worktree, "HEAD") != head_before:
+                        self._task_update(tid, acceptance_owed=True)
                     if not pre_ok:
                         self._merge_failed(job, pre_findings)
                         return False
                     head_after = wt.head(worktree, "HEAD")
-                    if head_after and head_after != head_before:
+                    if head_after and (owed or head_after != head_before):
                         task_for_acc = self.store.read(f"/plan/tasks/{tid}") or {}
                         if str(task_for_acc.get("acceptance") or "").strip():
                             acc_ok, acc_detail = self._run_acceptance_command(task_for_acc, worktree)
                             if not acc_ok:
+                                if acc_detail.startswith(HOST_CHECK_FAULT):
+                                    self._task_update(tid, acceptance_owed=True)
                                 self._merge_failed(job, _summarize_findings(acc_detail))
                                 return False
+                        if owed:
+                            self._task_update(tid, acceptance_owed=None)
                     with self._handover_lock:
                         task = self.store.read(f"/plan/tasks/{tid}")
                         expected_head = wt.head(worktree, "HEAD") or task.get("commit")

@@ -108,6 +108,94 @@ class NoFence(RunFixture):
         self.assertIsNone(supervisor._infra_fault("acceptance", "exit 1\n" + WHY), "a test printed the words")
         self.assertIsNone(supervisor._infra_fault("implement", WHY), "an agent wrote the words")
 
+    def test_the_acceptance_command_waits_for_the_fence(self):
+        real, away = sandbox.shutil.which, lambda n, **k: None if n == "bwrap" else real(n, **k)
+        for name in ("broken", "missing"):
+            with self.subTest(name):
+                fence = self.start({"x.txt": "a\n"}) if name == "broken" else mock.patch.object(sandbox.shutil, "which", away)
+                self.sup._task_update("a", acceptance="true", status="ready", resume_after="implement", infra_faults=None)
+                seen, run = [], self.sup._run_stage
+                with fence, mock.patch.object(self.sup, "_run_stage", lambda t, stage, *a: seen.append(stage.name) or run(t, stage, *a)):
+                    self.sup._run_task("a")
+                doc = self.doc()
+                self.assertEqual((seen, doc["status"], int(doc.get("attempts") or 0), doc["infra_faults"], doc["resume_after"]),
+                                 (["acceptance"], "ready", 0, 1, "implement"))
+                self.assertEqual(doc["infra_history"][-1]["fault"], FAULT)
+
+    def test_an_acceptance_that_prints_the_words_of_the_fence_is_red(self):
+        self.start({"x.txt": "a\n"})
+        self.sup._task_update("a", acceptance="echo 'bwrap: no user namespace'; exit 1")
+        ok, detail = self.sup._run_acceptance_command(self.doc(), self.tree)
+        self.assertEqual((ok, detail.splitlines()[0]), (False, "exit 1"))
+
+    def moved_base(self):
+        """The first sync of the merge step brings a commit. Returns the heads that acceptance tested, and the CI adapter."""
+        moved, tested, syncs = [], [], []
+
+        def sync(tid, tree, base):
+            syncs.append(tid)
+            if len(syncs) == 2:                         # the task loop makes the sync before it
+                write(tree, {"base.txt": "b\n"})
+                moved.append(wt.commit_all(tree, "sync"))
+            return True, []
+        self.sup._sync_with_origin_base = sync
+        self.sup._task_update("a", acceptance="true")
+        self.sup._run_acceptance_command = lambda t, tree: tested.append(wt.head(tree, "HEAD")) or self.answers.pop(0)
+        self.sup._merge_retry_backoffs = ()
+        self.sup.ci_adapter = mock.Mock()
+        self.sup.ci_adapter.handover.side_effect = RuntimeError("the test ends here")
+        return moved, tested, self.sup.ci_adapter.handover
+
+    def test_a_head_that_the_sync_moved_is_tested_after_the_wait(self):
+        fence = self.start({f"{BACKEND}/src/a.ts": "a\n", f"{BACKEND}/scripts/e01-census.mjs": "\n"})
+        self.answers = [(False, WHY), (True, "exit 0")]
+        moved, tested, handover = self.moved_base()
+        with fence:
+            self.merge()                                # the pre-merge checks do not run
+        self.assertEqual((tested, handover.called, self.doc()["infra_faults"]), ([], False, 1))
+        self.merge()                                    # now the fence of acceptance does not start
+        self.assertEqual((tested, handover.called, self.doc()["infra_faults"]), (moved, False, 2))
+        self.merge()
+        self.assertEqual((tested, handover.called), (moved * 2, True))
+        self.assertFalse(self.doc().get("acceptance_owed"))
+
+    def test_an_acceptance_fault_after_the_sync_keeps_the_debt(self):
+        self.start({"x.txt": "a\n"})
+        self.answers = [(False, WHY), (True, "exit 0")]
+        moved, tested, handover = self.moved_base()
+        self.merge()
+        self.assertEqual((tested, handover.called), (moved, False))
+        self.merge()
+        self.assertEqual((tested, handover.called), (moved * 2, True))
+
+    def test_a_solved_conflict_keeps_its_merge_and_the_debt(self):
+        fence = self.start({"x.txt": "ours\n"})
+        write(self.repo, {"x.txt": "theirs\n"})
+        theirs = wt.commit_all(self.repo, "theirs")
+        self.sup._task_update("a", acceptance="true")
+        self.sup._task_lease("a", self.tree)
+        self.sup._agent_stage = lambda *a, **k: write(self.tree, {"x.txt": "both\n"}) or (True, "", "m")
+        wt.start_merge_no_commit(self.tree, theirs)
+        with fence:
+            ok, notes = self.sup._run_conflict_resolver_subagent("a", self.tree, ["x.txt"], theirs, "merge_conflict")
+        self.assertEqual((ok, len(notes), notes[0].startswith(WHY)), (False, 1, True), notes)
+        self.assertEqual(wt.git(self.tree, "show", "HEAD:x.txt").strip(), "both")
+        self.assertTrue(self.doc()["acceptance_owed"])
+
+    def test_only_a_red_result_with_the_words_of_bwrap_asks_for_a_probe(self):
+        probe = mock.Mock(return_value=shim.CompletedResult(1, "bwrap: no"))
+        for code, text in ((0, "bwrap: x"), (1, "red"), (1, "red\nbwrap: x")):
+            tool_fence.require_start(shim.CompletedResult(code, text), probe)
+        probe.assert_not_called()
+        with self.assertRaises(tool_fence.FenceError):
+            tool_fence.require_start(shim.CompletedResult(1, "bwrap: x"), probe)
+
+    def test_a_sync_with_a_host_fault_waits_and_starts_no_model(self):
+        self.start({"x.txt": "a\n"})
+        self.sup._sync_with_origin_base = lambda *a: (False, [WHY])
+        self.assertEqual(self.merge(), [])
+        self.assert_deferred()
+
     def test_a_diagnosis_waits_for_the_registry_tests(self):
         fence = self.start({f"{BACKEND}/t.sh": "exit 0\n"})
         self.registry()

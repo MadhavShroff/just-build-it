@@ -49,6 +49,15 @@ def shell(command: str, tree: Path, home_allow: Iterable[str] | None = None) -> 
     return sandbox.acceptance_argv(alive + command, Path(tree), home_allow=home_allow, lock_git_file=True)
 
 
+def require_start(result, probe) -> None:
+    """Raise `FenceError` when `result` is red because bwrap did not start. A command can print the text of bwrap
+    too, so `probe` runs an empty command in the same fence, and only its result decides."""
+    if result.returncode and result.output.startswith("bwrap: "):
+        empty = probe()
+        if empty.returncode:
+            raise FenceError(f"the fence did not start: {empty.output.strip()[:300]}")
+
+
 def run(argv: list[str], worktree: Path, *, cwd: Path, env: Mapping[str, str], timeout: float,
         source_root: Path | str | None = None, places: Iterable[str] = (), text: bool = True,
         stdin: str | None = None, new_objects: bool = False) -> subprocess.CompletedProcess:

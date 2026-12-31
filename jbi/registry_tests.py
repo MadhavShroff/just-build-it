@@ -123,11 +123,8 @@ def run_fenced(root: Path, group: Group, tests: Iterable[str], *, prefix: str = 
     with _host_slot(tests):
         result = run_command(acceptance_argv(command, root), cwd=root, env=agents.child_env(None),
                              timeout=group.timeout_sec, **kw)
-        if result.returncode and result.output.startswith("bwrap: "):
-            # A test can print this text too, so an empty command decides.
-            probe = run_command(acceptance_argv("exit 0", root), cwd=root, env=agents.child_env(None), timeout=60, **kw)
-            if probe.returncode:
-                raise tool_fence.FenceError(f"the fence did not start: {probe.output.strip()[:300]}")
+        tool_fence.require_start(result, lambda: run_command(
+            acceptance_argv("exit 0", root), cwd=root, env=agents.child_env(None), timeout=60, **kw))
     return result.returncode, result.output
 
 
