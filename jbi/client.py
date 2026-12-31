@@ -35,6 +35,8 @@ class Control:
     @classmethod
     def load(cls, path: Path) -> "Control":
         data = json.loads(Path(path).read_text())
+        if not isinstance(data, dict):
+            raise ValueError(f"{path} is damaged")
         return cls(data["url"], data["token"], data["run_id"], data["pid"])
 
     def save(self, path: Path) -> None:

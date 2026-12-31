@@ -142,7 +142,7 @@ def _run_is_live(run_dir: Path) -> bool:
     try:
         doc = json.loads(ctrl.read_text(encoding="utf-8"))
         pid = int(doc.get("pid") or 0)
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, AttributeError):
         return False
     return _pid_alive(pid)
 

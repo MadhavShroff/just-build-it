@@ -436,13 +436,12 @@ def prepare_resume(store: Store, *, offline: bool = False) -> list[str]:
     from .store import Changes
 
     not_ours = resume_mod.why_not_ours(Path(store.path).parent)
-    if not_ours:                    # a copy or a live run: end nothing, delete nothing, keep the recorded job ids
-        store.log("run", f"no cleanup of an earlier process: {not_ours}")
-    else:
-        _reclaim_orphans_on_resume(store, resume_mod)
-        from . import worktrees as worktrees_mod
-        for tree in worktrees_mod.clear_dead_locks(Path(store.path).parent / "worktrees"):
-            store.log("git", f"{tree}: removed the index lock that a stopped git command left", task=tree)
+    if not_ours:                    # a copy or a live run: end nothing, delete nothing, change no state
+        raise SystemExit(f"jbi: {not_ours}.")
+    _reclaim_orphans_on_resume(store, resume_mod)
+    from . import worktrees as worktrees_mod
+    for tree in worktrees_mod.clear_dead_locks(Path(store.path).parent / "worktrees"):
+        store.log("git", f"{tree}: removed the index lock that a stopped git command left", task=tree)
     cascade = store.read("/config/provider_cascade")
     if isinstance(cascade, list) and cascade:
         _enable_cascade_accounts(store, cascade, offline=offline)
@@ -600,6 +599,8 @@ def _reclaim_orphans_on_resume(store: Store, resume_mod) -> None:
             target_repo=Path(target) if target else None,
             gate_ids=list(gate_ids) if isinstance(gate_ids, list) else [],
         )
+        if report.refused:
+            return                  # the jobs still run: keep their ids
         resume_mod.write_resume_record(run_dir, report)
         if isinstance(gate_ids, list) and gate_ids:
             # A stopped id leaves the state; a reused id can never be stopped by a later resume.
