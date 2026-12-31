@@ -637,7 +637,8 @@ class Engine:
                  if "services" in payload else None)
         if "service_overrides" in payload:
             self._check_service_overrides(payload["service_overrides"])
-        with self._session_start_lock():
+        turn = getattr(self.runtime, "owns_turn", None) if "owns" in payload else None
+        with turn(payload["task"], payload["owns"]) if turn else contextlib.nullcontext(), self._session_start_lock():
             if "owns" in payload:
                 owns = list(payload["owns"])
                 if self.runtime and callable(getattr(self.runtime, "update_task_owns", None)):

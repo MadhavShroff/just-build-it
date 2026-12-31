@@ -56,6 +56,7 @@ from . import (
 )
 from .contracts import Hooks
 from .lanes import MergeJob
+from .protocol import ProtocolError
 from .shim import Groups, alive, process_start, run_command
 from .store import Changes, Store, now
 from .tracking import Tracking
@@ -2053,8 +2054,14 @@ class TaskChanged(Exception):
     """The operator changed the task after its brief was written and before its session started."""
 
 
+class TaskHalted(Exception):
+    """A pause, a skip, a merge or a request came during a wait, so the session does not start."""
+
+
 class Supervisor:
     _briefed: dict[str, dict] = {}              # session id -> the operator fields that its brief holds
+    _gate_paused: set[str] | frozenset = frozenset()    # tasks whose start a new status refused
+    _keyed: dict[str, dict] = {}                # task -> the cache key of its implement stage, and what the key describes
     _model_wait_from: dict[str, float] = {}     # task -> when this process first saw it wait for a model
 
     def __init__(self, store: Store, hooks: Hooks, run_dir: Path, repo: Path | None = None, *,
@@ -2161,7 +2168,7 @@ class Supervisor:
         self._folded_methodology: dict[str, bool] = {}
         self._shared_diff_cache: dict[tuple[str, str, str], str] = {}
         self._shared_diff_lock = threading.Lock()
-        self._briefed = {}
+        self._briefed, self._keyed = {}, {}
         self._conflict_resolver_attempts: dict[tuple[str, str], int] = {}
 
     _summarize_findings = staticmethod(_summarize_findings)
@@ -2658,7 +2665,8 @@ class Supervisor:
         share = max(2, 20 // max(1, len(rounds)))
         evidence = [f"Round {n}: {line}" for n, found in enumerate(rounds, 1) for line in found[:share]]
         _ok, detail, model = self._agent_stage(task, rigor.METHOD_REVIEW, worktree, evidence)
-        if self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid):
+        if (self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid)
+                or tid in self._gate_paused):
             self._task_update(tid, resume_after=resume_after)
             return None
         if not detail.strip() or _SESSION_FAULT_RE.search(detail):
@@ -2725,7 +2733,8 @@ class Supervisor:
         diag_findings = _diagnosis_findings(findings, task.get("open_review_findings"))
         _ok, detail, model = self._agent_stage(task, rigor.DIAGNOSIS, worktree,
                                                [f"Stop reason: {state.get('reason')}", *diag_findings])
-        if self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid):
+        if (self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid)
+                or tid in self._gate_paused):
             self._task_update(tid, resume_after=None)       # "due" stays, so the next start asks again
             return
         if not detail.strip() or _SESSION_FAULT_RE.search(detail):
@@ -3069,15 +3078,19 @@ class Supervisor:
                          provider: str = "") -> Path:
         dispatch = self._stage_dispatch(f"s-{task_id}-{role}-{attempt + 1}", task_id, cwd, model, brief,
                                         attempt=attempt, provider=provider)
-        task = self.store.read(f"/plan/tasks/{task_id}") or {}
-        lease = self._task_lease(task_id, cwd)
+        with self._lock:
+            task = self.store.read(f"/plan/tasks/{task_id}") or {}
+            owns = self._task_lease(task_id, cwd)["owns"]
+            briefed = self._briefed.get(f"s-{task_id}-{role}-{attempt + 1}")
+            if briefed not in (None, self._operator_fields(task_id)):       # the spec says what the brief says
+                task, owns = {**task, **briefed}, tracking_mod.normalize_owns(briefed.get("owns") or [])
         writes = role in ("implement", "bootstrap")    # a reviewer reads; four of them share one worktree
         raw_max_turns = int(rigor.task_timeouts(task)["max_turns"])
         max_turns = (raw_max_turns if role == "implement" else min(raw_max_turns, 16)) if raw_max_turns > 0 else 0
         is_local = str(model or "").startswith("anthropic-local-")
         eff_timeout = float(timeout_sec) if (timeout_sec is not None and float(timeout_sec) > 0) else 0.0
         spec = {"tracking": str(self.tracking.path), "workdir": str(cwd), "model": model,
-                "task_id": task_id, "role": role, "owns": lease["owns"] if writes else [],
+                "task_id": task_id, "role": role, "owns": owns if writes else [],
                 "check_sections": role != "bootstrap", "session_id": dispatch["session_id"],
                 "history_session_id": dispatch["history_session_id"],
                 "dispatch_id": dispatch["dispatch_id"], "continuation": dispatch["continuation"],
@@ -3145,8 +3158,14 @@ class Supervisor:
         argv = [sys.executable, "-m", "jbi.shim", f"{base}.spec.json"]
         session = Session(sid, task, role, Path(spec["status"]), None, None)
         with self._lock:            # `task.override` and `task.amend` write under this lock
-            if self._briefed.pop(sid, None) not in (None, self._operator_fields(task)):
+            briefed = self._briefed.pop(sid, None)
+            if briefed is not None and self._paused_before_agent(task):
+                raise TaskHalted(sid)
+            if briefed not in (None, self._operator_fields(task)):
                 raise TaskChanged(sid)
+            keyed = self._keyed.get(task)
+            if keyed and briefed not in (None, keyed["fields"]):
+                keyed.update(fields=briefed, key=self._taskkey(*keyed["args"]))     # the store equals the brief here
             self.sessions[sid] = session        # live from here: a later message waits for the agent in its inbox
         try:
             opened = self.tmux.open(self.window_name(task, provider), argv)
@@ -4413,8 +4432,16 @@ class Supervisor:
         """True when a task that waits for a model slot must stop: no agent runs, so the pause takes effect now.
 
         2026-12-27: C01-B3a and R02-B2a stayed in the wait after a pause and kept the paths of S04-B3b."""
-        return (self._is_task_interrupted_by_pause(tid)
-                or bool(tid) and self.store.read(f"/plan/tasks/{tid}/status") == "paused")
+        return self._is_task_interrupted_by_pause(tid) or bool(tid) and self._halted(tid)
+
+    def _halted(self, tid: str) -> bool:
+        """True when the record says that no work of `tid` may start."""
+        return self.store.read(f"/plan/tasks/{tid}/status") in ("paused", "skipped", "merged", "request")
+
+    def _refuse_start(self, tid: str) -> str:
+        """Mark a start that a new status refused. `_run_task_body` then returns with no failed attempt."""
+        self.__dict__.setdefault("_gate_paused", set()).add(tid)
+        return "not started: the task was stopped during a wait"
 
     def _score_of(self, tid: str) -> int:
         """The place of `tid` in the order of work of all runs. Each scheduler pass computes it again."""
@@ -4854,9 +4881,9 @@ class Supervisor:
                 now_task = self.store.read(f"/plan/tasks/{tid}") or {}
                 # Keep the review findings: the next attempt still needs them.
                 kept = [f for f in now_task.get("findings") or [] if not str(f).startswith("self-heal infra retry")]
-                if now_task.get("status") == "paused":      # a git error must not cancel a pause (2026-12-25: S03-F1a)
+                if self._halted(tid):       # a git error must not cancel a pause (2026-12-25: S03-F1a) or a skip
                     self._infra_retries.pop(tid, None)
-                    self.store.log("task", f"{tid} stays paused after an infra error: {note[:300]}", task=tid)
+                    self.store.log("task", f"{tid} stays {now_task.get('status')} after an infra error: {note[:300]}", task=tid)
                 elif retries <= 3:
                     self._task_update(tid, status="ready",
                                       findings=[f"self-heal infra retry {retries}/3: {note[:1800]}", *kept][:100])
@@ -4876,7 +4903,7 @@ class Supervisor:
         finally:
             self._drop_turn(tid)
             self._end_task_services(tid)        # a lease never outlives its task
-            self._release_paused_lease(tid)     # a paused task holds no lease once its session ends
+            self._release_paused_lease(tid, include_skipped=True)   # no lease once the session ends
             if not self._stopping:
                 self.wake()
 
@@ -4891,6 +4918,7 @@ class Supervisor:
 
     def _run_task_body(self, tid: str) -> None:
         self._stage_position.pop(tid, None)
+        self.__dict__.setdefault("_gate_paused", set()).discard(tid)
         task = self.store.read(f"/plan/tasks/{tid}")
         # A PINNED task waits for its model. FOUNDER ORDER 2026-11-17: a pin is a
         # hard rule, so a task that pins a model runs on that model or waits. It
@@ -5060,7 +5088,7 @@ class Supervisor:
                 )
         while not self._stopping or self._stopping == "finish":
             task = self.store.read(f"/plan/tasks/{tid}")
-            if task.get("status") == "paused":     # stop after the current stage; keep progress
+            if self._halted(tid):     # stop after the current stage; keep progress
                 self._task_update(tid, resume_after=stage_name)
                 return
             level, profile = rigor.effective(task, self.store.read("/config"))
@@ -5095,7 +5123,7 @@ class Supervisor:
                 )
                 # A pause can come during the sync. Without this check the next stage started an agent for
                 # the paused task, and that agent held the paths of a waiting task (2026-12-25: S03-B1b).
-                if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
+                if self._halted(tid):
                     self._task_update(tid, resume_after=stage_name)
                     return
                 if not synced:
@@ -5237,9 +5265,13 @@ class Supervisor:
                 fresh = self._fresh(task)
                 if fresh != task:
                     task, key = fresh, self._taskkey(tid, stage, base, findings)    # the old key names the old task
+                if stage.role == "implement":
+                    self._keyed[tid] = {"key": key, "args": (tid, stage, base, findings),
+                                        "fields": {k: task[k] for k in OPERATOR_FIELDS if k in task}}
                 try:
                     ok, detail, model = self._run_stage(task, stage, level, worktree, findings)
                 finally:
+                    key = self._keyed.pop(tid, {"key": key})["key"]     # of the record that the session used
                     self._drop_reserved_slot(tid)           # a stage that ran no agent did not take it
                     if stage.name == rigor.REVIEW_CASCADE_STAGE:
                         gate_res = self.__dict__.setdefault("_last_gate_results", {}).pop(tid, None)
@@ -5250,7 +5282,9 @@ class Supervisor:
             gate_paused = getattr(self, "_gate_paused", None)
             if gate_paused and tid in gate_paused:
                 gate_paused.discard(tid)
-                self._task_update(tid, resume_after=stage_name)
+                with self._lock:            # a pause of the run keeps the status, so its resume must find the task
+                    working = self.store.read(f"/plan/tasks/{tid}/status") in ("running", "verifying", "queued")
+                    self._task_update(tid, resume_after=stage_name, **({"status": "ready"} if working else {}))
                 return
             if tid in self._base_conflict:
                 self._base_conflict.discard(tid)
@@ -5553,7 +5587,7 @@ class Supervisor:
                         )
                     if self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid):
                         return
-                    if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
+                    if self._halted(tid):
                         self._task_update(tid, resume_after=None)
                         return
                     if res_ok:
@@ -6029,7 +6063,9 @@ class Supervisor:
                 gate_t0: float | None = None
                 while True:
                     try:
-                        names = self._task_services(self._fresh(task)) or names
+                        names = self._task_services(self._fresh(task))
+                        if not names:
+                            break
                         # Acceptance tests the committed head, never the agent's live files: stop
                         # code-backed services (process / build_context) so they rebuild from
                         # commit:<head>, while reusing already-running image containers (mongo,
@@ -6082,8 +6118,9 @@ class Supervisor:
                         if self._paused_before_agent(tid):
                             self.__dict__.setdefault("_gate_paused", set()).add(tid)
                             return False, f"exit 1\nservices did not start: {msg}"
-                lease.in_use = True
-                services_dir, extra = lease.sock_dir, lease.env()
+                if lease is not None:
+                    lease.in_use = True
+                    services_dir, extra = lease.sock_dir, lease.env()
             from claude_mux_lite import heavy
             result = None
             while result is None:
@@ -6094,6 +6131,8 @@ class Supervisor:
                 with heavy.slot(command, stopped=lambda: bool(self._stopping)) as ready:
                     if not ready:
                         return False, "exit 1\nthe run stopped before acceptance started"
+                    if self._paused_before_agent(tid):
+                        return False, f"exit 1\n{self._refuse_start(tid)}"
                     if self._fresh(task)["acceptance"] == command:      # else it changed during the wait
                         result = run_command(acc_argv, cwd=worktree, env=agents.child_env(None, extra=extra),
                                              timeout=acc_timeout, parent_pid=self.parent_pid, groups=self.groups)
@@ -6152,11 +6191,12 @@ class Supervisor:
                    findings: list[str]) -> tuple[bool, str, str | None]:
         tid = task["id"]
         self.__dict__.setdefault("_last_gate_results", {}).pop(tid, None)
-        if self.store.read(f"/plan/tasks/{tid}/status") != "paused":
+        self.__dict__.setdefault("_gate_paused", set()).discard(tid)
+        with self._lock:            # a command cannot change the status between this check and the write
+            if self._halted(tid) and not (stage.role == "merge" and self.store.read(f"/plan/tasks/{tid}/status") == "merged"):
+                return False, self._refuse_start(tid), None
             self._task_update(tid, "task.stage", stage=stage.name, error=None,
                               status=STAGE_STATUS.get(stage.role, "verifying"))
-        else:
-            self._task_update(tid, "task.stage", stage=stage.name)
         if stage.role == "implement":
             self._leave_queue(tid)
         if stage.role not in ("implement", "merge"):
@@ -6609,7 +6649,7 @@ class Supervisor:
                 else ("non_verdict", "")
             )
 
-        paused = self._is_task_interrupted_by_pause(tid)
+        paused = self._is_task_interrupted_by_pause(tid) or tid in self._gate_paused
         if self._stopping not in ("quit", "kill", "standdown") and not paused:
             recorded = dict(self.store.read(f"/plan/tasks/{tid}/stages") or {})
             for s, (s_ok, s_detail, s_model) in zip(stages, ordered):
@@ -6760,6 +6800,8 @@ class Supervisor:
                 idx, lease = acquired
                 return candidates[idx], lease
             last_choice = candidates[0]
+            if self._halted(tid):
+                return last_choice, None            # no slot: the caller starts nothing, also after a quick resume
             if self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid):
                 return last_choice, model_slots.ModelSlotLease(provider=last_choice.provider, model=last_choice.model)
             time.sleep(max(0.02, float(getattr(self, "_slot_poll_interval", 1.0))))
@@ -6830,6 +6872,8 @@ class Supervisor:
                 state, role, stage=stage, task=task, attempts=attempts,
                 pool=self.provider_pool, cooldowns=self.cooldowns,
             )
+            if self._halted(tid):
+                return last_choice, None            # no slot: the caller starts nothing, also after a quick resume
             if self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid):
                 return last_choice, model_slots.ModelSlotLease(provider=last_choice.provider, model=last_choice.model)
             time.sleep(max(0.02, float(self._slot_poll_interval)))
@@ -6869,6 +6913,8 @@ class Supervisor:
             choice, slot_lease = self._select_with_slot(
                 state, stage.role, stage=stage.name, task=task, attempts=attempt
             )
+        if slot_lease is None:
+            return False, self._refuse_start(tid), None
         try:
             extra_kw = (
                 {"prior_review_findings": prior_review_findings}
@@ -6883,10 +6929,12 @@ class Supervisor:
                         discard=discard, delta_from=delta_from,
                         **extra_kw,
                     )
-                except TaskChanged as changed:
+                except (TaskChanged, TaskHalted) as changed:
                     did = self.active_dispatch.pop(str(changed), None)
                     if did is not None:         # no model ran, so it does not count as a dispatch of the task
                         self.tracking.finish_dispatch(did, verdict="interrupted")
+                    if isinstance(changed, TaskHalted):
+                        return False, self._refuse_start(tid), None
                     self.store.log("task", f"{tid}: the task changed before {stage.name} started; new brief", task=tid)
                     continue
                 runs += 1
@@ -7441,6 +7489,31 @@ class Supervisor:
             fcntl.flock(handle, fcntl.LOCK_EX)
             yield
 
+    def _peer_holder(self, tid: str, task: dict, paths: Iterable[str]) -> tuple | None:
+        """The lease of a peer run that holds one of `paths` now. Call it inside `_lease_turn`."""
+        monitor = getattr(self, "_peer_monitor", None)
+        return None if monitor is None else peer_coordination.find_peer_lease_conflict(
+            paths,
+            peer_coordination.blocking_leases(
+                monitor.snapshot(force=True).active_leases, run_name=self.run_dir.name, task_id=tid,
+                awaiting_review=task.get("status") == "awaiting_review"),
+            additive=self._additive_paths())
+
+    @contextlib.contextmanager
+    def owns_turn(self, tid: str, owns: Iterable[str]) -> Iterator[None]:
+        """The lease turn for `task.override` of owns. A new path that a peer run holds is refused, as for a sibling.
+
+        A task with no live lease takes no path now: `_take_lease` makes it wait for the peer run."""
+        with self._lease_turn():
+            task = self.store.read(f"/plan/tasks/{tid}") or {}
+            had = set(task.get("owns") or [])
+            live = any(r["task_id"] == tid and r["released_at"] is None for r in self.tracking.fleet()["leases"])
+            hit = self._peer_holder(tid, task, [p for p in owns if p not in had]) if live else None
+            if hit is not None:
+                raise ProtocolError("conflict", f"lease conflict: task {tid} asks for {hit[1]!r}, which overlaps "
+                                    f"{hit[2]!r} held by {hit[0].run_name}:{hit[0].task_id}", task=tid)
+            yield
+
     def _take_lease(self, tid: str, worktree: Path) -> bool:
         """Take the lease of `tid`, unless a peer run took one of its paths since the scheduler looked.
 
@@ -7448,14 +7521,8 @@ class Supervisor:
         (2026-12-29: D06-B4h held its lease for 4 minutes as `ready`, and S03-B6b took the same file)."""
         with self._lease_turn():
             task = self.store.read(f"/plan/tasks/{tid}") or {}
-            monitor = getattr(self, "_peer_monitor", None)
-            if monitor is not None and tid not in self._handovers:
-                hit = peer_coordination.find_peer_lease_conflict(
-                    task.get("owns") or [],
-                    peer_coordination.blocking_leases(
-                        monitor.snapshot(force=True).active_leases, run_name=self.run_dir.name, task_id=tid,
-                        awaiting_review=task.get("status") == "awaiting_review"),
-                    additive=self._additive_paths())
+            if tid not in self._handovers:
+                hit = self._peer_holder(tid, task, task.get("owns") or [])
                 if hit is not None:
                     self.store.log("peer", f"{tid}: does not start; {hit[0].run_name}:{hit[0].task_id} "
                                    f"took {hit[2]!r} first", task=tid)
@@ -7473,7 +7540,7 @@ class Supervisor:
         last_conflict: tuple[str, str] | None = None
         try:
             while not self._stopping:
-                if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
+                if self.store.read(f"/plan/tasks/{tid}/status") == "paused" or wait_t0 is not None and self._halted(tid):
                     return False
                 try:
                     if not self._take_lease(tid, worktree):
@@ -8672,7 +8739,7 @@ class Supervisor:
 
         if is_merge_conflict:
             remaining_markers = wt.has_conflict_markers(worktree, norm_files) or wt.has_conflict_markers(worktree)
-            if not ok and (self._stopping or self._is_task_interrupted_by_pause(tid)):
+            if not ok and (self._stopping or self._is_task_interrupted_by_pause(tid) or tid in self._gate_paused):
                 wt.abort_merge(worktree, interrupted=True)
                 attempts_cache[(tid, base_sha)] = prev_used     # a stop is not a failed attempt
                 stored_map[base_sha] = prev_used

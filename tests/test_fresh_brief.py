@@ -288,6 +288,314 @@ class FreshBrief(_RunFixture):
             self.send("task.override", owns=["src/a.txt", NEW])
         self.assertEqual(self.doc()["owns"], ["src/a.txt"])
 
+    # ---- the review of b89b1cd (2026-12-31) ----
+
+    def one_stage(self, sup):
+        """The real task body ends after its first stage."""
+        real = sup._run_stage
+
+        def stage(*a):
+            try:
+                return real(*a)
+            finally:
+                if self.doc()["status"] not in ("paused", "skipped", "merged", "request"):
+                    sup._stopping = "quit"
+        sup._run_stage = stage
+
+    def keyed(self, sup, seen):
+        """Run the implement stage and return (stored key, key of the record at each call of `seen`)."""
+        hits = []
+        real = sup._record_hit
+        sup._record_hit = lambda tid, key, *a, **kw: hits.append(key) or real(tid, key, *a, **kw)
+        keys, taskkey, stage = [], sup._taskkey, sup._run_stage
+        args = []
+        sup._taskkey = lambda *a: args.append(a) or taskkey(*a)
+
+        def one(doc, st, *a):
+            if st.name != "implement":
+                sup._stopping = "quit"
+                return False, "end of the test", None
+            keys.append(taskkey(*args[-1]))
+            got = stage(doc, st, *a)
+            keys.append(taskkey(*args[-1]))
+            return got
+        sup._run_stage = one
+        with seen:
+            sup._run_task_body("a")
+        self.assertEqual(len(hits), 1)
+        self.assertNotEqual(keys[0], keys[1])
+        return hits[0], keys
+
+    def test_a_pass_after_a_slot_wait_has_the_key_of_the_record_that_the_session_used(self):
+        sup = self.start(level="vibe")
+        self.agent(sup)
+        sent = []
+
+        def wait(*a, **kw):
+            if not sent:
+                sent.append(self.change())
+            return models.Choice("glm", "glm-5-4", "S"), mock.Mock()
+        sup._reserve_model_slot = lambda *a, **kw: True
+        sup._select_with_slot = wait
+        key, (_, new) = self.keyed(sup, supervisor.contextlib.nullcontext())
+        self.assertEqual(key, new)
+
+    def test_a_pass_after_a_new_brief_has_the_key_of_the_new_record(self):
+        sup = self.start(level="vibe")
+        self.agent(sup)
+        sup._select_with_slot = lambda *a, **kw: (models.Choice("glm", "glm-5-4", "S"), mock.Mock())
+        key, (_, new) = self.keyed(sup, self.late(sup, self.change))
+        self.assertEqual(len(self.seen), 2)
+        self.assertEqual(key, new)
+
+    def test_a_change_during_the_live_session_keeps_the_key_of_the_old_record(self):
+        sup = self.start(level="vibe")
+        self.agent(sup)
+        sup._select_with_slot = lambda *a, **kw: (models.Choice("glm", "glm-5-4", "S"), mock.Mock())
+        real = sup.tmux.open
+        sup.tmux.open = lambda *a: self.change() or real(*a)
+        key, (old, _) = self.keyed(sup, supervisor.contextlib.nullcontext())
+        self.assertEqual(key, old)
+
+    STOPS = {"paused": lambda self, sup: self.send("task.pause"), "skipped": lambda self, sup: self.send("task.skip"),
+             "merged": lambda self, sup: sup._task_update("a", status="merged"),
+             "request": lambda self, sup: sup._task_update("a", status="request")}
+
+    def stopped(self, wait, arm):
+        """Each new status during `wait` stops the start and leaves nothing behind."""
+        for status, act in self.STOPS.items():
+            with self.subTest(wait=wait, status=status):
+                case = type(self)("test_a_review_reads_the_present_task")
+                case.setUp()
+                try:
+                    sup = case.start(level="vibe")
+                    case.agent(sup)
+                    opened, slots, ended = [], [], []
+                    real_open, real_end = sup.tmux.open, sup._end_task_services
+                    sup.tmux.open = lambda *a: opened.append(a) or real_open(*a)
+                    sup._end_task_services = lambda tid: ended.append(tid) or real_end(tid)
+                    case.one_stage(sup)
+                    with arm(case, sup, lambda: act(case, sup), slots):
+                        sup._run_task("a")
+                    doc = case.doc()
+                    self.assertEqual((doc["status"], doc.get("attempts") or 0, opened), (status, 0, []))
+                    self.assertFalse((doc.get("stages") or {}).get("implement"), "no result of a stage that did not run")
+                    self.assertEqual((sup.tracking.count_dispatches("a"), sup._live_sessions(), set(ended)), (0, [], {"a"}))
+                    self.assertTrue(all(s.release.called for s in slots), "a slot stays taken")
+                    self.assertFalse(getattr(sup, "_reserved_slots", {}))
+                    if status != "merged":          # `record_merge` releases the lease of a real merge
+                        self.assertEqual([r for r in sup.tracking.fleet()["leases"] if r["released_at"] is None], [])
+                finally:
+                    case.doCleanups()
+
+    def test_a_stop_during_the_wait_for_services(self):
+        def arm(case, sup, act, slots):
+            sup._start_task_services = lambda tid, tree: act()
+            return supervisor.contextlib.nullcontext()
+        self.stopped("services", arm)
+
+    def test_a_stop_during_the_wait_for_a_slot(self):
+        def arm(case, sup, act, slots):
+            sup._reserve_model_slot = lambda *a, **kw: True
+            sup.model_slots.try_acquire_priority = lambda *a, **kw: None
+            sup._slot_poll_interval = 0.02
+            sent = []
+
+            def poll(_s):
+                if not sent:
+                    sent.append(act())
+            return mock.patch.object(supervisor.time, "sleep", poll)
+        self.stopped("slot", arm)
+
+    def test_a_stop_before_the_session_starts(self):
+        def arm(case, sup, act, slots):
+            slots.append(mock.Mock())
+            sup._reserve_model_slot = lambda *a, **kw: True
+            sup._select_with_slot = lambda *a, **kw: (models.Choice("glm", "glm-5-4", "S"), slots[0])
+            return case.late(sup, act)
+        self.stopped("start", arm)
+
+    def test_a_stop_during_the_wait_for_the_lease(self):
+        for status in ("paused", "skipped", "request"):
+            with self.subTest(status):
+                case = type(self)("test_a_review_reads_the_present_task")
+                case.setUp()
+                try:
+                    sup = case.start(task("a"), task("b", owns=["src/a.txt"]), level="vibe")
+                    sup._task_lease("b", wt.create_worktree(case.repo, "b", "main", sup.run_dir / "worktrees"))
+                    real, sent, stages = self.store_wait(case), [], []
+
+                    def wait(*a):
+                        if not sent:
+                            sent.append(self.STOPS[status](case, sup))
+                            sup.tracking.release("b", reason="done", abandon=True, repository=case.repo)
+                        return real(*a)
+                    case.store.wait = wait
+                    took = []
+                    take = sup._take_lease
+                    sup._take_lease = lambda *a: take(*a) and (took.append(a) or True)
+                    sup._run_stage = lambda *a: stages.append(a) or (False, "x", None)
+                    sup._run_task("a")
+                    self.assertEqual((case.doc()["status"], stages, took), (status, [], []))
+                finally:
+                    case.doCleanups()
+
+    @staticmethod
+    def store_wait(case):
+        return case.store.wait
+
+    def test_a_stop_during_the_wait_for_the_heavy_slot(self):
+        for status, act in self.STOPS.items():
+            with self.subTest(status):
+                case = type(self)("test_a_review_reads_the_present_task")
+                case.setUp()
+                try:
+                    sup = case.start(level="vibe")
+                    case.agent(sup)
+                    case.store.commit("t", Changes().set("plan", "tasks", "a", "resume_after", "acceptance"))
+                    ran = []
+                    run = mock.Mock(side_effect=lambda *a, **kw: ran.append(a) or mock.Mock(returncode=0, output=""))
+                    case.one_stage(sup)
+
+                    def slot(command, **kw):
+                        act(case, sup)
+                        return supervisor.contextlib.nullcontext(True)
+                    with mock.patch.object(heavy, "slot", slot), mock.patch.object(supervisor, "run_command", run):
+                        ok, _, _ = sup._run_stage(case.doc(), rigor.Stage("acceptance", "acceptance", "a"), "vibe", case.tree, [])
+                    self.assertEqual((ok, ran, case.doc()["status"], "a" in sup._gate_paused), (False, [], status, True))
+                finally:
+                    case.doCleanups()
+
+    def test_a_stopped_gate_is_no_failed_review(self):
+        sup = self.start({**task("a"), "tier": 2}, level="high")
+        self.agent(sup)
+        (self.tree / "src").mkdir(exist_ok=True)
+        (self.tree / "src/a.txt").write_text("changed\n")
+        wt.commit_all(self.tree, "work")
+
+        def wait(*a, **kw):
+            if self.doc()["status"] != "paused":
+                self.send("task.pause")
+            return models.Choice("glm", "glm-5-4", "S"), mock.Mock()
+        sup._select_with_slot = wait
+        sup.model_slots.try_acquire = lambda *a, **kw: None
+        self.assertFalse(sup._parallel_gate_fanout(self.doc(), "high", self.tree, [])[0])
+        doc = self.doc()
+        self.assertEqual((doc.get("stages") or {}, doc.get("failed_gates") or [], doc.get("review_rounds") or 0), ({}, [], 0))
+
+    def test_a_quick_resume_starts_no_session_without_a_slot(self):
+        sup = self.start(level="vibe")
+        self.agent(sup)
+        sup.model_slots.try_acquire_priority = lambda *a, **kw: None
+        real = sup._halted
+
+        def halted(tid):
+            got = real(tid)
+            if got:
+                self.send("task.resume")
+            return got
+        sup._halted = halted
+        with mock.patch.object(supervisor.time, "sleep", lambda s: self.send("task.pause")):
+            ok, _, _ = sup._agent_stage(self.doc(), rigor.Stage("implement", "implement", "i"), self.tree, [])
+        self.assertEqual((ok, self.seen, "a" in sup._gate_paused), (False, [], True))
+
+    def test_a_pause_of_the_run_counts_no_attempt_and_the_task_can_start_again(self):
+        sup = self.start(level="vibe")
+        self.agent(sup)
+        sup._select_with_slot = lambda *a, **kw: (models.Choice("glm", "glm-5-4", "S"), mock.Mock())
+        real = sup._refuse_start
+
+        def refuse(tid):
+            got = real(tid)
+            sup._operator_paused = False         # the resume comes at once
+            return got
+        sup._refuse_start = refuse
+        with self.late(sup, lambda: setattr(sup, "_operator_paused", True)):
+            sup._run_task("a")
+        doc = self.doc()
+        self.assertEqual((doc["status"], doc.get("attempts") or 0, doc.get("stages") or {}), ("ready", 0, {}))
+
+    def test_an_error_after_a_skip_keeps_the_skip(self):
+        sup = self.start()
+
+        def body(tid):
+            self.send("task.skip")
+            raise wt.GitError("late")
+        sup._run_task_body = body
+        sup._run_task("a")
+        self.assertEqual(self.doc()["status"], "skipped")
+
+    def test_acceptance_runs_with_no_service_after_the_list_is_cleared(self):
+        sup = self.start({**task("a"), "services": ["mongo"]})
+        self.agent(sup)
+        asked = []
+
+        def up(tid, names, *a, **kw):
+            asked.append(list(names))
+            self.send("task.override", services=[])
+            raise supervisor.services_mod.ServiceError("GATE is full")
+        sup.services_config = mock.Mock(services={}, home_allow=[])
+        sup.services = mock.Mock(up=up)
+        sup._services_for = mock.Mock()
+        sup._service_room = lambda *a, **kw: supervisor.contextlib.nullcontext()
+        sup._is_transient_gate_refusal = lambda text: "GATE" in text
+        sup._sleep_gate_backoff = lambda *a: 0.0 if len(asked) < 3 else setattr(sup, "_stopping", "quit") or 0.0
+        with mock.patch.object(heavy, "slot", lambda *a, **kw: supervisor.contextlib.nullcontext(True)), \
+                mock.patch.object(supervisor, "run_command", return_value=mock.Mock(returncode=0, output="")) as run:
+            ok, detail = sup._run_acceptance_command(self.doc(), self.tree)
+        self.assertEqual((asked, ok, run.call_count), ([["mongo"]], True, 1), detail)
+
+    def peer(self, sup):
+        """A live peer run of the same repository. Its task `p` holds NEW."""
+        root = sup.run_dir.parent / "peer-invented"
+        root.mkdir()
+        store = supervisor.Store(root / "run.db", {"run": {"id": "peer-invented", "target": str(self.repo)}, "timeline": [],
+                                                   "plan": {"tasks": {"p": {"id": "p", "status": "running", "owns": [NEW]}}}})
+        self.addCleanup(store.close)
+        (root / "control.json").write_text(json.dumps({"pid": supervisor.os.getpid()}))
+        track = supervisor.Tracking(root / "fleet.db")
+        self.addCleanup(track.close)
+        tree = root / "p"
+        tree.mkdir()
+        track.create_task(task_id="p", title="p", owns=[NEW], branch="jbi/p", worktree=tree, base_commit="0" * 40, node="x")
+        track.dispatch("p", session_id="s-p", owns=[NEW], branch="jbi/p", worktree=tree)
+
+    def test_a_path_of_a_peer_run_does_not_reach_a_task_that_holds_its_lease(self):
+        sup = self.start(task("a", owns=["src/a.txt", "src/b.txt"]))
+        sup._task_lease("a", wt.create_worktree(self.repo, "a", "main", sup.run_dir / "worktrees"))
+        self.peer(sup)
+        with self.assertRaisesRegex(ProtocolError, "peer-invented:p"):
+            self.send("task.override", owns=["src/a.txt", NEW])
+        self.assertEqual(self.doc()["owns"], ["src/a.txt", "src/b.txt"])
+        self.send("task.override", owns=["src/a.txt"])          # a path that no peer holds is free
+        self.assertEqual(self.doc()["owns"], ["src/a.txt"])
+
+    def test_a_task_with_no_lease_waits_for_the_peer_run(self):
+        sup = self.start(level="vibe")
+        self.peer(sup)
+        self.send("task.override", owns=["src/a.txt", NEW])
+        sup._run_stage = mock.Mock()
+        sup._run_task("a")
+        sup._run_stage.assert_not_called()
+        self.assertIn(NEW, self.doc()["owns"])
+
+    def test_the_spec_says_what_the_brief_says(self):
+        """The paths change after the brief and change back before the session starts."""
+        sup = self.start()
+        self.agent(sup)
+        real = sup._store_lite_spec
+
+        def spec(*a, **kw):
+            self.send("task.override", owns=["src/a.txt", NEW])
+            try:
+                return real(*a, **kw)
+            finally:
+                self.send("task.override", owns=["src/a.txt"])
+        sup._store_lite_spec = spec
+        self.assertTrue(self.stage(sup)[0])
+        self.assertEqual([s["owns"] for s in self.seen], [["src/a.txt"]])
+        self.assertNotIn(NEW, self.seen[0]["brief"])
+
 
 del _RunFixture
 
