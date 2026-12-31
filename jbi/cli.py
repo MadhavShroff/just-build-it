@@ -13,6 +13,7 @@ browser: it sends `run.stop` through the same command endpoint.
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import re
@@ -150,7 +151,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     answer_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     links = sub.add_parser("links", help="print fresh one-time sign-in links for a running dashboard")
     links.add_argument("run_dir", nargs="?", type=Path)
-    fleet = sub.add_parser("fleet", help="print internal sessions, tasks, leases, CI, messages, and costs")
+    fleet = sub.add_parser(
+        "fleet", help="print internal sessions, tasks, leases, CI, messages, and costs; show or change the order of work",
+        description="With no action, print the tracking record of one run. The default order of work of all live runs "
+                    "is the number of open tasks that depend on a task. 'prioritize' puts tasks or whole runs first, "
+                    "together with each task that they wait for. It changes the order only: it stops no session and "
+                    "passes no dependency, cap, review or request.")
+    fleet.add_argument("view", nargs="?", choices=("rank", "prioritize", "unprioritize"),
+                       help="'rank' lists the open tasks of all live runs in the order of work")
+    fleet.add_argument("targets", nargs="*", metavar="task | run:task | run",
+                       help="for 'prioritize' and 'unprioritize'; the order of the arguments is the order of priority")
+    fleet.add_argument("--reason", help="with 'prioritize': why (required)")
+    fleet.add_argument("--by", help="with 'prioritize': who gives the order (default: the user name)")
+    fleet.add_argument("--top", action="store_true", help="with 'prioritize': before the present priorities, not after")
+    fleet.add_argument("--all", action="store_true", help="with 'unprioritize': remove each priority")
+    fleet.add_argument("--json", action="store_true", help="with an action, emit machine-readable JSON")
     fleet.add_argument("--run-dir", type=Path)
     fleet.add_argument("--offline", action="store_true", help="read the SQLite record directly")
     send = sub.add_parser("send", help="send one protocol command or agent message")
@@ -1301,6 +1316,49 @@ def _check_send(args: argparse.Namespace) -> None:
         raise ClientError(400, "payload_invalid", f"Bad agent id: {args.agent!r}")
 
 
+def _fleet_order(args: argparse.Namespace) -> int:
+    """`jbi fleet rank`, `prioritize` and `unprioritize`. They read the databases and need no running dashboard."""
+    from . import fleet_priority, model_slots, peer_coordination
+    runs_root = HOME / "runs"
+    if args.view == "rank":
+        if args.targets:
+            return _fail("payload_invalid", "'rank' takes no task.")
+        entries = fleet_priority.Reader(HOME).entries(
+            lambda text: None if text.startswith("no record") else print(text, file=sys.stderr))
+        rows = peer_coordination.fleet_rank_rows(
+            runs_root, entries=entries, slot_lines=model_slots.ModelSlotPool().waits_of)
+        try:
+            print(json.dumps(rows, indent=2) if args.json else peer_coordination.format_fleet_rank(rows))
+        except BrokenPipeError:
+            pass
+        return 0
+    try:
+        if args.view == "prioritize":
+            if not args.targets or not (args.reason or "").strip():
+                return _fail("payload_invalid", "Give one or more tasks or runs, and --reason \"<text>\".")
+            nodes = fleet_priority.resolve(args.targets, fleet_priority.live_runs(runs_root))
+            entries = fleet_priority.add(HOME, nodes, reason=args.reason.strip(), top=args.top,
+                                         by=args.by or getpass.getuser())
+        else:
+            if bool(args.targets) == bool(args.all):
+                return _fail("payload_invalid", "Give one or more tasks or runs, or --all.")
+            runs = [] if args.all else fleet_priority.live_runs(runs_root)
+            entries = fleet_priority.remove(
+                HOME, None if args.all else [fleet_priority.by_directory(t, runs) for t in args.targets])
+    except fleet_priority.PriorityError as error:
+        return _fail("payload_invalid", str(error))
+    except OSError as error:
+        return _fail("record_not_written", f"{HOME / fleet_priority.RECORD} is not changed: {error.strerror or error}")
+    if args.json:
+        print(json.dumps([e.__dict__ for e in entries], indent=2))
+    else:
+        for i, e in enumerate(entries, 1):
+            print(f"{i}  {e.target}  {e.reason}  (by {e.by}, {e.at})")
+        if not entries:
+            print("No priority is set. The default order of work applies.")
+    return 0
+
+
 def _fleet_offline(run_dir: Path | None) -> int:
     """Read the SQLite store directly. The store must exist; a read never creates it."""
     from .tracking import Tracking
@@ -1710,6 +1768,8 @@ def client_command(args: argparse.Namespace) -> int:
             return _fail(error.code, error.message)
         except OSError:
             return _fail("unreachable", "The dashboard does not answer. The run has stopped.")
+    if args.command == "fleet" and getattr(args, "view", None):
+        return _fleet_order(args)
     if args.command == "fleet" and args.offline:
         return _fleet_offline(getattr(args, "run_dir", None))
     if args.command == "watch" or (args.command == "summary" and getattr(args, "watch", False)):

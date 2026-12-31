@@ -557,6 +557,21 @@ def _stopped_at_merge(task: dict[str, Any]) -> bool:
     return task.get("stage") == "merge" and bool(task.get("resume_after"))
 
 
+MERGE_FIRST = 10 ** 15      # more than any other score: a task that only needs its merge goes before all other work
+
+
+def merge_ready(task: dict[str, Any], config: dict[str, Any] | None) -> bool:
+    """True when `task` passed its reviews and only needs the merge."""
+    if task.get("status") in ("merging", "queued"):
+        return True
+    if task.get("status") in ("running", "verifying") or not task.get("resume_after"):
+        return False
+    level = (rigor.effective(task, config)[0] if config and "rigor" in config and "profile" in config
+             else str((task.get("override") or {}).get("rigor") or (config or {}).get("rigor") or "high"))
+    due = rigor.next_stage(level if level in rigor.PIPELINES else "high", str(task["resume_after"]))
+    return _stopped_at_merge(task) or due is None or due.role == "merge"
+
+
 def wave_preflight(plan: dict[str, Any], wave_number: int, *,
                    open_requests: Iterable[dict[str, Any]] = (),
                    repo: Path | None = None, base_branch: str | None = None,
