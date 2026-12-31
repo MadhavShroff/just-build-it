@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from claude_mux_lite import sandbox
-from jbi import bootstrap, briefs, guards, lanes, models, registry_tests, rigor, supervisor, tool_fence, worktrees as wt
+from jbi import bootstrap, briefs, guards, lanes, models, registry_tests, rigor, shim, supervisor, tool_fence, worktrees as wt
 from tests.test_host_env import write
 from tests.test_real_place import RealPlace
 from tests.test_runtime import RunFixture, task
@@ -213,6 +213,17 @@ class Commands(unittest.TestCase):
         see = "test -z \"$JBI_LIFE_FD\" && test \"$(ls /proc/self/fd | wc -l)\" = \"$(ls /proc/self/fd < /dev/null | wc -l)\" && ls -l /proc/$$/fd | grep -c pipe > pipes"
         self.assertEqual([ok for ok, _ in self.results(see)], [True, True])
         self.assertEqual((self.repo / "pipes").read_text(), "2\n", "stdout and stderr only")
+
+    def test_both_runners_give_the_pipe_and_leave_no_descriptor_open(self):
+        for module in (bootstrap, lanes):
+            with mock.patch.object(module, "run_command", return_value=shim.CompletedResult(0, "")) as run:
+                self.results("true")
+            self.assertTrue(run.called and all(c.kwargs["life"] for c in run.call_args_list), module.__name__)
+        shim.run_command("true", cwd=self.repo, env=dict(os.environ), timeout=20, life=True)
+        before = sorted(os.listdir("/proc/self/fd"))
+        self.assertEqual(shim.run_command("true", cwd=self.repo, env=dict(os.environ), timeout=20, life=True).returncode, 0)
+        self.assertEqual(shim.run_command(["/no/such"], cwd=self.repo, env={}, timeout=20, life=True).returncode, 127)
+        self.assertEqual(sorted(os.listdir("/proc/self/fd")), before)
 
     def test_no_fence_is_no_run_and_a_clear_text(self):
         with mock.patch.object(sandbox.shutil, "which", lambda *_a, **_k: None):
