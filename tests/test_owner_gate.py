@@ -17,7 +17,8 @@ from argparse import Namespace
 from pathlib import Path
 from unittest import mock
 
-from jbi import cli, protocol, resume, worktrees as wt
+from jbi import cli, peer_coordination, protocol, resume, worktrees as wt
+from jbi.client import Control
 from jbi.store import Store
 
 DEAD = 2 ** 22 + 1
@@ -42,6 +43,9 @@ class OwnerGate(unittest.TestCase):
             "TMUX_TMPDIR": str(self.tmp / "t"), "HOME": str(self.tmp), "JBI_HOME": str(self.tmp / "home"),
             "PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}"})
         env.start()
+        account = mock.patch.object(resume.pwd, "getpwuid", return_value=Namespace(pw_dir=str(self.tmp / "account")))
+        account.start()
+        self.addCleanup(account.stop)
         self.addCleanup(env.stop)
         os.environ.pop("TMUX", None)
         self.run_id = f"t-gate-{uuid.uuid4().hex[:8]}"
@@ -88,7 +92,7 @@ class OwnerGate(unittest.TestCase):
         store = Store(run_dir / "run.db")
         try:
             cli.prepare_resume(store, offline=True)
-            return store.read("/gate_jobs"), json.dumps(store.read("/timeline"))
+            return store.read("/gate_jobs")
         finally:
             store.close()
 
@@ -97,17 +101,27 @@ class OwnerGate(unittest.TestCase):
         with self.assertRaises(SystemExit) as refused:
             cli._refuse_resume_of_a_live_run(run_dir)
         self.assertRegex(str(refused.exception), text)
-        jobs, log = self.resume(run_dir)
+        name = "run.db" if (run_dir / "run.db").exists() else "snapshot.db"
+        store = Store(run_dir / name)
+        try:
+            before = store.snapshot()
+            with self.assertRaises(SystemExit):
+                cli.prepare_resume(store, offline=True)
+            cli._reclaim_orphans_on_resume(store, resume)
+            self.assertEqual(store.snapshot(), before)
+            self.assertEqual(store.read("/gate_jobs"), ["71"])
+        finally:
+            store.close()
+        report = resume.orphaned(self.run_id, run_dir, target_repo=self.repo, gate_ids=["71"])
+        self.assertRegex(report.refused, text)
         self.assertTrue(self.up())
-        self.assertEqual(jobs, ["71"])
         self.assertEqual(self.log.read_text(), "")
         self.assertTrue(self.tree.exists() and self.lock.exists())
         self.assertTrue((run_dir / "services" / "t1-aa").exists())
-        self.assertIn("no cleanup of an earlier process", log)
 
     def assert_cleaned(self, run_dir):
         cli._refuse_resume_of_a_live_run(run_dir)
-        jobs, _log = self.resume(run_dir)
+        jobs = self.resume(run_dir)
         self.assertFalse(self.up())
         self.assertEqual(jobs, [])
         calls = self.log.read_text()
@@ -135,6 +149,79 @@ class OwnerGate(unittest.TestCase):
         copy = self.copy(real, f"home/runs/{self.run_id}")
         (copy / "control.json").unlink()
         self.assert_nothing_ended(copy, "is a copy")
+
+    def test_a_copy_under_other_homes_finds_the_run_in_the_home_of_the_account(self):
+        real = self.old_run(self.process().pid, self.tmp / "account" / ".just-build-it" / "runs" / self.run_id)
+        copy = self.runs / self.run_id
+        copy.mkdir()
+        shutil.copy(real / "run.db", copy)
+        (copy / "services" / "t1-aa").mkdir(parents=True)
+        self.assert_nothing_ended(copy, f"{re.escape(str(real))} is the folder of run")
+
+    def test_a_copied_store_with_another_name_ends_nothing(self):
+        real = self.old_run(self.process().pid)
+        for place, text in ((self.tmp / "copy", "is a copy"), (self.tmp / "copy2", "not registered")):
+            place.mkdir()
+            shutil.copy(real / "run.db", place / "snapshot.db")
+            (place / "services" / "t1-aa").mkdir(parents=True)
+            if text == "not registered":
+                (real / "run.db").rename(real / "hidden")
+            self.assert_nothing_ended(place, text)
+
+    def test_a_folder_without_a_store_never_cleans_a_known_run(self):
+        self.old_run(self.process().pid)
+        empty = self.tmp / "empty"
+        empty.mkdir()
+        report = resume.orphaned(self.run_id, empty, gate_ids=["71"])
+        self.assertIn("is the folder of run", report.refused)
+        self.assertTrue(self.up())
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_a_call_with_the_id_of_another_run_ends_nothing(self):
+        run_dir = self.old_run(DEAD)
+        report = resume.orphaned("t-gate-other", run_dir, gate_ids=["71"])
+        self.assertIn(f"holds run {self.run_id}, not run t-gate-other", report.refused)
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_a_crashed_run_in_the_default_home_is_cleaned_under_another_jbi_home(self):
+        self.assert_cleaned(self.old_run(DEAD, self.tmp / ".just-build-it" / "runs" / self.run_id))
+
+    def test_a_damaged_control_file_counts_as_no_owner(self):
+        run_dir = self.old_run(DEAD)
+        for text in ("null", "[]", "3", "{"):
+            (run_dir / "control.json").write_text(text)
+            self.assertIsNone(resume.control_pid(run_dir))
+            self.assertIsNone(resume._control_run_id(run_dir))
+            self.assertFalse(peer_coordination._run_is_live(run_dir))
+            with self.assertRaises(ValueError):
+                Control.load(run_dir / "control.json")
+        (run_dir / "control.json").write_text("null")
+        self.assert_cleaned(run_dir)
+
+    def test_a_damaged_folder_mark_ends_nothing(self):
+        run_dir = self.old_run(DEAD, self.tmp / "marked")
+        for text in ("{}", "null", "{"):
+            (run_dir / resume.FOLDER_FILE).write_text(text)
+            self.assertIn("is a copy of the folder", resume.why_not_ours(run_dir))
+        self.assert_nothing_ended(run_dir, "is a copy of the folder")
+
+    def test_a_live_process_with_an_unknown_start_time_is_live(self):
+        run_dir = self.old_run(self.process().pid)
+        with mock.patch.object(resume.os, "sysconf", side_effect=ValueError):
+            self.assert_nothing_ended(run_dir, "is live")
+
+    def test_an_open_store_with_unknown_flags_is_live(self):
+        run_dir = self.old_run(None)
+        live = self.process(sys.executable, "-c", "import sys,time; f=open(sys.argv[1]); print(1, flush=True); "
+                            "time.sleep(600)", str(run_dir / "run.db"))
+        live.stdout.readline()
+        with mock.patch.object(resume.re, "search", return_value=None):
+            self.assertEqual(resume.store_writer(run_dir), live.pid)
+
+    def test_a_link_names_the_real_folder(self):
+        run_dir = self.old_run(self.process().pid)
+        (self.tmp / "link").symlink_to(run_dir)
+        self.assertIn(f"Run {self.run_id} is live", resume.why_not_ours(self.tmp / "link"))
 
     def test_a_copy_of_a_registered_run_in_any_folder_ends_nothing(self):
         real = self.old_run(None, self.tmp / "elsewhere")
@@ -207,10 +294,18 @@ class OwnerGate(unittest.TestCase):
         with mock.patch("jbi.peer_coordination._read_run_state_ro", return_value=None):
             self.assert_nothing_ended(run_dir, "cannot read the run id")
 
+    def test_a_store_that_names_no_run_uses_the_name_of_its_folder(self):
+        folder = self.tmp / "nameless"
+        folder.mkdir()
+        Store(folder / "run.db", {"run": {}}).close()
+        self.assertIsNone(resume.why_not_ours(folder, "nameless"))
+        self.old_run(DEAD)
+        self.assertIn("not run", resume.why_not_ours(folder, self.run_id))
+
     def test_an_error_in_the_proof_ends_nothing(self):
         run_dir = self.old_run(DEAD)
         with mock.patch.object(resume, "_not_registered", side_effect=OSError("disk")):
-            self.assert_nothing_ended(run_dir, "cannot prove")
+            self.assert_nothing_ended(run_dir, "cannot prove.*disk. Make that path readable")
 
     def test_recover_refuses_a_copy(self):
         copy = self.copy(self.old_run(self.process().pid))
