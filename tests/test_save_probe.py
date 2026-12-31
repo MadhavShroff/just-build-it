@@ -185,6 +185,16 @@ class Probe(NoFence):
         self.sup._finish_reverts("a", self.tree)
         self.assertEqual(wt.dirty_paths(self.tree), [])
 
+    def test_an_open_merge_stays_open(self):
+        self.begin()
+        write(self.repo, {"base.txt": "b\n"})
+        wt.commit_all(self.repo, "base moved")
+        wt.git(self.tree, "merge", "-q", "--no-commit", "--no-ff", "main")
+        self.assertEqual(wt.dirty_paths(self.tree), ["base.txt"])
+        self.sup._task_update("a", reverts_owed=["base.txt"])
+        self.sup._finish_reverts("a", self.tree)
+        self.assertTrue(wt.merge_in_progress(self.tree))
+
     def test_other_edits_stay_when_one_file_is_owed(self):
         self.begin()
         write(self.tree, {"x.txt": "mine\n", "ro.txt": "owed\n", "new2.txt": "owed\n", "new1.txt": "mine\n"})
