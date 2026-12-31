@@ -2476,6 +2476,8 @@ class Supervisor:
         for rel in (proc.stdout or "").splitlines():
             rel = rel.strip()
             try:
+                if not wt.inside(worktree, Path(worktree) / rel):
+                    continue
                 text = (Path(worktree) / rel).read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
@@ -7120,6 +7122,7 @@ class Supervisor:
                         owns,
                         reads=reads,
                         source_root=wt.deps_source_root(self.repo),
+                        log=lambda line: self.store.log("task", f"{tid}: {line}", task=tid),
                     )
                     if fixed_files:
                         self._note_host_touched(tid, fixed_files)
@@ -8140,7 +8143,7 @@ class Supervisor:
             else:
                 target = wt_root / rel
                 try:
-                    if target.is_file() or target.is_symlink():
+                    if (target.is_file() or target.is_symlink()) and wt.inside(wt_root, target.parent):
                         target.unlink(missing_ok=True)
                 except OSError:
                     pass
@@ -8212,7 +8215,7 @@ class Supervisor:
         """Deterministically append missing `*.expected-indexes.ts` entries to `scripts/lib/ci-tier2-paths`."""
         tier2_rel = "scripts/lib/ci-tier2-paths"
         tier2_file = worktree / tier2_rel
-        if not tier2_file.is_file() or tier2_file.is_symlink():
+        if not tier2_file.is_file() or tier2_file.is_symlink() or not wt.inside(worktree, tier2_file):
             return []
         if _split_task_reads(self.store, tid, [tier2_rel])[1]:
             self.store.log("git", f"{tid}: skipped {tier2_rel} sync (declared in reads)", task=tid)
@@ -8292,7 +8295,7 @@ class Supervisor:
         Two tests compare the list with the source, so each edit above a timer made them red (2026-12-25:
         four tasks). A new, removed or changed timer needs a ruling, so the host leaves that file alone."""
         census = Path(worktree) / site_census.CENSUS
-        if not census.is_file():
+        if not census.is_file() or not wt.inside(worktree, census):
             return False
         if _split_task_reads(self.store, tid, [site_census.CENSUS])[1]:
             self.store.log(
@@ -8343,7 +8346,7 @@ class Supervisor:
         node_bin = shutil.which("node") or "node"
         if ops_dir.is_dir():
             for hook in sorted(ops_dir.glob("refresh-*-pin.mjs")):
-                if not hook.is_file() or hook.is_symlink():
+                if not hook.is_file() or hook.is_symlink() or not wt.inside(wt_root, hook):
                     continue
                 pre_dirty = set(wt.dirty_paths(wt_root))
                 try:
@@ -8379,7 +8382,8 @@ class Supervisor:
                     )
                 if not script_changed:
                     continue
-                syntax_bad = [p for p in script_changed if guards.check_syntax(wt_root / p) is not None]
+                syntax_bad = [p for p in script_changed
+                              if not wt.inside(wt_root, wt_root / p) or guards.check_syntax(wt_root / p) is not None]
                 if syntax_bad:
                     self._revert_uncommitted_paths(wt_root, script_changed)
                     continue
@@ -8954,6 +8958,8 @@ class Supervisor:
         list_file = worktree / "scripts" / "lib" / "ci-tier2-paths"
         if not list_file.is_file():
             return []
+        if not wt.inside(worktree, list_file):          # the careful answer: each path is tier 2
+            return None
         prefixes: list[str] = []
         try:
             for raw in list_file.read_text(encoding="utf-8").splitlines():
@@ -8992,6 +8998,8 @@ class Supervisor:
         list_file = worktree / "scripts" / "lib" / "ci-tier2-paths"
         if not list_file.is_file():
             return False
+        if not wt.inside(worktree, list_file):
+            return True
         prefixes: list[str] = []
         try:
             for raw in list_file.read_text(encoding="utf-8").splitlines():
@@ -9541,7 +9549,7 @@ class Supervisor:
         self._task_update(job.task, status="merged", commit=sha, **clear_open)
         patch_file = job.worktree / ".jbi" / "architecture.patch.json"
         try:
-            patch = json.loads(patch_file.read_text())
+            patch = json.loads(patch_file.read_text()) if wt.inside(job.worktree, patch_file) else None
         except (OSError, ValueError):
             patch = None
         self.hooks.task_merged(job.task, sha, patch)

@@ -668,6 +668,7 @@ def snapshot_tree(worktree: Path, dest: Path, *, commit: str | None = None) -> P
     changes and no object, ref or stash is written. `commit=<sha>` exports that commit.
     Directories that `link_ignored_deps` linked (`.jbi-linked-deps`) are copied as links."""
     from claude_mux_lite.sandbox import discover_git
+    from .worktrees import inside
     source = Path(os.path.realpath(worktree))
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
@@ -703,7 +704,7 @@ def snapshot_tree(worktree: Path, dest: Path, *, commit: str | None = None) -> P
             if not rel or rel.startswith("/") or ".." in rel.split("/"):
                 continue
             src, dst = source / rel, dest / rel
-            if not os.path.lexists(src):
+            if not os.path.lexists(src) or not inside(source, src.parent):
                 continue                         # deleted in the worktree: not in the snapshot
             dst.parent.mkdir(parents=True, exist_ok=True)
             if os.path.islink(src):
@@ -721,7 +722,7 @@ def snapshot_tree(worktree: Path, dest: Path, *, commit: str | None = None) -> P
         if not isinstance(rel, str) or rel.startswith("/") or ".." in rel.split("/"):
             continue
         current, target_dir = source / rel, dest / rel
-        if current.is_dir() and not current.is_symlink() and not os.path.lexists(target_dir):
+        if current.is_dir() and not current.is_symlink() and inside(source, current) and not os.path.lexists(target_dir):
             target_dir.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(current, target_dir, symlinks=True)
     return dest
