@@ -144,7 +144,7 @@ def test_a_quote_inside_a_path_and_a_linked_folder(tmp_path) -> None:
     assert rt.near_suites(tmp_path, near, ["b/src/it's.ts"])[1] == ["src/a.spec.ts"]
     (tmp_path / "c").mkdir()
     os.symlink(tmp_path / "b/src", tmp_path / "c/src")
-    assert rt.near_suites(tmp_path, rt.Near("c", "src/", "jest"), ["b/src/it's.ts"]) == ([], [])
+    assert rt.near_suites(tmp_path, rt.Near("c", "src/", "jest"), ["c/src/it's.ts"]) == ([], [])
 
 
 def test_no_walk_when_no_changed_file_can_match(tmp_path) -> None:
@@ -558,7 +558,7 @@ class NearStage(RunFixture):
         name = "a-long-name-of-a-suite-that-looks-like-a-token-to-a-pattern"
         token = "sk-ant-api03-FakeSecretTokenValue1234567890abcdef"
         run = "Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFy"
-        fail = (1, f"FAIL unit src/{name}.spec.ts\n  \u25cf case\n    Bearer {token}\n    {run}/{'x' * 300}\n    at f ({name}.spec.ts:4:2)\n")
+        fail = (1, f"FAIL unit src/{name}.spec.ts\n  \u25cf case\n    Bearer {token}\n    {run}\n    {'x-' * 150}/y\n    at f ({name}.spec.ts:4:2)\n")
         ok, detail, _left, _log = self.scripted(*self.start({name: "red\n"}), fail, fail, (0, f"PASS unit src/{name}.spec.ts\n"))
         self.assertFalse(ok)
         self.assertNotIn("FakeSecret", detail)
