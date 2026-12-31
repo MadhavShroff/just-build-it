@@ -53,13 +53,11 @@ def drop_merged_task_refs(repo: Path, tid: str, runs_root: Path, this_run: Path 
     """Delete the parked branches and the saved-work refs of a task that merged. Return the deleted refs.
 
     Both kinds of ref protect work that is not in the base yet. After the merge they protect nothing, and
-    nothing else removed them (2026-12-26: 89 saved refs and old parked branches stayed). A live run that
-    has the same task id and did not merge it keeps every ref."""
+    nothing else removed them (2026-12-26: 89 saved refs and old parked branches stayed). A ref does not name
+    its run, so another run that did not merge the same task id keeps every ref, also when it is stopped."""
     for run_dir in sorted(Path(runs_root).iterdir()) if Path(runs_root).is_dir() else ():
         fleet_db = run_dir / "fleet.db"
         if (this_run is not None and run_dir.resolve() == Path(this_run).resolve()) or not fleet_db.is_file():
-            continue
-        if not resume.pid_alive(resume.control_pid(run_dir)):
             continue
         con = sqlite3.connect(f"file:{fleet_db}?mode=ro", uri=True)
         try:
@@ -122,7 +120,8 @@ def run_gc(
     }
 
     merged_tasks: set[str] = set()
-    active_unmerged_tasks: set[str] = set()
+    unmerged_tasks: set[str] = set()        # of each run, also a stopped one: a ref does not name its run
+    unread = False
     active_leases, active_images = _active_container_leases(docker)
 
     if runs_root.is_dir():
@@ -143,13 +142,14 @@ def run_gc(
                         if state == "merged":
                             run_merged.add(str(tid))
                             merged_tasks.add(str(tid))
-                        elif live:
-                            active_unmerged_tasks.add(str(tid))
+                        else:
+                            unmerged_tasks.add(str(tid))
                     for (tid,) in con.execute("SELECT task_id FROM leases WHERE released_at IS NULL").fetchall():
                         run_live_leases.add(str(tid))
                     con.close()
                     fleet_db_ok = True
                 except Exception as exc:
+                    unread = True               # nobody knows its tasks, so no ref may go
                     summary["errors"].append(f"{run_dir.name} fleet.db: {exc}")
 
             # 1. Remove detached worktrees of already-merged tasks (even in live runs)
@@ -229,9 +229,9 @@ def run_gc(
                     if not run_dir.exists():
                         summary["ephemeral_runs_removed"].append(str(run_dir))
 
-    # 4. Sweep refs/heads/jbi-parked/<task>-<hex> for merged tasks with no active unmerged sibling
+    # 4. Sweep refs/heads/jbi-parked/<task>-<hex> for tasks that each run with that task merged
     if has_repo:
-        safe_merged = merged_tasks - active_unmerged_tasks
+        safe_merged = set() if unread else merged_tasks - unmerged_tasks
         refs = wt.git(repo_path, "for-each-ref", "--format=%(refname:short)", "refs/heads/jbi-parked/", check=False).splitlines()
         for ref in refs:
             short = ref.strip()
