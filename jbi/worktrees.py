@@ -24,11 +24,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
-<<<<<<< HEAD
-from . import tool_fence
-=======
-from . import open_files
->>>>>>> 5f8b52a
+from . import open_files, tool_fence
 
 MAIN = "main"
 IDENTITY = ("-c", "user.name=just-build-it", "-c", "user.email=jbi@localhost")
