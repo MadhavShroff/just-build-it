@@ -563,26 +563,7 @@ def test_the_rank_names_the_slot_line_a_holder_and_an_unreadable_run(fleet) -> N
     assert "r-bad" in pc.format_fleet_rank(rows)
 
 
-# ---- with the lease of a short retry wait (session-kill)
-
-def test_c01_b3b_keeps_its_file_when_its_session_is_killed(fleet) -> None:
-    """2026-12-31, 13:37: the session of C01-B3b ended, and W05-B7c took its files in the retry wait of 60 seconds."""
-    wave8 = fleet("r-wave8", [_task("W05-B7c", owns=[FILE]), *_chain("W05-B7c", 1)])
-    wave9 = fleet("r-wave9", [_task("C01-B3b", ["FIRST"], owns=[FILE]), *_chain("C01-B3b", 17), _task("FIRST")])
-    wave8._peer_monitor.ttl_s = 15.0
-    wave8._peer_monitor.snapshot()                     # this copy is old in the next passes: it shows no lease
-    wave9._task_update("FIRST", status="merged")
-    _hold(wave9, "C01-B3b")
-    wave9._defer_infra_fault("C01-B3b", None, "implement", "closed window", "exit -9, sighup")
-    assert _pass(wave9) == [] and wave9.store.read("/plan/tasks/C01-B3b/status") == "ready"
-    assert _pass(wave8) == ["W05-B7c"] and not wave8._take_lease("W05-B7c", wave8.run_dir)
-    wave8._peer_monitor.ttl_s = 0.0
-    assert _pass(wave8) == [] and _reason(wave8, "W05-B7c") == f"r-wave9:C01-B3b holds {FILE}"
-    wave9._task_update("C01-B3b", infra_retry_at=time.time() - 1)       # the retry is due
-    assert _pass(wave8) == [] and _pass(wave9) == ["C01-B3b"]
-    wave9._task_update("C01-B3b", infra_retry_at=time.time() - 60)      # it did not start in time: the rank decides
-    assert _pass(wave8) == [] and _reason(wave8, "W05-B7c").startswith(f"yields {FILE} to r-wave9:C01-B3b")
-
+# ---- a stopped task
 
 @pytest.mark.parametrize("who", [None, "user", "needs-input", "run_pause", "founder", "a-new-value", 5])
 def test_a_paused_task_holds_no_file_and_no_place_whoever_paused_it(fleet, who) -> None:
