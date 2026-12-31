@@ -40,8 +40,13 @@ def _program(name: str, worktree: Path) -> list[str]:
 
 def shell(command: str, tree: Path, home_allow: Iterable[str] | None = None) -> list[str]:
     """The argv that runs one shell line of a repository in the fence. The line cannot change the Git folder: the
-    host runs git there later, and a filter in its config is a command."""
-    return sandbox.acceptance_argv(command, Path(tree), home_allow=home_allow, lock_git_file=True)
+    host runs git there later, and a filter in its config is a command.
+
+    bwrap needs about 50 ms for its mounts. When JBI ended in that time, the inner bwrap lived on and started the
+    line (2026-12-31). So the line first looks at the pipe of `run_command(life=True)`: at its end, JBI is gone."""
+    alive = ('if [ -n "$JBI_LIFE_FD" ]; then read -t 0 -u "$JBI_LIFE_FD" && exit 143; exec {JBI_LIFE_FD}<&-; '
+             'unset JBI_LIFE_FD; fi; ')
+    return sandbox.acceptance_argv(alive + command, Path(tree), home_allow=home_allow, lock_git_file=True)
 
 
 def run(argv: list[str], worktree: Path, *, cwd: Path, env: Mapping[str, str], timeout: float,

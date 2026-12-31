@@ -99,7 +99,7 @@ def check(repo: Path, *, parent_pid: int | None = None, groups: Groups | None = 
         except SandboxError as error:
             return False, f"{key} did not run: the fence did not start: {error}"
         result = run_command(fenced, cwd=Path(repo), env=child_env(None), timeout=CHECK_TIMEOUT,
-                             parent_pid=parent_pid, groups=groups)
+                             parent_pid=parent_pid, groups=groups, life=True)
         if result.timed_out:
             return False, f"{key} timed out after {CHECK_TIMEOUT} seconds."
         if result.returncode != 0:

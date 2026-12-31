@@ -218,17 +218,27 @@ def _watch_thread(parent: int, start: str | None, pgid: int, grace: float, done:
 
 
 def run_command(command: str | list[str], *, cwd: Path, env: dict, timeout: float, parent_pid: int | None = None,
-                groups: Groups | None = None, grace: float = COMMAND_GRACE) -> CompletedResult:
-    """Run one command in its own process group, tied to `parent_pid`. Never raises."""
+                groups: Groups | None = None, grace: float = COMMAND_GRACE, life: bool = False) -> CompletedResult:
+    """Run one command in its own process group, tied to `parent_pid`. Never raises.
+
+    `life` gives the command a pipe (`JBI_LIFE_FD`) that ends when this process ends: see `tool_fence.shell`."""
     parent = int(parent_pid or os.getpid())
     start = process_start(parent)
     use_shell = isinstance(command, str)
+    read_end, write_end = os.pipe() if life else (None, None)
+    if life:
+        env = {**env, "JBI_LIFE_FD": str(read_end)}
     try:
         proc = subprocess.Popen(command, shell=use_shell, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
-                                preexec_fn=_child_guard)
+                                preexec_fn=_child_guard, pass_fds=() if read_end is None else (read_end,))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
+        if write_end is not None:
+            os.close(write_end)
         return CompletedResult(127, f"cannot start the command: {error}")
+    finally:
+        if read_end is not None:
+            os.close(read_end)
     if groups is not None:
         groups.add(proc.pid)
     done = threading.Event()
@@ -259,6 +269,8 @@ def run_command(command: str | list[str], *, cwd: Path, env: dict, timeout: floa
         if groups is not None:
             groups.discard(proc.pid)
         done.set()
+        if write_end is not None:
+            os.close(write_end)
         code = proc.wait()
         reader.join(timeout=5)
         if proc.stdout is not None:

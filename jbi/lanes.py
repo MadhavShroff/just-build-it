@@ -45,7 +45,7 @@ def run_checks(checks: tuple[str, ...], tree_dir: Path, *, parent_pid: int | Non
         except SandboxError as error:
             return CheckResult(False, [f"{name} did not run: the fence did not start: {error}"])
         result = run_command(fenced, cwd=tree_dir, env=child_env(None),
-                             timeout=CHECK_TIMEOUT, parent_pid=parent_pid, groups=groups)
+                             timeout=CHECK_TIMEOUT, parent_pid=parent_pid, groups=groups, life=True)
         if result.returncode:
             return CheckResult(False, [f"{name} failed ({result.returncode}): {result.output[-500:]}"])
         notes.append(f"{name}: passed")

@@ -194,6 +194,26 @@ class Commands(unittest.TestCase):
         self.assertEqual([ok for ok, _ in self.results("git log -1 && echo '[core]' >> .git/config")], [False, False])
         self.assertEqual((self.repo / ".git/config").read_text(), before)
 
+    def test_a_command_does_not_start_after_the_end_of_jbi(self):
+        code = ("import sys, json; from pathlib import Path; from jbi import lanes; print('r', flush=True); "
+                "lanes.run_checks(('build',), Path(sys.argv[1]))")
+        write(self.repo, {".jbi/commands.json": json.dumps({"build": "echo x >> ran; sleep 3; echo x >> late"})})
+        for delay in (0.02, 0.03, 0.04):                # the time in which bwrap makes its mounts
+            for _ in range(3):
+                jbi = subprocess.Popen([sys.executable, "-c", code, str(self.repo)], stdout=subprocess.PIPE,
+                                       cwd=Path(__file__).resolve().parents[1])
+                jbi.stdout.readline()
+                time.sleep(delay)
+                jbi.kill()
+                jbi.communicate()
+        time.sleep(4)
+        self.assertFalse((self.repo / "late").exists(), "a command outlived JBI")
+
+    def test_a_command_sees_nothing_of_the_pipe(self):
+        see = "test -z \"$JBI_LIFE_FD\" && test \"$(ls /proc/self/fd | wc -l)\" = \"$(ls /proc/self/fd < /dev/null | wc -l)\" && ls -l /proc/$$/fd | grep -c pipe > pipes"
+        self.assertEqual([ok for ok, _ in self.results(see)], [True, True])
+        self.assertEqual((self.repo / "pipes").read_text(), "2\n", "stdout and stderr only")
+
     def test_no_fence_is_no_run_and_a_clear_text(self):
         with mock.patch.object(sandbox.shutil, "which", lambda *_a, **_k: None):
             for ok, detail in self.results("echo x > built"):
