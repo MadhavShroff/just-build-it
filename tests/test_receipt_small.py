@@ -1,6 +1,7 @@
 """The small receipt call (founder order, 2026-12-31): Sonnet reads the verdict, code writes the header."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import signal
@@ -176,10 +177,19 @@ class TheFallback(SmallBase):
             self.assert_live(self.run_it("HANG", timeout_sec=1.0, live_sleep=2.0))
 
     def test_the_time_limit_holds_with_no_limit_of_the_run(self) -> None:
-        """Also for the largest prompt and a child that never reads it."""
+        """Also for the largest prompt, a child that never reads it, and the smallest pipe that Linux gives."""
+        popen = subprocess.Popen
+
+        def small_pipe(*args, **kwargs):
+            proc = popen(*args, **kwargs)
+            if "--system-prompt" in args[0]:
+                self.assertEqual(fcntl.fcntl(proc.stdin, fcntl.F_SETPIPE_SZ, 8192), 8192)
+            return proc
+
         for small in ("HANG", "DEAF"):
             started = time.monotonic()
-            with mock.patch.object(lite_main, "REWRITE_TIMEOUT_SEC", 1.5):
+            with mock.patch.object(lite_main, "REWRITE_TIMEOUT_SEC", 1.5), \
+                    mock.patch.object(lite_main.subprocess, "Popen", small_pipe):
                 self.assert_live(self.run_it(small, report=self.largest()))
             self.assertLess(time.monotonic() - started, 15)
             self.calls.unlink()
@@ -190,16 +200,10 @@ class TheFallback(SmallBase):
         return "é" * (free // 2) + "x" * (free % 2)
 
     def test_a_prompt_above_the_limit_starts_no_small_call(self) -> None:
-        self.assertGreater(lite_main.PIPE_BYTES, 1.3 * lite_main.REWRITE_PROMPT_MAX_BYTES)
         self.run_it("PASS", report=self.largest())
         self.assertEqual(self.kinds(), ["main", "small"])
         self.calls.unlink()
         result = self.run_it("PASS", report=self.largest(extra=1))
-        self.assertEqual((self.kinds(), result.final_text), (["main", "live"], LIVE))
-
-    def test_a_small_pipe_starts_no_small_call(self) -> None:
-        with mock.patch.object(lite_main.fcntl, "fcntl", return_value=8192):
-            result = self.run_it("PASS")
         self.assertEqual((self.kinds(), result.final_text), (["main", "live"], LIVE))
 
     def test_a_refused_worktree_gets_no_small_call(self) -> None:
