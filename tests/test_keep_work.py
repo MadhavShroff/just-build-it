@@ -237,13 +237,15 @@ class Faults(NoFence):
         self.start({"x.txt": "a\n", PIN: "one\n"}, reads=[PIN])
 
         def sync(*_a):
+            self.assertEqual((self.tree / PIN).read_text(), "one\n")     # the merge of the base finds a clean file
             write(self.tree, {PIN: "two\n"})
             self.sup._task_update("a", reverts_owed=[PIN])
             return True, []
         seen = []
         self.sup._sync_with_origin_base = sync
         self.sup._run_stage = lambda t, stage, *a: seen.append((self.tree / PIN).read_text()) or (False, "stopped", "m")
-        self.sup._task_update("a", status="ready", resume_after="implement")
+        write(self.tree, {PIN: "owed\n"})
+        self.sup._task_update("a", status="ready", resume_after="implement", reverts_owed=[PIN])
         self.sup._run_task("a")
         self.assertEqual(seen[0], "one\n")
 
