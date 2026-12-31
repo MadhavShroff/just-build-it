@@ -855,7 +855,7 @@ def _run_fixer(argv: list[str], wt_root: Path, pkg_dir: Path, rels: list[str], *
     name = Path(argv[0]).name
     # The last step before the start of the tool. Put no other work between this check and the call.
     safe = [str((wt_root / r).relative_to(pkg_dir)) for r in rels if _inside(wt_root, wt_root / r)]
-    if not safe or not _inside(wt_root, pkg_dir):
+    if not safe:
         return True
     try:
         code = subprocess.run([*argv, *safe], cwd=str(pkg_dir), capture_output=True, stdin=subprocess.DEVNULL,
@@ -923,7 +923,7 @@ def autofix_worktree_edits(
         if reads_list and is_read_only_path(rel, owns_list, reads_list):
             continue
         target = wt_root / rel
-        if not target.is_file() or target.is_symlink() or not _inside(wt_root, target):
+        if not target.is_file() or target.is_symlink():
             continue
         if target.suffix.lower() not in _AUTOFIX_SUFFIXES:
             continue
