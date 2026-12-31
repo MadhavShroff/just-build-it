@@ -15,14 +15,25 @@ from unittest import mock
 import tests.test_claude_cli_transport as cli_t
 import tests.test_review_effort as effort_t
 from claude_mux_lite import __main__ as lite_main
-from jbi import briefs, worktrees as wt
+from jbi import briefs, rigor, worktrees as wt
+from tests.test_fast_parallel_gates import RunFixture, task
 
 OPUS, SMALL = "claude-opus-5-6", "claude-sonnet-5-6"
 REPORT = "The work is complete.\nVerdict: PASS\n\n- Low: a name is unclear.\n  indented `code`"
 LIVE = "BRIEF t1 | uncommitted | PASS\nwritten by the live follow-up"
 
 
-class SmallBase(cli_t.CliStageHelpers):
+class WithField:
+    """The spec that the supervisor writes for Opus and Sonnet: it names the small model."""
+
+    def cli_spec(self, **over):
+        spec, path = super().cli_spec(**over)
+        spec["rewrite_model"] = SMALL
+        path.write_text(json.dumps(spec))
+        return spec, path
+
+
+class SmallBase(WithField, cli_t.CliStageHelpers):
     def fake(self, small, *, report: str = REPORT, live: str = LIVE, live_sleep: float = 0.0) -> Path:
         """`small` is the answer of the small call, or "HANG", "CRASH" or "ERROR"."""
         self.calls = self.tmp / "calls.jsonl"
@@ -49,11 +60,14 @@ class SmallBase(cli_t.CliStageHelpers):
         script.chmod(script.stat().st_mode | stat.S_IEXEC)
         return script
 
-    def run_it(self, small, *, role: str = "implement", model: str = OPUS, inbox=None, timeout_sec: float = 0.0, **over):
+    def run_it(self, small, *, role: str = "implement", model: str = OPUS, inbox=None, timeout_sec: float = 0.0,
+               field: bool = True, **over):
         fake = self.fake(small, **{k: over.pop(k) for k in ("report", "live", "live_sleep") if k in over})
         self.receipt = self.receipts / f"t1-{role}-1.txt"
         spec, path = self.cli_spec(role=role, receipt=str(self.receipt), **over)
         spec["model"] = model
+        if not field:
+            del spec["rewrite_model"]
         self.log: list[str] = []
         with mock.patch.dict(os.environ, {"JBI_CLAUDE_BIN": str(fake)}):
             return lite_main.run_cli(spec, path, "THE BRIEF", tracking=self.tracking, timeout_sec=timeout_sec,
@@ -80,8 +94,9 @@ class TheSmallCall(SmallBase):
         marks = {lite_main.verdict_text("t1", "uncommitted", "x").splitlines()[-1] for _ in range(3)}
         self.assertEqual(len(marks), 3)
 
-    def test_another_model_gets_no_small_call(self) -> None:
-        self.run_it("PASS", model="anthropic-glm-5-4")
+    def test_a_spec_with_no_field_gets_the_live_path(self) -> None:
+        result = self.run_it("PASS", field=False)
+        self.assertEqual((result.final_text, result.rewrite_usage), (LIVE, {}))
         self.assertEqual(self.kinds(), ["main", "live"])
 
     def test_a_valid_header_gets_no_call(self) -> None:
@@ -190,13 +205,66 @@ class TheUsage(SmallBase):
         self.assertNotIn("rewrite_usage", json.loads(Path(spec["usage_path"]).read_text()))
 
 
-class AfterUnclear:
+class FromTheSupervisor(RunFixture):
+    def spec(self, role: str, model: str = OPUS, provider: str = "claude") -> tuple[dict, Path]:
+        sup = self.make([task("a")], rigor="high")
+        tree = wt.create_worktree(self.repo, "a", "main", sup.run_dir / "worktrees")
+        brief, receipt = briefs.write(sup.run_dir, task=self.store.read("/plan/tasks/a"), stage=role, attempt=0,
+                                      role="implement" if role == "implement" else "review")
+        path = sup._store_lite_spec("a", role, tree, model, 0, brief, receipt, sup.run_dir / "s" / role, 0,
+                                    provider=provider)
+        return json.loads(Path(path).read_text()), Path(path)
+
+    def test_an_implement_session_names_the_small_model(self) -> None:
+        self.assertEqual(self.spec("implement")[0].get("rewrite_model"), SMALL)
+
+    def test_a_review_session_names_the_small_model(self) -> None:
+        self.assertEqual(self.spec("review-cascade")[0].get("rewrite_model"), SMALL)
+
+    def test_another_model_or_transport_has_no_field(self) -> None:
+        self.assertNotIn("rewrite_model", self.spec("implement", "anthropic-glm-5-4", "glm")[0])
+        self.assertEqual([rigor.rewrite_model(*a) for a in (("claude", "claude-sonnet-5-5"), ("claude", "claude-haiku-4-5"),
+                                                           ("agy", OPUS), ("", OPUS), ("claude", None))],
+                         [SMALL, None, None, None, None])
+
+    def run_from_spec(self, role: str) -> None:
+        """From the spec of the supervisor, through `python -m claude_mux_lite`, to the small call and the receipt."""
+        spec, path = self.spec(role)
+        log, script = path.parent / "calls", path.parent / "fake-claude"
+        script.write_text(textwrap.dedent(f"""\
+            #!{sys.executable}
+            import json, sys
+            argv = sys.argv[1:]
+            kind = "main" if "--mcp-config" in argv else "small" if "--system-prompt" in argv else "live"
+            sys.stdin.readline() if "--input-format" in argv else sys.stdin.read()
+            open({str(log)!r}, "a").write(kind + " " + argv[argv.index("--model") + 1] + "\\n")
+            print(json.dumps({{"type": "result", "is_error": False, "num_turns": 1,
+                              "result": {REPORT!r} if kind == "main" else "PASS"}}), flush=True)
+            """))
+        script.chmod(0o755)
+        env = {"PATH": os.environ["PATH"], "HOME": str(path.parent), "JBI_CLAUDE_BIN": str(script),
+               "PYTHONPATH": str(Path(lite_main.__file__).resolve().parent.parent)}
+        proc = subprocess.run([sys.executable, "-m", "claude_mux_lite", str(path)], env=env, cwd=spec["workdir"],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(log.read_text().splitlines(), [f"main {OPUS}", f"small {SMALL}"])
+        commit = "uncommitted" if role == "implement" else wt.head(Path(spec["workdir"]), "HEAD")[:12]
+        self.assertEqual(Path(spec["receipt"]).read_text().rstrip("\n"), f"BRIEF a | {commit} | PASS\n{REPORT}")
+
+    def test_the_implement_spec_reaches_the_small_call(self) -> None:
+        self.run_from_spec("implement")
+
+    def test_the_review_spec_reaches_the_small_call(self) -> None:
+        self.run_from_spec("review-cascade")
+
+
+class AfterUnclear(WithField):
     """The old follow-up tests, with no change of an assertion, behind a small call that says UNCLEAR."""
 
     def setUp(self) -> None:
         super().setUp()
         say = 'import sys; sys.stdin.read(); print(\'{"type":"result","is_error":false,"result":"UNCLEAR"}\')'
-        patch = mock.patch.object(lite_main, "rewrite_argv", lambda: [sys.executable, "-c", say])
+        patch = mock.patch.object(lite_main, "rewrite_argv", lambda _model: [sys.executable, "-c", say])
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -225,3 +293,6 @@ class OldEfforts(AfterUnclear, effort_t.FollowupEffort):
 
 class OldBound(AfterUnclear, cli_t.CliStageHelpers):
     test_l4 = cli_t.FollowupBoundsAndStops.test_l4_all_followups_end_by_the_run_bound
+
+
+del RunFixture
