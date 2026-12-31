@@ -56,6 +56,7 @@ from . import (
     worktrees as wt,
     tool_fence,
 )
+from claude_mux_lite.sandbox import SandboxError
 from . import open_files
 from .contracts import Hooks
 from .lanes import MergeJob
@@ -206,6 +207,7 @@ _AGENT_AT_FAULT_RE = re.compile(r"unproductive read-only spin|max_turns \d+ reac
 
 WINDOW_CLOSED = "the agent window was closed from outside"      # the shim got SIGHUP: its tmux server ended
 SERVICE_MEMORY_KILL = "a service ended at its memory limit during acceptance"
+HOST_CHECK_FAULT = "a check of the host did not run: "           # only the host starts a detail with this text
 HOST_MEMORY_KILL = "the memory guard of the host stopped a test process during this run"
 REGISTRY_ALSO_RED = "These registry tests are red too. Close them in the same attempt:"
 HOST_GUARD_LOG = host_paths.host_guard_log()
@@ -245,6 +247,10 @@ def _infra_fault(role: str, detail: str, gates: dict[str, tuple[bool, str]] | No
 
     `gates` holds the result of each parallel review. One real finding makes the round a defect."""
     text = str(detail or "")
+    if role in ("merge", "acceptance") and text.startswith(HOST_CHECK_FAULT):
+        return "host check did not run"
+    if role == "implement" and text.lstrip().startswith(REVIEW_NOT_DONE):
+        return None                         # the implementer wrote it: only the host gives this state, to a review
     if role == "merge":
         void = re.search(r"^CI void|^verdict VOID", text, re.M)     # CI itself says that its result does not count
         if not void and re.search(r"^\s*FAIL\s+\S|^verdict RED", text, re.M):
@@ -267,6 +273,12 @@ def _infra_fault(role: str, detail: str, gates: dict[str, tuple[bool, str]] | No
     if all(d.startswith(WINDOW_CLOSED) for d in failed):
         return WINDOW_CLOSED
     return "provider error or no receipt" if role == "implement" else "review outage"
+
+
+def _host_fault_of(notes: list[str]) -> str:
+    """The first note when it says that a check of the host did not run, else an empty text."""
+    first = str(notes[0]) if notes else ""
+    return first if first.startswith(HOST_CHECK_FAULT) else ""
 
 
 def _review_fault(detail: str) -> str:
@@ -2490,9 +2502,13 @@ class Supervisor:
         if not (Path(worktree) / ".git").exists():
             return []
         try:
+            # An agent can write the `.git` file, and the config that it names can hold a command.
+            env, pinned = wt._host_env(), wt._RUNTIME_GIT.get(Path(worktree).resolve())
+            if pinned is not None:
+                env.update(GIT_DIR=str(pinned[0]), GIT_COMMON_DIR=str(pinned[1]), GIT_WORK_TREE=str(Path(worktree).resolve()))
             proc = subprocess.run(
-                ["git", "-C", str(worktree), "grep", "-l", "-I", "-E", "^<<<<<<< "],
-                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+                ["git", *wt.HOST_CONFIG, "-C", str(worktree), "grep", "-l", "-I", "-E", "^<<<<<<< "],
+                env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
         except (OSError, subprocess.TimeoutExpired):
             return []
         found = []
@@ -2766,6 +2782,10 @@ class Supervisor:
         # hard problem was closed (2026-12-28: D06-B4h, attempt 29).
         if not any("registry tests failed" in f for f in findings):
             clean, notes = self._run_registry_tests(tid, worktree, self._sync_base_branch())
+            broken = _host_fault_of(notes)
+            if broken:
+                self._defer_infra_fault(tid, None, rigor.DIAGNOSIS.name, str(_infra_fault("acceptance", broken)), broken)
+                return
             if not clean:
                 findings = [*findings[:60], REGISTRY_ALSO_RED, *notes][:100]
         diag_findings = _diagnosis_findings(findings, task.get("open_review_findings"))
@@ -3594,7 +3614,8 @@ class Supervisor:
                 job = agents.AgentJob(**{**job.__dict__, "spec_path": path})
             self.run_session("bootstrap", "bootstrap", agents.command(job), self.repo, choice.provider,
                              choice.model, 0)
-            ok, detail = bootstrap.check(self.repo, parent_pid=self.parent_pid, groups=self.groups)
+            ok, detail = bootstrap.check(self.repo, parent_pid=self.parent_pid, groups=self.groups,
+                                         home_allow=self.services_config.home_allow if self.services_config else None)
             sha = wt.commit_all(self.repo, "Bootstrap the repository") or wt.head(self.repo)
             self.store.commit("bootstrap.status", Changes().replace("bootstrap", "detail", detail)
                               .replace("bootstrap", "commit", sha))
@@ -6287,6 +6308,8 @@ class Supervisor:
             if ok:
                 tested = wt.head(worktree, "HEAD")
                 ok, notes = self._run_registry_tests(tid, worktree, self._sync_base_branch(level))
+                if _host_fault_of(notes):
+                    return False, _host_fault_of(notes), None
                 if not ok:
                     passed = (f"The acceptance command passed on this commit ({str(tested)[:10]}). Only these registry tests "
                               "are red. Change only what they name, and leave the code that passed as it is.")
@@ -6300,7 +6323,7 @@ class Supervisor:
             detail = judged(detail)
             if not self._stopping and _infra_fault("acceptance", detail) is None:
                 clean, notes = self._run_registry_tests(tid, worktree, self._sync_base_branch(level))
-                if not clean:
+                if not clean and not _host_fault_of(notes):      # the red acceptance is the verdict
                     detail = "\n".join([detail, REGISTRY_ALSO_RED, *notes])
             return False, detail, None
         if stage.role == "merge":
@@ -7010,7 +7033,7 @@ class Supervisor:
                     self.store.log("task", f"{tid}: the task changed before {stage.name} started; new brief", task=tid)
                     continue
                 runs += 1
-                if not detail.startswith(REVIEW_NOT_DONE):
+                if stage.role == "implement" or not detail.startswith(REVIEW_NOT_DONE):
                     break
                 self.store.log("task", f"{tid}: {stage.name} {detail[:300]}; no attempt counted", task=tid)
             return ok, detail, model
@@ -9173,12 +9196,12 @@ class Supervisor:
         return True
 
     def _run_host_pre_merge_checks(self, tid: str, worktree: Path, merge_base: str) -> tuple[bool, list[str]]:
-        """The pre-merge checks. A fence that does not start is a red check: a merge without the check is no option."""
+        """The pre-merge checks. A fence that does not start blocks the merge as an infrastructure fault, not as a red."""
         try:
             return self._fenced_pre_merge_checks(tid, worktree, merge_base)
         except (tool_fence.FenceError, FileNotFoundError) as error:
             self.store.log("ci", f"{tid}: the pre-merge checks did not run: {error}", task=tid)
-            return False, [f"the pre-merge checks did not run: {error}. This is a fault of the host, not of the task."]
+            return False, [f"{HOST_CHECK_FAULT}{error}"]
 
     def _fenced_pre_merge_checks(self, tid: str, worktree: Path, merge_base: str) -> tuple[bool, list[str]]:
         """Run fast deterministic host census checks, pin updates, and guard preflight before CI handover."""
@@ -9196,6 +9219,8 @@ class Supervisor:
             return False, [f"the branch has no change against {base_ref}{only}: an empty merge would mark {tid} "
                            "as done with no code on the base. Do the work of the task again."]
         backend_dir = worktree / "tangram-backend" / "nest-backend"
+        if not wt.inside(worktree, backend_dir):        # the task made this link, so it is no fault of the host
+            return False, ["tangram-backend/nest-backend is a link that leaves the worktree. Restore the folder."]
         node_bin = shutil.which("node")
         if backend_dir.is_dir() and node_bin and any(
             p.startswith("tangram-backend/nest-backend/src/") for p in changed
@@ -9337,6 +9362,9 @@ class Supervisor:
                 log=log, parent_pid=self.parent_pid, groups=self.groups)
             if ok and was_clean and not no_result:
                 passes.add(key())
+        except SandboxError as error:
+            self.store.log("ci", f"{tid}: registry tests did not run: {error}"[:400], task=tid)
+            return False, [f"{HOST_CHECK_FAULT}{error}"]
         except (OSError, ValueError, KeyError, RuntimeError) as error:
             self.store.log("ci", f"{tid}: registry tests did not run: {type(error).__name__}: {error}"[:400], task=tid)
             return True, []

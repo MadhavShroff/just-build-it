@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
-from . import agents, policy_files, worktrees as wt
+from . import agents, policy_files, tool_fence, worktrees as wt
 from .shim import run_command
 
 DEFAULT_FILE = Path(__file__).resolve().parent / "data" / "registry-tests.json"
@@ -114,13 +114,20 @@ def _try_lock(fd: int) -> bool:
 
 
 def run_fenced(root: Path, group: Group, tests: Iterable[str], *, prefix: str = "", **kw) -> tuple[int | None, str]:
-    """Run `tests` in the acceptance fence. Returns (exit code or None on a timeout, output)."""
+    """Run `tests` in the acceptance fence. Returns (exit code or None on a timeout, output).
+
+    A fence that does not start raises `FenceError`: its exit code is no result of a test."""
     from claude_mux_lite.sandbox import acceptance_argv
     tests = list(tests)
     command = f"cd {group.cwd} && {prefix}{group.runner} {' '.join(tests)}"
     with _host_slot(tests):
         result = run_command(acceptance_argv(command, root), cwd=root, env=agents.child_env(None),
                              timeout=group.timeout_sec, **kw)
+        if result.returncode and result.output.startswith("bwrap: "):
+            # A test can print this text too, so an empty command decides.
+            probe = run_command(acceptance_argv("exit 0", root), cwd=root, env=agents.child_env(None), timeout=60, **kw)
+            if probe.returncode:
+                raise tool_fence.FenceError(f"the fence did not start: {probe.output.strip()[:300]}")
     return result.returncode, result.output
 
 
