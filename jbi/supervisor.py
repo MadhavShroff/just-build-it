@@ -2194,6 +2194,7 @@ class Supervisor:
         self._operator_paused: bool = bool(isinstance(saved_op_pause, dict) and saved_op_pause.get("paused"))
         self._paused_interrupting: set[str] = set()
         self._turns: dict[str, Any] = {}             # task -> the open lock file of its landing turn
+        wt.OWED[(self.run_dir / "worktrees").resolve()] = lambda tid: store.read(f"/plan/tasks/{tid}/reverts_owed")
         self._stage_position: dict[str, tuple[str, str | None]] = {}   # the last stage that each task passed
         self._model_switch_preempted: set[str] = set()
         self._suspended_targets: list[tuple[int, str, bool]] = []
@@ -8335,7 +8336,7 @@ class Supervisor:
         message: str,
     ) -> str | None:
         """Stage and commit ONLY `paths` on the host with `--no-verify`. Returns new HEAD or None."""
-        if not paths:
+        if not paths or {*paths} & {*wt.not_to_commit(worktree)}:
             return None
         wt_root = Path(worktree).resolve()
         if pinned is not None:
@@ -8374,13 +8375,13 @@ class Supervisor:
             error.paths = list(paths)
             raise
         for rel in paths:
-            tracked = wt.git(wt_root, "ls-files", "--error-unmatch", "--", rel, check=False)
+            tracked = wt.git(wt_root, "--literal-pathspecs", "ls-files", "--error-unmatch", "--", rel, check=False)
             if tracked:
-                wt.git(wt_root, "checkout", "--", rel, check=False)
+                wt.git(wt_root, "--literal-pathspecs", "checkout", "--", rel, check=False)
             else:
                 target = wt_root / rel
                 try:
-                    if (target.is_file() or target.is_symlink()) and wt.inside(wt_root, target.parent):
+                    if (target.is_file() or target.is_symlink()) and not wt.is_credential(rel) and wt.inside(wt_root, target.parent):
                         target.unlink(missing_ok=True)
                 except OSError:
                     pass
@@ -9180,6 +9181,7 @@ class Supervisor:
                 wait_text = ", ".join(f"{p} ({other})" for p, other in sibling_conflicts)
                 return False, [f"waiting on sibling lease before syncing origin/{base_branch}: {wait_text}"]
             return self._sync_with_origin_base(tid, worktree, base_branch)
+        wt.not_to_commit(worktree)
         commit_title = f"chore(jbi): sync origin/{base_branch} with conflict markers in {', '.join(conflicted[:3])}"
         if pinned is not None:
             add_proc = wt.trusted_git(
@@ -9431,15 +9433,7 @@ class Supervisor:
         if dirty_pins:
             pinned = wt.task_git(worktree)
             commit_msg = f"chore(jbi): refresh deterministic census pins for {tid}"
-            if pinned is not None:
-                wt.trusted_git(*pinned, Path(worktree).resolve(), "add", "--", *dirty_pins, check=False)
-                wt.trusted_git(*pinned, Path(worktree).resolve(), "commit", "--no-verify", "-m", commit_msg, check=False)
-            else:
-                subprocess.run(["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-C", str(worktree), "add", "--", *dirty_pins],
-                               capture_output=True, stdin=subprocess.DEVNULL, env=wt.task_env(worktree))
-                subprocess.run(["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-c", "commit.gpgSign=false", "-C", str(worktree),
-                                "commit", "--no-verify", "-m", commit_msg],
-                               capture_output=True, stdin=subprocess.DEVNULL, env=wt.task_env(worktree))
+            self._host_commit_paths(worktree, pinned, dirty_pins, commit_msg)
             new_head = wt.head(worktree, "HEAD")
             if new_head:
                 self._task_update(tid, commit=new_head)

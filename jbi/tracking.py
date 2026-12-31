@@ -23,7 +23,7 @@ from typing import Any, Callable, Iterable, Iterator
 
 from . import host_paths, policy_files
 from .worktrees import (
-    GitError, _companion_owned, branch_rename_lock, git, pin_git_metadata, trusted_git, unpin_git_metadata,
+    GitError, _companion_owned, branch_rename_lock, dirty_paths, git, pin_git_metadata, trusted_git, unpin_git_metadata,
 )
 
 ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,63}$")
@@ -607,7 +607,7 @@ class Tracking:
             if current != branch:
                 raise LeaseError(f"worktree {wt} HEAD is {current or 'detached'}, not branch {branch}")
             dirty = trusted_git(git_dir, common_dir, wt, "status", "--porcelain", "-uall")
-            if dirty:
+            if dirty and (reason != "merged" or dirty_paths(wt)):       # a credential file alone holds no merged task
                 raise LeaseError(f"worktree {wt} has {len(dirty.splitlines())} dirty or untracked path(s). "
                                  "The lease stays live")
             at = trusted_git(git_dir, common_dir, wt, "rev-parse", "--verify", "-q", f"refs/heads/{branch}^{{commit}}", check=False)
