@@ -1394,6 +1394,27 @@ class ServiceManager:
                     released.extend(self._recycle_poolables(lease, config=config))
         return released
 
+    def take_back(self, task: str, names: Iterable[str], *, config: ServicesConfig) -> Lease | None:
+        """Give `task` warm containers for `names`. This starts nothing and asks GATE for nothing.
+
+        `release_after_acceptance` puts the Mongo of a task into the warm pool. A later test step of the same task can
+        use it from there. Return None when no container is left."""
+        with self._task_lock(task):
+            with self._lock:
+                lease = self.leases.get(task)
+            if lease is None:
+                return None
+            for name in names:
+                spec = config.services.get(name)
+                if spec is None or name in lease.running:
+                    continue
+                pooled = self._checkout_pooled(lease, spec)
+                if pooled is not None:
+                    lease.running[name] = pooled
+                    self._write_manifest(lease)
+            lease.last_used = self.clock()
+            return lease if lease.running else None
+
     def end_task(self, task: str, *, recycle: bool = True) -> list[str]:
         """Stop every service of `task` and remove its lease, pinned or not."""
         stopped: list[str] = []

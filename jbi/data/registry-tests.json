@@ -1,5 +1,15 @@
 {
-  "about": "Repository-wide tests that the host runs after acceptance and at merge. Add a test when it turns CI red for two tasks. `<repo>/.jbi/registry-tests.json` replaces this file.",
+  "about": "Repository-wide tests that the host runs after acceptance and at merge. Add a test when it turns CI red for two tasks. `<repo>/.jbi/registry-tests.json` replaces this file. `near` is another step: after a passed acceptance, the host runs the suites that directly import a changed file or name its path in their text.",
+  "near": [
+    {
+      "about": "Two workers, one run at a time on the host. `ignore` follows testPathIgnorePatterns of the backend.",
+      "cwd": "tangram-backend/nest-backend",
+      "src": "src/",
+      "runner": "CI=true node_modules/.bin/jest --ci --forceExit --maxWorkers=2 --workerIdleMemoryLimit=1500MB --runTestsByPath",
+      "timeout_sec": 300,
+      "ignore": ["user-scope-integration\\.spec\\.ts$", "\\.perf\\.spec\\.ts$", "launch-d06\\.create\\.integration\\.spec\\.ts$"]
+    }
+  ],
   "groups": [
     {
       "cwd": "tangram-backend/nest-backend",

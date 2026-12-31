@@ -1,0 +1,57 @@
+{
+ "tph": {
+  "changed": [
+   "tangram-backend/nest-backend/src/modules/tp-agent/__tests__/figure-check.spec.ts",
+   "tangram-backend/nest-backend/src/modules/tp-agent/__tests__/tp-unified-session.spec.ts",
+   "tangram-backend/nest-backend/src/modules/tp-agent/figure-check.ts",
+   "tangram-backend/nest-backend/src/modules/tp-agent/tp-context-assembler.service.ts",
+   "tangram-backend/nest-backend/src/modules/tp-agent/tp-generation-orchestrator.service.ts",
+   "tangram-backend/nest-backend/src/modules/tp-agent/tp-generator.service.prefix.ts",
+   "tangram-backend/nest-backend/src/modules/tp-agent/tp-generator.service.ts",
+   "tangram-backend/nest-backend/src/modules/tp-agent/tp-modality-selector.service.fast-path.ts",
+   "tangram-backend/nest-backend/src/modules/tp-agent/tp-modality-selector.service.ts",
+   "tangram-backend/nest-backend/src/modules/tp-agent/tp-researcher.service.history.ts",
+   "tangram-backend/nest-backend/src/modules/tp-agent/tp-researcher.service.ts",
+   "tangram-backend/nest-backend/src/modules/tp-agent/tp-turn-driver.service.ts"
+  ],
+  "files": {
+   "tangram-backend/nest-backend/src/modules/tp-agent/__tests__/tp-turn-project-attribution.spec.ts": "import { TpTurnDriverService } from '../tp-turn-driver.service';\nconst LIVE_URI = process.env.P02_MONGO_URI;\nconst maybe = LIVE_URI ? describe : describe.skip;\n",
+   "tangram-backend/nest-backend/src/modules/tp-agent/__tests__/tp-turn-recovery.service.integration.spec.ts": "import { MongoClient, ObjectId, type Db } from 'mongodb';\nimport { requireTestMongoUri } from '../../../test-mongo-uri';\nimport { TpGenerationOrchestrator } from '../tp-generation-orchestrator.service';\nimport { TpTurnDriverService } from '../tp-turn-driver.service';\n  let client: MongoClient;\n    client = await new MongoClient(requireTestMongoUri()).connect();\n",
+   "tangram-backend/nest-backend/src/modules/tasks/__tests__/launch-s01.executor.integration.spec.harness.ts": "import { testOrmConnection } from '../../../test-mongo-uri';\nimport { ARTIFACT_CLOCK, ARTIFACT_MONGO, ArtifactAuthorityService, } from '../../../platform-direct/artifacts/shared/artifact-authority.service';\n      ...testOrmConnection(DB_NAME),\n      provide: ARTIFACT_MONGO,\n        ...testOrmConnection(DB_NAME),\n",
+   "tangram-backend/nest-backend/src/modules/tasks/__tests__/launch-s01.scope.integration.spec.cohort-app.ts": "import { testOrmConnection } from '../../../test-mongo-uri';\n        ...testOrmConnection(dbName),\n",
+   "tangram-backend/nest-backend/src/modules/tp-agent/__tests__/platform-direct-handler.registrar.project-readers.integration.spec.ts": "import { OWNER, PROJECT_A, bootRunProjectHarness, type RunProjectHarness, } from '../../tasks/__tests__/launch-s01.executor.integration.spec.harness';\nimport { startTwoProjectRolodex } from '../../tasks/__tests__/launch-s01.scope.integration.spec.cohort-app';\nimport { TpResearcherService } from '../tp-researcher.service';\n",
+   "tangram-backend/nest-backend/src/modules/tp-agent/__tests__/tp-unified-session.spec.ts": "import { deriveDeterministicModality } from '../tp-modality-selector.service';\nimport { TpResearcherService, extractSuccessfulToolResultTexts, researcherHistoryToChatMessages, } from '../tp-researcher.service';\nimport { buildTurnEvidence } from '../tp-researcher.service.history';\nimport { buildWorldFigures } from '../figure-check';\nimport { TpContextAssembler } from '../tp-context-assembler.service';\nimport { TpGeneratorService, buildSharedStaticPrefix, type TpGeneratorOptions, } from '../tp-generator.service';\nimport { TpGenerationOrchestrator } from '../tp-generation-orchestrator.service';\nimport { TpTurnDriverService } from '../tp-turn-driver.service';\n"
+  }
+ },
+ "d06": {
+  "changed": [
+   "tangram-backend/nest-backend/src/platform-direct/artifacts/shared/artifact-authority.service.reads.ts",
+   "tangram-backend/nest-backend/src/platform-direct/artifacts/shared/artifact-authority.service.ts",
+   "tangram-backend/nest-backend/src/projects/storage/project-store-paths.ts",
+   "tangram-backend/nest-backend/test/d02/shared-authority.e2e-spec.ts"
+  ],
+  "files": {
+   "tangram-backend/nest-backend/src/platform-direct/native/__tests__/d02-k4-lease-stop.integration.spec.ts": "import { type ClientSession, type Db, type MongoClient, ObjectId } from 'mongodb';\nimport { ARTIFACT_CLOCK, ARTIFACT_MONGO, ArtifactAuthorityService, } from '../../artifacts/shared/artifact-authority.service';\nimport { NATIVE_SHEET_ACCESS, NATIVE_SHEET_MONGO, NativeSpreadsheetService, } from '../sheet/native-spreadsheet.service';\n      throw new Error(`Unsupported query operator in FakeMongo: ${op}`);\nfunction createFakeMongo(): { client: MongoClient; db: Db; reset: () => void } {\n  } as unknown as MongoClient;\n  let fakeMongo: { client: MongoClient; db: Db; reset: () => void };\n  let client: MongoClient;\n    fakeMongo = createFakeMongo();\n    client = fakeMongo.client;\n    rawDb = fakeMongo.db;\n    fakeMongo.reset();\n    const mongoPair = { client, db: rawDb };\n        { provide: ARTIFACT_MONGO, useValue: mongoPair },\n        { provide: NATIVE_TABLE_DB, useValue: mongoPair },\n        { provide: NATIVE_SHEET_MONGO, useValue: mongoPair },\n",
+   "tangram-backend/nest-backend/src/projects/storage/__tests__/p02-native-store-adapters.spec.ts": "import { ArtifactAuthorityError, ArtifactAuthorityService, type ArtifactMongo, } from '../../../platform-direct/artifacts/shared/artifact-authority.service';\n",
+   "tangram-backend/nest-backend/src/platform-direct/native-chart/__tests__/launch-d09.output-policy.integration.spec.harness.ts": "import { MongoClient, ObjectId, type Db } from 'mongodb';\nimport { ARTIFACT_CLOCK, ARTIFACT_MONGO, ArtifactAuthorityService, type ArtifactMongo, } from '../../artifacts/shared/artifact-authority.service';\nexport const OUTPUT_POLICY_LIVE_URI = process.env.TANGRAM_MONGODB_URI;\n  client: MongoClient;\n    // The integration spec reads TANGRAM_MONGODB_URI, the only test address\nthrow new Error(\n      'TANGRAM_MONGODB_URI is required for launch-d09.output-policy.integration.spec.ts',\n    );\n  const client = new MongoClient(OUTPUT_POLICY_LIVE_URI);\n      { provide: ARTIFACT_MONGO, useValue: { client, db } },\n        inject: [ARTIFACT_MONGO, ARTIFACT_CLOCK, ArtifactHeadStore],\n",
+   "tangram-backend/nest-backend/src/platform-direct/native-chart/__tests__/launch-d09.output-policy.integration.spec.ts": " * (`TANGRAM_MONGODB_URI`, the only address test-production-fence.ts permits;\nimport { ARTIFACT_MONGO } from '../../artifacts/shared/artifact-authority.service';\nimport { CHART_DECK, CHART_DOC, CHART_LIVE, CHART_SNAP, DECK, DOC, PDF_BYTES, PNG_BYTES, PROJECT_A, SESSION_A, SESSION_B, SHEET, USER_A, USER_B, USER_C, PROJECT_B, sha, startOutputPolicyHarness, stopOutputPolicyHarness, type OutputPolicyHarness, } from './launch-d09.output-policy.integration.spec.harness';\n          { provide: ARTIFACT_MONGO, useValue: { client: h.client, db: h.db } },\n",
+   "tangram-backend/nest-backend/src/platform-direct/artifacts/typst/__tests__/launch-d06.edit.integration.spec.ts": "import { MongoClient, type ClientSession, type Db } from 'mongodb';\nimport { requireTestMongoUri } from '../../../../test-mongo-uri';\nimport { ArtifactAuthorityError, roleAllows, type ArtifactAuthorityService, type ArtifactAuthorization, type ArtifactMongo, } from '../../shared/artifact-authority.service';\n  let mongoClient: MongoClient;\n    // Requirement: read TANGRAM_MONGODB_URI; a missing value is a failure, never a skip.\n    mongoClient = new MongoClient(requireTestMongoUri());\n"
+  }
+ },
+ "w03": {
+  "changed": [
+   "tangram-backend/nest-backend/scripts/verify-w03.mjs",
+   "tangram-backend/nest-backend/test/jest-w03.json",
+   "tangram-backend/nest-backend/test/w03/cases.json",
+   "tangram-backend/nest-backend/test/w03/helpers/child-main.ts",
+   "tangram-backend/nest-backend/test/w03/recovery.e2e-spec.ts",
+   "tangram-backend/nest-backend/test/w03/verify-runner.e2e-spec.services.ts",
+   "tangram-backend/nest-backend/test/w03/verify-runner.e2e-spec.ts",
+   "tangram-ui/e2e/w03/approvals.spec.ts",
+   "tangram-ui/e2e/w03/playwright.config.ts"
+  ],
+  "files": {
+   "tangram-backend/nest-backend/src/modules/approvals/__tests__/launch-w03.entities.spec.ts": "  requireW03MongoUri,\n} from '../../../../test/w03/helpers/harness';\ndescribe('W03 feature flag, harness, jest config, and cases.json (W03-B2)', () => {\n    expect(() => requireW03MongoUri({})).toThrow(/W03_MONGO_URI is required/);\n      requireW03MongoUri({ W03_MONGO_URI: 'mongodb://127.0.0.1:27017/w03_test' }),\n  it('declares all 21 W03 cases in test/w03/cases.json and the 20 backend-owned cases in test/jest-w03.json', () => {\n      readFileSync(join(__dirname, '../../../../test/w03/cases.json'), 'utf8'),\n    // (tangram-ui/e2e/w03/approvals.spec.ts). test/jest-w03.json runs only\n      readFileSync(join(__dirname, '../../../../test/jest-w03.json'), 'utf8'),\n"
+  }
+ }
+}
