@@ -454,9 +454,9 @@ def not_to_commit(path: Path, *, merge: bool = False) -> list[str]:
     if not (owed := store and store.read(f"/plan/tasks/{root.name}/reverts_owed")):
         return []
     if merge or merge_in_progress(root):        # without the file, the commit would undo the change of the base
-        raise SaveError(f"no merge commit: the revert of {', '.join(owed)} waits")
+        raise SaveError(f"no merge commit and no CI: the revert of {', '.join(owed)} waits")
     git(root, "--literal-pathspecs", "reset", "-q", "--", *owed, check=False)
-    return dirty_paths(root) if "." in owed else owed
+    return [rel for rel in dirty_paths(root) if "." in owed or rel in owed]         # `add` refuses to exclude an ignored file
 
 
 def commit_all(path: Path, message: str) -> str | None:
@@ -879,7 +879,9 @@ def _save_work(path: Path, reason: str, probe: bool = False) -> str | None:
     with tempfile.TemporaryDirectory(prefix="jbi-save-") as tmp:
         index = Path(tmp) / "index"
         _index_git(path, index, "read-tree", "HEAD")
-        _scan_again(lambda: _index_git(path, index, "add", "-A", "--", ":/", *(f":(top,exclude,literal){p}" for p in secret)))
+        ignored = secret and git(path, "ls-files", "-c", "-i", "-z", "--exclude-standard").split("\0")
+        but = [f":(top,exclude,literal){p}" for p in secret if p not in ignored]        # `add` refuses an ignored name
+        _scan_again(lambda: _index_git(path, index, "add", "-A", "--", ":/", *but))
         tree = _index_git(path, index, "write-tree")
     saves = _saves(path)
     if saves and not probe and git(path, "rev-parse", f"{saves[0][0]}^{{tree}}", check=False) == tree \
@@ -891,9 +893,8 @@ def _save_work(path: Path, reason: str, probe: bool = False) -> str | None:
         _index_git(path, index, "update-ref", "--stdin", feed=f"start\ncreate {ref} {sha}\nprepare\nabort\n")
         return None
     git(path, "update-ref", ref, sha)
-    for stale, interrupted in saves[SAVED_KEEP - 1:]:
-        if not interrupted:             # the resolver takes an interrupted merge back
-            git(path, "update-ref", "-d", stale, check=False)
+    for stale in [ref for ref, interrupted in saves[SAVED_KEEP - 1:] if not interrupted]:      # the resolver takes those back
+        git(path, "update-ref", "-d", stale, check=False)
     return ref
 
 

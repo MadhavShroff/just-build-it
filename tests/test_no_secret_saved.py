@@ -14,7 +14,7 @@ from tests.test_host_faults import BACKEND
 from tests.test_save_probe import Probe
 
 FAKE = "INVENTED_VALUE\n"
-NAMES = (".env", "conf/server.key", "deep/new/ca.pem", ".ssh/id_x", "odd [1]!.key", "ünï.pem", "a b/.env.local")
+NAMES = (".env", "conf/server.key", "deep/new/ca.pem", ".ssh/id_x", "odd [1]!.key", "ünï.pem", "a b/.env.local", " first.key")
 SCOPE = f"{BACKEND}/src/projects/storage/project-store-paths.ts"
 
 
@@ -249,6 +249,22 @@ class Safe(Probe):
         (self.tree / ".env").unlink()
         wt.discard_changes(self.tree)
         self.assertEqual(self.lost(), [])
+
+    def test_a_staged_file_that_git_ignores_stops_no_save_and_no_commit(self):
+        self.begin()
+        write(self.tree, {".gitignore": "*.key\n"})
+        wt.commit_all(self.tree, "ignore")
+        write(self.tree, {"s.key": FAKE, "w.txt": "w\n"})
+        wt.git(self.tree, "add", "-f", "s.key")
+        ref = wt.save_work(self.tree, "s")
+        self.assertIn("w.txt", self.held(ref))
+        self.assert_not_saved(["s.key"])
+        self.sup._task_update("a", reverts_owed=["s.key"])
+        self.assertTrue(wt.commit_all(self.tree, "m"))
+        self.assertEqual(self.held(wt.head(self.tree, "HEAD")) & {"s.key", "w.txt"}, {"w.txt"})
+        wt.git(self.tree, "add", "-f", "s.key")
+        wt.discard_changes(self.tree)
+        self.assertEqual(self.lost(), ["a: not saved, removed: credential file s.key"])
 
     def test_a_failed_save_stops_the_deletion_and_names_nothing(self):
         self.begin()
