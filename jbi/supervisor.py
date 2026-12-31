@@ -7287,7 +7287,7 @@ class Supervisor:
                         self._note_host_touched(tid, plain)
                         self.store.log("task", f"{tid}: removed whole-file reformatting from {len(plain)} old "
                                        f"file(s): {', '.join(plain[:5])}", task=tid)
-                    guard_errors = guards.validate_worktree_edits(worktree, owns, reads=reads)
+                    guard_errors = guards.validate_worktree_edits(worktree, owns, reads=reads, log=self._tool_log(tid))
                 elif owns or reads:
                     unowned = _unowned_or_read_only(wt.dirty_paths(worktree), owns, reads)
                     guard_errors = [f"modified unowned path {', '.join(unowned)}"] if unowned else []

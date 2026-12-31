@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Callable, Iterable
@@ -182,7 +183,11 @@ _inside = wt.inside
 NODE_CHECK_TIMEOUT = 30.0
 
 
-def check_syntax(path: Path) -> str | None:
+def _say(line: str) -> None:
+    print(f"[jbi.guards] {line}", file=sys.stderr, flush=True)
+
+
+def check_syntax(path: Path, log: Callable[[str], None] = _say) -> str | None:
     """Return None when `path` passes a fast syntax check, or a concise error string."""
     if not path.is_file():
         return None
@@ -213,6 +218,7 @@ def check_syntax(path: Path) -> str | None:
                                       stdin=subprocess.DEVNULL, env=wt.host_tool_env(), timeout=NODE_CHECK_TIMEOUT)
             except subprocess.TimeoutExpired:
                 proc = None                 # a slow host is no fault of the file: use the check below
+                log(f"{path.name}: syntax not checked: node --check reached its limit of {NODE_CHECK_TIMEOUT:g} s")
             if proc is not None and proc.returncode != 0:
                 first = (proc.stderr or proc.stdout).strip().splitlines()[:3]
                 return f"{path.name}: JS syntax error: {' | '.join(first)}"
@@ -1231,7 +1237,7 @@ def check_mechanical_methodology(
 
 
 def validate_worktree_edits(
-    worktree: Path, owns: Iterable[str] = (), *, reads: Iterable[str] = (),
+    worktree: Path, owns: Iterable[str] = (), *, reads: Iterable[str] = (), log: Callable[[str], None] = _say,
 ) -> list[str]:
     """Validate ownership (including read-only `reads` paths), fast syntax, and static code quality."""
     errors: list[str] = []
@@ -1256,7 +1262,7 @@ def validate_worktree_edits(
     if unowned:
         errors.append(f"modified unowned path {', '.join(unowned)}")
     for rel in dirty:
-        syntax_err = check_syntax(worktree / rel) if _inside(worktree, worktree / rel) else None
+        syntax_err = check_syntax(worktree / rel, log) if _inside(worktree, worktree / rel) else None
         if syntax_err:
             errors.append(syntax_err)
     errors.extend(check_code_quality(worktree, dirty))
