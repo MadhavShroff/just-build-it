@@ -158,5 +158,22 @@ class FollowupTimeout(cli_t.CliStageHelpers):
         self.assertEqual(result.final_text, self.BAD)
         self.assertFalse((self.receipts / "t1-review-1.txt").exists())
 
+    def test_a_message_that_no_follow_up_took_is_sent_once_on_the_retry(self) -> None:
+        bad, prompts = "Here is my receipt.", []
+        fake = self.scripted_cli([cli_t.assistant("m1", bad), cli_t.result_event(bad)], [])
+        spec, path = self.cli_spec(role="review", receipt=str(self.receipts / "t1-review-1.txt"))
+        inbox = mock.Mock()
+        inbox.take.side_effect = [("", []), ("Late instruction", [7]), ("Late instruction", [7])]
+
+        def followup(_spec, _system, _file, prompt, *_rest):
+            prompts.append(prompt)
+            return (None, "", False) if len(prompts) == 1 else ({"result": self.GOOD}, "", True)
+
+        with mock.patch.object(lite_main, "_followup", followup), \
+                mock.patch.dict(os.environ, {"JBI_CLAUDE_BIN": str(fake)}):
+            lite_main.run_cli(spec, path, spec["brief"], tracking=self.tracking, timeout_sec=0.0,
+                              max_turns=0, require_receipt=True, wrap_up=True, inbox=inbox)
+        self.assertEqual([p.count("Late instruction") for p in prompts], [1, 1])
+
 
 del RunFixture

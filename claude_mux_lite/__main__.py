@@ -718,7 +718,7 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
                 if inbox and delivered:
                     inbox.ack(more_ids)
                 if final is None:                       # a timeout or a dead CLI: the finished work gets one retry
-                    instruction += f"\n\n{more}" if more else ""
+                    instruction += f"\n\n{more}" if more and delivered else ""   # else it is still pending
                     continue
                 result.usage = add_usage(result.usage, _cli_usage(final.get("usage")))
                 if final.get("is_error"):
