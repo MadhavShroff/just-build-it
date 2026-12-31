@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -109,7 +110,7 @@ def test_a_retry_that_does_not_start_gives_the_files_away(fleet) -> None:  # noq
 
 
 @pytest.mark.parametrize("end", ["pause", "pause-all", "finish", "quit", "request", "waiting-model", "blocked",
-                                 "ready", "failed", "gate"])
+                                 "ready", "failed", "gate", "skipped"])
 def test_each_other_status_ends_the_claim(fleet, end) -> None:  # noqa: F811
     sup = fleet("t-end", [_task("ROOT"), _task("A", owns=[FILE])])
     tree = _fault(sup, "A")
@@ -148,6 +149,81 @@ def test_only_a_ready_task_with_the_same_retry_time_keeps_its_files(fleet) -> No
     assert pc.keeps_files_until(task) == 50.0 + pc.RETRY_START_S
     for change in ({"status": "paused"}, {"infra_retry_at": None}, {"infra_retry_at": 60.0}, {"retry_keeps_files": None}):
         assert pc.keeps_files_until({**task, **change}) == 0.0
+
+
+def _peer_sees(peer):
+    return [x.task_id for x in peer._peer_monitor.snapshot(force=True).active_leases]
+
+
+def test_a_clock_that_steps_back_ends_the_claim_for_the_owner_and_the_peer(fleet, monkeypatch) -> None:  # noqa: F811
+    one, two = fleet("t-one", [_task("A", owns=[FILE])]), fleet("t-two", [_task("B", owns=[FILE])])
+    tree = _fault(one, "A", 1)
+    (tree / "edit.txt").write_text("not committed\n")           # the owner cannot release, so the peer must decide
+    real = time.time
+    monkeypatch.setattr(time, "time", lambda: real() - 5)       # a small correction of the clock ends nothing
+    assert _peer_sees(two) == ["A"] and not one._release_paused_lease("A") and _peer_sees(two) == ["A"]
+    monkeypatch.setattr(time, "time", lambda: real() - 3600)
+    assert _peer_sees(two) == []
+    assert not one._release_paused_lease("A") and _held(one, "A")
+    monkeypatch.setattr(time, "time", real)
+    assert _peer_sees(two) == [], "the claim came back"
+    (tree / "edit.txt").unlink()
+    assert one._release_paused_lease("A")
+
+
+def test_a_clean_task_gives_its_lease_away_when_the_clock_steps_back(fleet, monkeypatch) -> None:  # noqa: F811
+    sup = fleet("t-one", [_task("A", owns=[FILE])])
+    _fault(sup, "A", 1)
+    real = time.time
+    monkeypatch.setattr(time, "time", lambda: real() - 3600)
+    assert sup._release_paused_lease("A") and not _held(sup, "A")
+
+
+@pytest.mark.parametrize("field,value", [("_stopping", "finish"), ("_operator_paused", True)])
+def test_a_dirty_fault_after_a_stop_or_a_pause_blocks_no_peer(fleet, field, value) -> None:  # noqa: F811
+    one, two = fleet("t-one", [_task("A", owns=[FILE])]), fleet("t-two", [_task("B", owns=[FILE])])
+    tree = _run(one, "A")
+    (tree / "edit.txt").write_text("not committed\n")
+    setattr(one, field, value)
+    one._defer_infra_fault("A", None, "implement", sup_mod.WINDOW_CLOSED, "x")
+    assert not one.store.read("/plan/tasks/A/retry_keeps_files") and _peer_sees(two) == []
+    assert not one._release_paused_lease("A") and _held(one, "A")       # the edits stay under the lease, as before
+
+
+@pytest.mark.parametrize("end", ["pause", "stop"])
+def test_a_stop_or_a_pause_during_a_fault_leaves_no_claim(fleet, monkeypatch, end) -> None:  # noqa: F811
+    """The fault read "no stop" and writes its claim while the stop already ends the claims."""
+    sup = fleet("t-one", [_task("A", owns=[FILE])])
+    _run(sup, "A")
+    sup.hooks.stopped = lambda mode: None
+    real, threads = sup._task_update, []
+
+    def update(tid, *args, **values):
+        if values.get("retry_keeps_files"):
+            sup._stopping = "finish" if end == "stop" else None
+            threads.append(threading.Thread(target=sup.pause_all if end == "pause" else sup._stop,
+                                            args=() if end == "pause" else ("finish",)))
+            threads[0].start()
+            threads[0].join(0.5)
+        return real(tid, *args, **values)
+    monkeypatch.setattr(sup, "_task_update", update)
+    sup._defer_infra_fault("A", None, "implement", "x", "x")
+    threads[0].join(20)
+    assert not sup.store.read("/plan/tasks/A/retry_keeps_files")
+
+
+@pytest.mark.parametrize("detail,fault", [(f"{sup_mod.WINDOW_CLOSED} (exit -15, sighup)", sup_mod.WINDOW_CLOSED),
+                                          ("HTTP 503 (exit 1)", "review outage"), ("", "review outage")])
+def test_a_closed_window_of_a_diagnosis_or_a_method_review_has_the_clear_text(fleet, monkeypatch, detail, fault) -> None:  # noqa: F811,E501
+    sup = fleet("t-diag", [_task("A", owns=[FILE])])
+    tree = _run(sup, "A")
+    monkeypatch.setattr(sup, "_agent_stage", lambda *a, **k: (False, detail, "m"))
+    monkeypatch.setattr(sup, "_run_registry_tests", lambda *a, **k: (True, []))
+    sup._review_method("A", sup.store.read("/plan/tasks/A"), tree, None)
+    sup._task_update("A", status="running")
+    sup._diagnose("A", {**sup.store.read("/plan/tasks/A"), "diagnosis": {"due": True}}, tree)
+    task = sup.store.read("/plan/tasks/A")
+    assert [h["fault"] for h in task["infra_history"]] == [fault, fault] and task["infra_faults"] == 2
 
 
 def test_a_dead_run_keeps_nothing(fleet) -> None:  # noqa: F811
