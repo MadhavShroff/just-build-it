@@ -17,6 +17,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -1933,6 +1934,7 @@ class Tmux:
         self.parent_pid = parent_pid or os.getpid()
         self.available = shutil.which("tmux") is not None
         self._started = False
+        self._server_wait = 5.0         # an old watch ends its server about 1 s after its owner died
         self._start_lock = threading.Lock()
 
     def _run(self, *args: str) -> subprocess.CompletedProcess:
@@ -1952,19 +1954,39 @@ class Tmux:
         if not self.available:
             return None
         with self._start_lock:
-            if not self._started:
-                # The control window keeps the server open while the CLI lives, then ends the
-                # server, so a CLI that dies without cleanup still leaves no tmux server behind.
-                watch = (f"while kill -0 {self.parent_pid} 2>/dev/null; do sleep 1; done; "
-                         f"tmux -L {self.socket} kill-server; rm -f {self._socket_path()}")
-                self._run("new-session", "-d", "-s", "jbi", "-n", "control", "-x", "200", "-y", "50",
-                          "--", "sh", "-c", watch)
-                self._started = True
-        result = self._run("new-window", "-d", "-t", "jbi:", "-n", name, "-P", "-F", "#{window_id}",
-                           "--", *argv)
+            if not self._started and not self._start_server():
+                return None                 # the server under this name is not ours: the caller uses a direct child
+        new_window = ("new-window", "-d", "-t", "jbi:", "-n", name, "-P", "-F", "#{window_id}", "--", *argv)
+        result = self._run(*new_window)
+        if result.returncode != 0:
+            with self._start_lock:          # the server ended after its start: open it again, one time
+                if self._run("has-session", "-t", "jbi").returncode != 0 and not self._start_server():
+                    return None
+            result = self._run(*new_window)
         if result.returncode != 0 or not result.stdout.strip():
             return None
         return Window(name, result.stdout.strip())
+
+    def _start_server(self) -> bool:
+        """Open the server of this process. A server that another process opened never gets our windows:
+        its watch ends it when that process dies, and each session in it dies too (review, 2026-12-31)."""
+        # The control window keeps the server open while the CLI lives, then ends the
+        # server, so a CLI that dies without cleanup still leaves no tmux server behind.
+        # It ends its own server by pid, because the next process can already have one with this name.
+        watch = (f"while kill -0 {self.parent_pid} 2>/dev/null; do sleep 1; done; "
+                 f"[ \"$(tmux -L {self.socket} display-message -p '#{{pid}}')\" = $PPID ] && "
+                 f"rm -f {shlex.quote(str(self._socket_path()))}; kill -TERM $PPID")
+        deadline = time.monotonic() + self._server_wait
+        while True:
+            made = self._run("new-session", "-d", "-s", "jbi", "-n", "control", "-x", "200", "-y", "50",
+                             "--", "sh", "-c", watch)
+            if made.returncode == 0:
+                self._started = True
+                return True
+            if time.monotonic() >= deadline:
+                self._server_wait = 0.0     # the next window asks once and does not wait again
+                return False
+            time.sleep(0.1)
 
     def window(self, name: str, argv: list[str]) -> str | None:
         """Open a window and return only its name, for a caller that names no window of its own."""
@@ -2014,7 +2036,7 @@ class Tmux:
         return wid not in self._windows()
 
     def kill_server(self) -> None:
-        if self.available:
+        if self.available and self._started:        # never the server of another process under this name
             self._run("kill-server")
             self._socket_path().unlink(missing_ok=True)      # kill-server leaves the socket file behind
         self._started = False
