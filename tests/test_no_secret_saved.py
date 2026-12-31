@@ -124,9 +124,19 @@ class Safe(Probe):
         self.sup._frontier_resolver_available = lambda: False
         self.sup._widen_unleased_or_collect_conflicts = lambda *a, **k: ([], [])
         wt.git(self.repo, "remote", "add", "origin", str(self.repo))
+        before = wt.head(self.tree, "HEAD")
+        write(self.tree, {"x.txt": "owed\n"})
         self.sup._task_update("a", reverts_owed=["x.txt"])
-        with mock.patch.object(wt, "not_to_commit", side_effect=wt.SaveError("asked")), self.assertRaises(wt.SaveError):
+        with self.assertRaises(wt.SaveError):
             self.sup._sync_with_origin_base("a", self.tree, "main")
+        self.assertEqual(wt.head(self.tree, "HEAD"), before)
+        self.sup._finish_reverts("a", self.tree)            # the next try
+        self.assertEqual((self.tree / "x.txt").read_text(), "one\n")
+        self.sup._sync_with_origin_base("a", self.tree, "main")
+        self.assertFalse(wt.merge_in_progress(self.tree))
+        self.assertEqual(wt.git(self.tree, "show", "HEAD:x.txt"), "one")
+        self.assertIn("<<<<<<<", wt.git(self.tree, "show", "HEAD:both.txt"))
+        self.assertTrue(wt.is_ancestor(self.tree, wt.head(self.repo, "main"), wt.head(self.tree, "HEAD")))
 
     def test_a_census_pin_that_is_owed_is_not_committed(self):
         self.begin()
@@ -252,6 +262,13 @@ class Safe(Probe):
             self.sup.tracking.release("a", reason="merged", repository=self.repo)
         self.assertEqual([r for r in self.sup.tracking.fleet()["leases"] if r["released_at"] is None], [])
         self.assertTrue((self.tree / ".env").exists())
+
+    def test_a_task_that_is_not_merged_keeps_its_lease(self):
+        self.begin()
+        write(self.tree, {".env": FAKE})
+        with self.assertRaisesRegex(Exception, "has"):
+            self.sup.tracking.release("a", reason="abandon", abandon=True, repository=self.repo)
+        self.assertEqual(len([r for r in self.sup.tracking.fleet()["leases"] if r["released_at"] is None]), 1)
 
     def test_the_test_outputs_go_and_a_credential_file_in_them_stays(self):
         self.begin()
