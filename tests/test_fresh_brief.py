@@ -489,8 +489,8 @@ class FreshBrief(_RunFixture):
         sup.model_slots.try_acquire_priority = lambda *a, **kw: None
         real = sup._halted
 
-        def halted(tid):
-            got = real(tid)
+        def halted(tid, *a):
+            got = real(tid, *a)
             if got:
                 self.send("task.resume")
             return got

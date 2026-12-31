@@ -4434,9 +4434,11 @@ class Supervisor:
         2026-12-27: C01-B3a and R02-B2a stayed in the wait after a pause and kept the paths of S04-B3b."""
         return self._is_task_interrupted_by_pause(tid) or bool(tid) and self._halted(tid)
 
-    def _halted(self, tid: str) -> bool:
-        """True when the record says that no work of `tid` may start."""
-        return self.store.read(f"/plan/tasks/{tid}/status") in ("paused", "skipped", "merged", "request")
+    def _halted(self, tid: str, state: dict | None = None) -> bool:
+        """True when the record (or the snapshot `state`) says that no work of `tid` may start."""
+        status = (self.store.read(f"/plan/tasks/{tid}/status") if state is None
+                  else (((state.get("plan") or {}).get("tasks") or {}).get(tid) or {}).get("status"))
+        return status in ("paused", "skipped", "merged", "request")
 
     def _refuse_start(self, tid: str) -> str:
         """Mark a start that a new status refused. `_run_task_body` then returns with no failed attempt."""
@@ -6800,7 +6802,7 @@ class Supervisor:
                 idx, lease = acquired
                 return candidates[idx], lease
             last_choice = candidates[0]
-            if self._halted(tid):
+            if self._halted(tid, state):
                 return last_choice, None            # no slot: the caller starts nothing, also after a quick resume
             if self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid):
                 return last_choice, model_slots.ModelSlotLease(provider=last_choice.provider, model=last_choice.model)
@@ -6872,7 +6874,7 @@ class Supervisor:
                 state, role, stage=stage, task=task, attempts=attempts,
                 pool=self.provider_pool, cooldowns=self.cooldowns,
             )
-            if self._halted(tid):
+            if self._halted(tid, state):
                 return last_choice, None            # no slot: the caller starts nothing, also after a quick resume
             if self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid):
                 return last_choice, model_slots.ModelSlotLease(provider=last_choice.provider, model=last_choice.model)
