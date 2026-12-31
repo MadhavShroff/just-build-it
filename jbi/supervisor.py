@@ -55,6 +55,7 @@ from . import (
     waves,
     worktrees as wt,
 )
+from . import open_files
 from .contracts import Hooks
 from .lanes import MergeJob
 from .protocol import ProtocolError
@@ -3180,6 +3181,7 @@ class Supervisor:
         base.parent.mkdir(parents=True, exist_ok=True)
         spec = {"cmd": cmd, "cwd": str(cwd), "provider": provider, "env": agents.extra_env(provider),
                 "parent_pid": self.parent_pid, "parent_start": process_start(self.parent_pid),
+                "nofile": open_files.before(),
                 # The name has this process: after a kill, the shim of the old process still writes its own end.
                 "status": f"{base}.{os.getpid()}.status.json", "log": f"{base}.log"}
         lite_usage_path = base / "usage.json"

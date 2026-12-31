@@ -5,6 +5,7 @@ descriptors, and 184 connections of one run were live at one time. At the limit 
 no lease can start. The kernel hard limit is 500000, so a run raises its own soft limit."""
 from __future__ import annotations
 
+import contextlib
 import resource
 
 SOFT = 65536
@@ -18,8 +19,9 @@ def raise_limit() -> None:
     want = SOFT if hard == resource.RLIM_INFINITY else min(SOFT, hard)
     if soft == resource.RLIM_INFINITY or soft >= want:
         return
-    resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
-    _before = soft
+    with contextlib.suppress(OSError, ValueError):      # a kernel that refuses must not stop the start of a run
+        resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+        _before = soft
 
 
 def before() -> int | None:

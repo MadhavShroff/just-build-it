@@ -124,7 +124,9 @@ def _fill(held):
 def test_a_full_descriptor_table_does_not_end_a_bridge(short, limit, capfd):
     held = []
     with _server(_echo) as port, _bridge(short, port, relay=False):
+        files = len(os.listdir("/proc/self/fd"))
         assert _ask(short) == b"hi"
+        assert _until(lambda: len(os.listdir("/proc/self/fd")) <= files)    # a late close frees a place in the table
         with socket.socket(socket.AF_UNIX) as waiting:
             limit(len(os.listdir("/proc/self/fd")) + 10)
             try:
@@ -154,17 +156,33 @@ def test_a_descriptor_over_1023_works(short, limit, relay):
             os.close(fd)
 
 
-def test_a_client_that_is_gone_leaves_no_relay(short, monkeypatch):
+@pytest.mark.parametrize("sent", [0, 2_000_000])       # the second fills each buffer up to the server
+def test_a_client_that_is_gone_leaves_no_relay(short, monkeypatch, sent):
     monkeypatch.setattr(S, "CLIENT_GONE_S", 0.3, raising=False)
     kept, before, files = [], set(_children()), len(os.listdir("/proc/self/fd"))
     with _server(kept.append) as port, _bridge(short, port):       # the server never reads and never closes
         for _ in range(5):
-            _client(short).close()
+            with _client(short, 0.3) as c, contextlib.suppress(OSError):
+                c.sendall(b"x" * sent)
         assert _until(lambda: len(kept) == 5)
         assert _until(lambda: not set(_children()) - before)
         for conn in kept:
             conn.close()
     assert _until(lambda: len(os.listdir("/proc/self/fd")) <= files)
+
+
+def test_the_last_bytes_of_a_client_arrive(short):
+    got = []
+
+    def slow(conn):
+        time.sleep(0.5)
+        with conn:
+            while data := conn.recv(4096):
+                got.append(data)
+    with _server(slow) as port, _bridge(short, port):
+        with _client(short) as c:
+            c.sendall(b"x" * 100_000)
+        assert _until(lambda: sum(map(len, got)) == 100_000)
 
 
 def test_a_client_that_only_ended_its_input_still_gets_the_answer(short, monkeypatch):

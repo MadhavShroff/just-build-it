@@ -10,7 +10,8 @@ ties the agent's life to the CLI process:
 - When the agent leader exits, any process it left behind in its group is killed.
 
 Spec keys: cmd (list), cwd, provider, env (extra variables), parent_pid, parent_start
-(optional /proc start time), status (path), log (path), grace (seconds, optional).
+(optional /proc start time), status (path), log (path), grace (seconds, optional),
+nofile (the soft limit of open files for the agent, optional).
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import open_files
 from .agents import Usage, child_env, parse_usage
 from .store import now
 
@@ -190,7 +192,8 @@ except (OSError, AttributeError):
 
 
 def _child_guard() -> None:
-    """preexec: the kernel SIGKILLs the child when the forking thread or process dies."""
+    """preexec: the kernel SIGKILLs the child when the forking thread or process dies. The old file limit applies."""
+    open_files.restore()
     if _PRCTL is not None:
         _PRCTL(1, int(signal.SIGKILL), 0, 0, 0)   # PR_SET_PDEATHSIG
 
@@ -420,7 +423,9 @@ def main(argv: list[str]) -> int:
     if len(argv) != 1:
         print("usage: python3 -m jbi.shim <spec.json>", file=sys.stderr)
         return 2
-    return Shim(json.loads(Path(argv[0]).read_text())).run()
+    spec = json.loads(Path(argv[0]).read_text())
+    open_files.restore(spec.get("nofile"))
+    return Shim(spec).run()
 
 
 if __name__ == "__main__":
