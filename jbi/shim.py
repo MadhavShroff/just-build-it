@@ -149,6 +149,7 @@ class CompletedResult:
     returncode: int | None          # None when the command timed out
     output: str
     timed_out: bool = False
+    started: bool | None = None     # with `life=True`: the fence wrote its start mark. The command cannot write it.
 
 
 COMMAND_GRACE = 1.0
@@ -218,17 +219,28 @@ def _watch_thread(parent: int, start: str | None, pgid: int, grace: float, done:
 
 
 def run_command(command: str | list[str], *, cwd: Path, env: dict, timeout: float, parent_pid: int | None = None,
-                groups: Groups | None = None, grace: float = COMMAND_GRACE) -> CompletedResult:
-    """Run one command in its own process group, tied to `parent_pid`. Never raises."""
+                groups: Groups | None = None, grace: float = COMMAND_GRACE, life: bool = False) -> CompletedResult:
+    """Run one command in its own process group, tied to `parent_pid`. Never raises.
+
+    `life` gives the command a pipe (`JBI_LIFE_FD`) for `tool_fence.guarded`. It takes the start mark, and a write
+    fails when this process is gone."""
     parent = int(parent_pid or os.getpid())
     start = process_start(parent)
     use_shell = isinstance(command, str)
+    read_end, write_end = os.pipe() if life else (None, None)
+    if life:
+        env = {**env, "JBI_LIFE_FD": str(write_end)}
     try:
         proc = subprocess.Popen(command, shell=use_shell, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
-                                preexec_fn=_child_guard)
+                                preexec_fn=_child_guard, pass_fds=(write_end,) if life else ())
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        return CompletedResult(127, f"cannot start the command: {error}")
+        if life:
+            os.close(read_end)
+        return CompletedResult(127, f"cannot start the command: {error}", started=False if life else None)
+    finally:
+        if life:
+            os.close(write_end)
     if groups is not None:
         groups.add(proc.pid)
     done = threading.Event()
@@ -269,8 +281,16 @@ def run_command(command: str | list[str], *, cwd: Path, env: dict, timeout: floa
             except (OSError, subprocess.TimeoutExpired):
                 watchdog.kill()
                 watchdog.wait()
+    started = None
+    if life:
+        os.set_blocking(read_end, False)       # a process that left the group can still hold the other end
+        try:
+            started = os.read(read_end, 1) == b"s"
+        except BlockingIOError:
+            started = False
+        os.close(read_end)
     out = b"".join(c for c in chunks if c).decode("utf-8", "replace")
-    return CompletedResult(None if timed_out else code, out, timed_out)
+    return CompletedResult(None if timed_out else code, out, timed_out, started)
 
 
 def write_json(path: Path, data: dict) -> None:

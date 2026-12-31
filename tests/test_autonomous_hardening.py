@@ -842,7 +842,8 @@ class LeaseAutoWidenAndSiblingWaitTests(unittest.TestCase):
         bin_dir = deps_root / "node_modules" / ".bin"
         bin_dir.mkdir(parents=True, exist_ok=True)
         fake_tsc = bin_dir / "tsc"
-        count_file = self.tmp / "tsc-runs.txt"
+        count_file = worktree / "node_modules" / "tsc-runs.txt"        # the fence lets the tool write only in the worktree
+        count_file.parent.mkdir(exist_ok=True)
         fake_tsc.write_text(
             "#!/usr/bin/env python3\n"
             "from pathlib import Path\n"

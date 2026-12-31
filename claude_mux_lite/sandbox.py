@@ -377,10 +377,36 @@ SVC_PRELUDE = (f"/usr/bin/python3 -I {SVC_HELPER} --all --quiet\n"
                f"eval \"$(/usr/bin/python3 -I {SVC_HELPER} --exports)\"\n")
 
 
+GIT_OBJECTS_MOUNT = "/run/jbi-git-objects"
+
+
+def _registered_git_dirs(worktree: Path) -> list[Path]:
+    """The Git folder of a linked worktree and its repository, or [] when Git did not register this worktree there.
+
+    An agent can write the `.git` file. A name in it is no proof: the fence showed each host folder that it named
+    (2026-12-31). The record that `git worktree add` writes in the repository must point back to this worktree."""
+    entry = worktree / ".git"
+    try:
+        text = entry.read_text(encoding="utf-8", errors="replace").strip() if entry.is_file() else ""
+        if not text.startswith("gitdir:"):
+            return []
+        own = Path(os.path.realpath(worktree / text.split(":", 1)[1].strip()))
+        back = os.path.realpath(own / (own / "gitdir").read_text(encoding="utf-8").strip())     # git also writes a relative path
+        common = Path(os.path.realpath(own / (own / "commondir").read_text(encoding="utf-8").strip()))
+    except (OSError, ValueError):
+        return []
+    # The agent can make a record of its own in the worktree, so a record there is no proof.
+    if own.is_relative_to(worktree) or back != str(entry) or not (common / "objects").is_dir():
+        return []
+    return [own, common]
+
+
 def acceptance_argv(command: str, workdir: Path, *,
                     bwrap_path: str | None = None, services_dir: Path | None = None,
-                    home_allow: Iterable[str] | None = None) -> list[str]:
-    """Wrap one acceptance command in the same fence as agent bash.
+                    home_allow: Iterable[str] | None = None, cwd: Path | None = None,
+                    read_only: Iterable[str] = (), git_objects: Path | None = None,
+                    lock_git_file: bool = False) -> list[str]:
+    """Wrap one acceptance command, or one host tool (`jbi.tool_fence`), in the same fence as agent bash.
 
     The fence unshares every namespace, the network included: only the sockets of the
     granted services (`services_dir`) are reachable, through 127.0.0.1 forwarders that
@@ -399,25 +425,20 @@ def acceptance_argv(command: str, workdir: Path, *,
         *runtime_fence_args(),
         *home_fence_args(allow=allow),
         *dependency_bind_args(resolved),
+        *(a for p in read_only for a in ("--ro-bind", str(p), str(p))),
         "--bind", str(resolved), str(resolved),
     ]
-    git_file = resolved / ".git"
-    if git_file.is_file():
-        try:
-            text = git_file.read_text(encoding="utf-8", errors="replace").strip()
-            if text.startswith("gitdir:"):
-                gd = Path(text.split(":", 1)[1].strip())
-                if not gd.is_absolute():
-                    gd = (resolved / gd).resolve()
-                if gd.is_dir():
-                    argv += ["--ro-bind", str(gd), str(gd)]
-                    common_file = gd / "commondir"
-                    if common_file.is_file():
-                        cd = (gd / common_file.read_text(encoding="utf-8", errors="replace").strip()).resolve()
-                        if cd.is_dir():
-                            argv += ["--ro-bind", str(cd), str(cd)]
-        except OSError:
-            pass
+    storage = _registered_git_dirs(resolved)
+    for folder in storage:
+        argv += ["--ro-bind", str(folder), str(folder)]
+    if git_objects is not None and storage:
+        # git writes its new objects into the scratch folder and reads the old ones from a second, read-only mount.
+        objects = storage[-1] / "objects"
+        (git_objects / "info").mkdir(parents=True, exist_ok=True)
+        (git_objects / "info" / "alternates").write_text(GIT_OBJECTS_MOUNT + "\n", encoding="utf-8")
+        argv += ["--ro-bind", str(objects), GIT_OBJECTS_MOUNT, "--bind", str(git_objects), str(objects)]
+    if lock_git_file and (resolved / ".git").exists():
+        argv += ["--ro-bind", str(resolved / ".git"), str(resolved / ".git")]
     prelude = ""
     if services_dir is not None:
         argv += services_bind_args(services_dir)
@@ -426,7 +447,7 @@ def acceptance_argv(command: str, workdir: Path, *,
         prelude = SVC_PRELUDE
     keep = [resolved] + ([services_dir] if services_dir is not None else [])
     argv += socket_mask_args(keep, visible=[p for p in _bound_paths(argv) if p not in map(str, keep)])
-    argv += ["--chdir", str(resolved), "--", "bash", "-c", prelude + command]
+    argv += ["--chdir", str(cwd or resolved), "--", "bash", "-c", prelude + command]
     return argv
 
 

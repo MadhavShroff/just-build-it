@@ -30,7 +30,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterable, Iterator
+from typing import Callable, Iterable, Iterator
 
 from . import (
     gc as gc_mod,
@@ -54,6 +54,7 @@ from . import (
     tracking as tracking_mod,
     waves,
     worktrees as wt,
+    tool_fence,
 )
 from claude_mux_lite.sandbox import SandboxError
 from . import open_files
@@ -248,6 +249,11 @@ def _infra_fault(role: str, detail: str, gates: dict[str, tuple[bool, str]] | No
     text = str(detail or "")
     if role in ("merge", "acceptance") and text.startswith(HOST_CHECK_FAULT):
         return "host check did not run"
+<<<<<<< HEAD
+=======
+    if role == "implement" and text.lstrip().startswith(REVIEW_NOT_DONE):
+        return None                         # the implementer wrote it: only the host gives this state, to a review
+>>>>>>> 7e85cda
     if role == "merge":
         void = re.search(r"^CI void|^verdict VOID", text, re.M)     # CI itself says that its result does not count
         if not void and re.search(r"^\s*FAIL\s+\S|^verdict RED", text, re.M):
@@ -270,6 +276,12 @@ def _infra_fault(role: str, detail: str, gates: dict[str, tuple[bool, str]] | No
     if all(d.startswith(WINDOW_CLOSED) for d in failed):
         return WINDOW_CLOSED
     return "provider error or no receipt" if role == "implement" else "review outage"
+
+
+def _host_fault_of(notes: list[str]) -> str:
+    """The first note when it says that a check of the host did not run, else an empty text."""
+    first = str(notes[0]) if notes else ""
+    return first if first.startswith(HOST_CHECK_FAULT) else ""
 
 
 def _review_fault(detail: str) -> str:
@@ -1066,12 +1078,14 @@ _EXTENSIONLESS_FILENAMES = frozenset({
 
 
 def _file_exceeds_line_limit(worktree: Path, norm: str, max_lines: int) -> bool:
-    """True when `worktree / norm` is an existing regular file with more than `max_lines` lines."""
+    """True when `worktree / norm` is an existing regular file with more than `max_lines` lines.
+
+    The host reads no link and no file outside the worktree."""
     if max_lines <= 0:
         return False
     target = Path(worktree).resolve() / norm
     try:
-        if target.is_symlink() or not target.is_file():
+        if target.is_symlink() or not wt.inside(Path(worktree), target) or not target.is_file():
             return False
         lines = 0
         with target.open("rb") as fh:
@@ -2097,6 +2111,7 @@ class Supervisor:
     _briefed: dict[str, dict] = {}              # session id -> the operator fields that its brief holds
     _gate_paused: set[str] | frozenset = frozenset()    # tasks whose start a new status refused
     _keyed: dict[str, dict] = {}                # task -> the cache key of its implement stage, and what the key describes
+    _stage_slots: dict[tuple[str, str], model_slots.ModelSlotLease] = {}     # (task, stage) -> the slot that the stage holds
     _model_wait_from: dict[str, float] = {}     # task -> when this process first saw it wait for a model
 
     def __init__(self, store: Store, hooks: Hooks, run_dir: Path, repo: Path | None = None, *,
@@ -2140,6 +2155,7 @@ class Supervisor:
         self._persisted_cooldowns_sig: str = ""
         self.model_slots = model_slots.ModelSlotPool()
         self._reserved_slots: dict[str, tuple[str, models.Choice, model_slots.ModelSlotLease]] = {}
+        self._stage_slots = {}
         raw_pool = store.read("/config/provider_pool") or []
         self.provider_pool = models.ProviderPool(
             (item.get("provider"), item.get("model"))
@@ -2489,9 +2505,13 @@ class Supervisor:
         if not (Path(worktree) / ".git").exists():
             return []
         try:
+            # An agent can write the `.git` file, and the config that it names can hold a command.
+            env, pinned = wt._host_env(), wt._RUNTIME_GIT.get(Path(worktree).resolve())
+            if pinned is not None:
+                env.update(GIT_DIR=str(pinned[0]), GIT_COMMON_DIR=str(pinned[1]), GIT_WORK_TREE=str(Path(worktree).resolve()))
             proc = subprocess.run(
-                ["git", "-C", str(worktree), "grep", "-l", "-I", "-E", "^<<<<<<< "],
-                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+                ["git", *wt.HOST_CONFIG, "-C", str(worktree), "grep", "-l", "-I", "-E", "^<<<<<<< "],
+                env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
         except (OSError, subprocess.TimeoutExpired):
             return []
         found = []
@@ -2765,6 +2785,10 @@ class Supervisor:
         # hard problem was closed (2026-12-28: D06-B4h, attempt 29).
         if not any("registry tests failed" in f for f in findings):
             clean, notes = self._run_registry_tests(tid, worktree, self._sync_base_branch())
+            broken = _host_fault_of(notes)
+            if broken:
+                self._defer_infra_fault(tid, None, rigor.DIAGNOSIS.name, str(_infra_fault("acceptance", broken)), broken)
+                return
             if not clean:
                 findings = [*findings[:60], REGISTRY_ALSO_RED, *notes][:100]
         diag_findings = _diagnosis_findings(findings, task.get("open_review_findings"))
@@ -3593,7 +3617,8 @@ class Supervisor:
                 job = agents.AgentJob(**{**job.__dict__, "spec_path": path})
             self.run_session("bootstrap", "bootstrap", agents.command(job), self.repo, choice.provider,
                              choice.model, 0)
-            ok, detail = bootstrap.check(self.repo, parent_pid=self.parent_pid, groups=self.groups)
+            ok, detail = bootstrap.check(self.repo, parent_pid=self.parent_pid, groups=self.groups,
+                                         home_allow=self.services_config.home_allow if self.services_config else None)
             sha = wt.commit_all(self.repo, "Bootstrap the repository") or wt.head(self.repo)
             self.store.commit("bootstrap.status", Changes().replace("bootstrap", "detail", detail)
                               .replace("bootstrap", "commit", sha))
@@ -5086,7 +5111,8 @@ class Supervisor:
         wt.pin_git_metadata(worktree, self.repo)
         wt.abort_merge(worktree, interrupted=True)          # a killed run leaves its merge open
         setup_cmds = self.store.read("/config/worktree_setup_commands") or ()
-        wt.prepare_worktree(worktree, repo=self.repo, setup_commands=setup_cmds, cache_key=base)
+        wt.prepare_worktree(worktree, repo=self.repo, setup_commands=setup_cmds, cache_key=base,
+                            log=self._tool_log(tid))
         if not self._acquire_task_lease_or_wait(tid, worktree):
             return
         self._recover_lost_commit(tid, worktree, base, str(task.get("commit") or ""))
@@ -5193,6 +5219,10 @@ class Supervisor:
                 # the paused task, and that agent held the paths of a waiting task (2026-12-25: S03-B1b).
                 if self._halted(tid):
                     self._task_update(tid, resume_after=stage_name)
+                    return
+                broken = "" if synced else _host_fault_of(sync_findings)
+                if broken:
+                    self._defer_infra_fault(tid, stage_name, "sync", str(_infra_fault("merge", broken)), broken)
                     return
                 if not synced:
                     findings = [*sync_findings, *[f for f in findings if f not in sync_findings]][:100]
@@ -6107,7 +6137,7 @@ class Supervisor:
 
     def _run_acceptance_command(self, task: dict, worktree: Path) -> tuple[bool, str]:
         tid = task["id"]
-        wt.refresh_linked_workspace_dists(worktree, source_root=wt.deps_source_root(self.repo))
+        wt.refresh_linked_workspace_dists(worktree, source_root=wt.deps_source_root(self.repo), log=self._tool_log(tid))
         wt.purge_tsbuildinfo(worktree)
         self._task_lease(tid, worktree)
         acc_timeout = rigor.acceptance_timeout(task) or ACCEPTANCE_TIMEOUT
@@ -6193,9 +6223,9 @@ class Supervisor:
             result = None
             while result is None:
                 command = self._fresh(task)["acceptance"]
-                acc_argv = acceptance_argv(command, worktree, services_dir=services_dir,
-                                           home_allow=(self.services_config.home_allow
-                                                       if self.services_config else None))
+                acc_argv = tool_fence.guarded(acceptance_argv(
+                    command, worktree, services_dir=services_dir,
+                    home_allow=self.services_config.home_allow if self.services_config else None))
                 with heavy.slot(command, stopped=lambda: bool(self._stopping)) as ready:
                     if not ready:
                         return False, "exit 1\nthe run stopped before acceptance started"
@@ -6203,7 +6233,9 @@ class Supervisor:
                         return False, f"exit 1\n{self._refuse_start(tid)}"
                     if self._fresh(task)["acceptance"] == command:      # else it changed during the wait
                         result = run_command(acc_argv, cwd=worktree, env=agents.child_env(None, extra=extra),
-                                             timeout=acc_timeout, parent_pid=self.parent_pid, groups=self.groups)
+                                             timeout=acc_timeout, parent_pid=self.parent_pid, groups=self.groups,
+                                             life=True)
+                        tool_fence.require_start(result)
             problems: list[str] = []
             if names and result.returncode != 0:
                 said = self.services.problem_lines(tid)
@@ -6214,6 +6246,8 @@ class Supervisor:
                 if killed:
                     return False, (f"exit {result.returncode}\n{SERVICE_MEMORY_KILL}: {', '.join(killed)}\n"
                                    f"{_acceptance_output(result.output)}")
+        except SandboxError as error:
+            return False, f"{HOST_CHECK_FAULT}{error}"
         finally:
             if lease is not None:
                 lease.in_use = False
@@ -6285,6 +6319,8 @@ class Supervisor:
             if ok:
                 tested = wt.head(worktree, "HEAD")
                 ok, notes = self._run_registry_tests(tid, worktree, self._sync_base_branch(level))
+                if _host_fault_of(notes):
+                    return False, _host_fault_of(notes), None
                 if not ok:
                     passed = (f"The acceptance command passed on this commit ({str(tested)[:10]}). Only these registry tests "
                               "are red. Change only what they name, and leave the code that passed as it is.")
@@ -6304,7 +6340,7 @@ class Supervisor:
             detail = judged(detail)
             if not self._stopping and _infra_fault("acceptance", detail) is None:
                 clean, notes = self._run_registry_tests(tid, worktree, self._sync_base_branch(level))
-                if not clean:
+                if not clean and not _host_fault_of(notes):      # the red acceptance is the verdict
                     detail = "\n".join([detail, REGISTRY_ALSO_RED, *notes])
             return False, detail, None
         if stage.role == "merge":
@@ -6383,6 +6419,7 @@ class Supervisor:
                     worktree,
                     repo_path,
                     service_ports=self._active_service_ports(tid, task),
+                    log=self._tool_log(tid),
                     task=tid,
                     base=self._sync_base_branch(level),
                     expected_head=task.get("commit"),
@@ -6989,6 +7026,7 @@ class Supervisor:
             )
         if slot_lease is None:
             return False, self._refuse_start(tid), None
+        self._stage_slots[tid, stage.name] = slot_lease
         try:
             extra_kw = (
                 {"prior_review_findings": prior_review_findings}
@@ -7012,12 +7050,18 @@ class Supervisor:
                     self.store.log("task", f"{tid}: the task changed before {stage.name} started; new brief", task=tid)
                     continue
                 runs += 1
-                if not detail.startswith(REVIEW_NOT_DONE):
+                if stage.role == "implement" or not detail.startswith(REVIEW_NOT_DONE):
                     break
                 self.store.log("task", f"{tid}: {stage.name} {detail[:300]}; no attempt counted", task=tid)
             return ok, detail, model
         finally:
-            slot_lease.release()
+            self._end_model_use(tid, stage.name)
+
+    def _end_model_use(self, tid: str, stage_name: str) -> None:
+        """Give the model slot of this stage back. No session of the stage runs after this call."""
+        lease = self._stage_slots.pop((tid, stage_name), None)
+        if lease is not None:
+            lease.release()
 
     def _threat_model(self, stage: rigor.Stage, worktree: Path, base_branch: str) -> str | None:
         """The threat model for a review of the code. It comes from the base branch, so a task cannot edit
@@ -7224,6 +7268,8 @@ class Supervisor:
                         ckpt_path.unlink(missing_ok=True)
             else:
                 if check_syntax:
+                    # The lint can take 90 s and needs no model, so another task gets the slot now.
+                    self._end_model_use(tid, stage.name)
                     dirty_for_fix = wt.dirty_paths(worktree)
                     fixed_files = guards.autofix_worktree_edits(
                         worktree,
@@ -7231,7 +7277,7 @@ class Supervisor:
                         owns,
                         reads=reads,
                         source_root=wt.deps_source_root(self.repo),
-                        log=lambda line: self.store.log("task", f"{tid}: {line}", task=tid),
+                        log=self._tool_log(tid),
                     )
                     if fixed_files:
                         self._note_host_touched(tid, fixed_files)
@@ -7243,7 +7289,7 @@ class Supervisor:
                     plain = guards.undo_reformatting(
                         worktree, self._sync_base_branch(rigor.effective(task, state.get("config") or {})[0]), owns,
                         reads=reads,
-                        source_root=wt.deps_source_root(self.repo))
+                        source_root=wt.deps_source_root(self.repo), log=self._tool_log(tid))
                     if plain:
                         self._note_host_touched(tid, plain)
                         self.store.log("task", f"{tid}: removed whole-file reformatting from {len(plain)} old "
@@ -8459,6 +8505,9 @@ class Supervisor:
         self.store.log("git", f"{tid}: refreshed the line numbers in {site_census.CENSUS}", task=tid)
         return True
 
+    def _tool_log(self, tid: str) -> Callable[[str], None]:
+        return lambda line: self.store.log("task", f"{tid}: {line}", task=tid)
+
     def _maybe_refresh_derived_pins(self, tid: str, worktree: Path, pinned: tuple | None = None) -> list[str]:
         """Run repo deterministic pin scripts (`scripts/lib/ops/refresh-*-pin.mjs`) and sync `ci-tier2-paths`."""
         wt_root = Path(worktree)
@@ -8478,11 +8527,11 @@ class Supervisor:
                     continue
                 pre_dirty = set(wt.dirty_paths(wt_root))
                 try:
-                    proc = subprocess.run(
-                        [node_bin, str(hook)],
-                        cwd=str(wt_root), capture_output=True, text=True,
-                        stdin=subprocess.DEVNULL, timeout=30, env=wt._host_env(),
-                    )
+                    proc = tool_fence.run([node_bin, str(hook)], wt_root, cwd=wt_root, timeout=30, env=wt._host_env(),
+                                          source_root=wt.deps_source_root(self.repo))
+                except tool_fence.FenceError as error:
+                    self.store.log("git", f"{tid}: {hook.name} did not run: {error}", task=tid)
+                    continue
                 except (OSError, subprocess.TimeoutExpired):
                     new_dirty = [p for p in wt.dirty_paths(wt_root) if p not in pre_dirty]
                     if new_dirty:
@@ -8557,6 +8606,7 @@ class Supervisor:
                 head_before,
                 head_after,
                 source_root=source_root,
+                log=self._tool_log(tid),
             )
             if rebuilt:
                 self.store.log(
@@ -8564,7 +8614,7 @@ class Supervisor:
                     f"{tid}: deterministically rebuilt changed workspace dist(s) after sync: {', '.join(rebuilt)}",
                     task=tid,
                 )
-        extra_rebuilt = wt.refresh_linked_workspace_dists(worktree, source_root=source_root)
+        extra_rebuilt = wt.refresh_linked_workspace_dists(worktree, source_root=source_root, log=self._tool_log(tid))
         if extra_rebuilt:
             self.store.log(
                 "git",
@@ -8800,7 +8850,8 @@ class Supervisor:
             # build them now. A package with a conflict cannot build yet.
             packages = set(wt.WORKSPACE_LIB_PACKAGES) - {f.split("/", 1)[0] for f in norm_files}
             built = wt.refresh_linked_workspace_dists(
-                worktree, source_root=wt.deps_source_root(self.repo), only_packages=packages)
+                worktree, source_root=wt.deps_source_root(self.repo), only_packages=packages,
+                log=self._tool_log(tid))
             if built:
                 self.store.log("git", f"{tid}: rebuilt for the resolver: {', '.join(built)}", task=tid)
         if is_merge_conflict and self.store.read(f"/plan/tasks/{tid}") is not None:
@@ -8869,6 +8920,9 @@ class Supervisor:
                         f"{tid}: conflict merge finalized at {(new_head or '')[:10]} but acceptance failed",
                         task=tid,
                     )
+                    if acc_detail.startswith(HOST_CHECK_FAULT):
+                        self._task_update(tid, acceptance_owed=True)
+                        return False, [acc_detail]
                     said = _summarize_findings(turn_detail or "") if solved else []
                     return False, [*said, *_summarize_findings(acc_detail)][:100]
             self.store.log(
@@ -9162,6 +9216,14 @@ class Supervisor:
         return True
 
     def _run_host_pre_merge_checks(self, tid: str, worktree: Path, merge_base: str) -> tuple[bool, list[str]]:
+        """The pre-merge checks. A fence that does not start blocks the merge as an infrastructure fault, not as a red."""
+        try:
+            return self._fenced_pre_merge_checks(tid, worktree, merge_base)
+        except (tool_fence.FenceError, FileNotFoundError) as error:
+            self.store.log("ci", f"{tid}: the pre-merge checks did not run: {error}", task=tid)
+            return False, [f"{HOST_CHECK_FAULT}{error}"]
+
+    def _fenced_pre_merge_checks(self, tid: str, worktree: Path, merge_base: str) -> tuple[bool, list[str]]:
         """Run fast deterministic host census checks, pin updates, and guard preflight before CI handover."""
         if bool(self.store.read("/config/dry_run")) or not (worktree / ".git").exists():
             return True, []
@@ -9177,6 +9239,8 @@ class Supervisor:
             return False, [f"the branch has no change against {base_ref}{only}: an empty merge would mark {tid} "
                            "as done with no code on the base. Do the work of the task again."]
         backend_dir = worktree / "tangram-backend" / "nest-backend"
+        if not wt.inside(worktree, backend_dir):        # the task made this link, so it is no fault of the host
+            return False, ["tangram-backend/nest-backend is a link that leaves the worktree. Restore the folder."]
         node_bin = shutil.which("node")
         if backend_dir.is_dir() and node_bin and any(
             p.startswith("tangram-backend/nest-backend/src/") for p in changed
@@ -9184,11 +9248,8 @@ class Supervisor:
             e01_script = backend_dir / "scripts" / "e01-census.mjs"
             if e01_script.is_file():
                 try:
-                    proc = subprocess.run(
-                        [node_bin, str(e01_script)],
-                        cwd=str(backend_dir), capture_output=True, text=True,
-                        stdin=subprocess.DEVNULL, timeout=90, env=wt.host_tool_env(),
-                    )
+                    proc = tool_fence.run([node_bin, str(e01_script)], worktree, cwd=backend_dir, timeout=90,
+                                          env=wt.host_tool_env(), source_root=wt.deps_source_root(self.repo))
                 except subprocess.TimeoutExpired:
                     self.store.log("ci", f"{tid}: pre-merge e01-census timed out after 90s; continuing", task=tid)
                     proc = None
@@ -9201,11 +9262,9 @@ class Supervisor:
                 p.startswith("tangram-backend/nest-backend/src/platform-direct/native/") for p in changed
             ):
                 try:
-                    subprocess.run(
-                        [node_bin, str(repin_script), "header", "--base", base_ref, "--write"],
-                        cwd=str(backend_dir), capture_output=True, text=True,
-                        stdin=subprocess.DEVNULL, timeout=120, env=wt.host_tool_env(),
-                    )
+                    tool_fence.run([node_bin, str(repin_script), "header", "--base", base_ref, "--write"], worktree,
+                                   cwd=backend_dir, timeout=120, env=wt.host_tool_env(),
+                                   source_root=wt.deps_source_root(self.repo))
                 except subprocess.TimeoutExpired:
                     self.store.log("ci", f"{tid}: pre-merge census-repin timed out after 120s; continuing", task=tid)
                 self._commit_census_pins(tid, worktree)
@@ -9217,11 +9276,10 @@ class Supervisor:
             if base_sha and head_sha and base_sha != head_sha:
                 env = {**wt.host_tool_env(), "CI_PREFLIGHT_DEPS": f"{worktree} {self.repo}"}
                 try:
-                    proc = subprocess.run(
-                        [bash_bin, str(preflight), str(worktree), base_sha, head_sha],
-                        cwd=str(worktree), capture_output=True, text=True,
-                        stdin=subprocess.DEVNULL, env=env, timeout=120,
-                    )
+                    # `git merge-tree` writes objects. The packages of the repository are the second choice of the script.
+                    proc = tool_fence.run([bash_bin, str(preflight), str(worktree), base_sha, head_sha], worktree,
+                                          cwd=worktree, env=env, timeout=120, source_root=self.repo,
+                                          places=["tangram-backend/nest-backend"], new_objects=True)
                 except subprocess.TimeoutExpired:
                     self.store.log("ci", f"{tid}: pre-merge guard-preflight timed out after 120s; continuing", task=tid)
                     proc = None
@@ -9324,6 +9382,9 @@ class Supervisor:
                 log=log, parent_pid=self.parent_pid, groups=self.groups)
             if ok and was_clean and not no_result:
                 passes.add(key())
+        except SandboxError as error:
+            self.store.log("ci", f"{tid}: registry tests did not run: {error}"[:400], task=tid)
+            return False, [f"{HOST_CHECK_FAULT}{error}"]
         except (OSError, ValueError, KeyError, RuntimeError) as error:
             self.store.log("ci", f"{tid}: registry tests did not run: {type(error).__name__}: {error}"[:400], task=tid)
             return True, []
@@ -9561,17 +9622,25 @@ class Supervisor:
                         self._merge_failed(job, sync_findings)
                         return False
                     pre_ok, pre_findings = self._run_host_pre_merge_checks(tid, worktree, merge_base)
+                    # A fault of the host ends this try, and the next try sees no new head. So the task keeps the debt.
+                    owed = bool((self.store.read(f"/plan/tasks/{tid}") or {}).get("acceptance_owed"))
+                    if not owed and _host_fault_of(pre_findings) and wt.head(worktree, "HEAD") != head_before:
+                        self._task_update(tid, acceptance_owed=True)
                     if not pre_ok:
                         self._merge_failed(job, pre_findings)
                         return False
                     head_after = wt.head(worktree, "HEAD")
-                    if head_after and head_after != head_before:
+                    if head_after and (owed or head_after != head_before):
                         task_for_acc = self.store.read(f"/plan/tasks/{tid}") or {}
                         if str(task_for_acc.get("acceptance") or "").strip():
                             acc_ok, acc_detail = self._run_acceptance_command(task_for_acc, worktree)
                             if not acc_ok:
+                                if acc_detail.startswith(HOST_CHECK_FAULT):
+                                    self._task_update(tid, acceptance_owed=True)
                                 self._merge_failed(job, _summarize_findings(acc_detail))
                                 return False
+                        if owed:
+                            self._task_update(tid, acceptance_owed=None)
                     with self._handover_lock:
                         task = self.store.read(f"/plan/tasks/{tid}")
                         expected_head = wt.head(worktree, "HEAD") or task.get("commit")

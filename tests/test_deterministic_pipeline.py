@@ -1051,7 +1051,6 @@ def test_sync_with_origin_base_rebuilds_changed_workspace_library_dists(tmp_path
     deps_root = tmp_path / "deps-source"
     bin_dir = deps_root / "node_modules" / ".bin"
     bin_dir.mkdir(parents=True)
-    log_file = tmp_path / "tsc-builds.log"
     fake_tsc = bin_dir / "tsc"
     fake_tsc.write_text(
         "#!/usr/bin/env python3\n"
@@ -1059,7 +1058,7 @@ def test_sync_with_origin_base_rebuilds_changed_workspace_library_dists(tmp_path
         "from pathlib import Path\n"
         "cwd = Path.cwd()\n"
         "cfg = sys.argv[sys.argv.index('-p') + 1] if '-p' in sys.argv else ''\n"
-        f"lf = Path({str(log_file)!r})\n"
+        "lf = cwd.parent / 'node_modules/tsc-builds.log'; lf.parent.mkdir(exist_ok=True)\n"
         "lf.write_text((lf.read_text() if lf.exists() else '') + f'{cwd.name}:{cfg}\\n')\n"
         "(cwd / 'dist').mkdir(exist_ok=True)\n"
         "src_files = sorted((cwd / 'src').glob('*.ts'))\n"
@@ -1080,6 +1079,7 @@ def test_sync_with_origin_base_rebuilds_changed_workspace_library_dists(tmp_path
         worktree = wt.create_worktree(repo, "T1", base2, sup.run_dir / "worktrees")
         wt.pin_git_metadata(worktree, repo)
         sup._task_lease("T1", worktree)
+        log_file = worktree / "node_modules" / "tsc-builds.log"
 
         with patch.dict(os.environ, {"JBI_DEPS_SOURCE": str(deps_root)}):
             # Initial build populates tg-contracts/dist so its signature is cached.
