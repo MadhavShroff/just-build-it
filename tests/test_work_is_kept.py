@@ -145,6 +145,34 @@ class Kept(Trees):
             self.assertTrue(ok, notes)
             self.assertEqual((tree / "a.txt").read_text(), "base\n")
 
+    def test_an_empty_folder_gets_its_recorded_commit(self):
+        _top, repo, _host, tree = self.make()
+        shutil.rmtree(tree)
+        tree.mkdir()
+        wt.git(repo, "branch", "jbi-parked/t-1", "main")        # the restore then refuses a folder that exists
+        ok, notes = wt.preflight_worktree(tree, repo, task="t", expected_head=wt.head(repo, "jbi/t"))
+        self.assertTrue(ok, notes)
+        self.assertEqual((tree / "a.txt").read_text(), "base\n")
+
+    def test_a_worktree_that_was_a_target_is_repaired_too(self):
+        _top, repo, _host, tree = self.make("known as a repository", "outside")
+        ok, notes = wt.preflight_worktree(tree, repo, task="t")
+        self.assertTrue(ok, notes)
+        self.assertIn(str(repo / ".git/worktrees"), (tree / ".git").read_text())
+
+    def test_no_entry_moves_when_there_is_no_record(self):
+        _top, repo, _host, tree = self.make("record gone", "garbage")
+        ok, notes = wt.preflight_worktree(tree, repo, task="t")
+        self.assertFalse(ok)
+        self.assertIn("JBI keeps them", notes[0])
+        self.assertEqual((tree / ".git").read_text(), "x\n")
+
+    def test_a_dangling_entry_does_not_stop_the_save(self):
+        top, repo, _host, tree = self.make(entry="dangling link")
+        wt.know_repository(repo)
+        ref = wt.save_work(tree, "s")
+        self.assertEqual(wt.git(repo, "show", f"{ref}:new.txt"), "new")
+
     def test_a_folder_that_cannot_be_saved_stays_with_one_line(self):
         for why in ("no record", "inner repository", "save fails"):
             with self.subTest(why):
@@ -256,7 +284,7 @@ class Faults(NoFence):
 
     def test_the_start_of_a_supervisor_names_the_repository_first(self):
         with mock.patch.object(wt, "know_repository", side_effect=InterruptedError), self.assertRaises(InterruptedError):
-            supervisor.Supervisor(None, "/none", repo="/none/repo")
+            supervisor.Supervisor(None, None, "/none", repo="/none/repo")
 
     def test_a_worktree_that_cannot_be_repaired_costs_no_attempt(self):
         self.start({"x.txt": "a\n"})
