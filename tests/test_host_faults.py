@@ -234,6 +234,9 @@ class NoFence(RunFixture):
                 self.assertIn(f"(exit {code})", notes[0])
                 self.sup._task_update("a", acceptance=words + str(code))
                 self.assertEqual(self.sup._run_acceptance_command(self.doc(), self.tree)[1].splitlines()[0], f"exit {code}")
+                seen = tool_fence.run(["bash", "-c", "ls -l /proc/self/fd | grep -c pipe"], self.tree, cwd=self.tree,
+                                      env=wt._host_env(), timeout=20)
+                self.assertEqual(seen.stdout, "2\n", "the tool sees the pipe of the mark")
                 got = tool_fence.run(["bash", "-c", words + str(code)], self.tree, cwd=self.tree, env=wt._host_env(), timeout=20)
                 self.assertEqual(got.returncode if code < 128 else 128 - got.returncode, code)
                 self.doCleanups()

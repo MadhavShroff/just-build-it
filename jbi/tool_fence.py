@@ -90,9 +90,10 @@ def run(argv: list[str], worktree: Path, *, cwd: Path, env: Mapping[str, str], t
         mark, done = os.pipe()
         try:
             # The mark tells a fence that did not start from a tool that failed: bwrap uses exit 1 for its own faults.
-            # A tool can end with 127 and print the words of bash, so bash looks for the program before the start.
-            command = (f"command -v {shlex.quote(argv[0])} >/dev/null || {{ printf n >&{done}; exit 127; }}; "
-                       f"printf s >&{done}; exec {shlex.join(argv)} {done}>&-")
+            # A tool can end with 127 and print the words of bash, so a second mark says that `exec` failed. The tool
+            # cannot write it: the group closes the pipe for the tool, and bash opens it again only after a failure.
+            command = (f"shopt -s execfail; printf s >&{done}; {{ exec {shlex.join(argv)}; }} {done}>&-; "
+                       f"printf n >&{done}; exit 127")
             try:
                 fenced = sandbox.acceptance_argv(command, root, cwd=folder, git_objects=Path(scratch) if new_objects else None,
                                                  read_only=[*program, *packages],
@@ -112,7 +113,7 @@ def run(argv: list[str], worktree: Path, *, cwd: Path, env: Mapping[str, str], t
     note = result.stderr if text else result.stderr.decode("utf-8", "replace")
     if not said:
         raise FenceError(f"the fence did not start: {note.strip()[:300] or f'exit {result.returncode}'}")
-    if said == b"n":
+    if said == b"sn":
         raise FileNotFoundError(argv[0])
     if result.returncode > 128 and result.returncode - 128 < 65:      # bwrap reports a signal as 128 + its number
         result.returncode = 128 - result.returncode
