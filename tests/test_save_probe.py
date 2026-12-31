@@ -173,7 +173,7 @@ class Probe(NoFence):
         with mock.patch.object(wt, "dirty_paths", side_effect=wt.GitError("no")), self.assertRaises(wt.SaveError) as caught:
             wt.discard_changes(self.tree)
         self.sup._owe_revert("a", caught.exception)
-        self.assertEqual(self.sup._not_to_commit("a", ["x.txt"], ["x.txt"], []), ["x.txt"])
+        self.assertEqual(sorted(wt.not_to_commit(self.tree)), ["left.txt", "x.txt"])
         self.sup._finish_reverts("a", self.tree)
         self.assertEqual((self.tree / "x.txt").read_text(), "one\n")
         self.assertFalse((self.tree / "left.txt").exists())
@@ -233,7 +233,7 @@ class Probe(NoFence):
                     self.sup._task_lease("a", self.tree)
                 write(self.tree, {"x.txt": "bad hook\n"})
                 self.sup._task_update("a", status="running", reverts_owed=["x.txt"])
-                self.assertEqual(self.sup._not_to_commit("a", ["x.txt", "y"], ["x.txt", "y"], []), ["x.txt"])
+                self.assertEqual(wt.not_to_commit(self.tree), ["x.txt"])
                 if how == "stand down":
                     self.sup._stand_down_task("a")
                 elif how == "run pause":

@@ -12,7 +12,6 @@ import contextlib
 import difflib
 import fcntl
 import fnmatch
-import functools
 import hashlib
 import json
 import os
@@ -29,6 +28,7 @@ from typing import Callable, Iterable, Iterator
 
 from claude_mux_lite.sandbox import GIT_RECORD, SandboxError, _registered_git_dirs, discover_git, is_credential
 from . import open_files, tool_fence
+from .store import OWED, Store
 
 MAIN = "main"
 IDENTITY = ("-c", "user.name=just-build-it", "-c", "user.email=jbi@localhost")
@@ -444,48 +444,40 @@ def _scan_again(add: Callable[[], object]) -> None:
             time.sleep(0.5)
 
 
-OWED: dict[Path, Callable[[str], list[str] | None]] = {}        # worktrees folder of a run -> `reverts_owed` of a task
-_named = functools.cache(lambda path, rel: print(f"[jbi.worktrees] no copy and no commit of the credential file {rel} in {path}", file=sys.stderr) or rel)
-_keep = lambda path: [f"--exclude=/{re.sub(r'[^A-Za-z0-9_/.-]+', '*', rel)}" for rel in secrets(path)]      # `clean` reads patterns
-_add = lambda left, *paths: ("add", "-A", "--", *(paths or [":/"]), *(f":(top,exclude,literal){rel}" for rel in left))
+def _run_of(path: Path) -> tuple[Store | None, Path]:           # `path` can be a folder in the worktree
+    return next(((store, p) for p in (Path(path).resolve() / "_").parents if (store := OWED.get(p.parent))), (None, Path(path).resolve()))
 
 
-def secrets(path: Path, *which: str) -> list[str]:
-    """The credential files that Git does not track. A staged one leaves the index, so no reset deletes it."""
-    if staged := [rel for rel in git(path, "diff", "HEAD", "--name-only", "-z", "--no-renames", "--diff-filter=A", check=False).split("\0")
-                  if is_credential(rel) and not git(path, "rev-parse", "-q", "--verify", f"MERGE_HEAD:{rel}", check=False)]:
-        git(path, "--literal-pathspecs", "reset", "-q", "--", *staged)
-    return [_named(path, rel) for rel in git(path, "ls-files", "-o", "-z", *(which or ["--exclude-standard"])).split("\0")
-            if is_credential(rel) and not git(path, "rev-parse", "-q", "--verify", f"HEAD:{rel}", check=False)]
-
-
-def not_to_commit(path: Path) -> list[str]:
-    """What no commit of a task may hold: `secrets`, and each file that waits for its revert ("." is all of them)."""
-    if owed := OWED.get(Path(path).resolve().parent, lambda _task: None)(Path(path).name) or []:
-        if merge_in_progress(path):             # without the file, the commit would undo the change of the base
-            raise SaveError(f"no merge commit: the revert of {', '.join(owed)} waits")
-        git(path, "--literal-pathspecs", "reset", "-q", "--", *owed, check=False)
-    return [*(dirty_paths(path) if "." in owed else owed), *secrets(path)]
+def not_to_commit(path: Path, *, merge: bool = False) -> list[str]:
+    """The files that wait for their revert, out of the index. Each function that commits task work asks here."""
+    store, root = _run_of(path)
+    if not (owed := store and store.read(f"/plan/tasks/{root.name}/reverts_owed")):
+        return []
+    if merge or merge_in_progress(root):        # without the file, the commit would undo the change of the base
+        raise SaveError(f"no merge commit: the revert of {', '.join(owed)} waits")
+    git(root, "--literal-pathspecs", "reset", "-q", "--", *owed, check=False)
+    return dirty_paths(root) if "." in owed else owed
 
 
 def commit_all(path: Path, message: str) -> str | None:
     """Stage everything and commit. Returns the new sha, or None when nothing changed."""
-    _scan_again(lambda: git(path, *_add(not_to_commit(path))))
-    if not git(path, "diff", "--cached", "--name-only"):
+    but = ["--", ":/", *(f":(top,exclude,literal){rel}" for rel in not_to_commit(path))]
+    _scan_again(lambda: git(path, "add", "-A", *but))
+    if not git(path, "status", "--porcelain", *but):
         return None
     git(path, "commit", "-q", "--no-verify", "-m", message)
     return git(path, "rev-parse", "HEAD")
 
 
 def commit_owned(
-    path: Path, message: str, owns: Iterable[str], *, reads: Iterable[str] = (), skip: Iterable[str] = ()
+    path: Path, message: str, owns: Iterable[str], *, reads: Iterable[str] = ()
 ) -> str | None:
-    """Commit only the dirty paths that the task owns and not paths in `reads` or `skip`. Other edits stay."""
-    owns_list, skip = list(owns), {*skip, *([] if merge_in_progress(path) else not_to_commit(path))}
+    """Commit only the dirty paths that the task owns and not paths in `reads`. Other edits stay."""
+    owns_list, owed = list(owns), [] if merge_in_progress(path) else not_to_commit(path)
     reads_list = [p for p in reads if isinstance(p, str) and p.strip()]
     owned = [
         f":(top,literal){rel}" for rel in dirty_paths(path)
-        if path_owned(rel, owns_list) and rel not in skip
+        if path_owned(rel, owns_list) and rel not in owed
         and not (reads_list and is_read_only_path(rel, owns_list, reads_list))
     ]
     if not owned or merge_in_progress(path):
@@ -557,7 +549,7 @@ def dirty_paths(worktree: Path) -> list[str]:
         return paths
     for xy, path, origin in parse_status(out.encode("utf-8", "surrogateescape")):
         for item in (path, origin):
-            if item and item not in paths and not (xy == "??" and is_credential(item)):       # it stays, so it is no edit
+            if item and item not in paths:
                 paths.append(item)
     return paths
 
@@ -686,12 +678,13 @@ def _clean_untracked_test_outputs(path: Path) -> list[str]:
         roots_to_remove.add(out_dir)
     if roots_to_remove:
         save_work(path, "removed test outputs")
+        _tell_lost(path, git(path, "ls-files", "-o", "-z", "--", *(f":(literal){p}" for p in roots_to_remove)).split("\0"))
     for target in sorted(roots_to_remove):
         try:
             if target.is_symlink() or target.is_file():
                 target.unlink()
             elif target.is_dir():
-                git(path, "clean", "-q", "-ffd", *_keep(path), "--", str(target), check=False)
+                shutil.rmtree(target)
             cleaned.append(str(target.relative_to(path.resolve())))
         except OSError:
             continue
@@ -781,7 +774,7 @@ def current_branch_or_none(repo: Path) -> str | None:
 
 
 SAVED_REFS = "refs/jbi-saved"
-SAVED_KEEP = 20                         # saves of interrupted merges come on top: the resolver takes them back
+SAVED_KEEP = 20
 INTERRUPTED_MERGE = "interrupted merge"
 
 
@@ -804,12 +797,12 @@ def _index_git(path: Path, index: Path, *args: str, own: tuple[Path, Path] | Non
 
 
 def saved_refs(path: Path) -> list[str]:
-    """The saved-work refs of the task in `path`, newest first. The files that the fence removed are not in it."""
+    """The saved-work refs of the task in `path`, newest first."""
     return [ref for ref, _merge in _saves(path)]
 
 
 def _saves(path: Path) -> list[tuple[str, bool]]:
-    """Each ref of `saved_refs`, and if it holds an interrupted merge. One git call reads all of them."""
+    """Each ref of `saved_refs`, and if it holds an interrupted merge. The copies of the fence are not in it."""
     base = f"{SAVED_REFS}/{Path(path).name}/"
     rows = git(path, "for-each-ref", "--sort=-refname", "--format=%(refname) %(contents:subject)", base, check=False)
     return [(ref, reason.startswith(INTERRUPTED_MERGE)) for ref, _, reason in (row.partition(" ") for row in rows.splitlines())
@@ -819,6 +812,19 @@ def _saves(path: Path) -> list[tuple[str, bool]]:
 class SaveError(GitError, SandboxError):
     """JBI could not look at the work, or could not keep it. This is a fault of the host, and nothing may be deleted."""
     paths: list[str] = []               # what the caller wanted to revert
+
+
+def _new_secrets(path: Path, files: Iterable[str]) -> list[str]:
+    """The credential files of `files` that are on the disk, but not in HEAD or an open merge. No copy may hold one."""
+    return sorted({rel for rel in files if is_credential(rel) and rel[-1] != "/" and os.path.lexists(Path(path) / rel) and not any(
+        git(path, "rev-parse", "-q", "--verify", f"{rev}:{rel}", check=False) for rev in ("HEAD", "MERGE_HEAD"))})
+
+
+def _tell_lost(path: Path, files: Iterable[str]) -> None:           # after the save, before the deletion of `files`
+    if lost := _new_secrets(path, files):
+        store, root = _run_of(path)
+        print(text := f"{root.name}: not saved, removed: credential file {', '.join(lost)}", file=sys.stderr, flush=True)
+        store and store.log("git", text, task=root.name)
 
 
 def save_work(path: Path, reason: str, *, probe: bool = False) -> str | None:
@@ -866,13 +872,14 @@ def _save_work(path: Path, reason: str, probe: bool = False) -> str | None:
             raise GitError("no Git record or no HEAD, and the folder holds files")
         return None
     merge = git(path, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False)
-    dirty = [p for p in dirty_paths(path) if not p.endswith(".yarn/install-state.gz")]
+    secret = _new_secrets(path, edits := dirty_paths(path))
+    dirty = [p for p in edits if not p.endswith(".yarn/install-state.gz") and p not in secret]
     if not dirty and not merge and not probe:
         return None
     with tempfile.TemporaryDirectory(prefix="jbi-save-") as tmp:
         index = Path(tmp) / "index"
         _index_git(path, index, "read-tree", "HEAD")
-        _scan_again(lambda: _index_git(path, index, *_add(secrets(path))))
+        _scan_again(lambda: _index_git(path, index, "add", "-A", "--", ":/", *(f":(top,exclude,literal){p}" for p in secret)))
         tree = _index_git(path, index, "write-tree")
     saves = _saves(path)
     if saves and not probe and git(path, "rev-parse", f"{saves[0][0]}^{{tree}}", check=False) == tree \
@@ -880,11 +887,12 @@ def _save_work(path: Path, reason: str, probe: bool = False) -> str | None:
         return saves[0][0]
     sha = git(path, "commit-tree", tree, "-p", head_sha, *(["-p", merge] if merge else []), "-m", reason)
     ref = f"{SAVED_REFS}/{path.name}/{time.time_ns()}"
-    _index_git(path, index, "update-ref", "--stdin", feed=f"start\ncreate {ref} {sha}\nprepare\n{'commit' if dirty or merge else 'abort'}\n")
-    if not dirty and not merge:
+    if not dirty and not merge:         # take the lock of the ref and write none
+        _index_git(path, index, "update-ref", "--stdin", feed=f"start\ncreate {ref} {sha}\nprepare\nabort\n")
         return None
+    git(path, "update-ref", ref, sha)
     for stale, interrupted in saves[SAVED_KEEP - 1:]:
-        if not interrupted:
+        if not interrupted:             # the resolver takes an interrupted merge back
             git(path, "update-ref", "-d", stale, check=False)
     return ref
 
@@ -922,8 +930,9 @@ def discard_changes(path: Path) -> None:
         with contextlib.suppress(GitError, OSError):
             error.paths = dirty_paths(path) or ["."]
         raise
+    _tell_lost(path, dirty_paths(path))
     git(path, "reset", "-q", "--hard", "HEAD")
-    git(path, "clean", "-q", "-fd", *_keep(path))
+    git(path, "clean", "-q", "-fd")
 
 
 def conflicted_files(worktree: Path) -> list[str]:
@@ -951,9 +960,10 @@ def abort_merge(worktree: Path, *, interrupted: bool = False) -> None:
     `interrupted` marks it for `restore_interrupted_merge`."""
     if merge_in_progress(worktree):
         save_work(worktree, INTERRUPTED_MERGE if interrupted else "aborted merge")
+        _tell_lost(worktree, dirty_paths(worktree) if interrupted else git(worktree, "diff", "--cached", "--name-only", "-z").split("\0"))
         if interrupted:                 # `merge --abort` keeps edits of files outside the merge
             git(worktree, "reset", "-q", "--hard", "HEAD")
-            git(worktree, "clean", "-q", "-fd", *_keep(worktree))
+            git(worktree, "clean", "-q", "-fd")
             return
         git(worktree, "merge", "--abort", check=False)
         if merge_in_progress(worktree):
@@ -1066,7 +1076,8 @@ def finalize_merge_commit(worktree: Path, message: str, *, paths: Iterable[str] 
              if (rel == INSTALL_STATE or rel.endswith("/" + INSTALL_STATE)) and rel not in unmerged_now]
     if stale:
         git(wt_root, "checkout", "--", *stale)
-    add_args = _add(not_to_commit(wt_root), *(path_list or []))
+    not_to_commit(wt_root, merge=True)
+    add_args = ("add", "--", *path_list) if path_list else ("add", "-A")
     if pinned is not None:
         add_proc = trusted_git(*pinned, wt_root, *add_args, check=False, result=True)
     else:
@@ -1881,7 +1892,7 @@ def _work_is_saved(path: Path) -> bool:
     A repository inside the worktree is only a link in the saved commit, so its files are not saved."""
     if not _holds_files(path):
         return True
-    if task_git(path) is None or not head(path, "HEAD") or secrets(path, "--", ":/", ":(top,exclude)*node_modules/*", ":(top,exclude)*site-packages/*"):
+    if task_git(path) is None or head(path, "HEAD") is None:
         return False
     ref = save_work(path, "removed worktree")
     return ref is None or not any(row.startswith("160000 ") for row in git(path, "ls-tree", "-r", "-z", ref).split("\0"))
@@ -1894,6 +1905,7 @@ def remove_worktree(repo: Path, path: Path) -> bool:
     if not _work_is_saved(path):
         print(f"[jbi.worktrees] kept {path}: its files cannot be saved in {repo}", file=sys.stderr, flush=True)
         return False
+    _tell_lost(path, git(path, "ls-files", "-c", "-o", "-z", "--", ".", ":(exclude)*node_modules/*", check=False).split("\0"))
     unpin_git_metadata(path)
     if path.exists():
         git(repo, "worktree", "remove", "--force", str(path), check=False)

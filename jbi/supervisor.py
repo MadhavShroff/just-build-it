@@ -2194,7 +2194,7 @@ class Supervisor:
         self._operator_paused: bool = bool(isinstance(saved_op_pause, dict) and saved_op_pause.get("paused"))
         self._paused_interrupting: set[str] = set()
         self._turns: dict[str, Any] = {}             # task -> the open lock file of its landing turn
-        wt.OWED[(self.run_dir / "worktrees").resolve()] = lambda tid: store.read(f"/plan/tasks/{tid}/reverts_owed")
+        wt.OWED[(self.run_dir / "worktrees").resolve()] = store
         self._stage_position: dict[str, tuple[str, str | None]] = {}   # the last stage that each task passed
         self._model_switch_preempted: set[str] = set()
         self._suspended_targets: list[tuple[int, str, bool]] = []
@@ -4234,7 +4234,7 @@ class Supervisor:
                         owns = td.get("owns") or []
                         reads = td.get("reads") or []
                         dirty_all = wt.dirty_paths(worktree)
-                        unsafe = self._not_to_commit(tid, dirty_all, owns, reads)
+                        unsafe = _unowned_or_read_only(dirty_all, owns, reads)
                         if dirty_all and not unsafe:
                             try:
                                 sha = wt.commit_all(worktree, f"{tid}: work in progress ({reason})") or wt.head(worktree, "HEAD")
@@ -8336,7 +8336,13 @@ class Supervisor:
         message: str,
     ) -> str | None:
         """Stage and commit ONLY `paths` on the host with `--no-verify`. Returns new HEAD or None."""
-        if not paths or {*paths} & {*wt.not_to_commit(worktree)}:
+        if paths and (owed := wt.not_to_commit(worktree)):          # a refused file leaves the list of the caller
+            found = {*wt.dirty_paths(worktree)} & {*wt.git(worktree, "ls-files", "-c", "-o", "-z", "--", *paths).split("\0")}
+            if refused := ", ".join(sorted(found & {*owed})):
+                self.store.log("git", f"{Path(worktree).name}: no commit of {refused}: the revert waits", task=Path(worktree).name)
+            paths[:] = sorted(found - {*owed})
+            paths = [f":(literal){p}" for p in paths]
+        if not paths:
             return None
         wt_root = Path(worktree).resolve()
         if pinned is not None:
@@ -8374,6 +8380,7 @@ class Supervisor:
         except wt.SaveError as error:
             error.paths = list(paths)
             raise
+        wt._tell_lost(wt_root, {*paths} - {*wt.git(wt_root, "ls-files", "-z").split("\0")})
         for rel in paths:
             tracked = wt.git(wt_root, "--literal-pathspecs", "ls-files", "--error-unmatch", "--", rel, check=False)
             if tracked:
@@ -8381,7 +8388,7 @@ class Supervisor:
             else:
                 target = wt_root / rel
                 try:
-                    if (target.is_file() or target.is_symlink()) and not wt.is_credential(rel) and wt.inside(wt_root, target.parent):
+                    if (target.is_file() or target.is_symlink()) and wt.inside(wt_root, target.parent):
                         target.unlink(missing_ok=True)
                 except OSError:
                     pass
@@ -8406,11 +8413,6 @@ class Supervisor:
             wt.git(worktree, "--literal-pathspecs", "reset", "-q", "--", *owed, check=False)
             self._revert_uncommitted_paths(worktree, owed)
         self._task_update(tid, reverts_owed=None, save_faults=None)
-
-    def _not_to_commit(self, tid: str, dirty: list[str], owns: Iterable[str], reads: Iterable[str], **kw: bool) -> list[str]:
-        """`_unowned_or_read_only`, and each file that waits for its revert: no stop or pause may commit it."""
-        bad = {*_unowned_or_read_only(dirty, owns, reads, **kw), *(self.store.read(f"/plan/tasks/{tid}/reverts_owed") or [])}
-        return [p for p in dirty if p in bad or "." in bad]
 
     def _widen_host_additive_owns(self, tid: str, paths: list[str]) -> None:
         """Best-effort widen `owns` (and lease) for host-refreshed additive pin/registry paths outside `reads`."""
@@ -8615,9 +8617,8 @@ class Supervisor:
         try:
             if self._refresh_scheduled_sites(tid, wt_root, pinned):
                 refreshed_paths.append(site_census.CENSUS)
-        except wt.SaveError:
-            raise
         except (OSError, UnicodeDecodeError, wt.GitError) as error:
+            self._owe_revert(tid, error)
             self.store.log("git", f"{tid}: the scheduled site census was not refreshed: {error}"[:400], task=tid)
         ops_dir = wt_root / "scripts" / "lib" / "ops"
         node_bin = shutil.which("node") or "node"
@@ -8684,10 +8685,8 @@ class Supervisor:
         try:
             tier2_synced = self._sync_ci_tier2_expected_indexes(tid, wt_root, pinned)
             refreshed_paths.extend(tier2_synced)
-        except wt.SaveError:
-            raise
-        except Exception:
-            pass
+        except Exception as error:
+            self._owe_revert(tid, error)
 
     def _post_sync_refresh(
         self,
@@ -9181,12 +9180,12 @@ class Supervisor:
                 wait_text = ", ".join(f"{p} ({other})" for p, other in sibling_conflicts)
                 return False, [f"waiting on sibling lease before syncing origin/{base_branch}: {wait_text}"]
             return self._sync_with_origin_base(tid, worktree, base_branch)
-        wt.not_to_commit(worktree)
+        wt.not_to_commit(worktree, merge=True)
         commit_title = f"chore(jbi): sync origin/{base_branch} with conflict markers in {', '.join(conflicted[:3])}"
         if pinned is not None:
             add_proc = wt.trusted_git(
                 *pinned, Path(worktree).resolve(),
-                "add", "--", *conflicted,
+                "--literal-pathspecs", "add", "--", *conflicted,
                 check=False, result=True,
             )
             commit_proc = wt.trusted_git(
@@ -9196,7 +9195,7 @@ class Supervisor:
             )
         else:
             add_proc = subprocess.run(
-                ["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-C", str(worktree), "add", "--", *conflicted],
+                ["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-C", str(worktree), "--literal-pathspecs", "add", "--", *conflicted],
                 capture_output=True, text=True, stdin=subprocess.DEVNULL, env=wt.task_env(worktree),
             )
             commit_proc = subprocess.run(
@@ -9433,8 +9432,8 @@ class Supervisor:
         if dirty_pins:
             pinned = wt.task_git(worktree)
             commit_msg = f"chore(jbi): refresh deterministic census pins for {tid}"
-            self._host_commit_paths(worktree, pinned, dirty_pins, commit_msg)
-            new_head = wt.head(worktree, "HEAD")
+            if not (new_head := self._host_commit_paths(worktree, pinned, dirty_pins, commit_msg)):
+                raise wt.SaveError(f"the census pins of {tid} got no commit")
             if new_head:
                 self._task_update(tid, commit=new_head)
                 if self.tracking.get_task(tid) is not None:
@@ -9444,8 +9443,7 @@ class Supervisor:
             # (2026-12-24: #1362 was red because only the registry was new).
             self._widen_host_additive_owns(tid, dirty_pins)
             self._maybe_refresh_derived_pins(tid, worktree, pinned)
-            if self.store.read(f"/plan/tasks/{tid}/reverts_owed"):      # no swallow here: CI is the next step
-                raise wt.SaveError("a revert of the pin refresh waits for a save")
+            wt.not_to_commit(worktree, merge=True)          # no swallow here: CI is the next step
         return bool(dirty_pins or ro_blocked)
 
     def _run_registry_tests(self, tid: str, worktree: Path, merge_base: str) -> tuple[bool, list[str]]:
@@ -10357,7 +10355,7 @@ class Supervisor:
                     t_meta = self.tracking.get_task(tid) or (self.store.read(f"/plan/tasks/{tid}") or {})
                     owns = t_meta.get("owns") or []
                     reads = self.store.read(f"/plan/tasks/{tid}/reads") or []
-                    unsafe = self._not_to_commit(tid, wt.dirty_paths(worktree), owns, reads)
+                    unsafe = _unowned_or_read_only(wt.dirty_paths(worktree), owns, reads)
                     if not unsafe:
                         try:
                             sha = wt.commit_all(worktree, f"{tid}: work in progress (operator pause)") or wt.head(worktree, "HEAD")
@@ -10652,14 +10650,14 @@ class Supervisor:
             if derived:
                 wt.git(worktree, "checkout", "--", *derived, check=False)
             task_reads = self.store.read(f"/plan/tasks/{tid}/reads") or []
-            unsafe = self._not_to_commit(tid, wt.dirty_paths(worktree), task.get("owns") or [], task_reads, require_owns=True)
+            unsafe = _unowned_or_read_only(wt.dirty_paths(worktree), task.get("owns") or [], task_reads, require_owns=True)
             if unsafe:
                 try:
                     sha = wt.commit_owned(
                         worktree,
                         f"{tid}: work in progress (stand down)",
                         task.get("owns") or [],
-                        reads=task_reads, skip=unsafe,
+                        reads=task_reads,
                     )
                     if sha:
                         self.tracking.record_commit(tid, sha)

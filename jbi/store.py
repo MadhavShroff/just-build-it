@@ -22,6 +22,7 @@ from . import jsonpatch as jp
 SNAPSHOTS_KEPT = 3
 SNAPSHOT_EVERY = 200
 TIMELINE_LIMIT = 200
+OWED: dict[Path | None, "Store"] = {}       # worktrees folder of a run -> the store of its supervisor, until it closes
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -211,6 +212,7 @@ class Store:
     def close(self) -> None:
         with self._changed:
             self._closed = True
+            OWED.pop(next((folder for folder, store in [*OWED.items()] if store is self), None), None)
             self._changed.notify_all()
         with self._lock:
             self._write_snapshot()
