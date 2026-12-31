@@ -531,6 +531,81 @@ class FreshBrief(_RunFixture):
         sup._run_task("a")
         self.assertEqual((self.doc()["status"], live()), ("skipped", []))
 
+    def test_a_pause_or_a_skip_between_the_test_and_the_write_of_the_thread_waits(self):
+        """A stage start and an infrastructure fault test the status and write a new one in one step."""
+        starts = {"stage": lambda sup: sup._run_stage(self.doc(), rigor.Stage("x", "verify", "x"), "vibe", self.tree, []),
+                  "fault": lambda sup: sup._defer_infra_fault("a", None, "implement", "x", "x")}
+        for name, begin in starts.items():
+            for kind, status in (("task.pause", "paused"), ("task.skip", "skipped")):
+                with self.subTest(name, status=status):
+                    case = type(self)("test_a_review_reads_the_present_task")
+                    case.setUp()
+                    try:
+                        sup = case.start(level="vibe")
+                        self.doc, self.tree, threads, real = case.doc, case.repo, [], sup._halted
+
+                        def halted(tid, *a):
+                            got = real(tid, *a)
+                            if not threads:
+                                threads.append(threading.Thread(target=case.send, args=(kind,), daemon=True))
+                                threads[0].start()
+                                threads[0].join(0.4)
+                            return got
+                        sup._halted = halted
+                        sup._agent_stage = lambda *a, **kw: (False, "x", None)
+                        begin(sup)
+                        threads[0].join(10)
+                        self.assertEqual(case.doc()["status"], status)
+                    finally:
+                        del self.doc
+                        case.doCleanups()
+
+    def test_a_fault_after_a_pause_or_a_skip_keeps_the_status(self):
+        """The pause comes after the fault read the record. At the limit no request replaces it."""
+        for faults in (0, rigor.INFRA_FAULT_LIMIT - 1):
+            for kind, status in (("task.pause", "paused"), ("task.skip", "skipped")):
+                with self.subTest(faults=faults, status=status):
+                    case = type(self)("test_a_review_reads_the_present_task")
+                    case.setUp()
+                    try:
+                        sup = case.start()
+                        sup._task_update("a", status="running", infra_faults=faults)
+                        with mock.patch.object(rigor, "infra_retry_delay", lambda n: case.send(kind) and 60.0):
+                            sup._defer_infra_fault("a", None, "implement", "x", "x")
+                        doc = case.doc()
+                        self.assertEqual((doc["status"], doc.get("retry_keeps_files"), doc["infra_faults"]),
+                                         (status, None, faults + 1))
+                        self.assertEqual(self.requests(case), {})
+                    finally:
+                        case.doCleanups()
+
+    @staticmethod
+    def requests(case):
+        return case.store.read("/requests") or {}
+
+    def test_a_change_in_a_short_retry_wait_keeps_the_files_and_reaches_the_next_brief(self):
+        sup = self.start(level="vibe")
+        self.agent(sup)
+        sup._select_with_slot = lambda *a, **kw: (models.Choice("glm", "glm-5-4", "S"), mock.Mock())
+        sup._reserve_model_slot = lambda *a, **kw: True
+
+        def leases():
+            return [(r["id"], r["owns"]) for r in sup.tracking.fleet()["leases"] if r["released_at"] is None]
+        self.one_stage(sup)
+        sup._take_lease("a", self.tree)
+        sup._defer_infra_fault("a", None, "implement", supervisor.WINDOW_CLOSED, "x")
+        sup._release_paused_lease("a")
+        (lease, owns), = leases()
+        self.assertEqual(owns, ["src/a.txt"])
+        self.change()
+        sup._release_paused_lease("a")          # as each pass of the scheduler does
+        self.assertEqual([(i, sorted(o)) for i, o in leases()], [(lease, sorted(["src/a.txt", NEW]))])
+        self.assertTrue(self.doc()["retry_keeps_files"])
+        sup._run_task("a")
+        self.assert_fresh(self.seen[0])
+        self.assertIn(NEW, self.seen[0]["owns"])
+        self.assertEqual(self.doc().get("attempts") or 0, 0)
+
     def test_an_error_after_a_skip_keeps_the_skip(self):
         sup = self.start()
 

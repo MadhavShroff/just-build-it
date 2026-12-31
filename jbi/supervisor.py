@@ -2881,22 +2881,22 @@ class Supervisor:
                       infra_history=[*(task.get("infra_history") or []), entry][-20:])
         self.store.log("task", f"{tid}: infrastructure fault {faults} at {stage}: {fault}; retry in {delay:.0f}s; "
                        f"no attempt counted: {first[:200]}", task=tid)
-        if task.get("status") == "paused":
-            self._task_update(tid, **values)
-        elif faults < rigor.INFRA_FAULT_LIMIT:
-            # A short wait keeps the files (2026-12-31: W05-B7c took the file of C01-B3b in a wait of 60 s).
-            keeps = (delay <= peer_coordination.SHORT_RETRY_S and stage != "merge"
-                     and not wt.merge_in_progress(self.run_dir / "worktrees" / tid))
-            with self._lock:                # a pause or a stop of the run sets its mark first, then ends each claim
+        # A short wait keeps the files (2026-12-31: W05-B7c took the file of C01-B3b in a wait of 60 s).
+        keeps = (delay <= peer_coordination.SHORT_RETRY_S and stage != "merge"
+                 and not wt.merge_in_progress(self.run_dir / "worktrees" / tid))
+        with self._lock:                # a pause or a stop of the run sets its mark first, then ends each claim
+            if self._halted(tid):       # a pause or a skip of the task came first, and it stays
+                self._task_update(tid, **values)
+            elif faults < rigor.INFRA_FAULT_LIMIT:
                 keeps = keeps and not self._stopping and not self._operator_paused
                 self._task_update(tid, status="ready", **values,
                                   retry_keeps_files=values["infra_retry_at"] if keeps else None)
-        else:
-            self._task_update(tid, **values)
-            self._post_request(tid, f"r-{tid}-infra-{faults}", f"{tid}: {fault} {faults} times in a row at {stage}",
-                               _clip_middle(detail), kind="infrastructure", reason=fault,
-                               options=["retry", "skip", "pause"])
-            self._release_paused_lease(tid)
+            else:
+                self._task_update(tid, **values)
+                self._post_request(tid, f"r-{tid}-infra-{faults}", f"{tid}: {fault} {faults} times in a row at {stage}",
+                                   _clip_middle(detail), kind="infrastructure", reason=fault,
+                                   options=["retry", "skip", "pause"])
+                self._release_paused_lease(tid)
 
     def _retry_due_infra_requests(self) -> None:
         """Answer each infrastructure request whose delay has passed. No human is needed (audit R6).
@@ -10088,18 +10088,20 @@ class Supervisor:
         if action == "pause":
             # `paused_by` keeps a user pause across a restart (F3); `paused_from` keeps the
             # lease of a task that was merging (F2).
-            prior = self.store.read(f"/plan/tasks/{task}/status")
-            self._task_update(task, status="paused", paused_by="user", paused_from=prior, gate_wait=None)
+            with self._lock:            # a task thread tests the status and writes its own under this lock
+                prior = self.store.read(f"/plan/tasks/{task}/status")
+                self._task_update(task, status="paused", paused_by="user", paused_from=prior, gate_wait=None)
             self._release_paused_lease(task)
             self._end_idle_task_services(task)
         elif action == "skip":
-            self._task_update(
-                task,
-                status="skipped",
-                awaiting_review_commit=None,
-                awaiting_review_since=None,
-                gate_wait=None,
-            )
+            with self._lock:
+                self._task_update(
+                    task,
+                    status="skipped",
+                    awaiting_review_commit=None,
+                    awaiting_review_since=None,
+                    gate_wait=None,
+                )
             self._block_dependents(task)
             self._end_idle_task_services(task)
             self._release_paused_lease(task, include_skipped=True)
