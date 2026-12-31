@@ -201,6 +201,7 @@ _SESSION_FAULT_RE = re.compile(r"\A\s*(?:ERROR: |HTTP [45]\d\d\b|no valid receip
 _AGENT_AT_FAULT_RE = re.compile(r"unproductive read-only spin|max_turns \d+ reached")
 
 
+WINDOW_CLOSED = "the agent window was closed from outside"      # the shim got SIGHUP: its tmux server ended
 SERVICE_MEMORY_KILL = "a service ended at its memory limit during acceptance"
 HOST_MEMORY_KILL = "the memory guard of the host stopped a test process during this run"
 REGISTRY_ALSO_RED = "These registry tests are red too. Close them in the same attempt:"
@@ -260,6 +261,8 @@ def _infra_fault(role: str, detail: str, gates: dict[str, tuple[bool, str]] | No
         return None
     if not all(_SESSION_FAULT_RE.search(d) for d in failed):
         return None
+    if all(d.startswith(WINDOW_CLOSED) for d in failed):
+        return WINDOW_CLOSED
     return "provider error or no receipt" if role == "implement" else "review outage"
 
 
@@ -2857,7 +2860,11 @@ class Supervisor:
         if task.get("status") == "paused":
             self._task_update(tid, **values)
         elif faults < rigor.INFRA_FAULT_LIMIT:
-            self._task_update(tid, status="ready", **values)
+            # A short wait keeps the files (2026-12-31: W05-B7c took the file of C01-B3b in a wait of 60 s).
+            keeps = (delay <= peer_coordination.SHORT_RETRY_S and stage != "merge"
+                     and not wt.merge_in_progress(self.run_dir / "worktrees" / tid))
+            self._task_update(tid, status="ready", **values,
+                              retry_keeps_files=values["infra_retry_at"] if keeps else None)
         else:
             self._task_update(tid, **values)
             self._post_request(tid, f"r-{tid}-infra-{faults}", f"{tid}: {fault} {faults} times in a row at {stage}",
@@ -4785,7 +4792,15 @@ class Supervisor:
 
     # ---- one task --------------------------------------------------------------------
 
+    def _end_retry_claim(self, tid: str) -> None:
+        """End the claim of a task that kept its files for a short retry, and release its lease as before."""
+        if self.store.read(f"/plan/tasks/{tid}/retry_keeps_files"):
+            self.store.commit("task.status", Changes().set("plan", "tasks", tid, "retry_keeps_files", None), {"task": tid})
+            self._release_paused_lease(tid)
+
     def _task_update(self, tid: str, etype: str = "task.status", **values: object) -> None:
+        if values.get("status") in ("ready", "paused", "request", "waiting-model", "failed", "blocked", "skipped"):
+            self._end_retry_claim(tid)          # the task still says `ready` here
         changes = Changes()
         for key, value in values.items():
             changes.set("plan", "tasks", tid, key, value)
@@ -7143,15 +7158,19 @@ class Supervisor:
         if result is None:
             excerpt = str(session.status.get("final_text") or session.status.get("stderr_excerpt") or "").strip()
             code = session.status.get("exit_code")
-            if excerpt:
+            closed = reason == "sighup"         # somebody ended the tmux server: no fault of the model or its lane
+            if closed:
+                detail = f"{WINDOW_CLOSED} (exit {code}, {reason})"
+            elif excerpt:
                 suffix = f" (exit {code}, {reason})" if reason else f" (exit {code})"
                 detail = f"{excerpt[:1500]}{suffix}"
             elif reason:
                 detail = f"no valid receipt (exit {code}, {reason})"
             else:
                 detail = f"no valid receipt (exit {code}, agent produced no stderr)"
-            cooled_ev = self._maybe_cool_lane(tid, choice, session, detail)
-            circuit_s = self.cooldowns.record_failure(choice.provider, choice.model, reason or "no valid receipt")
+            cooled_ev = None if closed else self._maybe_cool_lane(tid, choice, session, detail)
+            circuit_s = None if closed else self.cooldowns.record_failure(
+                choice.provider, choice.model, reason or "no valid receipt")
             if circuit_s is not None:
                 if hasattr(self, "_persist_cooldowns"):
                     self._persist_cooldowns()
@@ -7160,7 +7179,7 @@ class Supervisor:
                     f"{tid}: {choice.provider}/{choice.model} tripped consecutive-failure circuit breaker ({int(circuit_s)}s)",
                     task=tid,
                 )
-            zero_work = self._is_zero_work_error(choice, session, detail)
+            zero_work = not closed and self._is_zero_work_error(choice, session, detail)
             if zero_work:
                 self._zero_work_reroute.add(tid)
             provider_reroutable = (
@@ -7195,7 +7214,7 @@ class Supervisor:
                     }), encoding="utf-8")
                 except OSError:
                     pass
-            if stage.role == "implement" and findings and not provider_reroutable:
+            if stage.role == "implement" and findings and not provider_reroutable and not closed:
                 note = _no_receipt_note(code, reason, excerpt)
                 preserved = [f for f in findings if not f.startswith("Prior implement attempt ended without a receipt")]
                 detail = "\n".join([note, *preserved[:80]])
@@ -9653,6 +9672,7 @@ class Supervisor:
         for tid in plan.get("order", []):
             task = plan["tasks"][tid]
             if skipped in task.get("deps", []) and task["status"] in ("blocked", "ready"):
+                self._end_retry_claim(tid)
                 changes.set("plan", "tasks", tid, "status", "blocked")
                 changes.set("plan", "tasks", tid, "blocked_reason", f"dependency {skipped} was skipped")
         if changes:
@@ -9805,6 +9825,8 @@ class Supervisor:
         self._operator_paused = True
         with self._lock:
             tasks = (self.store.read("/plan/tasks") or {})
+            for tid in tasks:
+                self._end_retry_claim(tid)
             live_threads = {tid: th for tid, th in self._running.items() if th.is_alive()}
             active_tids = sorted({
                 *live_threads.keys(),
@@ -10061,7 +10083,7 @@ class Supervisor:
         its paths (2026-11-30: W02-B4, R01-B4a; 2026-12-29: I05-B4c2). A task with a live session
         thread or running session keeps its lease; the thread calls this again when it ends. A task
         paused from merging, or holding a live CI handover or pending CI job, keeps its lease. A
-        dirty worktree keeps its lease. Each kept lease logs its reason in one line. With
+        dirty worktree keeps its lease, and so does a task in a short retry wait. Each kept lease logs its reason in one line. With
         `gate_wait`, a ready task that gives its lease up for GATE capacity writes no "released"
         line when `log` is false (the caller writes its own). Return True when a lease was released."""
         with self._lock:
@@ -10093,6 +10115,10 @@ class Supervisor:
             )
             if live_thread or live_session:
                 self._log_kept_lease(tid, str(status), "live session")
+                return False
+            if (time.time() < peer_coordination.keeps_files_until(task)
+                    and not self._stopping and not self._operator_paused):
+                self._log_kept_lease(tid, str(status), "a retry comes soon")
                 return False
             if tid in self._handovers:
                 self._log_kept_lease(tid, str(status), "active CI handover")
@@ -10239,6 +10265,8 @@ class Supervisor:
             self._task_update(tid, **values)
 
     def _stop(self, mode: str) -> None:
+        for tid in self.store.read("/plan/tasks") or {}:
+            self._end_retry_claim(tid)              # a run that stops starts no retry
         if mode == "finish":
             for thread in list(self._running.values()):
                 thread.join()

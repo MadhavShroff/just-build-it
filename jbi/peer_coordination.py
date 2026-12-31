@@ -123,6 +123,18 @@ def repo_identity(repo_path: Path | str) -> str:
     return os.path.realpath(resolved)
 
 
+SHORT_RETRY_S = 120.0       # a task keeps its files when its wait for an automatic retry starts this short
+RETRY_START_S = 10.0        # and this much longer, so that the scheduler can start it with its files
+
+
+def keeps_files_until(task: dict) -> float:
+    """Until when a `ready` task keeps its lease for its automatic retry. 0.0 when it keeps nothing.
+
+    `retry_keeps_files` is the retry time for which the task keeps its files, so another retry time ends it."""
+    at = task.get("retry_keeps_files")
+    return at + RETRY_START_S if at and task.get("status") == "ready" and at == task.get("infra_retry_at") else 0.0
+
+
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -292,7 +304,7 @@ class PeerFleetMonitor:
         self._repo_cache: dict[str, str] = {}
         self._run_cache: dict[
             Path,
-            tuple[int, int, str, frozenset[str], frozenset[str], frozenset[str], tuple[PeerWaiter, ...], RunView],
+            tuple[int, int, str, frozenset[str], dict[str, float], frozenset[str], tuple[PeerWaiter, ...], RunView],
         ] = {}
 
     def _same_repo(self, raw_repo: str) -> bool:
@@ -368,11 +380,12 @@ class PeerFleetMonitor:
                     str(x.get("task")) for x in (state.get("sessions") or {}).values()
                     if isinstance(x, dict) and x.get("status") == "running"
                 }
-                peer_idle = frozenset(
-                    str(tid) for tid, td in tasks.items()
+                # The value is the time until which an idle task still keeps its files.
+                peer_idle = {
+                    str(tid): keeps_files_until(td) for tid, td in tasks.items()
                     if isinstance(td, dict) and str(tid) not in in_session
                     and td.get("status") in ("paused", "waiting-model", "request", "ready", "merged", "skipped")
-                )
+                }
                 peer_awaiting = frozenset(
                     str(tid) for tid, td in tasks.items()
                     if isinstance(td, dict) and td.get("status") == "awaiting_review"
@@ -404,7 +417,7 @@ class PeerFleetMonitor:
             if _run_is_live(resolved):
                 views.append(replace(view, can_start=view.can_start and _pid_schedules(resolved)))
                 for tid, owns in _read_active_leases_ro(resolved / "fleet.db"):
-                    if owns and tid not in peer_idle:
+                    if owns and time.time() < peer_idle.get(tid, float("inf")):
                         leases.append(PeerLease(run_name=resolved.name, task_id=tid, owns=tuple(owns),
                                                 awaiting_review=tid in peer_awaiting))
                 waiters.extend(peer_waiters)
