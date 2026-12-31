@@ -168,6 +168,14 @@ class OwnerGate(unittest.TestCase):
                 (real / "run.db").rename(real / "hidden")
             self.assert_nothing_ended(place, text)
 
+    def test_a_copied_store_with_another_name_at_the_run_path_ends_nothing(self):
+        real = self.old_run(self.process().pid, self.tmp / "moved")
+        place = self.runs / self.run_id
+        place.mkdir()
+        shutil.copy(real / "run.db", place / "snapshot.db")
+        (place / "services" / "t1-aa").mkdir(parents=True)
+        self.assert_nothing_ended(place, "not registered")
+
     def test_a_folder_without_a_store_never_cleans_a_known_run(self):
         self.old_run(self.process().pid)
         empty = self.tmp / "empty"
