@@ -9167,7 +9167,7 @@ class Supervisor:
                     proc = subprocess.run(
                         [node_bin, str(e01_script)],
                         cwd=str(backend_dir), capture_output=True, text=True,
-                        stdin=subprocess.DEVNULL, timeout=90,
+                        stdin=subprocess.DEVNULL, timeout=90, env=wt.host_tool_env(),
                     )
                 except subprocess.TimeoutExpired:
                     self.store.log("ci", f"{tid}: pre-merge e01-census timed out after 90s; continuing", task=tid)
@@ -9184,7 +9184,7 @@ class Supervisor:
                     subprocess.run(
                         [node_bin, str(repin_script), "header", "--base", base_ref, "--write"],
                         cwd=str(backend_dir), capture_output=True, text=True,
-                        stdin=subprocess.DEVNULL, timeout=120,
+                        stdin=subprocess.DEVNULL, timeout=120, env=wt.host_tool_env(),
                     )
                 except subprocess.TimeoutExpired:
                     self.store.log("ci", f"{tid}: pre-merge census-repin timed out after 120s; continuing", task=tid)
@@ -9195,7 +9195,7 @@ class Supervisor:
             base_sha = wt.head(worktree, base_ref)
             head_sha = wt.head(worktree, "HEAD")
             if base_sha and head_sha and base_sha != head_sha:
-                env = {**os.environ, "CI_PREFLIGHT_DEPS": f"{worktree} {self.repo}"}
+                env = {**wt.host_tool_env(), "CI_PREFLIGHT_DEPS": f"{worktree} {self.repo}"}
                 try:
                     proc = subprocess.run(
                         [bash_bin, str(preflight), str(worktree), base_sha, head_sha],

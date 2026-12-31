@@ -176,6 +176,16 @@ def _balanced_delimiters(text: str) -> str | None:
     return None
 
 
+def _inside(worktree: Path, path: Path) -> bool:
+    """True when `path` stays in `worktree` after each link, also a link of a parent directory.
+
+    A finding can quote a line of a file, so JBI reads no file of the host through a link of an agent."""
+    try:
+        return path.resolve().is_relative_to(worktree.resolve())
+    except (OSError, RuntimeError):
+        return False
+
+
 def check_syntax(path: Path) -> str | None:
     """Return None when `path` passes a fast syntax check, or a concise error string."""
     if not path.is_file():
@@ -629,7 +639,7 @@ def check_code_quality(
         compare_ref = wt.git(worktree, "merge-base", base_ref, "HEAD", check=False).strip() or base_ref
     for rel in changed_paths:
         path = worktree / rel
-        if not path.is_file():
+        if not path.is_file() or not _inside(worktree, path):
             continue
         suffix = path.suffix.lower()
         if suffix not in _QUALITY_SUFFIXES:
@@ -1210,7 +1220,7 @@ def validate_worktree_edits(
     if unowned:
         errors.append(f"modified unowned path {', '.join(unowned)}")
     for rel in dirty:
-        syntax_err = check_syntax(worktree / rel)
+        syntax_err = check_syntax(worktree / rel) if _inside(worktree, worktree / rel) else None
         if syntax_err:
             errors.append(syntax_err)
     errors.extend(check_code_quality(worktree, dirty))
