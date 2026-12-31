@@ -811,10 +811,11 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
         def small_receipt(text: str) -> str:
             """`text` under a header that code writes from the verdict that the `rewrite_model` read, or "".
 
-            "" leaves everything to the follow-up calls, with their full time. A pending message needs them too."""
+            "" leaves everything to the follow-up calls, with their full time. A pending message needs them too.
+            A worktree that the parent fence refused gets no verdict of code."""
             nonlocal followup_until
             model = spec.get("rewrite_model")
-            if not model or not text.strip() or (inbox and inbox.pending()):
+            if not model or not text.strip() or fence["errors"] or (inbox and inbox.pending()):
                 return ""
             commit = host_commit(spec, wrap_up)
             prompt = verdict_text(spec["task_id"], commit, text)
