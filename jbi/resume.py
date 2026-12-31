@@ -677,21 +677,30 @@ def _unfinished_run(run_dir: Path) -> bool:
         return True
 
 
+def _not_proven_dead(owner: Path | None) -> str | None:
+    """Why a worktree of this run folder must stay, or None with proof that its owner is dead.
+
+    A run that starts has worktrees before it writes `control.json`, and a resumed run has the file of its dead
+    process until then. A peer that started at the same time deleted those worktrees (review, 2026-12-31)."""
+    if owner is None:
+        return "no run folder names its owner"
+    if not (owner / "control.json").is_file() and not (owner / "run.db").is_file():
+        return "no record of its owner"
+    return why_not_ours(owner)
+
+
 def _open_tasks(run_dirs: set[Path]) -> set[str]:
-    """The unmerged task ids of every run in `run_dirs`, live or stopped."""
+    """The unmerged task ids of every run in `run_dirs`, live or stopped. An unreadable store raises."""
     tasks: set[str] = set()
     for run_dir in run_dirs:
         store = run_dir / "fleet.db"
         if not store.is_file():
             continue
+        db = sqlite3.connect(f"file:{store}?mode=ro", uri=True, timeout=5)
         try:
-            db = sqlite3.connect(f"file:{store}?mode=ro", uri=True, timeout=5)
-            try:
-                tasks.update(str(r[0]) for r in db.execute("select id from tasks where state is not 'merged'"))
-            finally:
-                db.close()
-        except sqlite3.Error:
-            continue
+            tasks.update(str(r[0]) for r in db.execute("select id from tasks where state is not 'merged'"))
+        finally:
+            db.close()
     return tasks
 
 
@@ -768,6 +777,11 @@ def reclaim_start_orphans(repo: Path | None, *, current_run_dir: Path | None = N
                 if branch_short:
                     live_branches.add(branch_short)
                 continue
+        unproven = _not_proven_dead(owner_run_dir) if wt_path.exists() else None
+        if unproven:
+            report.worktrees_kept.append({"path": str(wt_path), "reason": unproven})     # its branch is safe: git lists the tree
+            continue
+        if owner_run_dir is not None:
             dead_run_id = _control_run_id(owner_run_dir)
             if dead_run_id:
                 try:
