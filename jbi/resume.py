@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import re
 import shutil
 import signal
 import sqlite3
 import subprocess
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,6 +38,7 @@ class OrphanReport:
     gate_jobs_stopped: list[str] = field(default_factory=list)
     gate_jobs_kept: list[dict] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    refused: str | None = None      # why nothing was reclaimed; the caller then keeps its recorded job ids
 
     def as_dict(self) -> dict:
         return {
@@ -87,8 +90,125 @@ def control_pid(run_dir: Path) -> int | None:
         raw = json.loads(path.read_text())
     except (OSError, ValueError):
         return None
-    pid = raw.get("pid")
+    pid = raw.get("pid") if isinstance(raw, dict) else None
     return int(pid) if isinstance(pid, int) else None
+
+
+def live_owner_pid(run_dir: Path) -> int | None:
+    """The recorded owner process of this folder when it still runs, else None. This process never counts.
+
+    The owner started before it wrote `control.json`. A process that started later got the number again, for
+    example after a reboot. This needs no field in the file, so it also holds for a run of an older version."""
+    pid = control_pid(Path(run_dir))
+    if pid == os.getpid() or not pid_alive(pid):
+        return None
+    try:
+        ticks = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
+        uptime = float(Path("/proc/uptime").read_text().split()[0])
+        started = time.time() - uptime + ticks / os.sysconf("SC_CLK_TCK")
+        return None if started > (Path(run_dir) / "control.json").stat().st_mtime + 5.0 else pid
+    except (OSError, ValueError, IndexError):
+        return pid
+
+
+def store_writer(run_dir: Path) -> int | None:
+    """Another process that has `run.db` open for writing, as each live run has. A peer run only reads it."""
+    try:
+        want = os.stat(Path(run_dir) / "run.db")
+    except OSError:
+        return None
+    for proc in Path("/proc").glob("[0-9]*"):
+        if proc.name == str(os.getpid()):
+            continue
+        try:
+            for fd in os.listdir(proc / "fd"):
+                try:
+                    if not os.path.samestat(os.stat(proc / "fd" / fd), want):
+                        continue
+                    flags = re.search(r"^flags:\s*(\d+)", (proc / "fdinfo" / fd).read_text(), re.M)
+                    if flags is None or int(flags.group(1), 8) & os.O_ACCMODE != os.O_RDONLY:
+                        return int(proc.name)
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return None
+
+
+FOLDER_FILE = "run-folder.json"      # the inode of the run folder: a rename keeps it, a copy has another one
+
+
+def register_folder(run_dir: Path) -> None:
+    (Path(run_dir) / FOLDER_FILE).write_text(json.dumps({"inode": os.stat(run_dir).st_ino}) + "\n")
+
+
+def _home_folders(run_id: str) -> list[Path]:
+    """Where a run with this id can live. The home of the account counts too, so a script that sets HOME and
+    JBI_HOME still finds the real run."""
+    default, account = Path.home() / ".just-build-it", Path(pwd.getpwuid(os.getuid()).pw_dir) / ".just-build-it"
+    return [Path(home) / "runs" / run_id for home in (os.environ.get("JBI_HOME", default), default, account)]
+
+
+def _not_registered(run_dir: Path, run_id: str) -> str | None:
+    """Why this folder is not the registered folder of `run_id`, or None."""
+    homes = _home_folders(run_id)
+    for known in homes:
+        if (known / "run.db").exists() and not known.samefile(run_dir):
+            return f"{known} is the folder of run {run_id}, so {run_dir} is a copy. Resume {known}"
+    mark = run_dir / FOLDER_FILE
+    if mark.exists():
+        try:
+            if json.loads(mark.read_text())["inode"] == os.stat(run_dir).st_ino:
+                return None
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return (f"{run_dir} is a copy of the folder of run {run_id}, or it was restored. Resume the first folder. "
+                f"Only if that folder is gone and its run is stopped: delete {mark}, put this folder at {homes[0]}, "
+                "and resume it there")
+    if (run_dir / "run.db").is_file() and any(known.exists() and known.samefile(run_dir) for known in homes):
+        return None
+    return (f"{run_dir} is not registered as the folder of run {run_id}. If it is the real folder and the run is "
+            f"stopped, move it to {homes[0]} and resume it there")
+
+
+def why_not_ours(run_dir: Path, run_id: str | None = None) -> str | None:
+    """The one check before a resume touches anything: None only when this folder is the registered folder of
+    its run and the owner of the run is dead. Else the reason, and what a person must do.
+    `run_id` is the run that the caller wants to clean, when it knows one.
+
+    2026-12-31: a script resumed a copy of a run.db, and JBI ended the tmux server of the live run."""
+    run_dir = Path(run_dir).resolve()
+    pid = live_owner_pid(run_dir)
+    if pid:
+        return (f"Run {run_dir.name} is live (pid {pid}); stop it before resuming. If pid {pid} is no process of "
+                f"this run, delete {run_dir / 'control.json'}")
+    stores = [run_dir / "run.db"] if (run_dir / "run.db").is_file() else [
+        p for p in sorted(run_dir.glob("*.db")) if p.name != "fleet.db"]
+    if not stores:                                  # no store: no resume can open it, only a direct call comes here
+        for known in _home_folders(str(run_id)) if run_id else ():
+            if (known / "run.db").exists():
+                return f"{known} is the folder of run {run_id}, not {run_dir}. Resume {known}"
+        return None
+    writer = store_writer(run_dir)
+    if writer:
+        return f"Run {run_dir.name} is live: pid {writer} has its run.db open. Stop that process before resuming"
+    from .peer_coordination import _read_run_state_ro
+    state = _read_run_state_ro(stores[0])
+    run = (state or {}).get("run")
+    if not isinstance(run, dict):
+        return f"cannot read the run id in {stores[0]}. Try again; if it stays, repair or restore the file"
+    stored_id = run.get("id") or run_dir.name       # the same name that the cleanup uses
+    if run_id and str(run_id) != str(stored_id):
+        return f"{run_dir} holds run {stored_id}, not run {run_id}. Give the folder of run {run_id}"
+    run_id = str(stored_id)
+    try:
+        why = _not_registered(run_dir, run_id)
+        if why is None and not (run_dir / FOLDER_FILE).exists():
+            register_folder(run_dir)                # a run of an older version: from now on a copy is known
+    except OSError as error:
+        return (f"cannot prove that {run_dir} is the folder of run {run_id}: {error}. Make that path readable "
+                f"and writable for this user, and check the free disk space. Then resume again")
+    return why
 
 
 # ---- tmux (2.1, 2.2, 2.5) ----------------------------------------------------------
@@ -473,10 +593,11 @@ def orphaned(run_id: str, run_dir: Path, *, target_repo: Path | None = None,
     report and the caller continues.
     """
     report = OrphanReport()
-    original_pid = control_pid(Path(run_dir))
-    if pid_alive(original_pid):
-        report.notes.append(f"run {run_id} is still live at pid {original_pid}; nothing reclaimed")
+    report.refused = why_not_ours(Path(run_dir), run_id)
+    if report.refused:                      # innermost place: this covers each caller, also a script
+        report.notes.append(f"nothing reclaimed, run {run_id} can be still live: {report.refused}")
         return report
+    original_pid = live_owner_pid(Path(run_dir))
     try:
         reclaim_tmux(run_id, original_pid, report)
     except Exception as error:
@@ -534,7 +655,7 @@ def _control_run_id(run_dir: Path) -> str | None:
         raw = json.loads(path.read_text())
     except (OSError, ValueError):
         return None
-    rid = raw.get("run_id")
+    rid = raw.get("run_id") if isinstance(raw, dict) else None
     return str(rid) if isinstance(rid, str) and rid.strip() else None
 
 
@@ -556,21 +677,30 @@ def _unfinished_run(run_dir: Path) -> bool:
         return True
 
 
+def _not_proven_dead(owner: Path | None) -> str | None:
+    """Why a worktree of this run folder must stay, or None with proof that its owner is dead.
+
+    A run that starts has worktrees before it writes `control.json`, and a resumed run has the file of its dead
+    process until then. A peer that started at the same time deleted those worktrees (review, 2026-12-31)."""
+    if owner is None:
+        return "no run folder names its owner"
+    if not (owner / "control.json").is_file() and not (owner / "run.db").is_file():
+        return "no record of its owner"
+    return why_not_ours(owner)
+
+
 def _open_tasks(run_dirs: set[Path]) -> set[str]:
-    """The unmerged task ids of every run in `run_dirs`, live or stopped."""
+    """The unmerged task ids of every run in `run_dirs`, live or stopped. An unreadable store raises."""
     tasks: set[str] = set()
     for run_dir in run_dirs:
         store = run_dir / "fleet.db"
         if not store.is_file():
             continue
+        db = sqlite3.connect(f"file:{store}?mode=ro", uri=True, timeout=5)
         try:
-            db = sqlite3.connect(f"file:{store}?mode=ro", uri=True, timeout=5)
-            try:
-                tasks.update(str(r[0]) for r in db.execute("select id from tasks where state is not 'merged'"))
-            finally:
-                db.close()
-        except sqlite3.Error:
-            continue
+            tasks.update(str(r[0]) for r in db.execute("select id from tasks where state is not 'merged'"))
+        finally:
+            db.close()
     return tasks
 
 
@@ -647,6 +777,11 @@ def reclaim_start_orphans(repo: Path | None, *, current_run_dir: Path | None = N
                 if branch_short:
                     live_branches.add(branch_short)
                 continue
+        unproven = _not_proven_dead(owner_run_dir) if wt_path.exists() else None
+        if unproven:
+            report.worktrees_kept.append({"path": str(wt_path), "reason": unproven})     # its branch is safe: git lists the tree
+            continue
+        if owner_run_dir is not None:
             dead_run_id = _control_run_id(owner_run_dir)
             if dead_run_id:
                 try:
