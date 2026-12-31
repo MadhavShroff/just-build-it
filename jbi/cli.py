@@ -420,10 +420,14 @@ def prepare_resume(store: Store, *, offline: bool = False) -> list[str]:
     from . import rigor
     from .store import Changes
 
-    _reclaim_orphans_on_resume(store, resume_mod)
-    from . import worktrees as worktrees_mod
-    for tree in worktrees_mod.clear_dead_locks(Path(store.path).parent / "worktrees"):
-        store.log("git", f"{tree}: removed the index lock that a stopped git command left", task=tree)
+    not_ours = resume_mod.why_not_ours(Path(store.path).parent)
+    if not_ours:                    # a copy or a live run: end nothing, delete nothing, keep the recorded job ids
+        store.log("run", f"no cleanup of an earlier process: {not_ours}")
+    else:
+        _reclaim_orphans_on_resume(store, resume_mod)
+        from . import worktrees as worktrees_mod
+        for tree in worktrees_mod.clear_dead_locks(Path(store.path).parent / "worktrees"):
+            store.log("git", f"{tree}: removed the index lock that a stopped git command left", task=tree)
     cascade = store.read("/config/provider_cascade")
     if isinstance(cascade, list) and cascade:
         _enable_cascade_accounts(store, cascade, offline=offline)
@@ -549,26 +553,16 @@ def prepare_resume(store: Store, *, offline: bool = False) -> list[str]:
 
 
 def _refuse_resume_of_a_live_run(run_dir: Path) -> None:
-    """Refuse to open a run whose owning CLI process is still alive.
+    """Refuse to open a run whose owner can still be alive, and a copy of a run.
 
     A second supervisor on the same run marks every live session "lost" and
-    re-admits running tasks for double dispatch. The owner pid lives in
-    control.json; the pid must still be the same jbi process, so a reused pid
-    never blocks a resume.
+    re-admits running tasks for double dispatch. A copy of the folder is the same
+    danger. `resume.why_not_ours` decides, and its text says what a person must do.
     """
-    record = run_dir / "control.json"
-    try:
-        pid = int(json.loads(record.read_text()).get("pid") or 0)
-    except (OSError, ValueError):
-        return
-    if pid <= 0 or pid == os.getpid():
-        return
-    try:
-        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace")
-    except OSError:
-        return
-    if "jbi" in cmdline:
-        raise SystemExit(f"Run {run_dir.name} is live (pid {pid}); stop it before resuming.")
+    from .resume import why_not_ours
+    why = why_not_ours(run_dir)
+    if why:
+        raise SystemExit(f"jbi: {why}.")
 
 
 def _reclaim_orphans_on_resume(store: Store, resume_mod) -> None:
@@ -1050,6 +1044,7 @@ def recover_command(args: argparse.Namespace, *, then_resume: bool = True) -> in
     target_dir = Path(target_dir).expanduser()
     if not (target_dir / "run.db").is_file():
         raise SystemExit(f"No stored run at {target_dir}.")
+    _refuse_resume_of_a_live_run(target_dir)
 
     store = Store(target_dir / "run.db")
     repo_text = store.read("/run/target")

@@ -99,6 +99,9 @@ class Store:
                 elif isinstance(sim, dict) and "enabled" not in sim:
                     sim["enabled"] = False
             self.commit("run.created", [jp.replace("", init_doc)])
+            if self.path.name == "run.db":
+                from .resume import register_folder
+                register_folder(self.path.parent)
 
     @staticmethod
     def _retry_db(fn):

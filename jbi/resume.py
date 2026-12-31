@@ -16,6 +16,7 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -89,6 +90,106 @@ def control_pid(run_dir: Path) -> int | None:
         return None
     pid = raw.get("pid")
     return int(pid) if isinstance(pid, int) else None
+
+
+def live_owner_pid(run_dir: Path) -> int | None:
+    """The recorded owner process of this folder when it still runs, else None. This process never counts.
+
+    The owner started before it wrote `control.json`. A process that started later got the number again, for
+    example after a reboot. This needs no field in the file, so it also holds for a run of an older version."""
+    pid = control_pid(Path(run_dir))
+    if pid == os.getpid() or not pid_alive(pid):
+        return None
+    try:
+        ticks = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
+        uptime = float(Path("/proc/uptime").read_text().split()[0])
+        started = time.time() - uptime + ticks / os.sysconf("SC_CLK_TCK")
+        return None if started > (Path(run_dir) / "control.json").stat().st_mtime + 5.0 else pid
+    except (OSError, ValueError, IndexError):
+        return pid
+
+
+def store_writer(run_dir: Path) -> int | None:
+    """Another process that has `run.db` open for writing, as each live run has. A peer run only reads it."""
+    try:
+        want = os.stat(Path(run_dir) / "run.db")
+    except OSError:
+        return None
+    for proc in Path("/proc").glob("[0-9]*"):
+        if proc.name == str(os.getpid()):
+            continue
+        try:
+            for fd in os.listdir(proc / "fd"):
+                try:
+                    if not os.path.samestat(os.stat(proc / "fd" / fd), want):
+                        continue
+                    flags = re.search(r"^flags:\s*(\d+)", (proc / "fdinfo" / fd).read_text(), re.M)
+                    if flags is None or int(flags.group(1), 8) & os.O_ACCMODE != os.O_RDONLY:
+                        return int(proc.name)
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return None
+
+
+FOLDER_FILE = "run-folder.json"      # the inode of the run folder: a rename keeps it, a copy has another one
+
+
+def register_folder(run_dir: Path) -> None:
+    (Path(run_dir) / FOLDER_FILE).write_text(json.dumps({"inode": os.stat(run_dir).st_ino}) + "\n")
+
+
+def _not_registered(run_dir: Path, run_id: str) -> str | None:
+    """Why this folder is not the registered folder of `run_id`, or None."""
+    default = Path.home() / ".just-build-it"
+    homes = [Path(os.environ.get("JBI_HOME", default)) / "runs" / run_id, default / "runs" / run_id]
+    for known in homes:
+        if (known / "run.db").exists() and not known.samefile(run_dir):
+            return f"{known} is the folder of run {run_id}, so {run_dir} is a copy. Resume {known}"
+    mark = run_dir / FOLDER_FILE
+    if mark.exists():
+        try:
+            if json.loads(mark.read_text())["inode"] == os.stat(run_dir).st_ino:
+                return None
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return (f"{run_dir} is a copy of the folder of run {run_id}, or it was restored. Resume the first folder. "
+                f"Only if that folder is gone and its run is stopped: delete {mark}, put this folder at {homes[0]}, "
+                "and resume it there")
+    if any(known.exists() and known.samefile(run_dir) for known in homes):
+        return None
+    return (f"{run_dir} is not registered as the folder of run {run_id}. If it is the real folder and the run is "
+            f"stopped, move it to {homes[0]} and resume it there")
+
+
+def why_not_ours(run_dir: Path) -> str | None:
+    """THE decision before a resume touches anything: None only when this folder is the registered folder of
+    its run and the owner of the run is dead. Else the reason, and what a person must do.
+
+    2026-12-31: a script resumed a copy of a run.db, and JBI ended the tmux server of the live run."""
+    run_dir = Path(run_dir).resolve()
+    pid = live_owner_pid(run_dir)
+    if pid:
+        return (f"Run {run_dir.name} is live (pid {pid}); stop it before resuming. If pid {pid} is no process of "
+                f"this run, delete {run_dir / 'control.json'}")
+    if not (run_dir / "run.db").is_file():
+        return None                                 # no store: nothing names a run, and no resume can open it
+    writer = store_writer(run_dir)
+    if writer:
+        return f"Run {run_dir.name} is live: pid {writer} has its run.db open. Stop that process before resuming"
+    from .peer_coordination import _read_run_state_ro
+    state = _read_run_state_ro(run_dir / "run.db")
+    run_id = ((state or {}).get("run") or {}).get("id")
+    if not run_id:
+        return f"cannot read the run id in {run_dir / 'run.db'}. Try again; if it stays, repair or restore the file"
+    try:
+        why = _not_registered(run_dir, str(run_id))
+        if why is None and not (run_dir / FOLDER_FILE).exists():
+            register_folder(run_dir)                # a run of an older version: from now on a copy is known
+    except OSError as error:
+        return f"cannot prove that {run_dir} is the folder of run {run_id}: {error}"
+    return why
 
 
 # ---- tmux (2.1, 2.2, 2.5) ----------------------------------------------------------
@@ -473,8 +574,8 @@ def orphaned(run_id: str, run_dir: Path, *, target_repo: Path | None = None,
     report and the caller continues.
     """
     report = OrphanReport()
-    original_pid = control_pid(Path(run_dir))
-    if pid_alive(original_pid):
+    original_pid = live_owner_pid(Path(run_dir))
+    if original_pid:
         report.notes.append(f"run {run_id} is still live at pid {original_pid}; nothing reclaimed")
         return report
     try:
