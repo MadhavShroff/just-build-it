@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from .model_slots import role_group
+
 # Roles that run an agent session. "acceptance" and "merge" run without a model.
 AGENT_ROLES = ("implement", "verify", "review", "security")
 TIERS = ("XL", "L", "S", "XS")
@@ -182,6 +184,8 @@ EFFORT_BY_ROLE: dict[str, str] = {
     "plan": "xhigh",
     "bootstrap": "medium",
 }
+# These roles are in the `reviews` cap group, but they review no change.
+NOT_A_REVIEW: frozenset[str] = frozenset({DIAGNOSIS.name, "plan", "bootstrap"})
 
 # Task-effort-scaled timeout and turn ceilings (effort timeout table).
 TASK_TIMEOUT_BY_EFFORT: dict[str, dict[str, float | int]] = {
@@ -300,7 +304,9 @@ def effective(task: dict, config: dict) -> tuple[str, str]:
 
 
 def effort_for(role: str, task: dict | None = None, attempts: int = 0, model: str | None = None) -> str:
-    """Return the reasoning effort for `role`, using full `xhigh` reasoning on local models."""
+    """Return the reasoning effort for `role`, a stage role or a stage name such as `review-cascade`.
+
+    Local models use `xhigh` for each role. Opus 5.6 uses `xhigh` for each review role."""
     override = (task or {}).get("override") or {}
     if isinstance(override.get("effort"), str) and override["effort"].strip():
         return override["effort"].strip()
@@ -309,6 +315,8 @@ def effort_for(role: str, task: dict | None = None, attempts: int = 0, model: st
     base = EFFORT_BY_ROLE.get(role, "medium")
     if role == "implement" and model == "claude-opus-5-6":
         return "medium"                        # founder order 2026-12-24, also on a retry
+    if model == "claude-opus-5-6" and role_group(role) == "reviews" and role not in NOT_A_REVIEW:
+        return "xhigh"                         # founder order 2026-12-31
     if role == "implement" and attempts >= ESCALATE_AFTER and base in ("low", "medium"):
         return "high"
     return base
