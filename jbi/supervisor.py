@@ -5626,6 +5626,12 @@ class Supervisor:
                 # Store the verdict before any wait for a sibling lease. A stop in that wait lost the review
                 # findings, and the next implementer changed nothing (2026-12-25: W04-FX1).
                 self._task_update(tid, findings=_summarize_findings(detail))
+            near_red = stage.role == "acceptance" and detail.startswith(registry_tests.NEAR_FAILED)
+
+            def asks(text: str, silent: bool = near_red) -> str:
+                """The text that can ask for a file or a service. An older suite prints what it likes, so its text asks
+                for nothing (2026-12-31). The worker asks in its receipt."""
+                return "" if silent else text
             task_pre_snap = self.store.read(f"/plan/tasks/{tid}") or {}
             current_owns_pre = list(task_pre_snap.get("owns") or [])
             pruned_owns_pre = list(task_pre_snap.get("pruned_owns") or [])
@@ -5633,7 +5639,7 @@ class Supervisor:
             auto_widened_pre = list(task_pre_snap.get("auto_widened_owns") or [])
             pre_remaining = max(0, AUTO_WIDEN_MAX_PATHS - len(auto_widened_pre))
             shared_oos_files = _extract_shared_registry_oos_paths(
-                detail,
+                asks(detail),
                 worktree,
                 current_owns_pre,
                 max_paths=pre_remaining,
@@ -5641,7 +5647,7 @@ class Supervisor:
                 reads=reads_pre,
             )
             if not shared_oos_files:
-                pre_gap_patterns = _gap_path_patterns(detail, current_owns_pre, worktree, reads=reads_pre)
+                pre_gap_patterns = _gap_path_patterns(asks(detail), current_owns_pre, worktree, reads=reads_pre)
                 if pre_gap_patterns and any(_is_shared_registry_path(p) for p in pre_gap_patterns):
                     _pre_files, pre_refused = _resolve_gap_files(
                         worktree, pre_gap_patterns, current_owns_pre, pruned_owns=pruned_owns_pre
@@ -5652,7 +5658,7 @@ class Supervisor:
                         )
                         if synced:
                             shared_oos_files = _extract_shared_registry_oos_paths(
-                                detail,
+                                asks(detail),
                                 worktree,
                                 current_owns_pre,
                                 max_paths=pre_remaining,
@@ -5688,7 +5694,7 @@ class Supervisor:
                     if res_ok:
                         updated_owns_res = list(self.store.read(f"/plan/tasks/{tid}/owns") or [])
                         remaining_gaps = _extract_ownership_gap_findings(
-                            detail, updated_owns_res, worktree, reads=reads_pre
+                            asks(detail), updated_owns_res, worktree, reads=reads_pre
                         )
                         if not remaining_gaps:
                             pipe_names = [s.name for s in rigor.pipeline(level)]
@@ -5715,7 +5721,7 @@ class Supervisor:
             auto_widened_so_far = list(task_widen_snap.get("auto_widened_owns") or [])
             widen_remaining = max(0, AUTO_WIDEN_MAX_PATHS - len(auto_widened_so_far))
             candidates = _extract_widenable_paths(
-                detail,
+                asks(detail),
                 worktree,
                 current_owns_widen,
                 repo=self.repo,
@@ -5726,7 +5732,7 @@ class Supervisor:
             pruned_set_widen = _normalize_pruned_set(pruned_owns_widen)
             widened_any = False
             unlisted = _unlisted_owned_gap_paths(
-                detail, current_owns_widen, worktree, reads=reads_widen
+                asks(detail), current_owns_widen, worktree, reads=reads_widen
             )
             if unlisted:
                 named, _held = self._widen_unleased_or_collect_conflicts(
@@ -5769,7 +5775,7 @@ class Supervisor:
             pruned_owns_after = list(task_gap_snap.get("pruned_owns") or [])
             pruned_set_after = _normalize_pruned_set(pruned_owns_after)
             reads_after = list(task_gap_snap.get("reads") or [])
-            gap_patterns = _gap_path_patterns(detail, current_owns_after, worktree, reads=reads_after)
+            gap_patterns = _gap_path_patterns(asks(detail), current_owns_after, worktree, reads=reads_after)
             if gap_patterns:
                 gap_files, gap_refused = _resolve_gap_files(
                     worktree, gap_patterns, current_owns_after, pruned_owns=pruned_owns_after
@@ -5782,7 +5788,7 @@ class Supervisor:
                         tid, worktree, self._sync_base_branch(level)
                     )
                     if synced:
-                        gap_patterns = _gap_path_patterns(detail, current_owns_after, worktree, reads=reads_after)
+                        gap_patterns = _gap_path_patterns(asks(detail), current_owns_after, worktree, reads=reads_after)
                         gap_files, gap_refused = _resolve_gap_files(
                             worktree, gap_patterns, current_owns_after, pruned_owns=pruned_owns_after
                         )
@@ -5817,12 +5823,12 @@ class Supervisor:
                         if any(p not in pruned_set_after for p in granted_all):
                             widened_any = True
                     current_owns_after = self.store.read(f"/plan/tasks/{tid}/owns") or []
-            ownership_gaps = _extract_ownership_gap_findings(detail, current_owns_after, worktree, reads=reads_after)
+            ownership_gaps = _extract_ownership_gap_findings(asks(detail), current_owns_after, worktree, reads=reads_after)
             granted_services: list[str] = []
             if self.services_config is not None:
                 cur_svcs = list((self.store.read(f"/plan/tasks/{tid}") or {}).get("services") or [])
                 missing_svcs = _extract_missing_declared_services(
-                    detail, cur_svcs, self.services_config.services.keys()
+                    asks(detail), cur_svcs, self.services_config.services.keys()
                 )
                 missing_svcs = self._grantable_services(tid, cur_svcs, missing_svcs)
                 if missing_svcs:
@@ -5867,7 +5873,7 @@ class Supervisor:
             )
             # Variable forms are read only from the acceptance command's own output; an agent stage's
             # text is free prose and gives only JBI's own phrases and a refused local connection (F1).
-            env_reason = services_mod.environment_reason(detail, services_mod.env_names(self.services_config),
+            env_reason = services_mod.environment_reason(asks(detail), services_mod.env_names(self.services_config),
                                                          acceptance_output=stage.role == "acceptance")
             entry = {"stage": stage.name, "findings": findings}
             if w01_flake_retry:
@@ -9425,8 +9431,11 @@ class Supervisor:
         changed = [p for p in wt.git(worktree, "diff", "--name-only", "--no-renames", "-z", f"{base_sha}...HEAD",
                                      check=False).split("\0") if p]
         task = self.store.read(f"/plan/tasks/{tid}") or {}
-        names = [n for n in self._task_services(task) if n in ("mongo", "redis")]
-        has_mongo = self.services_config is not None and "mongo" in names
+        names = self._task_services(task)
+        with contextlib.suppress(services_mod.ServicesConfigError):     # an unknown service: the acceptance reports it
+            names = self._services_for(tid).order(names) if self.services_config is not None else []
+        names = [n for n in names if n in ("mongo", "redis")]           # also those that `backend` brings
+        has_mongo = "mongo" in names
         passes = self.__dict__.setdefault("_near_passes", set())
         was_clean = not wt.dirty_paths(worktree)
         lines: list[str] = []
@@ -9474,19 +9483,17 @@ class Supervisor:
     def _near_red_notes(self, task: dict, entry: registry_tests.Near, done: registry_tests.NearResult) -> list[str]:
         """The names, the order and the FAIL blocks for the worker.
 
-        The paths start at the test root and not at the repository root. So the automatic widening finds no file here,
-        and the worker gets an unowned test only after it asks for it."""
+        `_run_task_body` reads no request in this text, so the worker gets an unowned test only after it asks for it."""
         head, _, blocks = done.detail.partition("\n")
-        names = head.partition("): ")[2].split(", ")
         owns = [str(p) for p in task.get("owns") or ()]
-        foreign = [n for n in names if not wt.path_owned(f"{entry.cwd}/{n}", owns)]
-        ask = ([f"Not in your owned files, below the folder {entry.cwd}: {', '.join(foreign)}",
+        foreign = [n for n in done.names if not wt.path_owned(f"{entry.cwd}/{n}", owns)]
+        ask = ([f"Not in your owned files, below the folder {entry.cwd}: {registry_tests._few(foreign)}",
                 "Do not edit such a file now. If the repair needs it, ask for it: end with a FAIL receipt and the "
                 "OUT_OF_SCOPE line of your brief, with the path from the repository root and the reason."]
                if foreign else [])
         return [head, registry_tests.NEAR_SENTENCE, *ask,
                 "The acceptance command passed on this commit. Leave the code that these tests do not name as it is.",
-                *blocks.splitlines()]
+                *blocks.splitlines()][:registry_tests.NEAR_LINES]
 
     def _first_held_gap(self, tid: str) -> bool:
         """True one time for each counted attempt. A free retry each time ran four sessions that all gave

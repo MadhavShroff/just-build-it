@@ -76,6 +76,7 @@ def test_a_suite_that_stops_without_a_real_database_is_known(tmp_path, name, sui
 @pytest.mark.parametrize("text, needs", [
     (NEEDS, True),
     ("...testOrmConnection(dbName),", True),
+    ("...testOrmConnection(\n  dbName,\n),", True),
     ("if (!uri) throw new Error('TANGRAM_MONGODB_URI is required (never skip)');", True),
     ("const MONGO_URI = process.env.TANGRAM_MONGODB_URI ? requireTestMongoUri() : '';", False),
     ("expect(() => requireTestMongoUri()).toThrow();", False),
@@ -136,6 +137,22 @@ def test_a_suite_that_names_a_changed_file_is_selected(tmp_path, changed, text, 
     assert rt.near_suites(tmp_path, near, [changed, "b/src/x.ts"])[1] == ["src/z.spec.ts", *(["src/a.spec.ts"] if selected else [])]
 
 
+def test_a_quote_inside_a_path_and_a_linked_folder(tmp_path) -> None:
+    (tmp_path / "b/src").mkdir(parents=True)
+    (tmp_path / "b/src/a.spec.ts").write_text('import { v } from "./it\'s";\n')
+    near = rt.Near("b", "src/", "jest")
+    assert rt.near_suites(tmp_path, near, ["b/src/it's.ts"])[1] == ["src/a.spec.ts"]
+    (tmp_path / "c").mkdir()
+    os.symlink(tmp_path / "b/src", tmp_path / "c/src")
+    assert rt.near_suites(tmp_path, rt.Near("c", "src/", "jest"), ["b/src/it's.ts"]) == ([], [])
+
+
+def test_no_walk_when_no_changed_file_can_match(tmp_path) -> None:
+    (tmp_path / "b/src").mkdir(parents=True)
+    with mock.patch.object(rt.os, "walk", side_effect=AssertionError("walked")):
+        assert rt.near_suites(tmp_path, rt.Near("b", "src/", "jest"), ["README.md", "package.json"]) == ([], [])
+
+
 def test_the_shipped_entry_uses_two_workers() -> None:
     [near] = rt.load_near(None)
     assert "--maxWorkers=2 " in near.runner and near.runner.endswith("--runTestsByPath") and near.timeout_sec == 300
@@ -158,7 +175,8 @@ class NearStage(RunFixture):
     def start(self, suites: dict[str, str], *, base: dict[str, str] | None = None, timeout: float = 60, owns=None,
               services: list[str] | None = None):
         sup = self.make([task("a")], rigor="high")
-        for patch in (mock.patch.object(rt, "LOCK_FILE", sup.run_dir / "t.lock"), mock.patch.dict(rt._BASE_RED, clear=True)):
+        for patch in (mock.patch.object(rt, "LOCK_FILE", sup.run_dir / "t.lock"), mock.patch.dict(rt._BASE_RED, clear=True),
+                      mock.patch.dict(getattr(rt, "_NEAR_BASE", {}), clear=True)):
             patch.start()
             self.addCleanup(patch.stop)
         back = self.repo / BACKEND
@@ -280,11 +298,11 @@ class NearStage(RunFixture):
     def test_a_base_check_without_a_result_never_blocks(self):
         sup, tree = self.start({"changed": "green 2\n"})
         fail = (1, "FAIL unit src/changed.spec.ts\nTest Suites: 1 failed\n")
-        left = [fail, fail, (137, "Killed")]
+        left = [fail, fail, (137, "Killed"), (137, "Killed")]           # one more try at the base
         with mock.patch.object(rt, "_run_near", side_effect=lambda *a, **k: left.pop(0)):
             ok, detail, _ = self.accept(sup, tree)
         self.assertEqual((ok, left), (True, []))
-        self.assertIn("without a proof", detail)
+        self.assertIn("1 red suites with no base answer", detail)
 
     def test_a_fence_that_does_not_start_is_an_infrastructure_fault(self):
         sup, tree = self.start({"changed": "green 2\n"})
@@ -417,6 +435,187 @@ class NearStage(RunFixture):
         with self.runs() as seen:
             self.assertFalse(self.accept(sup, tree)[0])
         self.assertEqual(seen, [])
+
+    # ---- the review of 05393e7 ----
+
+    def scripted(self, sup, tree, *runs):
+        """The stage with these results of the runner, in this order. Returns (ok, detail, results left, the log)."""
+        left, logged, real = list(runs), [], self.store.log
+        with mock.patch.object(rt, "_run_near", side_effect=lambda *a, **k: left.pop(0)), \
+                mock.patch.object(self.store, "log", side_effect=lambda k, m, **kw: (logged.append(m), real(k, m, **kw))[1]):
+            ok, detail, _ = self.accept(sup, tree)
+        return ok, detail, left, "\n".join(logged)
+
+    def body(self, printed: str):
+        """The complete loop of a task after a near red that prints `printed`. Returns the task when implement starts."""
+        sup, tree = self.start({}, base={"old": "green\n"})
+        for name in ("app.module.ts", "secret.ts"):
+            (tree / BACKEND / "src" / name).write_text("export {};\n")
+        wt.commit_all(tree, "files")
+        sup._task_update("a", status="ready", resume_after="implement", commit=wt.head(tree, "HEAD"))
+        fail = (1, f"FAIL unit src/old.spec.ts\n  \u25cf a case\n    {printed}\nTest Suites: 1 failed\n")
+        left, real, ran = [fail, fail], sup._run_stage, []
+        left.insert(1 if "ECONNREFUSED" in printed else 2, (0, "PASS unit src/old.spec.ts\n"))      # the base
+
+        def stage(task, stage, *a):
+            ran.append(stage.name)
+            if stage.name == "acceptance" and ran.count("acceptance") == 1:
+                return real(task, stage, *a)
+            sup._stopping = "quit"
+            return False, "stopped", None
+        with mock.patch.object(rt, "_run_near", side_effect=lambda *a, **k: left.pop(0)), \
+                mock.patch.object(sup, "_run_stage", side_effect=stage):
+            sup._run_task_body("a")
+        self.assertEqual(ran[:2], ["acceptance", "implement"])
+        return self.store.read("/plan/tasks/a")
+
+    def test_the_text_of_an_older_suite_never_widens_the_task(self):
+        for printed in (f"Missing provider in {BACKEND}/src/app.module.ts", f"OUT_OF_SCOPE [{BACKEND}/src/secret.ts]: x",
+                        f"OUT_OF_SCOPE [{BACKEND}/src/app.module.ts]: x", "connect ECONNREFUSED 127.0.0.1:27191"):
+            with self.subTest(printed):
+                doc = self.body(printed)
+                self.assertEqual(doc["owns"], [f"{BACKEND}/src/x.ts"])
+                self.assertEqual(doc["attempts"], 1)                        # a usual red, no free round
+                self.assertNotIn("env_reason", doc["attempt_history"][-1])
+                self.assertEqual(self.store.read("/requests") or {}, {})
+                self.doCleanups()
+
+    def test_only_exit_0_with_a_pass_line_for_each_suite_is_a_pass(self):
+        sup, tree = self.start({"a": "green 2\n", "b": "green 2\n"})
+        both = "PASS unit src/a.spec.ts\nPASS unit src/b.spec.ts\n"
+        for run in ((None, both), (137, both + "Killed"), (1, both + "globalTeardown"), (0, "PASS unit src/a.spec.ts\n")):
+            ok, detail, _left, _log = self.scripted(sup, tree, run)
+            self.assertTrue(ok)
+            self.assertIn("near tests: not complete: ", detail)
+            self.assertNotIn("suites passed", detail)
+            self.assertEqual(sup._near_passes, set())
+        self.assertIn("2 suites passed", self.scripted(sup, tree, (0, both))[1])
+        self.assertEqual(len(sup._near_passes), 1)
+
+    def test_only_database_suites_and_a_gone_mongo_is_no_pass(self):
+        sup, tree, _lease = self.leased(warm=False)
+        (tree / BACKEND / "src/changed.spec.ts").write_text(NEEDS)
+        wt.commit_all(tree, "all need it")
+        ok, detail, _ = self.accept(sup, tree)
+        self.assertTrue(ok)
+        self.assertIn("not complete: 0 of 0", detail)
+        self.assertEqual(sup._near_passes, set())
+
+    def test_a_run_that_ends_early_excuses_no_other_suite(self):
+        fail = {n: f"FAIL unit src/{n}.spec.ts\n  \u25cf broken\n" for n in "ab"}
+        good = {n: f"PASS unit src/{n}.spec.ts\n" for n in "ab"}
+        red = (1, fail["a"] + fail["b"])
+        for name, runs in {
+            "the repeat": [red, (None, fail["a"]), (1, fail["b"]), (0, good["a"] + good["b"])],
+            "the base": [red, red, (None, good["a"]), (0, good["b"])],
+        }.items():
+            with self.subTest(name):
+                ok, detail, left, _log = self.scripted(*self.start({"a": "red\n", "b": "red\n"}), *runs)
+                self.assertEqual((ok, left), (False, []))
+                self.assertIn("src/a.spec.ts, src/b.spec.ts", detail.splitlines()[0])
+                self.doCleanups()
+
+    def test_a_suite_without_an_answer_is_counted_and_named_in_the_log(self):
+        fail = {n: f"FAIL unit src/{n}.spec.ts\n" for n in "ab"}
+        red, none = (1, fail["a"] + fail["b"]), (None, "")
+        sup, tree = self.start({"a": "red\n", "b": "red\n"})
+        ok, detail, left, log = self.scripted(sup, tree, red, red, (None, "PASS unit src/a.spec.ts\n"), none)
+        self.assertEqual((ok, left), (False, []))                           # a has its proof, b has no answer
+        self.assertNotIn("b.spec.ts", detail)
+        self.assertIn("1 red suites with no base answer", log)
+        self.assertIn("no base answer: src/b.spec.ts", log)
+        rt._NEAR_BASE.clear()
+        ok, detail, left, log = self.scripted(sup, tree, red, none, none)
+        self.assertEqual((ok, left), (True, []))
+        self.assertIn("near tests: not complete: ", detail)
+        self.assertIn("2 red suites with no repeat answer", detail)
+        self.assertIn("no repeat answer: src/a.spec.ts, src/b.spec.ts", log)
+        self.assertEqual(sup._near_passes, set())
+
+    def test_one_red_run_of_the_base_excuses_nothing_near(self):
+        fail, good = (1, "FAIL unit src/a.spec.ts\n"), (0, "PASS unit src/a.spec.ts\n")
+        ok, detail, left, _log = self.scripted(*self.start({"a": "red\n"}), fail, fail, fail, good)
+        self.assertEqual((ok, left), (False, []))
+
+    def test_colour_codes_hide_no_result(self):
+        fail = (1, "\x1b[0m\x1b[7m\x1b[1m\x1b[31m FAIL \x1b[39m\x1b[22m\x1b[27m\x1b[0m unit \x1b[2msrc/\x1b[22m\x1b[1ma.spec.ts\x1b[22m\n")
+        ok, detail, left, _log = self.scripted(*self.start({"a": "red\n"}), fail, fail, (0, "\x1b[32mPASS\x1b[39m unit src/a.spec.ts\n"))
+        self.assertEqual((ok, left), (False, []))
+        self.assertTrue(detail.startswith("near tests failed (exit 1): src/a.spec.ts\n"))
+
+    def test_many_red_suites_give_a_short_text(self):
+        names = [f"s{n:03}" for n in range(60)]
+        sup, tree = self.start({n: "red\n" for n in names}, base={n: "green\n" for n in names})
+        ok, detail, _ = self.accept(sup, tree)
+        self.assertFalse(ok)
+        lines = detail.splitlines()
+        self.assertLessEqual(len(lines), 200)
+        self.assertTrue(lines[0].endswith("src/s009.spec.ts and 50 more"), lines[0])
+        self.assertLessEqual(max(line.count(".spec.ts") for line in lines), 10)
+        self.assertNotIn("s010", detail)
+
+    def test_a_token_is_removed_and_a_long_path_stays(self):
+        name = "a-long-name-of-a-suite-that-looks-like-a-token-to-a-pattern"
+        token = "sk-ant-api03-FakeSecretTokenValue1234567890abcdef"
+        run = "Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFy"
+        fail = (1, f"FAIL unit src/{name}.spec.ts\n  \u25cf case\n    Bearer {token}\n    {run}/{'x' * 300}\n    at f ({name}.spec.ts:4:2)\n")
+        ok, detail, _left, _log = self.scripted(*self.start({name: "red\n"}), fail, fail, (0, f"PASS unit src/{name}.spec.ts\n"))
+        self.assertFalse(ok)
+        self.assertNotIn("FakeSecret", detail)
+        self.assertNotIn(run, detail)
+        self.assertIn(f"\nFAIL src/{name}.spec.ts\n", detail)
+
+    def test_a_suite_that_needs_a_missing_server_is_no_red(self):
+        for reason in ("connect ECONNREFUSED 127.0.0.1:6379", "MongoServerSelectionError: x", "no disposable Redis: set both",
+                       "S02 storage integration requires TANGRAM_MONGODB_URI"):
+            with self.subTest(reason):
+                fail = (1, f"FAIL unit src/a.spec.ts\n  \u25cf case\n    {reason}\n")
+                sup, tree = self.start({"a": "red\n"})
+                ok, detail, left, _log = self.scripted(sup, tree, fail, fail)       # one run at the base, no repeat
+                self.assertEqual((ok, left), (True, []))
+                self.assertIn("need a server that is not here: src/a.spec.ts", detail)
+                self.assertEqual(sup._near_passes, set())
+                self.doCleanups()
+
+    def test_a_connection_error_that_the_base_does_not_have_is_a_red(self):
+        fail = (1, "FAIL unit src/a.spec.ts\n  \u25cf case\n    connect ECONNREFUSED 127.0.0.1:6379\n")
+        ok, _detail, left, _log = self.scripted(*self.start({"a": "red\n"}), fail, (0, "PASS unit src/a.spec.ts\n"), fail)
+        self.assertEqual((ok, left), (False, []))
+
+    def test_a_fence_that_hangs_before_its_start_is_an_infrastructure_fault(self):
+        sup, tree = self.start({"changed": "green 2\n"}, timeout=2)
+        with mock.patch("claude_mux_lite.sandbox.acceptance_argv",
+                        return_value=["sh", "-c", "echo 'bwrap: slow'; sleep 30", "x"]):
+            ok, detail, _ = self.accept(sup, tree)
+        self.assertFalse(ok)
+        self.assertEqual(sup_mod._infra_fault("acceptance", detail), "host check did not run")
+
+    def test_mongo_that_comes_through_another_service_counts(self):
+        sup, tree, lease = self.leased(warm=True)
+        sup._task_update("a", services=["backend"])
+        with self.runs() as seen:
+            self.accept(sup, tree)
+        self.assertEqual(seen[:2], [["changed"], ["db"]])
+        self.assertEqual(sorted(sup.services.take_back.call_args.args[1]), ["mongo", "redis"])
+
+    def test_the_importer_of_a_moved_file_runs(self):
+        sup, tree = self.start({}, base={"old": "green\n"})
+        wt.git(tree, "reset", "-q", "--hard", "main")
+        wt.git(tree, "mv", f"{BACKEND}/src/x.ts", f"{BACKEND}/src/y.ts")
+        wt.commit_all(tree, "move")
+        with self.runs() as seen:
+            self.accept(sup, tree)
+        self.assertEqual(seen, [["old"]])
+
+    def test_the_answer_of_the_base_without_mongo_is_not_used_with_mongo(self):
+        sup, tree, lease = self.leased(warm=False)
+        (tree / BACKEND / "src/changed.spec.ts").write_text("red\n")
+        wt.commit_all(tree, "red")
+        fail, good = (1, "FAIL unit src/changed.spec.ts\n"), (0, "PASS unit src/changed.spec.ts\n")
+        self.assertTrue(self.scripted(sup, tree, fail, fail, fail, fail)[0])            # red at the base without Mongo
+        sup.services.take_back.return_value = lease
+        ok, _detail, left, _log = self.scripted(sup, tree, fail, (0, "PASS unit src/db.spec.ts\n"), fail, good)
+        self.assertEqual((ok, left), (False, []))
 
     def test_a_red_acceptance_after_a_refreshed_pin_runs_no_near_suite(self):
         sup, tree = self.start({"changed": "red\n"})
