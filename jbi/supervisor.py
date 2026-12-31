@@ -2130,6 +2130,7 @@ class Supervisor:
         """`repo` pins the repository for tests. A real run reads `state.run.target`."""
         self.store, self.hooks = store, hooks
         self.run_dir, self._repo = Path(run_dir), Path(repo) if repo else None
+        wt.know_repository(self._repo)
         self.parent_pid = parent_pid or os.getpid()
         self.tracking = tracking or Tracking(self.run_dir / "fleet.db")
         self.ci_service = ci_service
@@ -2381,7 +2382,9 @@ class Supervisor:
 
     @property
     def repo(self) -> Path:
-        return self._repo or Path(self.store.read("/run/target"))
+        repo = self._repo or Path(self.store.read("/run/target"))
+        wt.know_repository(repo)            # each caller gets the record, also before the first pin
+        return repo
 
     # ---- sessions --------------------------------------------------------------------
 
@@ -2903,6 +2906,13 @@ class Supervisor:
                   if other != tid and isinstance(doc, dict) and doc.get("status") not in ("merged", "skipped")
                   for p in doc.get("creates") or []}
         return {p: makers[p] for p in paths if p in makers and not (worktree / p).exists()}
+
+    def _stage_fault(self, tid: str, role: str, detail: str, gates: dict | None) -> str | None:
+        """`_infra_fault`, and the worktree that JBI could not repair: a flag of the host, never the text of an agent."""
+        if tid in self.__dict__.get("_tree_faults", ()):
+            self._tree_faults.discard(tid)
+            return "worktree not repaired"
+        return _infra_fault(role, detail, gates)
 
     def _defer_infra_fault(self, tid: str, resume_after: str | None, stage: str, fault: str, detail: str) -> None:
         """Retry a stage later, because the infrastructure failed and not the work (audit R5).
@@ -5464,7 +5474,7 @@ class Supervisor:
                     self._progress()
                     return
                 if stage.name == "implement" and not hit and (worktree / ".git").exists():
-                    pinned_impl = wt._RUNTIME_GIT.get(Path(worktree).resolve())
+                    pinned_impl = wt.task_git(worktree)
                     refreshed_after = self._maybe_refresh_derived_pins(tid, worktree, pinned_impl)
                     if refreshed_after:
                         self._note_host_touched(tid, refreshed_after)
@@ -5614,7 +5624,7 @@ class Supervisor:
                     # burning the task's attempt budget or halting on a request.
                     transient_reroutes += 1
                     continue
-            fault = None if guard_failed else _infra_fault(stage.role, detail, gate_res)
+            fault = None if guard_failed else self._stage_fault(tid, stage.role, detail, gate_res)
             if fault:
                 self._defer_infra_fault(tid, stage_name, stage.name, fault, detail)
                 return
@@ -6443,6 +6453,8 @@ class Supervisor:
                 if not pre_ok:
                     detail = "worktree preflight failed: " + "; ".join(pre_notes)
                     self.store.log("task", f"{tid}: {detail}", task=tid)
+                    if pre_notes[0].startswith(wt.NOT_REPAIRED):
+                        self.__dict__.setdefault("_tree_faults", set()).add(tid)        # no fault of the task
                     return False, detail, None
                 if pre_notes:
                     self.store.log("task", f"{tid}: worktree preflight: {'; '.join(pre_notes)}", task=tid)
@@ -7339,7 +7351,7 @@ class Supervisor:
                 if sha:
                     self.tracking.record_commit(tid, sha)
                 if result is not None and result.passed and (worktree / ".git").exists():
-                    pinned_impl = wt._RUNTIME_GIT.get(Path(worktree).resolve())
+                    pinned_impl = wt.task_git(worktree)
                     refreshed = self._maybe_refresh_derived_pins(tid, worktree, pinned_impl)
                     if refreshed:
                         self._note_host_touched(tid, refreshed)
@@ -8043,7 +8055,7 @@ class Supervisor:
             return set()
         wt_root = Path(worktree).resolve()
         args = ("-C", str(wt_root), "-c", "core.quotepath=false", "check-ignore", "--no-index", "--", *paths)
-        pinned = wt._RUNTIME_GIT.get(wt_root)
+        pinned = wt.task_git(wt_root)
         try:
             if pinned is not None:
                 proc = wt.trusted_git(*pinned, wt_root, *args, check=False, result=True)
@@ -8326,6 +8338,7 @@ class Supervisor:
     def _revert_uncommitted_paths(worktree: Path, paths: list[str]) -> None:
         """Best-effort revert of newly dirtied tracked/untracked files without touching unrelated edits."""
         wt_root = Path(worktree).resolve()
+        wt.save_work(wt_root, "reverted files")
         for rel in paths:
             tracked = wt.git(wt_root, "ls-files", "--error-unmatch", "--", rel, check=False)
             if tracked:
@@ -8719,7 +8732,7 @@ class Supervisor:
                 return False, [f"waiting on sibling lease before conflict resolution: {wait_text}"]
 
         is_merge_conflict = str(reason or "").strip().lower().startswith(("merge", "git_merge", "sync"))
-        pinned = wt._RUNTIME_GIT.get(Path(worktree).resolve())
+        pinned = wt.task_git(worktree)
 
         if is_merge_conflict:
             if not wt.merge_in_progress(worktree):
@@ -8986,7 +8999,7 @@ class Supervisor:
             return True, []
         if wt.is_ancestor(worktree, origin_sha, head_sha):
             return True, []
-        pinned = wt._RUNTIME_GIT.get(Path(worktree).resolve())
+        pinned = wt.task_git(worktree)
         clean, conflicted = wt.start_merge_no_commit(worktree, origin_ref)
         if clean:
             if wt.merge_in_progress(worktree):
@@ -9339,7 +9352,7 @@ class Supervisor:
             self._revert_uncommitted_paths(worktree, ro_blocked)
             self.store.log("ci", f"{tid}: reverted census pin refresh on read-only path(s) {', '.join(ro_blocked)}", task=tid)
         if dirty_pins:
-            pinned = wt._RUNTIME_GIT.get(Path(worktree).resolve())
+            pinned = wt.task_git(worktree)
             commit_msg = f"chore(jbi): refresh deterministic census pins for {tid}"
             if pinned is not None:
                 wt.trusted_git(*pinned, Path(worktree).resolve(), "add", "--", *dirty_pins, check=False)
@@ -9488,6 +9501,8 @@ class Supervisor:
         except (OSError, ValueError, KeyError, RuntimeError) as error:
             if ending():                        # the next start runs this stage again
                 return False, ["exit 1", "the run stopped before the near tests ended"]
+            if getattr(error, "errno", None) in (errno.EMFILE, errno.ENFILE):
+                return False, [f"{HOST_CHECK_FAULT}{type(error).__name__}: {error}"]
             lines.append(f"near tests: not complete: they did not run: {type(error).__name__}: {error}"[:400])
             log(lines[-1])
         finally:

@@ -19,6 +19,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import time
 import tempfile
 from contextlib import contextmanager
@@ -66,7 +67,9 @@ _REPOSITORIES: dict[Path, Path] = {}     # each main repository that a caller na
 def know_repository(repository: Path | None) -> None:
     """Remember a main repository, so that `task_git` finds the record of a worktree that has no pin."""
     with contextlib.suppress(OSError, RuntimeError, TypeError):         # None is no repository
-        _REPOSITORIES[Path(repository).resolve()] = discover_git(Path(repository))[1].resolve()
+        root = Path(repository).resolve()
+        bare = not (root / ".git").exists() and (root / "objects").is_dir()
+        _REPOSITORIES[root] = root if bare else discover_git(root)[1].resolve()
 
 
 def _record_in(common: Path, root: Path) -> Path | None:
@@ -76,7 +79,7 @@ def _record_in(common: Path, root: Path) -> Path | None:
         with contextlib.suppress(OSError, ValueError):
             back = own / (own / "gitdir").read_text(encoding="utf-8").strip()
             if (back.name == ".git" and os.path.realpath(back.parent) == str(root) and not own.is_symlink()
-                    and (own / "commondir").read_text(encoding="utf-8").strip() == "../.." and (own / "HEAD").is_file()):
+                    and os.path.realpath(own / (own / "commondir").read_text(encoding="utf-8").strip()) == str(common) and (own / "HEAD").is_file()):
                 return own
     return None
 
@@ -87,7 +90,7 @@ def task_git(worktree: Path | str) -> tuple[Path, Path] | None:
     if root in _RUNTIME_GIT:
         return _RUNTIME_GIT[root]
     if root not in _REPOSITORIES and os.path.lexists(root / ".git"):
-        for common in set(_REPOSITORIES.values()):
+        for common in list(_REPOSITORIES.values()):      # another thread can add one
             if own := _record_in(common, root):
                 return own, common
     return None
@@ -111,12 +114,17 @@ def _names_record(root: Path, own: Path) -> bool:
 
 
 def _git_stays_inside(git_dir: Path, common: Path) -> bool:
-    """False when the index or the objects lead out of the Git folder, or when it names another object store."""
-    objects = common / "objects"
+    """False when a part of the Git folder leads out of it, or when it names another object store."""
+    objects, plain = common / "objects", git_dir == common
     other = objects / "info/alternates"
     with contextlib.suppress(OSError):
-        found = objects.glob("**/*" if git_dir == common else "*")      # an agent can write only a folder of its own
-        return (inside(git_dir, git_dir / "index") and all(inside(common, p) for p in (objects, *found))
+        if plain and common not in list(_REPOSITORIES.values()):      # an agent can write this folder
+            for config in filter(Path.exists, (common / "config", common / "config.worktree")):
+                if re.search(rb"\[(include|filter)", config.read_bytes().lower()):     # a file outside, or a command
+                    return False
+        found = [q for name in ("config", "config.worktree", "packed-refs", "refs", "objects")
+                 for q in (common / name, *(common / name).glob("**/*" if plain else "*"))]
+        return (all(inside(git_dir, git_dir / name) for name in ("index", "HEAD")) and all(inside(common, p) for p in found)
                 and not (other.exists() and other.read_bytes().strip()))
     return False
 
@@ -651,6 +659,8 @@ def _clean_untracked_test_outputs(path: Path) -> list[str]:
         except ValueError:
             continue
         roots_to_remove.add(out_dir)
+    if roots_to_remove:
+        save_work(path, "removed test outputs")
     for target in sorted(roots_to_remove):
         try:
             if target.is_symlink() or target.is_file():
@@ -750,13 +760,18 @@ SAVED_KEEP = 20
 INTERRUPTED_MERGE = "interrupted merge"
 
 
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
 def _index_git(path: Path, index: Path, *args: str) -> str:
-    """Run git on `path` with a scratch index, so the real index never changes."""
-    git_dir, common = task_git(path) or (Path(git(path, "rev-parse", "--absolute-git-dir")),
-                                 Path(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")))
-    env = {**_host_env(), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_DIR": str(git_dir), "GIT_COMMON_DIR": str(common),
-           "GIT_WORK_TREE": str(Path(path).resolve()), "GIT_INDEX_FILE": str(index)}
-    proc = subprocess.run(["git", *IDENTITY, *HOST_CONFIG, "-c", "core.bare=false", "-c", "commit.gpgSign=false", *args],
+    """Run git on `path` with a scratch index, so the real index never changes. No filter of an attribute runs."""
+    own = task_git(path) or registered_git(path)
+    if own is None:
+        raise GitError(f"{path} has no trusted Git record")
+    env = {**_host_env(), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1", "GIT_DIR": str(own[0]),
+           "GIT_COMMON_DIR": str(own[1]), "GIT_WORK_TREE": str(Path(path).resolve()), "GIT_INDEX_FILE": str(index)}
+    proc = subprocess.run(["git", *IDENTITY, *HOST_CONFIG, "-c", "core.bare=false", "-c", "commit.gpgSign=false",
+                           "-c", "core.attributesFile=/dev/null", f"--attr-source={EMPTY_TREE}", *args],
                           capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env, cwd=str(path))
     if proc.returncode != 0:
         raise GitError(f"git {' '.join(args[:2])}: {(proc.stderr or proc.stdout).strip()}")
@@ -777,7 +792,7 @@ def save_work(path: Path, reason: str) -> str | None:
     The commit has the edits and the untracked files; an open merge adds MERGE_HEAD as a second
     parent. The worktree and its index do not change. It raises when the work cannot be kept."""
     path = Path(path)
-    if not (path / ".git").exists():
+    if not os.path.lexists(path / ".git"):
         return None
     head_sha = git(path, "rev-parse", "-q", "--verify", "HEAD", check=False)
     if not head_sha:
@@ -923,7 +938,7 @@ def start_merge_no_commit(worktree: Path, base_ref: str) -> tuple[bool, list[str
     are materialized in the working tree.
     """
     wt_root = Path(worktree).resolve()
-    pinned = _RUNTIME_GIT.get(wt_root)
+    pinned = task_git(wt_root)
     if pinned is not None:
         proc = trusted_git(
             *pinned, wt_root,
@@ -968,7 +983,7 @@ def finalize_merge_commit(worktree: Path, message: str, *, paths: Iterable[str] 
     remaining_markers = has_conflict_markers(wt_root, path_list)
     if remaining_markers:
         raise GitError(f"unresolved conflict markers remain in: {', '.join(remaining_markers)}")
-    pinned = _RUNTIME_GIT.get(wt_root)
+    pinned = task_git(wt_root)
     # `add -A` below must not commit what a yarn install wrote: the index holds the merged file.
     unmerged_now = set(conflicted_files(wt_root))
     stale = [rel for rel in git(wt_root, "diff", "--name-only", check=False).splitlines()
@@ -1678,7 +1693,7 @@ def resolve_additive_conflicts(
     unresolved: list[str] = []
     seen: set[str] = set()
     active_merge = merge_in_progress(wt_root)
-    pinned = _RUNTIME_GIT.get(wt_root)
+    pinned = task_git(wt_root)
 
     for raw in conflict_files:
         rel = _path_text(str(raw or ""))
@@ -1780,14 +1795,34 @@ def fast_forward_main(repo: Path, sha: str, expected: str, branch: str = MAIN) -
     return head(repo, branch) == sha
 
 
-def remove_worktree(repo: Path, path: Path) -> None:
+def _holds_files(path: Path) -> bool:
+    return path.is_dir() and any(p.name != ".git" for p in path.iterdir())
+
+
+def _work_is_saved(path: Path) -> bool:
+    """Save the work before a removal. False when files are there and no trusted record can hold them.
+
+    A repository inside the worktree is only a link in the saved commit, so its files are not saved."""
+    if not _holds_files(path):
+        return True
+    if task_git(path) is None or head(path, "HEAD") is None:
+        return False
+    ref = save_work(path, "removed worktree")
+    return ref is None or "160000 commit " not in git(path, "ls-tree", "-r", ref)
+
+
+def remove_worktree(repo: Path, path: Path) -> bool:
+    """Save the work, then remove the worktree. False: JBI cannot save the files, so the folder stays."""
+    _REPOSITORIES.pop(path.resolve(), None)             # it is a task worktree now, also when a run had it as its target
     know_repository(repo)
-    if task_git(path) is not None:          # else git removes nothing below, and `.git` can name another repository
-        save_work(path, "removed worktree")
+    if not _work_is_saved(path):
+        print(f"[jbi.worktrees] kept {path}: its files cannot be saved in {repo}", file=sys.stderr, flush=True)
+        return False
     unpin_git_metadata(path)
     if path.exists():
         git(repo, "worktree", "remove", "--force", str(path), check=False)
     git(repo, "worktree", "prune", check=False)
+    return True
 
 
 def purge_tsbuildinfo(worktree: Path) -> list[str]:
@@ -1819,6 +1854,7 @@ def link_ignored_deps(repo: Path, worktree: Path) -> list[str]:
     """
     linked: list[str] = []
     marker_dirs: list[str] = []
+    know_repository(repo)
     repo_root = deps_source_root(repo)
     wt_root = Path(worktree).resolve()
     if repo_root == wt_root or not repo_root.is_dir() or not wt_root.is_dir():
@@ -2322,6 +2358,9 @@ def _check_service_endpoint(endpoint: int | tuple[str, int] | Path | str, *, tim
         return f"service TCP port {label} did not answer ({exc})"
 
 
+NOT_REPAIRED = "worktree .git invalid and auto-restore failed: "
+
+
 def preflight_worktree(
     worktree: Path,
     repo: Path | None,
@@ -2349,6 +2388,8 @@ def preflight_worktree(
 
     # 1. Verify that the `.git` entry on the disk still leads to the record, and auto-restore if it is broken.
     git_ok = False
+    if wt_root != repo_root:
+        _REPOSITORIES.pop(wt_root, None)
     know_repository(repo_root)
     own = task_git(wt_root)
     if wt_root.is_dir() and (wt_root / ".git").exists() and (own is None or _names_record(wt_root, own[0])):
@@ -2366,53 +2407,38 @@ def preflight_worktree(
     if not git_ok:
         unpin_git_metadata(wt_root)
         if repo_root is None or not (repo_root / ".git").exists():
-            return False, [f"worktree {wt_root} has invalid .git metadata and no repository for restore"]
+            return False, [f"{NOT_REPAIRED}worktree {wt_root} has invalid .git metadata and no repository for restore"]
         task_id = task or wt_root.name
         restore_base = base or current_branch_or_none(repo_root) or MAIN
         restored = False
         restore_err = ""
-        # Attempt 1: repair `.git` pointer directly from registered repo worktree metadata if present.
         try:
-            common = git(repo_root, "rev-parse", "--git-common-dir", check=False).strip()
-            common_dir = Path(common)
-            if not common_dir.is_absolute():
-                common_dir = (repo_root / common_dir).resolve()
-            reg_dir = _record_in(common_dir.resolve(), wt_root)
-            if wt_root.is_dir() and reg_dir is not None and wt_root != repo_root:
-                dot_git = wt_root / ".git"
-                if dot_git.is_symlink() or dot_git.is_file():
-                    dot_git.unlink(missing_ok=True)
-                else:                   # git never makes a `.git` folder in a linked worktree
-                    shutil.rmtree(dot_git, ignore_errors=True)
-                if not dot_git.exists():
-                    dot_git.write_text(f"gitdir: {reg_dir.resolve()}\n", encoding="utf-8")
-                    git(wt_root, "rev-parse", "--git-dir")
-                    if head(wt_root, "HEAD") is not None:
-                        pin_git_metadata(wt_root, repo_root)
-                        restored = True
+            common_dir = _REPOSITORIES.get(repo_root)
+            reg_dir = _record_in(common_dir, wt_root) if common_dir and wt_root != repo_root else None
+            dot_git = wt_root / ".git"
+            if reg_dir is None and _holds_files(wt_root):
+                raise GitError("the repository has no record of this worktree, and the folder holds files. JBI keeps them")
+            if os.path.lexists(dot_git):        # an agent can have work in it too
+                aside = wt_root.parent.parent / "set-aside" / f"{wt_root.name}-{time.time_ns()}"
+                aside.parent.mkdir(exist_ok=True)
+                if dot_git.is_dir() and not dot_git.is_symlink():
+                    dot_git.chmod(0o700)        # a read-only folder cannot move to another folder
+                dot_git.rename(aside)
+                log(f"moved the invalid .git entry to {aside}")
+            if reg_dir is not None and _holds_files(wt_root):
+                dot_git.write_text(f"gitdir: {reg_dir}\n", encoding="utf-8")
+            else:                               # the folder is empty or missing
+                if wt_root.exists():
+                    wt_root.rmdir()
+                git(repo_root, "worktree", "prune", check=False)
+                restore_worktree(repo_root, task_id, restore_base, wt_root.parent, expected_head=expected_head)
+            pin_git_metadata(wt_root, repo_root)
+            restored = head(wt_root, "HEAD") is not None
         except Exception as exc:
             restore_err = str(exc)
 
-        # Attempt 2: full `restore_worktree` (removing broken non-repo directory if needed).
         if not restored:
-            try:
-                if wt_root != repo_root and wt_root.exists():
-                    dot_git = wt_root / ".git"
-                    if dot_git.is_file() or dot_git.is_symlink():
-                        dot_git.unlink(missing_ok=True)
-                    git(repo_root, "worktree", "prune", check=False)
-                    if wt_root.exists() and (head(repo_root, f"jbi/{task_id}") is not None or not any(wt_root.iterdir())):
-                        shutil.rmtree(wt_root, ignore_errors=True)
-                restore_worktree(repo_root, task_id, restore_base, wt_root.parent, expected_head=expected_head)
-                pin_git_metadata(wt_root, repo_root)
-                git(wt_root, "rev-parse", "--git-dir")
-                if head(wt_root, "HEAD") is not None:
-                    restored = True
-            except Exception as exc:
-                restore_err = str(exc)
-
-        if not restored:
-            return False, [f"worktree .git invalid and auto-restore failed: {restore_err or 'unknown error'}"]
+            return False, [f"{NOT_REPAIRED}{restore_err or 'unknown error'}"]
         notes.append("auto-restored broken worktree .git metadata")
 
     # 2. Purge stale *.tsbuildinfo files.

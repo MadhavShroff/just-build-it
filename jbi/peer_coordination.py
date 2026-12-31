@@ -112,6 +112,8 @@ def repo_identity(repo_path: Path | str) -> str:
         proc = subprocess.run(
             ["git", "-C", str(resolved), "rev-parse", "--git-common-dir"],
             capture_output=True, text=True, timeout=2.0, check=False,
+            env={k: v for k, v in os.environ.items()
+                 if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")},
         )
         if proc.returncode == 0 and proc.stdout.strip():
             common = Path(proc.stdout.strip())

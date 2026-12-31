@@ -790,8 +790,8 @@ def reclaim_start_orphans(repo: Path | None, *, current_run_dir: Path | None = N
                 except Exception as error:
                     report.notes.append(f"tmux reclaim failed for {dead_run_id}: {error}")
         try:
-            wt.remove_worktree(repo, wt_path)
-            if wt_path.exists() and (under_runs or has_run_meta):
+            saved = wt.remove_worktree(repo, wt_path)
+            if saved and wt_path.exists() and (under_runs or has_run_meta):
                 shutil.rmtree(wt_path, ignore_errors=True)
                 wt.git(repo, "worktree", "prune", check=False)
             if wt_path.exists():
