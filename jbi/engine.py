@@ -16,7 +16,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Callable
 
-from . import architecture, ci_adapter, dag_lint, dag_loader, planner, providers, protocol, stack, waves
+from . import architecture, ci_adapter, dag_lint, dag_loader, planner, providers, protocol, stack, waves, worktrees
 from .contracts import Runtime
 from .llm import Completer, CompletionError
 from .protocol import ProtocolError
@@ -647,6 +647,10 @@ class Engine:
                     except Exception as exc:
                         raise ProtocolError("conflict", str(exc), task=payload["task"]) from exc
                 changes.set("plan", "tasks", payload["task"], "owns", owns)
+                if owed := (task := self._task(payload["task"])).get("reverts_owed"):     # a file that it gets now is its work
+                    old, new = ({p for p in owed if worktrees.path_owned(p, o) and not worktrees.is_read_only_path(
+                        p, o, task.get("reads") or [])} for o in (task.get("owns") or [], owns))
+                    changes.set("plan", "tasks", payload["task"], "reverts_owed", sorted({*owed} - (new - old)) or None)
                 parts.append(f"owns ({len(owns)} paths)")
             if "services" in payload:
                 changes.set("plan", "tasks", payload["task"], "services", names)

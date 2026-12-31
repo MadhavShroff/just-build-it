@@ -453,14 +453,14 @@ def commit_all(path: Path, message: str) -> str | None:
 
 
 def commit_owned(
-    path: Path, message: str, owns: Iterable[str], *, reads: Iterable[str] = ()
+    path: Path, message: str, owns: Iterable[str], *, reads: Iterable[str] = (), skip: Iterable[str] = ()
 ) -> str | None:
-    """Commit only the dirty paths that the task owns and not paths in `reads`. Other edits stay."""
+    """Commit only the dirty paths that the task owns and not paths in `reads` or `skip`. Other edits stay."""
     owns_list = list(owns)
     reads_list = [p for p in reads if isinstance(p, str) and p.strip()]
     owned = [
         rel for rel in dirty_paths(path)
-        if path_owned(rel, owns_list)
+        if path_owned(rel, owns_list) and rel not in skip
         and not (reads_list and is_read_only_path(rel, owns_list, reads_list))
     ]
     if not owned or merge_in_progress(path):
@@ -780,8 +780,14 @@ def _index_git(path: Path, index: Path, *args: str, own: tuple[Path, Path] | Non
 
 def saved_refs(path: Path) -> list[str]:
     """The saved-work refs of the task in `path`, newest first. The files that the fence removed are not in it."""
+    return [ref for ref, _merge in _saves(path)]
+
+
+def _saves(path: Path) -> list[tuple[str, bool]]:
+    """Each ref of `saved_refs`, and if it holds an interrupted merge. One git call reads all of them."""
     base = f"{SAVED_REFS}/{Path(path).name}/"
-    return [ref for ref in git(path, "for-each-ref", "--sort=-refname", "--format=%(refname)", base, check=False).splitlines()
+    rows = git(path, "for-each-ref", "--sort=-refname", "--format=%(refname) %(contents:subject)", base, check=False)
+    return [(ref, reason.startswith(INTERRUPTED_MERGE)) for ref, _, reason in (row.partition(" ") for row in rows.splitlines())
             if not ref.startswith(f"{base}fence/")]
 
 
@@ -790,10 +796,11 @@ class SaveError(GitError, SandboxError):
     paths: list[str] = []               # what the caller wanted to revert
 
 
-def save_work(path: Path, reason: str) -> str | None:
-    """`_save_work`, where each failure is a `SaveError`. None says that JBI looked and found nothing to save."""
+def save_work(path: Path, reason: str, *, probe: bool = False) -> str | None:
+    """`_save_work`, where each failure is a `SaveError`. None says that JBI looked and found nothing to save.
+    A `probe` writes a commit also when nothing changed, so it proves that a save works. It keeps no empty copy."""
     try:
-        return _save_work(Path(path), reason)
+        return _save_work(Path(path), reason, probe)
     except (GitError, OSError, subprocess.SubprocessError) as error:
         raise SaveError(f"cannot save the work in {path}: {error}") from error
 
@@ -820,7 +827,7 @@ def save_files(root: Path, files: list[str], refs: str, reason: str, *, own: tup
         raise SaveError(f"cannot save {len(files)} file(s) of {root}: {error}") from error
 
 
-def _save_work(path: Path, reason: str) -> str | None:
+def _save_work(path: Path, reason: str, probe: bool = False) -> str | None:
     """Keep the uncommitted work of a worktree as a commit under `refs/jbi-saved/<task>/`.
 
     Every step that resets, aborts or removes a worktree calls this first, so no caller can lose an
@@ -835,22 +842,25 @@ def _save_work(path: Path, reason: str) -> str | None:
         return None
     merge = git(path, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False)
     dirty = [p for p in dirty_paths(path) if not p.endswith(".yarn/install-state.gz")]
-    if not dirty and not merge:
+    if not dirty and not merge and not probe:
         return None
     with tempfile.TemporaryDirectory(prefix="jbi-save-") as tmp:
         index = Path(tmp) / "index"
         _index_git(path, index, "read-tree", "HEAD")
         _scan_again(lambda: _index_git(path, index, "add", "-A"))
         tree = _index_git(path, index, "write-tree")
-    refs = saved_refs(path)
-    if refs and git(path, "rev-parse", f"{refs[0]}^{{tree}}", check=False) == tree \
-            and git(path, "log", "-1", "--format=%P", refs[0], check=False).split() == [head_sha, *([merge] if merge else [])]:
-        return refs[0]
+    saves = _saves(path)
+    if saves and not probe and git(path, "rev-parse", f"{saves[0][0]}^{{tree}}", check=False) == tree \
+            and git(path, "log", "-1", "--format=%P", saves[0][0], check=False).split() == [head_sha, *([merge] if merge else [])]:
+        return saves[0][0]
     sha = git(path, "commit-tree", tree, "-p", head_sha, *(["-p", merge] if merge else []), "-m", reason)
     ref = f"{SAVED_REFS}/{path.name}/{time.time_ns()}"
     git(path, "update-ref", ref, sha)
-    for stale in refs[SAVED_KEEP - 1:]:
-        if not git(path, "log", "-1", "--format=%s", stale, check=False).startswith(INTERRUPTED_MERGE):
+    if not dirty and not merge:
+        git(path, "update-ref", "-d", ref)
+        return None
+    for stale, interrupted in saves[SAVED_KEEP - 1:]:
+        if not interrupted:
             git(path, "update-ref", "-d", stale, check=False)
     return ref
 
@@ -860,8 +870,7 @@ def restore_interrupted_merge(worktree: Path) -> list[str]:
 
     A saved file is valid only when neither side of that file changed since the save, and when it
     has no conflict marker. Returns the restored paths."""
-    saved = next((r for r in saved_refs(worktree)
-                  if git(worktree, "log", "-1", "--format=%s", r, check=False).startswith(INTERRUPTED_MERGE)), None)
+    saved = next((ref for ref, interrupted in _saves(worktree) if interrupted), None)
     if not saved or not merge_in_progress(worktree):
         return []
 
@@ -882,7 +891,13 @@ def restore_interrupted_merge(worktree: Path) -> list[str]:
 
 def discard_changes(path: Path) -> None:
     """Drop uncommitted edits, for example from a verifier that must not edit code. A copy stays saved."""
-    save_work(path, "discarded edits")
+    try:
+        save_work(path, "discarded edits")
+    except SaveError as error:
+        error.paths = ["."]                     # nobody can list the files: each edit is unwanted
+        with contextlib.suppress(GitError, OSError):
+            error.paths = dirty_paths(path) or ["."]
+        raise
     git(path, "reset", "-q", "--hard", "HEAD")
     git(path, "clean", "-q", "-fd")
 

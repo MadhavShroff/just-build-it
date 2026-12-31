@@ -208,6 +208,7 @@ _AGENT_AT_FAULT_RE = re.compile(r"unproductive read-only spin|max_turns \d+ reac
 
 WINDOW_CLOSED = "the agent window was closed from outside"      # the shim got SIGHUP: its tmux server ended
 SERVICE_MEMORY_KILL = "a service ended at its memory limit during acceptance"
+SAVE_PROBES = 4                 # tries of a save with no session, after a save failed, before the task asks a person
 HOST_CHECK_FAULT = "a check of the host did not run: "           # only the host starts a detail with this text
 HOST_MEMORY_KILL = "the memory guard of the host stopped a test process during this run"
 REGISTRY_ALSO_RED = "These registry tests are red too. Close them in the same attempt:"
@@ -3970,6 +3971,8 @@ class Supervisor:
     ) -> None:
         """Commit verified edits on `jbi/<tid>`, hold the `owns` lease, and exit into `awaiting_review`."""
         self._end_task_services(tid)
+        if tid in self._stage_position:         # a save that fails below must not send the task back to implement
+            self._stage_position[tid] = (self._stage_position[tid][0], stage_name)
         task_doc = self.store.read(f"/plan/tasks/{tid}") or {}
         owns = task_doc.get("owns") or []
         reads = task_doc.get("reads") or []
@@ -4230,7 +4233,7 @@ class Supervisor:
                         owns = td.get("owns") or []
                         reads = td.get("reads") or []
                         dirty_all = wt.dirty_paths(worktree)
-                        unsafe = _unowned_or_read_only(dirty_all, owns, reads)
+                        unsafe = self._not_to_commit(tid, dirty_all, owns, reads)
                         if dirty_all and not unsafe:
                             try:
                                 sha = wt.commit_all(worktree, f"{tid}: work in progress ({reason})") or wt.head(worktree, "HEAD")
@@ -4986,9 +4989,7 @@ class Supervisor:
             if hasattr(self, "_infra_retries"):
                 self._infra_retries.pop(tid, None)
         except wt.SaveError as error:           # nothing was deleted: the same stage runs again later
-            before = self.store.read(f"/plan/tasks/{tid}/resume_after")
-            passed = self._stage_position.get(tid, (None, before))[1]
-            self._defer_infra_fault(tid, passed, passed or "start", "work could not be saved", str(error))
+            self._save_failed(tid, error)
         except (tracking_mod.LeaseError, wt.GitError) as error:
             note = f"{type(error).__name__}: {error}"
             if not hasattr(self, "_infra_retries"):
@@ -5024,6 +5025,24 @@ class Supervisor:
             self._release_paused_lease(tid, include_skipped=True)   # no lease once the session ends
             if not self._stopping:
                 self.wake()
+
+    def _save_failed(self, tid: str, error: wt.SaveError) -> None:
+        """Try later: `save_faults` makes the next run prove a save before a session starts (`_finish_reverts`).
+        After SAVE_PROBES failed tries, or at the limit of sessions, one request opens and no code answers it."""
+        self._drop_reserved_slot(tid)
+        self._owe_revert(tid, error)
+        task = self.store.read(f"/plan/tasks/{tid}") or {}
+        passed = self._stage_position.get(tid, (None, task.get("resume_after")))[1]
+        faults, sessions = int(task.get("save_faults") or 0) + 1, self._task_dispatch_count(tid, task)
+        self._task_update(tid, save_faults=faults, resume_after=passed)
+        if faults <= SAVE_PROBES and sessions < rigor.MAX_TOTAL_DISPATCHES:
+            return self._defer_infra_fault(tid, passed, passed or "start", "work could not be saved", str(error))
+        with self._lock:
+            if not self._halted(tid):
+                self._post_request(tid, f"r-{tid}-save", f"{tid}: JBI cannot save the work in {self.run_dir / 'worktrees' / tid}",
+                                   f"{error}\n{faults} failures in a row, {sessions} model sessions. No file was deleted. Repair "
+                                   "the folder or the disk, then resume.", kind="environment", reason="work could not be saved",
+                                   options=["resume", "retry", "skip", "pause"])
 
     def _stage_provider(self, tid: str, stage: str, attempt: int) -> str | None:
         """The provider that ran one stage, read from its session record.
@@ -5701,6 +5720,7 @@ class Supervisor:
                 )
                 allowed_shared_oos = [*shared_widened, *(p for p, _ in shared_conflicts)]
                 if allowed_shared_oos:
+                    self._finish_reverts(tid, worktree)         # the sync above can owe one
                     res_ok, res_findings = self._run_conflict_resolver_subagent(
                         tid,
                         worktree,
@@ -6294,10 +6314,10 @@ class Supervisor:
                         self.services.end_task(tid)
                 except Exception as error:
                     self.store.log("services", f"{tid}: acceptance service stop failed: {error}", task=tid)
-            wt.discard_changes(worktree)
             did = self.active_dispatch.pop(sid, None)
             if did is not None:
                 self.tracking.finish_dispatch(did, verdict="ended")
+            wt.discard_changes(worktree)        # the last step, because it can raise
         code, out = result.returncode, result.output
         if code is None:
             return False, (f"exit timeout\nJBI stopped the acceptance command at its limit of {acc_timeout:g} s. The step "
@@ -7033,6 +7053,7 @@ class Supervisor:
                      delta_from: str | None = None,
                      prior_review_findings: list[str] | None = None) -> tuple[bool, str, str | None]:
         tid, attempt = task["id"], task.get("attempts", 0)
+        self._finish_reverts(tid, worktree)
         state = self.store.snapshot()[1]
         run_id = str(state.get("run", {}).get("id") or "")
         slot_lease: model_slots.ModelSlotLease | None = None
@@ -8366,14 +8387,29 @@ class Supervisor:
 
     def _owe_revert(self, tid: str, error: wt.SaveError) -> None:
         """Keep the paths of a revert whose save failed. `_finish_reverts` does it before the next stage."""
+        if not getattr(error, "paths", None):
+            return
         self.store.log("task", f"{tid}: the revert of {', '.join(error.paths)} waits: {error}"[:400], task=tid)
         if (task := self.store.read(f"/plan/tasks/{tid}")) is not None:
             self._task_update(tid, reverts_owed=sorted({*(task.get("reverts_owed") or []), *error.paths}))
 
     def _finish_reverts(self, tid: str, worktree: Path) -> None:
-        if owed := self.store.read(f"/plan/tasks/{tid}/reverts_owed"):
+        """Do what a failed save left open. It raises until a save works, so no session starts before that."""
+        task = self.store.read(f"/plan/tasks/{tid}") or {}
+        if not (owed := task.get("reverts_owed")) and not task.get("save_faults"):
+            return
+        wt.save_work(worktree, f"save probe {time.time_ns()}", probe=True)      # new text: git writes the object
+        if owed and ("." in owed or not wt.merge_in_progress(worktree) and set(wt.dirty_paths(worktree)) <= set(owed)):
+            wt.discard_changes(worktree)        # also what somebody staged
+        elif owed:
+            wt.git(worktree, "--literal-pathspecs", "reset", "-q", "--", *owed, check=False)
             self._revert_uncommitted_paths(worktree, owed)
-            self._task_update(tid, reverts_owed=None)
+        self._task_update(tid, reverts_owed=None, save_faults=None)
+
+    def _not_to_commit(self, tid: str, dirty: list[str], owns: Iterable[str], reads: Iterable[str], **kw: bool) -> list[str]:
+        """`_unowned_or_read_only`, and each file that waits for its revert: no stop or pause may commit it."""
+        bad = {*_unowned_or_read_only(dirty, owns, reads, **kw), *(self.store.read(f"/plan/tasks/{tid}/reverts_owed") or [])}
+        return [p for p in dirty if p in bad or "." in bad]
 
     def _widen_host_additive_owns(self, tid: str, paths: list[str]) -> None:
         """Best-effort widen `owns` (and lease) for host-refreshed additive pin/registry paths outside `reads`."""
@@ -9285,6 +9321,7 @@ class Supervisor:
             self._finish_reverts(tid, worktree)
             return self._fenced_pre_merge_checks(tid, worktree, merge_base)
         except (tool_fence.FenceError, FileNotFoundError, wt.SaveError) as error:
+            self._owe_revert(tid, error)
             self.store.log("ci", f"{tid}: the pre-merge checks did not run: {error}", task=tid)
             return False, [f"{HOST_CHECK_FAULT}{error}"]
 
@@ -9413,6 +9450,8 @@ class Supervisor:
             # (2026-12-24: #1362 was red because only the registry was new).
             self._widen_host_additive_owns(tid, dirty_pins)
             self._maybe_refresh_derived_pins(tid, worktree, pinned)
+            if self.store.read(f"/plan/tasks/{tid}/reverts_owed"):      # no swallow here: CI is the next step
+                raise wt.SaveError("a revert of the pin refresh waits for a save")
         return bool(dirty_pins or ro_blocked)
 
     def _run_registry_tests(self, tid: str, worktree: Path, merge_base: str) -> tuple[bool, list[str]]:
@@ -9731,6 +9770,9 @@ class Supervisor:
                             red = self._ci_refused_head(tid, worktree) if merge_attempt == 0 else None
                             if red:
                                 self._merge_failed(job, red.splitlines())
+                                return False
+                            if self.store.read(f"/plan/tasks/{tid}/reverts_owed"):
+                                self._merge_failed(job, [f"{HOST_CHECK_FAULT}a file of {tid} waits for its revert"])
                                 return False
                             handover = self.ci_adapter.handover(self.repo, task, base=merge_base,
                                                                 tracking=self.tracking)
@@ -10321,7 +10363,7 @@ class Supervisor:
                     t_meta = self.tracking.get_task(tid) or (self.store.read(f"/plan/tasks/{tid}") or {})
                     owns = t_meta.get("owns") or []
                     reads = self.store.read(f"/plan/tasks/{tid}/reads") or []
-                    unsafe = _unowned_or_read_only(wt.dirty_paths(worktree), owns, reads)
+                    unsafe = self._not_to_commit(tid, wt.dirty_paths(worktree), owns, reads)
                     if not unsafe:
                         try:
                             sha = wt.commit_all(worktree, f"{tid}: work in progress (operator pause)") or wt.head(worktree, "HEAD")
@@ -10616,14 +10658,14 @@ class Supervisor:
             if derived:
                 wt.git(worktree, "checkout", "--", *derived, check=False)
             task_reads = self.store.read(f"/plan/tasks/{tid}/reads") or []
-            unsafe = _unowned_or_read_only(wt.dirty_paths(worktree), task.get("owns") or [], task_reads, require_owns=True)
+            unsafe = self._not_to_commit(tid, wt.dirty_paths(worktree), task.get("owns") or [], task_reads, require_owns=True)
             if unsafe:
                 try:
                     sha = wt.commit_owned(
                         worktree,
                         f"{tid}: work in progress (stand down)",
                         task.get("owns") or [],
-                        reads=task_reads,
+                        reads=task_reads, skip=unsafe,
                     )
                     if sha:
                         self.tracking.record_commit(tid, sha)
