@@ -38,6 +38,13 @@ def _host_env() -> dict[str, str]:
     return {**env, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
 
 
+def host_tool_env() -> dict[str, str]:
+    """The environment of a repository script or a compiler that runs on the host: no other variable of JBI reaches it.
+
+    Node reads NODE_OPTIONS. The run service sets a heap of 8 GiB there, and the TypeScript tools of a large tree use it."""
+    return {**_host_env(), **{k: os.environ[k] for k in ("NODE_OPTIONS",) if k in os.environ}}
+
+
 _RUNTIME_GIT: dict[Path, tuple[Path, Path]] = {}
 
 
@@ -2067,6 +2074,7 @@ def refresh_linked_workspace_dists(worktree: Path, *, timeout: int = 120,
             proc = subprocess.run(
                 [tsc_bin, "-p", cfg],
                 cwd=str(pkg_dir), capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout,
+                env=host_tool_env(),
             )
             if proc.returncode != 0:
                 all_ok = False
