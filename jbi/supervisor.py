@@ -4280,7 +4280,9 @@ class Supervisor:
                     break
                 except BlockingIOError:
                     pass
-            if not wait or self._stopping or self.store.read(f"/plan/tasks/{tid}/status") == "paused":
+            # A run in `finish` still lands its running tasks, so they keep their wait.
+            if (not wait or self._stopping in ("quit", "kill", "standdown")
+                    or self.store.read(f"/plan/tasks/{tid}/status") == "paused"):
                 if line is not None:
                     line.leave(*place)
                 handle.close()
