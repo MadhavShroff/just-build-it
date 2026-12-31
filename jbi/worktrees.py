@@ -24,7 +24,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
+<<<<<<< HEAD
 from . import tool_fence
+=======
+from . import open_files
+>>>>>>> 5f8b52a
 
 MAIN = "main"
 IDENTITY = ("-c", "user.name=just-build-it", "-c", "user.email=jbi@localhost")
@@ -2432,7 +2436,7 @@ def prepare_worktree(worktree: Path, *, repo: Path | None = None, setup_commands
             pass
     for cmd in commands:
         proc = subprocess.run(cmd, shell=True, cwd=str(worktree), capture_output=True, text=True,
-                              stdin=subprocess.DEVNULL, timeout=timeout)
+                              stdin=subprocess.DEVNULL, timeout=timeout, preexec_fn=open_files.restore)
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout).strip()[-400:]
             raise GitError(f"worktree setup command failed (rc={proc.returncode}): {cmd}: {detail}")

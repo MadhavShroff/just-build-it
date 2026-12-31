@@ -25,7 +25,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import __version__, metrics, netinfo, protocol, worktrees as wt
+from . import __version__, metrics, netinfo, open_files, protocol, worktrees as wt
 from .planner import slug
 from .client import Client, ClientError, Control
 from .engine import Engine
@@ -1018,6 +1018,7 @@ def _lint_open_tasks(store) -> tuple[list, list] | None:
 
 
 def serve(args: argparse.Namespace, *, resume_dir: Path | None = None) -> int:
+    open_files.raise_limit()
     run = Run(args, resume_dir=resume_dir)
     banner(run)
     if args.open:
