@@ -37,5 +37,21 @@
    "tangram-backend/nest-backend/src/platform-direct/native-chart/__tests__/launch-d09.output-policy.integration.spec.ts": " * (`TANGRAM_MONGODB_URI`, the only address test-production-fence.ts permits;\nimport { ARTIFACT_MONGO } from '../../artifacts/shared/artifact-authority.service';\nimport { CHART_DECK, CHART_DOC, CHART_LIVE, CHART_SNAP, DECK, DOC, PDF_BYTES, PNG_BYTES, PROJECT_A, SESSION_A, SESSION_B, SHEET, USER_A, USER_B, USER_C, PROJECT_B, sha, startOutputPolicyHarness, stopOutputPolicyHarness, type OutputPolicyHarness, } from './launch-d09.output-policy.integration.spec.harness';\n          { provide: ARTIFACT_MONGO, useValue: { client: h.client, db: h.db } },\n",
    "tangram-backend/nest-backend/src/platform-direct/artifacts/typst/__tests__/launch-d06.edit.integration.spec.ts": "import { MongoClient, type ClientSession, type Db } from 'mongodb';\nimport { requireTestMongoUri } from '../../../../test-mongo-uri';\nimport { ArtifactAuthorityError, roleAllows, type ArtifactAuthorityService, type ArtifactAuthorization, type ArtifactMongo, } from '../../shared/artifact-authority.service';\n  let mongoClient: MongoClient;\n    // Requirement: read TANGRAM_MONGODB_URI; a missing value is a failure, never a skip.\n    mongoClient = new MongoClient(requireTestMongoUri());\n"
   }
+ },
+ "w03": {
+  "changed": [
+   "tangram-backend/nest-backend/scripts/verify-w03.mjs",
+   "tangram-backend/nest-backend/test/jest-w03.json",
+   "tangram-backend/nest-backend/test/w03/cases.json",
+   "tangram-backend/nest-backend/test/w03/helpers/child-main.ts",
+   "tangram-backend/nest-backend/test/w03/recovery.e2e-spec.ts",
+   "tangram-backend/nest-backend/test/w03/verify-runner.e2e-spec.services.ts",
+   "tangram-backend/nest-backend/test/w03/verify-runner.e2e-spec.ts",
+   "tangram-ui/e2e/w03/approvals.spec.ts",
+   "tangram-ui/e2e/w03/playwright.config.ts"
+  ],
+  "files": {
+   "tangram-backend/nest-backend/src/modules/approvals/__tests__/launch-w03.entities.spec.ts": "  requireW03MongoUri,\n} from '../../../../test/w03/helpers/harness';\ndescribe('W03 feature flag, harness, jest config, and cases.json (W03-B2)', () => {\n    expect(() => requireW03MongoUri({})).toThrow(/W03_MONGO_URI is required/);\n      requireW03MongoUri({ W03_MONGO_URI: 'mongodb://127.0.0.1:27017/w03_test' }),\n  it('declares all 21 W03 cases in test/w03/cases.json and the 20 backend-owned cases in test/jest-w03.json', () => {\n      readFileSync(join(__dirname, '../../../../test/w03/cases.json'), 'utf8'),\n    // (tangram-ui/e2e/w03/approvals.spec.ts). test/jest-w03.json runs only\n      readFileSync(join(__dirname, '../../../../test/jest-w03.json'), 'utf8'),\n"
+  }
  }
 }

@@ -9352,7 +9352,7 @@ class Supervisor:
                     self.store.log("services", f"{tid}: near tests: service stop failed: {error}", task=tid)
 
     def _run_near_tests(self, tid: str, worktree: Path, merge_base: str) -> tuple[bool, list[str]]:
-        """Run the suites that directly import a changed file, before the reviews. (passed, lines for the record or the worker)
+        """Run the suites that directly import or name a changed file, before the reviews. (passed, lines for the record or the worker)
 
         Only the acceptance stage calls this. A suite that did not run never blocks, and CI runs all of them."""
         if self.repo is None or bool(self.store.read("/config/dry_run")) or not (worktree / ".git").exists():

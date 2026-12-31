@@ -51,6 +51,7 @@ def _tree(root: Path, name: str) -> tuple[rt.Near, list[str]]:
     ("tph", "tp-turn-project-attribution.spec.ts"),
     ("d06", "d02-k4-lease-stop.integration.spec.ts"),
     ("d06", "p02-native-store-adapters.spec.ts"),
+    ("w03", "launch-w03.entities.spec.ts"),         # reads two changed JSON files, and imports neither
 ])
 def test_the_suites_that_ci_found_red_are_selected_and_not_skipped(tmp_path, name, suite) -> None:
     near, changed = _tree(tmp_path, name)
@@ -107,6 +108,32 @@ def test_the_selection_takes_direct_value_imports_only(tmp_path) -> None:
     assert first == ["src/own.spec.ts"]
     assert sorted(then) == [f"src/{n}.spec.ts" for n in ("deep/up", "direct", "gone", "index", "mock")]
     assert rt.near_suites(tmp_path, near, ["ui/src/x.ts"]) == ([], [])
+
+
+@pytest.mark.parametrize("changed, text, selected", [
+    ("b/test/w03/cases.json", "readFileSync(join(__dirname, '../../test/w03/cases.json'))", True),
+    ("b/test/w03/cases.json", "load('w03/cases.json')", True),                  # the last two parts
+    ("b/test/w03/cases.json", "`${ROOT}/b/test/w03/cases.json`", True),
+    ("b/test/w03/cases.json", "load('cases.json')", False),                     # the bare name
+    ("b/test/w03/cases.json", "readFileSync('../../test/w04/cases.json')", False),
+    ("b/test/w03/cases.json", "readFileSync('test/w03/cases.json.bak')", False),
+    ("b/package.json", "readFileSync('../package.json')", False),
+    ("b/src/dir/index.ts", "readFileSync('./index.ts')", False),
+    ("README.md", "readFileSync('../README.md')", False),
+    ("docs/rules/ci.md", "// see docs/rules/ci.md.", True),
+    ("b/scripts/run.mjs", "spawn('scripts/run.mjs')", True),
+    ("deploy/conf/a.yaml", "read('conf/a.yaml')", True),
+    ("b/db/up/001.sql", "read(\"db/up/001.sql\")", True),
+    ("b/prompts/tp/system.prompt", "read('prompts/tp/system.prompt')", True),
+])
+def test_a_suite_that_names_a_changed_file_is_selected(tmp_path, changed, text, selected) -> None:
+    (tmp_path / "b/src").mkdir(parents=True)
+    (tmp_path / "b/src/a.spec.ts").write_text(text)
+    (tmp_path / "b/src/z.spec.ts").write_text("import './x';")
+    near = rt.Near("b", "src/", "jest")
+    assert rt.near_suites(tmp_path, near, [changed]) == ([], ["src/a.spec.ts"] if selected else [])
+    # The importers come first.
+    assert rt.near_suites(tmp_path, near, [changed, "b/src/x.ts"])[1] == ["src/z.spec.ts", *(["src/a.spec.ts"] if selected else [])]
 
 
 def test_the_shipped_entry_uses_two_workers() -> None:

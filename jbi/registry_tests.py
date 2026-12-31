@@ -226,6 +226,7 @@ NEAR_MAX_SUITES = 400       # one shell argument holds 128 KiB; the time limit e
 _IMPORT_RE = re.compile(r"""(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*|\brequire(?:Actual|Mock)\s*(?:<[^>]*>)?\(\s*)"""
                         r"""['"](\.[^'"\n]+)['"]""")
 _TYPE_IMPORT_RE = re.compile(r"""\b(?:import|export)\s+type\s[^;'"]*?from\s*['"][^'"]+['"]""")     # jest drops these too
+_PATH_RE = re.compile(r"[\w.@+-]+(?:/[\w.@+()\[\]-]+)+")
 _COMMENT_RE = re.compile(r"/\*.*?\*/|(?:^|(?<=\s))//[^\n]*", re.S | re.M)
 # A suite needs a real database when it stops without one: it calls the helper that throws, or it throws itself.
 # The name of a Mongo type, of a provider or of a variable proves nothing, because a suite with a fake database has
@@ -288,16 +289,28 @@ def _imports(rel: str, text: str) -> list[tuple[str, ...]]:
     return out
 
 
+def _path_ends(changed: Iterable[str]) -> set[str]:
+    """Each end of a changed path with two parts or more: `w03/cases.json`, but never the bare `package.json`."""
+    parts = [p.split("/") for p in changed]
+    return {"/".join(p[n:]) for p in parts for n in range(len(p) - 1)}
+
+
+def _names_path(text: str, ends: set[str]) -> bool:
+    """True when `text` names a changed file. A suite can read a file that it does not import (2026-12-31: W03-B8)."""
+    return any(re.sub(r"^(?:\.{1,2}/)+", "", p).rstrip(".") in ends for p in _PATH_RE.findall(text))
+
+
 def near_suites(root: Path, near: Near, changed: Iterable[str], skip: Iterable[str] = ()) -> tuple[list[str], list[str]]:
-    """(changed spec files, spec files that directly import a changed file), as paths from `near.cwd`.
+    """(changed spec files, spec files that directly import a changed file and then those that name one in their text),
+    as paths from `near.cwd`.
 
     `changed` holds repository paths. It names a deleted file too, because its importers are red."""
     changed, skip = set(changed), set(skip)
     ignore = [re.compile(p) for p in near.ignore]
     first: list[str] = []
     then: list[str] = []
-    if not any(p.startswith(f"{near.cwd}/{near.src}") for p in changed):
-        return first, then
+    named: list[str] = []
+    ends = _path_ends(changed)
     for folder, folders, files in os.walk(root / near.cwd / near.src):
         folders[:] = sorted(d for d in folders if d != "node_modules")
         for name in sorted(files):
@@ -311,7 +324,9 @@ def near_suites(root: Path, near: Near, changed: Iterable[str], skip: Iterable[s
                 first.append(suite)
             elif text and any(p in changed for names in _imports(rel, text) for p in names):
                 then.append(suite)
-    return first, then
+            elif _names_path(text, ends):
+                named.append(suite)
+    return first, [*then, *named]
 
 
 def needs_database(root: Path, cwd: str, suite: str) -> bool:
@@ -393,7 +408,7 @@ def _near_blocks(tests: list[str], output: str, limit: int = 80) -> str:
 def near(repo: Path, worktree: Path, base_sha: str, changed: Iterable[str], entry: Near, *,
          services: Callable[[], contextlib.AbstractContextManager] | None = None,
          stopped: Callable[[], bool] = lambda: False, log: Callable[[str], None] = lambda _m: None, **kw) -> NearResult:
-    """Run the suites near the change: the changed ones first, then the direct importers.
+    """Run the suites near the change: the changed ones first, then the direct importers, then those that name a changed file.
 
     `services` gives (socket folder, environment) of the Mongo that the task already has, or None. Without it, a suite
     that needs a real database does not run. A suite blocks only when two runs here name it red and the base is green."""
