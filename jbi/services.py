@@ -716,12 +716,14 @@ def snapshot_tree(worktree: Path, dest: Path, *, commit: str | None = None) -> P
     is not ignored, read through a temporary COPY of the index, so the real index never
     changes and no object, ref or stash is written. `commit=<sha>` exports that commit.
     Directories that `link_ignored_deps` linked (`.jbi-linked-deps`) are copied as links."""
-    from claude_mux_lite.sandbox import discover_git
-    from .worktrees import inside
+    from .worktrees import inside, registered_git
     source = Path(os.path.realpath(worktree))
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
-    git_dir, common = discover_git(source)
+    own = registered_git(source)
+    if own is None:
+        raise ServiceError("the .git entry of the worktree does not lead to its registered Git folder")
+    git_dir, common = own
     base = ["git", "--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
             "-c", "core.untrackedCache=false", f"--git-dir={git_dir}", f"--work-tree={source}"]
     if commit is not None:

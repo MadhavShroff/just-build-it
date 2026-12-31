@@ -8,7 +8,7 @@ from pathlib import Path
 
 from claude_mux_lite.sandbox import SandboxError
 
-from . import tool_fence
+from . import tool_fence, worktrees as wt
 from .shim import Groups, run_command
 from .agents import child_env
 
@@ -27,6 +27,8 @@ def run_checks(checks: tuple[str, ...], tree_dir: Path, *, parent_pid: int | Non
     if not checks:
         return CheckResult(True, ["no lane checks for this rigor level"])
     path = tree_dir / ".jbi" / "commands.json"
+    if not wt.inside(tree_dir, path):
+        return CheckResult(False, [".jbi/commands.json is a link that leaves the worktree"])
     if not path.exists():
         return CheckResult(True, [f"{name}: skipped, no command in .jbi/commands.json" for name in checks])
     try:

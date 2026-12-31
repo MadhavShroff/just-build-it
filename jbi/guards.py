@@ -179,6 +179,9 @@ def _balanced_delimiters(text: str) -> str | None:
 _inside = wt.inside
 
 
+NODE_CHECK_TIMEOUT = 30.0
+
+
 def check_syntax(path: Path) -> str | None:
     """Return None when `path` passes a fast syntax check, or a concise error string."""
     if not path.is_file():
@@ -205,12 +208,16 @@ def check_syntax(path: Path) -> str | None:
     if suffix in (".js", ".mjs", ".cjs"):
         node = shutil.which("node")
         if node:
-            proc = subprocess.run([node, "--check", str(path)], capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                                  env=wt.host_tool_env())
-            if proc.returncode != 0:
+            try:        # node only parses the file here
+                proc = subprocess.run([node, "--check", str(path)], capture_output=True, text=True,
+                                      stdin=subprocess.DEVNULL, env=wt.host_tool_env(), timeout=NODE_CHECK_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                proc = None                 # a slow host is no fault of the file: use the check below
+            if proc is not None and proc.returncode != 0:
                 first = (proc.stderr or proc.stdout).strip().splitlines()[:3]
                 return f"{path.name}: JS syntax error: {' | '.join(first)}"
-            return None
+            if proc is not None:
+                return None
         err = _balanced_delimiters(text)
         return f"{path.name}: {err}" if err else None
     if suffix == ".ts":
