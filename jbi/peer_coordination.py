@@ -732,7 +732,7 @@ def fleet_rank_rows(runs_root: Path, *, now_ts: float | None = None, entries: It
                 repos.setdefault(repo_identity(repo), repo)
             else:
                 others.append({"place": 0, "task": "", "run": entry.name, **empty, "state": "unreadable",
-                                   "why": "the database of this run cannot be read", "repo": "unreadable"})
+                               "why": "the database of this run cannot be read", "repo": "unreadable"})
     rows: list[dict] = []
     for repo_id, repo in repos.items():
         snap = PeerFleetMonitor(runs_root, runs_root / ".no-own-run", repo, ttl_s=0.0).snapshot(force=True)
@@ -751,8 +751,8 @@ def fleet_rank_rows(runs_root: Path, *, now_ts: float | None = None, entries: It
                 "priority": mark.label if mark else None, "reason": mark.entry.reason if mark else None,
                 "needed_by": ":".join(mark.needed_by) if mark and mark.needed_by else None,
                 "pr_number": task.get("pr_number"), "repo": repo_id,
-                "why": down.get(run) or _why_waiting(views[run], tid, scores[(run, tid)], leases, claims, additive, now_epoch,
-                                    slot_lines(run, tid))})
+                "why": down.get(run) or _why_waiting(views[run], tid, scores[(run, tid)], leases, claims, additive,
+                                                             now_epoch, slot_lines(run, tid))})
     return rows + others
 
 

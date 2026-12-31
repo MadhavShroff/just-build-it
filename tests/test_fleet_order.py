@@ -617,6 +617,13 @@ def test_a_chosen_task_pulls_nothing_through_a_merged_or_skipped_task() -> None:
                    CHOSEN={"deps": ["DONE", "OUT"]})]
     marks = pc.work_order(views, (), (), [fp.Entry("r", "CHOSEN", "d", "f", "x")])[2]
     assert set(marks) == {("r", "CHOSEN")}
+    views = [_view("r", NEED={}, CHOSEN={"deps": ["NEED"]}, BIG={}, **{f"D{i}": {"deps": ["CHOSEN"]} for i in range(5)})]
+    scores = pc.work_order(views, (), (), [fp.Entry("r", "CHOSEN", "d", "f", "x")])[0]
+    assert scores[("r", "NEED")] > scores[("r", "CHOSEN")] > fp._PLACE > scores[("r", "BIG")]
+    leases = [pc.PeerLease("r", "HOLDER", ("x",))]     # a holder with a lower rank also goes first
+    views = [_view("r", HOLDER={"status": "running"}, CHOSEN={"owns": ["x"]}, D={"deps": ["CHOSEN"]})]
+    scores = pc.work_order(views, (), leases, [fp.Entry("r", "CHOSEN", "d", "f", "x")])[0]
+    assert scores[("r", "HOLDER")] > scores[("r", "CHOSEN")]
 
 
 def test_the_title_of_a_run_works_in_both_commands(fleet) -> None:
