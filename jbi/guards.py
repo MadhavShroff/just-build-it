@@ -18,7 +18,7 @@ import tempfile
 from pathlib import Path
 from typing import Callable, Iterable
 
-from . import worktrees as wt
+from . import tool_fence, worktrees as wt
 
 PROTECTED_EXACT = frozenset({
     "package.json",
@@ -850,7 +850,7 @@ def _find_autofix_bin(
 
 
 def _run_fixer(argv: list[str], wt_root: Path, pkg_dir: Path, rels: list[str], *, timeout: int, env: dict[str, str],
-               finished: tuple[int, ...], log: Callable[[str], None]) -> bool:
+               source_root: Path | None, finished: tuple[int, ...], log: Callable[[str], None]) -> bool:
     """Run one tool that writes to `rels`. False when it did not finish: `log` then gets one line without tool output."""
     name = Path(argv[0]).name
     # The last step before the start of the tool. Put no other work between this check and the call.
@@ -858,8 +858,11 @@ def _run_fixer(argv: list[str], wt_root: Path, pkg_dir: Path, rels: list[str], *
     if not safe:
         return True
     try:
-        code = subprocess.run([*argv, *safe], cwd=str(pkg_dir), capture_output=True, stdin=subprocess.DEVNULL,
-                              timeout=timeout, env=env, check=False).returncode
+        code = tool_fence.run([*argv, *safe], wt_root, cwd=pkg_dir, timeout=timeout, env=env, source_root=source_root,
+                              text=False).returncode
+    except tool_fence.FenceError as error:
+        log(f"host autofix: {name} did not run: {error}")
+        return False
     except subprocess.TimeoutExpired:
         log(f"host autofix: {name} passed its limit of {timeout} s on {len(safe)} file(s); the task continues without it")
         return False
@@ -968,11 +971,11 @@ def autofix_worktree_edits(
         eslint_rels = [r for r in active_rels if (wt_root / r).suffix.lower() in _ESLINT_SUFFIXES]
         # An abort or a timeout can leave a part of a file, so the text from before the lint comes back.
         if eslint_bin and not _run_fixer([eslint_bin, "--fix"], wt_root, pkg_dir, eslint_rels, timeout=eslint_timeout,
-                                         env=wt.host_tool_env(), finished=(0, 1), log=log):
+                                         env=wt.host_tool_env(), source_root=source_root, finished=(0, 1), log=log):
             _put_back(wt_root, {r: before_bytes[r] for r in eslint_rels})
         if prettier_bin:
             _run_fixer([prettier_bin, "--write"], wt_root, pkg_dir, active_rels, timeout=timeout,
-                       env=wt._host_env(), finished=(0, 1, 2), log=log)
+                       env=wt._host_env(), source_root=source_root, finished=(0, 1, 2), log=log)
 
         for rel in active_rels:
             target = wt_root / rel
@@ -999,17 +1002,22 @@ def autofix_worktree_edits(
     return sorted(modified)
 
 
-def _format_text(prettier: str, pkg_dir: Path, name: Path, text: str) -> str | None:
+def _format_text(prettier: str, pkg_dir: Path, name: Path, text: str, root: Path, source_root: Path | None,
+                 log: Callable[[str], None]) -> str | None:
     try:
-        proc = subprocess.run([prettier, "--stdin-filepath", str(name)], cwd=str(pkg_dir), input=text,
-                              capture_output=True, text=True, timeout=60, env=wt._host_env(), check=False)
+        proc = tool_fence.run([prettier, "--stdin-filepath", str(name)], root, cwd=pkg_dir, stdin=text, timeout=60,
+                              env=wt._host_env(), source_root=source_root)
+    except tool_fence.FenceError as error:
+        log(f"host reformat check: prettier did not run: {error}")
+        return None
     except (OSError, subprocess.TimeoutExpired):
         return None
     return proc.stdout if proc.returncode == 0 and proc.stdout else None
 
 
 def undo_reformatting(worktree: Path, base_ref: str, owns: Iterable[str] = (), *,
-                      reads: Iterable[str] = (), source_root: Path | None = None) -> list[str]:
+                      reads: Iterable[str] = (), source_root: Path | None = None,
+                      log: Callable[[str], None] = lambda _line: None) -> list[str]:
     """Remove whole-file reformatting of old files and keep every real edit. Return the changed paths.
 
     Most old files do not follow the formatter. An agent that formats one adds hundreds of lines, and
@@ -1041,7 +1049,7 @@ def undo_reformatting(worktree: Path, base_ref: str, owns: Iterable[str] = (), *
             old, new = show.stdout.decode("utf-8"), path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        old_fmt, new_fmt = _format_text(prettier, pkg, path, old), _format_text(prettier, pkg, path, new)
+        old_fmt, new_fmt = (_format_text(prettier, pkg, path, t, root, source_root, log) for t in (old, new))
         if old_fmt is None or new_fmt is None or old_fmt == old:
             continue
         with tempfile.TemporaryDirectory(prefix="jbi-fmt-") as tmp:
@@ -1052,7 +1060,7 @@ def undo_reformatting(worktree: Path, base_ref: str, owns: Iterable[str] = (), *
                                     capture_output=True, text=True, check=False).stdout
         before = len(new.splitlines()) - len(old.splitlines())
         if (merged and merged != new and len(merged.splitlines()) - len(old.splitlines()) < before
-                and _format_text(prettier, pkg, path, merged) == new_fmt and _inside(root, path)):
+                and _format_text(prettier, pkg, path, merged, root, source_root, log) == new_fmt and _inside(root, path)):
             path.write_text(merged, encoding="utf-8")
             done.append(rel)
     return done

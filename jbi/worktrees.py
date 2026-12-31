@@ -24,6 +24,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
+from . import tool_fence
+
 MAIN = "main"
 IDENTITY = ("-c", "user.name=just-build-it", "-c", "user.email=jbi@localhost")
 # `rerere` replays an old conflict solution from any branch. Git then reports a failed merge and lists no
@@ -2042,7 +2044,8 @@ def _package_tsconfig_build_files(pkg_dir: Path) -> list[str]:
 def refresh_linked_workspace_dists(worktree: Path, *, timeout: int = 120,
                                    source_root: Path | None = None,
                                    only_packages: Iterable[str] | None = None,
-                                   force: bool = False) -> list[str]:
+                                   force: bool = False,
+                                   log: Callable[[str], None] = lambda _line: None) -> list[str]:
     """Rebuild gitignored `<pkg>/dist` folders in `worktree` when `<pkg>/src` outpaces linked `dist`.
 
     `tsc` runs only from `source_root` (the deps source root); without one nothing rebuilds."""
@@ -2086,11 +2089,13 @@ def refresh_linked_workspace_dists(worktree: Path, *, timeout: int = 120,
         run_configs = ["tsconfig.build.json"] if has_build_cfg else tsconfigs
         all_ok = True
         for cfg in run_configs:
-            proc = subprocess.run(
-                [tsc_bin, "-p", cfg],
-                cwd=str(pkg_dir), capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout,
-                env=host_tool_env(),
-            )
+            try:
+                proc = tool_fence.run([tsc_bin, "-p", cfg], wt_root, cwd=pkg_dir, timeout=timeout, env=host_tool_env(),
+                                      source_root=source_root)
+            except (tool_fence.FenceError, FileNotFoundError) as error:
+                log(f"{pkg_dir.name}/dist is not built: tsc did not run: {error}")
+                all_ok = False
+                break
             if proc.returncode != 0:
                 all_ok = False
                 break
@@ -2111,6 +2116,7 @@ def rebuild_changed_workspace_dists(
     *,
     source_root: Path | None = None,
     timeout: int = 120,
+    log: Callable[[str], None] = lambda _line: None,
 ) -> list[str]:
     """Inspect `git diff --name-only <before_sha>..<after_sha>` and rebuild changed workspace library `dist/` dirs.
 
@@ -2142,6 +2148,7 @@ def rebuild_changed_workspace_dists(
         source_root=source_root,
         only_packages=target_pkgs,
         force=True,
+        log=log,
     )
 
 
@@ -2265,6 +2272,7 @@ def preflight_worktree(
     base: str | None = None,
     expected_head: str | None = None,
     port_timeout_s: float = 2.0,
+    log: Callable[[str], None] = lambda _line: None,
 ) -> tuple[bool, list[str]]:
     """Run deterministic host environment readiness checks before launching an `implement` LLM turn.
 
@@ -2376,7 +2384,7 @@ def preflight_worktree(
         notes.append(f"repaired {repaired_targets} broken/missing node_modules dir(s) (relinked {len(relinked)})")
 
     if repo_root is not None:
-        refreshed = refresh_linked_workspace_dists(wt_root, source_root=deps_source_root(repo_root))
+        refreshed = refresh_linked_workspace_dists(wt_root, source_root=deps_source_root(repo_root), log=log)
         if refreshed:
             notes.append(f"refreshed linked workspace dist(s): {', '.join(refreshed)}")
             purge_tsbuildinfo(wt_root)
@@ -2396,7 +2404,8 @@ def preflight_worktree(
 
 
 def prepare_worktree(worktree: Path, *, repo: Path | None = None, setup_commands: Iterable[str] = (),
-                     cache_key: str | None = None, timeout: int = 300) -> list[str]:
+                     cache_key: str | None = None, timeout: int = 300,
+                     log: Callable[[str], None] = lambda _line: None) -> list[str]:
     """Purge stale `.tsbuildinfo` caches, link gitignored `node_modules`, and run `setup_commands`."""
     notes: list[str] = []
     if repo is not None:
@@ -2404,7 +2413,7 @@ def prepare_worktree(worktree: Path, *, repo: Path | None = None, setup_commands
         if linked:
             notes.append(f"linked {len(linked)} node_modules dir(s)")
     refreshed = refresh_linked_workspace_dists(
-        worktree, source_root=deps_source_root(repo) if repo is not None else None)
+        worktree, source_root=deps_source_root(repo) if repo is not None else None, log=log)
     if refreshed:
         notes.append(f"rebuilt {', '.join(refreshed)}")
     purged = purge_tsbuildinfo(worktree)

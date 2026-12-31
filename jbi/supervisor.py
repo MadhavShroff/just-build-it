@@ -30,7 +30,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterable, Iterator
+from typing import Callable, Iterable, Iterator
 
 from . import (
     gc as gc_mod,
@@ -54,6 +54,7 @@ from . import (
     tracking as tracking_mod,
     waves,
     worktrees as wt,
+    tool_fence,
 )
 from .contracts import Hooks
 from .lanes import MergeJob
@@ -5022,7 +5023,8 @@ class Supervisor:
         wt.pin_git_metadata(worktree, self.repo)
         wt.abort_merge(worktree, interrupted=True)          # a killed run leaves its merge open
         setup_cmds = self.store.read("/config/worktree_setup_commands") or ()
-        wt.prepare_worktree(worktree, repo=self.repo, setup_commands=setup_cmds, cache_key=base)
+        wt.prepare_worktree(worktree, repo=self.repo, setup_commands=setup_cmds, cache_key=base,
+                            log=self._tool_log(tid))
         if not self._acquire_task_lease_or_wait(tid, worktree):
             return
         self._recover_lost_commit(tid, worktree, base, str(task.get("commit") or ""))
@@ -6034,7 +6036,7 @@ class Supervisor:
 
     def _run_acceptance_command(self, task: dict, worktree: Path) -> tuple[bool, str]:
         tid = task["id"]
-        wt.refresh_linked_workspace_dists(worktree, source_root=wt.deps_source_root(self.repo))
+        wt.refresh_linked_workspace_dists(worktree, source_root=wt.deps_source_root(self.repo), log=self._tool_log(tid))
         wt.purge_tsbuildinfo(worktree)
         self._task_lease(tid, worktree)
         acc_timeout = rigor.acceptance_timeout(task) or ACCEPTANCE_TIMEOUT
@@ -6293,6 +6295,7 @@ class Supervisor:
                     worktree,
                     repo_path,
                     service_ports=self._active_service_ports(tid, task),
+                    log=self._tool_log(tid),
                     task=tid,
                     base=self._sync_base_branch(level),
                     expected_head=task.get("commit"),
@@ -7122,7 +7125,7 @@ class Supervisor:
                         owns,
                         reads=reads,
                         source_root=wt.deps_source_root(self.repo),
-                        log=lambda line: self.store.log("task", f"{tid}: {line}", task=tid),
+                        log=self._tool_log(tid),
                     )
                     if fixed_files:
                         self._note_host_touched(tid, fixed_files)
@@ -7134,7 +7137,7 @@ class Supervisor:
                     plain = guards.undo_reformatting(
                         worktree, self._sync_base_branch(rigor.effective(task, state.get("config") or {})[0]), owns,
                         reads=reads,
-                        source_root=wt.deps_source_root(self.repo))
+                        source_root=wt.deps_source_root(self.repo), log=self._tool_log(tid))
                     if plain:
                         self._note_host_touched(tid, plain)
                         self.store.log("task", f"{tid}: removed whole-file reformatting from {len(plain)} old "
@@ -8331,6 +8334,9 @@ class Supervisor:
         self.store.log("git", f"{tid}: refreshed the line numbers in {site_census.CENSUS}", task=tid)
         return True
 
+    def _tool_log(self, tid: str) -> Callable[[str], None]:
+        return lambda line: self.store.log("task", f"{tid}: {line}", task=tid)
+
     def _maybe_refresh_derived_pins(self, tid: str, worktree: Path, pinned: tuple | None = None) -> list[str]:
         """Run repo deterministic pin scripts (`scripts/lib/ops/refresh-*-pin.mjs`) and sync `ci-tier2-paths`."""
         wt_root = Path(worktree)
@@ -8350,11 +8356,11 @@ class Supervisor:
                     continue
                 pre_dirty = set(wt.dirty_paths(wt_root))
                 try:
-                    proc = subprocess.run(
-                        [node_bin, str(hook)],
-                        cwd=str(wt_root), capture_output=True, text=True,
-                        stdin=subprocess.DEVNULL, timeout=30, env=wt._host_env(),
-                    )
+                    proc = tool_fence.run([node_bin, str(hook)], wt_root, cwd=wt_root, timeout=30, env=wt._host_env(),
+                                          source_root=wt.deps_source_root(self.repo))
+                except tool_fence.FenceError as error:
+                    self.store.log("git", f"{tid}: {hook.name} did not run: {error}", task=tid)
+                    continue
                 except (OSError, subprocess.TimeoutExpired):
                     new_dirty = [p for p in wt.dirty_paths(wt_root) if p not in pre_dirty]
                     if new_dirty:
@@ -8429,6 +8435,7 @@ class Supervisor:
                 head_before,
                 head_after,
                 source_root=source_root,
+                log=self._tool_log(tid),
             )
             if rebuilt:
                 self.store.log(
@@ -8436,7 +8443,7 @@ class Supervisor:
                     f"{tid}: deterministically rebuilt changed workspace dist(s) after sync: {', '.join(rebuilt)}",
                     task=tid,
                 )
-        extra_rebuilt = wt.refresh_linked_workspace_dists(worktree, source_root=source_root)
+        extra_rebuilt = wt.refresh_linked_workspace_dists(worktree, source_root=source_root, log=self._tool_log(tid))
         if extra_rebuilt:
             self.store.log(
                 "git",
@@ -8672,7 +8679,8 @@ class Supervisor:
             # build them now. A package with a conflict cannot build yet.
             packages = set(wt.WORKSPACE_LIB_PACKAGES) - {f.split("/", 1)[0] for f in norm_files}
             built = wt.refresh_linked_workspace_dists(
-                worktree, source_root=wt.deps_source_root(self.repo), only_packages=packages)
+                worktree, source_root=wt.deps_source_root(self.repo), only_packages=packages,
+                log=self._tool_log(tid))
             if built:
                 self.store.log("git", f"{tid}: rebuilt for the resolver: {', '.join(built)}", task=tid)
         if is_merge_conflict and self.store.read(f"/plan/tasks/{tid}") is not None:
@@ -9034,6 +9042,14 @@ class Supervisor:
         return True
 
     def _run_host_pre_merge_checks(self, tid: str, worktree: Path, merge_base: str) -> tuple[bool, list[str]]:
+        """The pre-merge checks. A fence that does not start is a red check: a merge without the check is no option."""
+        try:
+            return self._fenced_pre_merge_checks(tid, worktree, merge_base)
+        except (tool_fence.FenceError, FileNotFoundError) as error:
+            self.store.log("ci", f"{tid}: the pre-merge checks did not run: {error}", task=tid)
+            return False, [f"the pre-merge checks did not run: {error}. This is a fault of the host, not of the task."]
+
+    def _fenced_pre_merge_checks(self, tid: str, worktree: Path, merge_base: str) -> tuple[bool, list[str]]:
         """Run fast deterministic host census checks, pin updates, and guard preflight before CI handover."""
         if bool(self.store.read("/config/dry_run")) or not (worktree / ".git").exists():
             return True, []
@@ -9056,11 +9072,8 @@ class Supervisor:
             e01_script = backend_dir / "scripts" / "e01-census.mjs"
             if e01_script.is_file():
                 try:
-                    proc = subprocess.run(
-                        [node_bin, str(e01_script)],
-                        cwd=str(backend_dir), capture_output=True, text=True,
-                        stdin=subprocess.DEVNULL, timeout=90, env=wt.host_tool_env(),
-                    )
+                    proc = tool_fence.run([node_bin, str(e01_script)], worktree, cwd=backend_dir, timeout=90,
+                                          env=wt.host_tool_env(), source_root=wt.deps_source_root(self.repo))
                 except subprocess.TimeoutExpired:
                     self.store.log("ci", f"{tid}: pre-merge e01-census timed out after 90s; continuing", task=tid)
                     proc = None
@@ -9073,11 +9086,9 @@ class Supervisor:
                 p.startswith("tangram-backend/nest-backend/src/platform-direct/native/") for p in changed
             ):
                 try:
-                    subprocess.run(
-                        [node_bin, str(repin_script), "header", "--base", base_ref, "--write"],
-                        cwd=str(backend_dir), capture_output=True, text=True,
-                        stdin=subprocess.DEVNULL, timeout=120, env=wt.host_tool_env(),
-                    )
+                    tool_fence.run([node_bin, str(repin_script), "header", "--base", base_ref, "--write"], worktree,
+                                   cwd=backend_dir, timeout=120, env=wt.host_tool_env(),
+                                   source_root=wt.deps_source_root(self.repo))
                 except subprocess.TimeoutExpired:
                     self.store.log("ci", f"{tid}: pre-merge census-repin timed out after 120s; continuing", task=tid)
                 self._commit_census_pins(tid, worktree)
@@ -9089,11 +9100,10 @@ class Supervisor:
             if base_sha and head_sha and base_sha != head_sha:
                 env = {**wt.host_tool_env(), "CI_PREFLIGHT_DEPS": f"{worktree} {self.repo}"}
                 try:
-                    proc = subprocess.run(
-                        [bash_bin, str(preflight), str(worktree), base_sha, head_sha],
-                        cwd=str(worktree), capture_output=True, text=True,
-                        stdin=subprocess.DEVNULL, env=env, timeout=120,
-                    )
+                    # `git merge-tree` writes objects. The packages of the repository are the second choice of the script.
+                    proc = tool_fence.run([bash_bin, str(preflight), str(worktree), base_sha, head_sha], worktree,
+                                          cwd=worktree, env=env, timeout=120, source_root=self.repo,
+                                          places=["tangram-backend/nest-backend"], new_objects=True)
                 except subprocess.TimeoutExpired:
                     self.store.log("ci", f"{tid}: pre-merge guard-preflight timed out after 120s; continuing", task=tid)
                     proc = None

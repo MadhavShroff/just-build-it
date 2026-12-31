@@ -1,0 +1,81 @@
+"""Run a host tool that loads a config or code of an agent: prettier, eslint, tsc and the scripts of the repository.
+
+It is the fence of the acceptance command. The tool writes only in the worktree, and it sees no HOME and no network.
+There is no run without the fence: a fence that does not start raises `FenceError`."""
+from __future__ import annotations
+
+import os
+import shlex
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Iterable, Mapping
+
+from claude_mux_lite import sandbox
+
+
+class FenceError(sandbox.SandboxError):
+    """The fence did not start, so the tool did not run."""
+
+
+def dependency_folders(source_root: Path | str | None, places: Iterable[str]) -> list[str]:
+    """The `node_modules` folders of the dependency source at `places` that a fence may show read-only."""
+    source = sandbox.safe_source_root(source_root) if source_root is not None else None
+    if source is None:
+        return []
+    found = [os.path.realpath(Path(source) / place / "node_modules") for place in places]
+    return [p for p in dict.fromkeys(found) if sandbox.bind_target_allowed(p, source)]
+
+
+def _parents(worktree: Path, cwd: Path) -> list[str]:
+    rel = cwd.relative_to(worktree)
+    return [str(p) for p in (rel, *rel.parents)]
+
+
+def _program(name: str, worktree: Path) -> list[str]:
+    """The program that the host chose, when it is one file outside the worktree. Only this file is visible."""
+    real = os.path.realpath(name) if os.path.isabs(name) else ""
+    return [real] if os.path.isfile(real) and not Path(real).is_relative_to(worktree) else []
+
+
+def run(argv: list[str], worktree: Path, *, cwd: Path, env: Mapping[str, str], timeout: float,
+        source_root: Path | str | None = None, places: Iterable[str] = (), text: bool = True,
+        stdin: str | None = None, new_objects: bool = False) -> subprocess.CompletedProcess:
+    """Run `argv` in the fence, with the result that `subprocess.run` gives for the same call on the host.
+
+    `source_root` holds the installed packages: the folders for `cwd` and for `places` are visible, read-only.
+    `new_objects` lets git write objects into a scratch folder, which goes away after the call."""
+    root = Path(worktree).resolve()
+    folder = Path(cwd).resolve()
+    if not folder.is_relative_to(root):
+        raise FenceError(f"the fence did not start: {cwd} is outside the worktree")
+    with tempfile.TemporaryDirectory(prefix="jbi-objects-") as scratch:
+        mark, done = os.pipe()
+        try:
+            # The mark tells a fence that did not start from a tool that failed: bwrap uses exit 1 for its own faults.
+            command = f"printf s >&{done}; exec {shlex.join(argv)} {done}>&-"
+            try:
+                fenced = sandbox.acceptance_argv(command, root, cwd=folder, git_objects=Path(scratch) if new_objects else None,
+                                                 read_only=[*_program(argv[0], root),
+                                                            *dependency_folders(source_root, [*_parents(root, folder), *places])],
+                                                 lock_git_file=True)
+                given = {"stdin": subprocess.DEVNULL} if stdin is None else {"input": stdin}
+                result = subprocess.run(fenced, env=dict(env), capture_output=True, text=text, timeout=timeout,
+                                        pass_fds=(done,), check=False, **given)
+            except (sandbox.SandboxError, OSError) as error:
+                raise FenceError(f"the fence did not start: {error}") from error
+            os.close(done)
+            done = -1
+            said = os.read(mark, 16)
+        finally:
+            os.close(mark)
+            if done >= 0:
+                os.close(done)
+    note = result.stderr if text else result.stderr.decode("utf-8", "replace")
+    if not said:
+        raise FenceError(f"the fence did not start: {note.strip()[:300] or f'exit {result.returncode}'}")
+    if result.returncode in (126, 127) and note.startswith("bash: line 1: "):        # bash found no program to start
+        raise FileNotFoundError(argv[0])
+    if result.returncode > 128 and result.returncode - 128 < 65:      # bwrap reports a signal as 128 + its number
+        result.returncode = 128 - result.returncode
+    return result
