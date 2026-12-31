@@ -763,9 +763,9 @@ INTERRUPTED_MERGE = "interrupted merge"
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
-def _index_git(path: Path, index: Path, *args: str) -> str:
+def _index_git(path: Path, index: Path, *args: str, own: tuple[Path, Path] | None = None) -> str:
     """Run git on `path` with a scratch index, so the real index never changes. No filter of an attribute runs."""
-    own = task_git(path) or registered_git(path)
+    own = own or task_git(path) or registered_git(path)
     if own is None:
         raise GitError(f"{path} has no trusted Git record")
     env = {**_host_env(), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1", "GIT_DIR": str(own[0]),
@@ -779,9 +779,10 @@ def _index_git(path: Path, index: Path, *args: str) -> str:
 
 
 def saved_refs(path: Path) -> list[str]:
-    """The saved-work refs of the task in `path`, newest first."""
-    return git(path, "for-each-ref", "--sort=-refname", "--format=%(refname)",
-               f"{SAVED_REFS}/{Path(path).name}/", check=False).splitlines()
+    """The saved-work refs of the task in `path`, newest first. The files that the fence removed are not in it."""
+    base = f"{SAVED_REFS}/{Path(path).name}/"
+    return [ref for ref in git(path, "for-each-ref", "--sort=-refname", "--format=%(refname)", base, check=False).splitlines()
+            if not ref.startswith(f"{base}fence/")]
 
 
 class SaveError(GitError, SandboxError):
@@ -795,6 +796,28 @@ def save_work(path: Path, reason: str) -> str | None:
         return _save_work(Path(path), reason)
     except (GitError, OSError, subprocess.SubprocessError) as error:
         raise SaveError(f"cannot save the work in {path}: {error}") from error
+
+
+def save_files(root: Path, files: list[str], refs: str, reason: str, *, own: tuple[Path, Path] | None = None) -> str:
+    """Keep only `files` of `root`, ignored ones too, as a commit at `refs`/<tree>. Equal content gives the same ref.
+
+    It raises a `SaveError` when one of them is not in the commit, for example a file of an inner repository."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="jbi-save-") as tmp:
+            index, names = Path(tmp) / "index", Path(tmp) / "names"
+            names.write_bytes(b"\0".join(map(os.fsencode, files)))
+            _index_git(root, index, "--literal-pathspecs", "-c", "core.autocrlf=false", "add", "-f",
+                       f"--pathspec-from-file={names}", "--pathspec-file-nul", own=own)
+            tree = _index_git(root, index, "write-tree", own=own)
+            rows = _index_git(root, index, "ls-tree", "-r", "-z", tree, own=own).split("\0")
+            held = {row.partition("\t")[2] for row in rows if not row.startswith("160000 ")}
+            if lost := [rel for rel in files if rel not in held]:
+                raise GitError(f"{lost[0]} cannot be saved")
+            _index_git(root, index, "update-ref", f"{refs}/{tree}",
+                       _index_git(root, index, "commit-tree", tree, "-m", reason, own=own), own=own)
+        return f"{refs}/{tree}"
+    except (GitError, OSError, ValueError, subprocess.SubprocessError) as error:
+        raise SaveError(f"cannot save {len(files)} file(s) of {root}: {error}") from error
 
 
 def _save_work(path: Path, reason: str) -> str | None:

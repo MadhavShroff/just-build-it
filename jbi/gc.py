@@ -10,6 +10,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from claude_mux_lite.sandbox import is_credential
 from . import resume, services, worktrees as wt
 
 _ANON_VOL_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -78,6 +79,22 @@ def drop_merged_task_refs(repo: Path, tid: str, runs_root: Path, this_run: Path 
     return dropped
 
 
+def _save_aside(repo: Path, entry: Path) -> None:
+    """Keep each file of `entry` under `refs/jbi-saved/set-aside/`, which no merge removes. It raises when it cannot."""
+    def stop(error: OSError) -> None:
+        raise error
+    found = [entry] if entry.is_symlink() or not entry.is_dir() else [
+        path for at, dirs, files in os.walk(entry, onerror=stop) for path in (Path(at) / name for name in (*dirs, *files))
+        if path.is_symlink() or not path.is_dir()]
+    names = [path.relative_to(entry.parent).as_posix() for path in found]
+    if secret := [name for name in names if is_credential(name)]:
+        raise wt.SaveError(f"no copy of a credential file: {', '.join(secret)}")
+    if names:
+        wt.know_repository(repo)
+        wt.save_files(entry.parent, names, f"{wt.SAVED_REFS}/set-aside/{entry.name}", "set aside",
+                      own=(wt._REPOSITORIES[repo.resolve()],) * 2)
+
+
 def run_gc(
     *,
     repo: Path | None = None,
@@ -97,6 +114,7 @@ def run_gc(
         "parked_refs_removed": [],
         "saved_refs_removed": [],
         "service_dirs_removed": [],
+        "set_aside_removed": [],
         "ephemeral_runs_removed": [],
         "jbi_build_images_removed": [],
         "dangling_images_pruned": False,
@@ -156,6 +174,19 @@ def run_gc(
                                 summary["merged_worktrees_removed"].append(str(candidate))
                         except Exception as exc:
                             summary["errors"].append(f"worktree {candidate}: {exc}")
+
+            # 1b. Remove the `.git` entries that the preflight set aside, after a saved ref has all of their content
+            for entry in sorted((run_dir / "set-aside").glob("*")) if has_repo else ():
+                if entry.name.rpartition("-")[0] not in run_merged - run_live_leases:
+                    continue
+                try:
+                    if not dry_run:
+                        _save_aside(repo_path, entry)
+                        services.rmtree_force(entry)
+                    if dry_run or not os.path.lexists(entry):
+                        summary["set_aside_removed"].append(str(entry))
+                except (OSError, KeyError, wt.GitError) as exc:
+                    summary["errors"].append(f"kept {entry}: {exc}")
 
             # 2. Remove orphaned service snapshot directories
             svc_root = run_dir / "services"
@@ -297,6 +328,7 @@ def run_cli(args) -> int:
         print(f"  Merged parked refs removed: {len(res['parked_refs_removed'])}")
         print(f"  Merged saved refs removed : {len(res['saved_refs_removed'])}")
         print(f"  Service snapshot dirs    : {len(res['service_dirs_removed'])}")
+        print(f"  Set-aside .git entries   : {len(res['set_aside_removed'])}")
         print(f"  Ephemeral preview runs   : {len(res['ephemeral_runs_removed'])}")
         print(f"  Stale JBI build images   : {len(res['jbi_build_images_removed'])}")
         print(f"  Dangling images pruned   : {res['dangling_images_pruned']}")

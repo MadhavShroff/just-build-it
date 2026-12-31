@@ -1061,6 +1061,9 @@ def parse_status(raw: bytes) -> list[tuple[str, str, str | None]]:
 # reads each one after every command (2026-12-28: a cache of 5.9 GB took 5.5 GB and 60 s for each command).
 CACHE_DIRS = (".jest-cache",)
 CACHE_LIMIT_BYTES = 400_000_000
+# The copies of removed files that one session keeps. The oldest goes first, so a session never stops at this limit.
+FENCE_SAVES = 20                    # one removal over the size limit gets no copy, and its files stay
+FENCE_SAVE_BYTES = 200_000_000
 
 
 def _tree_bytes(top: Path, limit: int) -> int:
@@ -1091,6 +1094,7 @@ class BashGuard:
         self.owns = tuple(owns)
         self.reads = tuple(str(p).strip() for p in reads if isinstance(p, str) and str(p).strip())
         self._ignored_backup: dict[str, tuple[str, os.stat_result | None, bytes | None, str | None]] = {}
+        self._saves: dict[str, int] = {}            # ref of a copy -> its size, oldest first
         self.authorize = authorize
         self.allow_commits = allow_commits
         from .sandbox import discover_git
@@ -1812,6 +1816,32 @@ class BashGuard:
             return True
         return self._git_fenced("checkout", "HEAD", "--", rel) == 0
 
+    def _save_first(self, paths: list[str]) -> tuple[str, list[str]]:
+        """Save each file that `_revert` removes or overwrites. Return (why it is not safe, credential files without a copy)."""
+        from .sandbox import is_credential
+        there = [rel for rel in dict.fromkeys(paths) if self._safe(rel) and os.path.lexists(self.root / rel)
+                 and not _is_ephemeral_cache_path(rel) and "node_modules" not in rel.split("/")
+                 and not (rel.endswith("/") and not any(files for _at, _dirs, files in os.walk(self.root / rel)))]
+        secret = [rel for rel in there if is_credential(rel)]
+        for rel in secret:
+            print(f"[jbi.fence] no copy of the credential file {rel}", file=sys.stderr, flush=True)
+        if not (files := [rel for rel in there if rel not in secret]):
+            return "", secret
+        wt = importlib.import_module("jbi.worktrees")
+        try:
+            size = sum(os.lstat(self.root / rel).st_size for rel in files)
+            if size > FENCE_SAVE_BYTES:
+                return f"{size} bytes are over the limit of a saved copy", secret
+            ref = wt.save_files(self.root, files, f"{wt.SAVED_REFS}/{self.root.name}/fence", "files that the fence removed")
+        except (OSError, wt.GitError) as exc:
+            return str(exc), secret
+        self._saves.pop(ref, None)
+        self._saves[ref] = size
+        while len(self._saves) > FENCE_SAVES or sum(self._saves.values()) > FENCE_SAVE_BYTES:
+            self._saves.pop(old := next(iter(self._saves)))
+            wt.git(self.root, "update-ref", "-d", old, check=False)
+        return "", secret
+
     def reconcile(self) -> tuple[list[str], list[str]]:
         """Compare with the baseline. Revert new unowned changes. Return (reverted, errors)."""
         reverted: list[str] = []
@@ -1836,6 +1866,7 @@ class BashGuard:
             entries = self._status()
         except GuardError as exc:
             return reverted, errors + [f"{exc}. Left for the dispatcher lease check"]
+        todo: list[tuple[str, str, bool]] = []
         for xy, path, orig in entries:
             for rel, is_orig in ((path, False), (orig, True)):
                 if not rel or self.owned(rel):
@@ -1846,18 +1877,17 @@ class BashGuard:
                     # An aggregate ignored-directory entry changes signature when any
                     # leaf appears. Its leaves and owned descendants are judged alone.
                     continue
-                known = self.baseline.get(rel)
-                if known == (xy, self._signature(rel)):
-                    continue
-                if known is not None:
-                    if self._revert(xy, rel, is_orig):
-                        reverted.append(rel)
-                    else:
-                        errors.append(f"{rel} changed from its baseline and cannot be restored")
-                elif self._revert(xy, rel, is_orig):
-                    reverted.append(rel)
-                else:
-                    errors.append(f"{rel} could not be reverted safely")
+                if self.baseline.get(rel) != (xy, self._signature(rel)):
+                    todo.append((xy, rel, is_orig))
+        unsaved, secret = self._save_first([rel for _xy, rel, _orig in todo])
+        for xy, rel, is_orig in todo:
+            if unsaved:
+                errors.append(f"{rel} stays: {unsaved}")
+            elif self._revert(xy, rel, is_orig):
+                reverted.append(f"{rel} (a credential file: no copy)" if rel in secret else rel)
+            else:
+                errors.append(f"{rel} " + ("changed from its baseline and cannot be restored" if rel in self.baseline
+                                           else "could not be reverted safely"))
         try:
             for xy, path, orig in self._status():
                 for rel in (path, orig):

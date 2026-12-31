@@ -65,6 +65,13 @@ MASKED_HOME_DIRS: tuple[str, ...] = (
 )
 
 
+def is_credential(rel: str) -> bool:
+    """True for a file that no saved copy may hold: by its name, or inside a folder that the fence masks."""
+    path = f"/{rel.lower().strip('/')}/"
+    return (any(f"/{folder}/" in path for folder in MASKED_HOME_DIRS)
+            or any(part.startswith(".env") or part.endswith((".pem", ".key")) for part in path.split("/")))
+
+
 def _home() -> Path:
     return Path(os.environ.get("HOME") or Path.home())
 
