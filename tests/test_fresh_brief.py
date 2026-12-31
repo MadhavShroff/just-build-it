@@ -515,6 +515,22 @@ class FreshBrief(_RunFixture):
         doc = self.doc()
         self.assertEqual((doc["status"], doc.get("attempts") or 0, doc.get("stages") or {}), ("ready", 0, {}))
 
+    def test_a_skip_during_a_wait_of_the_live_thread_frees_the_lease_at_its_end(self):
+        sup = self.start(level="vibe")
+
+        def wait(tid, tree):
+            thread = threading.Thread(target=self.send, args=("task.skip",))     # the command has its own thread
+            thread.start()
+            thread.join()
+            self.assertEqual(len(live()), 1, "the live thread keeps its lease")
+
+        def live():
+            return [r for r in sup.tracking.fleet()["leases"] if r["released_at"] is None]
+        sup._start_task_services = wait
+        sup._running["a"] = threading.current_thread()
+        sup._run_task("a")
+        self.assertEqual((self.doc()["status"], live()), ("skipped", []))
+
     def test_an_error_after_a_skip_keeps_the_skip(self):
         sup = self.start()
 
