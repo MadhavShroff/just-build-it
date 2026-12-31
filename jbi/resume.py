@@ -164,7 +164,7 @@ def _not_registered(run_dir: Path, run_id: str) -> str | None:
 
 
 def why_not_ours(run_dir: Path) -> str | None:
-    """THE decision before a resume touches anything: None only when this folder is the registered folder of
+    """The one check before a resume touches anything: None only when this folder is the registered folder of
     its run and the owner of the run is dead. Else the reason, and what a person must do.
 
     2026-12-31: a script resumed a copy of a run.db, and JBI ended the tmux server of the live run."""
