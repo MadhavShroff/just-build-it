@@ -55,6 +55,7 @@ from . import (
     waves,
     worktrees as wt,
 )
+from claude_mux_lite.sandbox import SandboxError
 from . import open_files
 from .contracts import Hooks
 from .lanes import MergeJob
@@ -205,6 +206,7 @@ _AGENT_AT_FAULT_RE = re.compile(r"unproductive read-only spin|max_turns \d+ reac
 
 WINDOW_CLOSED = "the agent window was closed from outside"      # the shim got SIGHUP: its tmux server ended
 SERVICE_MEMORY_KILL = "a service ended at its memory limit during acceptance"
+HOST_CHECK_FAULT = "a check of the host did not run: "           # only the host starts a detail with this text
 HOST_MEMORY_KILL = "the memory guard of the host stopped a test process during this run"
 REGISTRY_ALSO_RED = "These registry tests are red too. Close them in the same attempt:"
 HOST_GUARD_LOG = host_paths.host_guard_log()
@@ -244,6 +246,8 @@ def _infra_fault(role: str, detail: str, gates: dict[str, tuple[bool, str]] | No
 
     `gates` holds the result of each parallel review. One real finding makes the round a defect."""
     text = str(detail or "")
+    if role in ("merge", "acceptance") and text.startswith(HOST_CHECK_FAULT):
+        return "host check did not run"
     if role == "merge":
         void = re.search(r"^CI void|^verdict VOID", text, re.M)     # CI itself says that its result does not count
         if not void and re.search(r"^\s*FAIL\s+\S|^verdict RED", text, re.M):
@@ -6287,6 +6291,12 @@ class Supervisor:
                     return False, judged("\n".join([*notes, passed])), None
                 if wt.head(worktree, "HEAD") != tested:      # a refreshed pin moved the head
                     ok, detail = self._run_acceptance_command(self.store.read(f"/plan/tasks/{tid}") or task, worktree)
+                if ok:
+                    ok, notes = self._run_near_tests(tid, worktree, self._sync_base_branch(level))
+                    if not ok:
+                        return False, judged("\n".join(notes)), None
+                    first, _, rest = detail.partition("\n")
+                    detail = "\n".join([first, *notes, *([rest] if rest else [])])
             if ok:
                 return ok, detail, None
             if tid in getattr(self, "_gate_deferred", ()) or tid in getattr(self, "_gate_paused", ()):
@@ -9324,6 +9334,101 @@ class Supervisor:
             self.store.log("ci", f"{tid}: {detail.splitlines()[0][:400]}", task=tid)
             return ok, [*self._registry_fix_notes(tid, detail), *_summarize_findings(detail)]
         return ok, []
+
+    @contextlib.contextmanager
+    def _near_services(self, tid: str, names: list[str]) -> Iterator[tuple[Path, dict[str, str]] | None]:
+        """The Mongo that the acceptance of this task used, from the warm pool. This starts no service."""
+        lease = self.services.take_back(tid, names, config=self._services_for(tid))
+        try:
+            if lease is not None:
+                lease.in_use = True             # the idle reaper leaves it
+            yield (lease.sock_dir, lease.env()) if lease is not None and "mongo" in lease.running else None
+        finally:
+            if lease is not None:
+                lease.in_use = False
+                try:
+                    self.services.release_after_acceptance(tid, config=self.services_config)
+                except Exception as error:
+                    self.store.log("services", f"{tid}: near tests: service stop failed: {error}", task=tid)
+
+    def _run_near_tests(self, tid: str, worktree: Path, merge_base: str) -> tuple[bool, list[str]]:
+        """Run the suites that directly import a changed file, before the reviews. (passed, lines for the record or the worker)
+
+        Only the acceptance stage calls this. A suite that did not run never blocks, and CI runs all of them."""
+        if self.repo is None or bool(self.store.read("/config/dry_run")) or not (worktree / ".git").exists():
+            return True, []
+        entries = registry_tests.load_near(Path(self.repo), warn=getattr(self, "_warn_policy", None))
+        base_ref = f"origin/{merge_base}" if wt.head(worktree, f"origin/{merge_base}") else merge_base
+        base_sha = wt.git(worktree, "merge-base", "HEAD", base_ref, check=False)
+        tree = wt.git(worktree, "rev-parse", "HEAD^{tree}", check=False)
+        if not entries or not base_sha or not tree:
+            return True, []
+        # `--no-renames` names the old path of a moved file too: a suite that still imports it is red.
+        changed = [p for p in wt.git(worktree, "diff", "--name-only", "--no-renames", "-z", f"{base_sha}...HEAD",
+                                     check=False).split("\0") if p]
+        task = self.store.read(f"/plan/tasks/{tid}") or {}
+        names = [n for n in self._task_services(task) if n in ("mongo", "redis")]
+        has_mongo = self.services_config is not None and "mongo" in names
+        passes = self.__dict__.setdefault("_near_passes", set())
+        was_clean = not wt.dirty_paths(worktree)
+        lines: list[str] = []
+
+        def ending() -> bool:                   # `finish` lets each running task go on
+            return self._stopping in ("quit", "kill", "standdown")
+
+        def log(m: str) -> None:
+            self.store.log("ci", f"{tid}: {m}"[:1000], task=tid)
+        self._drop_reserved_slot(tid)           # another task can use the model during the wait for the test lock
+        try:
+            for entry in entries:
+                key = (tree, base_sha, repr(entry), has_mongo)
+                if was_clean and key in passes:
+                    lines.append("near tests: this exact tree passed before; not run again")
+                    continue
+                done = registry_tests.near(
+                    Path(self.repo), worktree, base_sha, changed, entry, log=log,
+                    services=(lambda: self._near_services(tid, names)) if has_mongo else None,
+                    stopped=lambda: ending() or self._paused_before_agent(tid),
+                    parent_pid=self.parent_pid, groups=self.groups)
+                if done.stopped:
+                    return False, ["exit 1", "the run stopped before the near tests ended" if ending()
+                                   else self._refuse_start(tid)]
+                if done.note:
+                    log(done.note)
+                    lines.append(done.note)
+                if done.red:
+                    return False, self._near_red_notes(task, entry, done)
+                if done.complete and was_clean:
+                    passes.add(key)
+        except SandboxError as error:
+            log(f"near tests did not run: {error}")
+            return False, [f"{HOST_CHECK_FAULT}{error}"]
+        except (OSError, ValueError, KeyError, RuntimeError) as error:
+            if ending():                        # the next start runs this stage again
+                return False, ["exit 1", "the run stopped before the near tests ended"]
+            lines.append(f"near tests: not complete: they did not run: {type(error).__name__}: {error}"[:400])
+            log(lines[-1])
+        finally:
+            if was_clean:
+                wt.discard_changes(worktree)
+        return True, lines
+
+    def _near_red_notes(self, task: dict, entry: registry_tests.Near, done: registry_tests.NearResult) -> list[str]:
+        """The names, the order and the FAIL blocks for the worker.
+
+        The paths start at the test root and not at the repository root. So the automatic widening finds no file here,
+        and the worker gets an unowned test only after it asks for it."""
+        head, _, blocks = done.detail.partition("\n")
+        names = head.partition("): ")[2].split(", ")
+        owns = [str(p) for p in task.get("owns") or ()]
+        foreign = [n for n in names if not wt.path_owned(f"{entry.cwd}/{n}", owns)]
+        ask = ([f"Not in your owned files, below the folder {entry.cwd}: {', '.join(foreign)}",
+                "Do not edit such a file now. If the repair needs it, ask for it: end with a FAIL receipt and the "
+                "OUT_OF_SCOPE line of your brief, with the path from the repository root and the reason."]
+               if foreign else [])
+        return [head, registry_tests.NEAR_SENTENCE, *ask,
+                "The acceptance command passed on this commit. Leave the code that these tests do not name as it is.",
+                *blocks.splitlines()]
 
     def _first_held_gap(self, tid: str) -> bool:
         """True one time for each counted attempt. A free retry each time ran four sessions that all gave
