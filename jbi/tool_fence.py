@@ -49,6 +49,12 @@ def run(argv: list[str], worktree: Path, *, cwd: Path, env: Mapping[str, str], t
     folder = Path(cwd).resolve()
     if not folder.is_relative_to(root):
         raise FenceError(f"the fence did not start: {cwd} is outside the worktree")
+    program = _program(argv[0], root)
+    packages = dependency_folders(source_root, [*_parents(root, folder), *places])
+    home = next((str(p) for p in Path(program[0]).parents if p.name == "node_modules"), None) if program else None
+    if home and not any(Path(home).is_relative_to(p) for p in packages):
+        # Without its packages, eslint ends with exit 1, and that is also its exit for a usual finding.
+        raise FenceError(f"the fence did not start: it may not show the packages of {Path(argv[0]).name} in {home}")
     with tempfile.TemporaryDirectory(prefix="jbi-objects-") as scratch:
         mark, done = os.pipe()
         try:
@@ -56,8 +62,7 @@ def run(argv: list[str], worktree: Path, *, cwd: Path, env: Mapping[str, str], t
             command = f"printf s >&{done}; exec {shlex.join(argv)} {done}>&-"
             try:
                 fenced = sandbox.acceptance_argv(command, root, cwd=folder, git_objects=Path(scratch) if new_objects else None,
-                                                 read_only=[*_program(argv[0], root),
-                                                            *dependency_folders(source_root, [*_parents(root, folder), *places])],
+                                                 read_only=[*program, *packages],
                                                  lock_git_file=True)
                 given = {"stdin": subprocess.DEVNULL} if stdin is None else {"input": stdin}
                 result = subprocess.run(fenced, env=dict(env), capture_output=True, text=text, timeout=timeout,

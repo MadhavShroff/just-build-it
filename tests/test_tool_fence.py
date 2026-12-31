@@ -139,6 +139,13 @@ class Fence(RunFixture):
              self.assertRaisesRegex(tool_fence.FenceError, "^the fence did not start: bwrap: no user namespace$"):
             self.run_tool("true")
 
+    def test_a_tool_whose_packages_stay_hidden_does_not_run(self):
+        write(self.tree, {"a.ts": "const a = 1;\n"})
+        write(self.deps, {"node_modules/.env": "invented"})              # the fence never shows a folder with such a file
+        self.assertEqual(guards.autofix_worktree_edits(self.tree, ["a.ts"], source_root=self.deps, log=self.lines.append), [])
+        self.assertEqual(self.lines[0], "host autofix: eslint did not run: the fence did not start: it may not show the packages of "
+                         f"eslint in {self.deps.resolve()}/node_modules")
+
     def test_a_folder_outside_the_worktree_is_refused(self):
         with self.assertRaises(tool_fence.FenceError):
             self.run_tool("true", cwd=self.host)
