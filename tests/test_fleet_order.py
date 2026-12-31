@@ -8,7 +8,6 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -400,7 +399,7 @@ def test_a_chosen_task_pulls_up_what_it_waits_for_in_each_run(fleet) -> None:
     _put(fleet, (TPH, "TPH-B2"))
     assert _pass(base) == ["P1"]
     _pass(tph)
-    assert base._score_of("HOLDER") > tph._score_of("TPH-B2") > fp._PLACE > base._score_of("BIG")
+    assert base._score_of("HOLDER") > fp._PLACE > base._score_of("BIG") and tph._score_of("TPH-B2") == 0      # it is paused
     assert base.store.read("/plan/tasks/HOLDER/status") == "running"
     rows = {r["task"]: r for r in pc.fleet_rank_rows(fleet.home / "runs", entries=fp.Reader(fleet.home).entries())}
     assert (rows["P1"]["priority"], rows["P1"]["needed_by"]) == ("needed by TPH-B2", f"{TPH}:TPH-B2")
@@ -564,62 +563,121 @@ def test_the_rank_names_the_slot_line_a_holder_and_an_unreadable_run(fleet) -> N
     assert "r-bad" in pc.format_fleet_rank(rows)
 
 
-# ---- (5) the restart gap
+# ---- with the lease of a short retry wait (session-kill)
 
-def _release(sup, tid, ago=0.0):
-    at = datetime.fromtimestamp(time.time() - ago, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-    with sup.tracking._tx() as db:
-        db.execute("UPDATE leases SET released_at=? WHERE task_id=?", (at, tid))
+def test_c01_b3b_keeps_its_file_when_its_session_is_killed(fleet) -> None:
+    """2026-12-31, 13:37: the session of C01-B3b ended, and W05-B7c took its files in the retry wait of 60 seconds."""
+    wave8 = fleet("r-wave8", [_task("W05-B7c", owns=[FILE]), *_chain("W05-B7c", 1)])
+    wave9 = fleet("r-wave9", [_task("C01-B3b", ["FIRST"], owns=[FILE]), *_chain("C01-B3b", 17), _task("FIRST")])
+    wave8._peer_monitor.ttl_s = 15.0
+    wave8._peer_monitor.snapshot()                     # this copy is old in the next passes: it shows no lease
+    wave9._task_update("FIRST", status="merged")
+    _hold(wave9, "C01-B3b")
+    wave9._defer_infra_fault("C01-B3b", None, "implement", "closed window", "exit -9, sighup")
+    assert _pass(wave9) == [] and wave9.store.read("/plan/tasks/C01-B3b/status") == "ready"
+    assert _pass(wave8) == ["W05-B7c"] and not wave8._take_lease("W05-B7c", wave8.run_dir)
+    wave8._peer_monitor.ttl_s = 0.0
+    assert _pass(wave8) == [] and _reason(wave8, "W05-B7c") == f"r-wave9:C01-B3b holds {FILE}"
+    wave9._task_update("C01-B3b", infra_retry_at=time.time() - 1)       # the retry is due
+    assert _pass(wave8) == [] and _pass(wave9) == ["C01-B3b"]
+    wave9._task_update("C01-B3b", infra_retry_at=time.time() - 60)      # it did not start in time: the rank decides
+    assert _pass(wave8) == [] and _reason(wave8, "W05-B7c").startswith(f"yields {FILE} to r-wave9:C01-B3b")
 
 
-def test_a_task_that_waits_for_its_retry_keeps_its_file_for_a_short_time(fleet) -> None:
-    """2026-12-31, 13:37: the session of C01-B3b ended, and W05-B7c took its files 3 seconds later."""
+@pytest.mark.parametrize("who", [None, "user", "needs-input", "run_pause", "founder", "a-new-value", 5])
+def test_a_paused_task_holds_no_file_and_no_place_whoever_paused_it(fleet, who) -> None:
     low, high = _low_and_high(fleet)
+    _put(fleet, ("r-high", "HIGH"))
     _hold(high, "HIGH")
-    high._task_update("HIGH", status="ready", infra_retry_at=time.time() + 60)
-    _release(high, "HIGH", 3)
-    assert _pass(low) == [] and _reason(low, "LOW").startswith(f"yields {FILE} to r-high:HIGH")
-    _release(high, "HIGH", pc.RESTART_GAP_S + 1)
+    assert _pass(low) == [] and _pass(high) == [] and high._score_of("HIGH") > fp._PLACE
+    high._task_update("HIGH", status="paused", paused_by=who, hold="needs input: KEY", resume_after="implement",
+                      needs_env=["FO_TEST_NO_SUCH_KEY"])
     assert _pass(low) == ["LOW"]
-    _release(high, "HIGH", 3)
-    for values in ({"infra_retry_at": time.time() + 900}, {"infra_retry_at": None, "status": "paused", "paused_by": "user"},
-                   {"status": "waiting-model", "waiting_reason": "no model"}, {"status": "ready", "deps": ["HIGH-d1"]}):
-        high._task_update("HIGH", **values)
-        assert _pass(low) == ["LOW"], values
+    _pass(high)
+    assert high._score_of("HIGH") == 0
 
 
-def test_a_higher_task_does_not_wait_for_a_restart(fleet) -> None:
-    low, high = _low_and_high(fleet)
-    _hold(low, "LOW")
-    low._task_update("LOW", status="ready", infra_retry_at=time.time() + 60)
-    _release(low, "LOW", 3)
-    assert _pass(high) == ["HIGH"]
+# ---- review of 2026-12-31
+
+def test_a_merge_that_runs_now_only_needs_its_merge() -> None:
+    assert all(waves.merge_ready({"status": s}, {"rigor": "vibe"}) for s in ("merging", "queued"))
+    assert not waves.merge_ready({"status": "ready"}, {"rigor": "vibe"})
 
 
-@pytest.mark.parametrize("how", ["standdown", "stopped", "killed"])
-def test_a_run_that_restarts_keeps_its_files_and_a_dead_run_does_not(fleet, monkeypatch, how) -> None:
-    low, high = _low_and_high(fleet)
-    _hold(high, "HIGH")
-    if how != "killed":
-        _release(high, "HIGH", 1)
-        high._task_update("HIGH", status="paused")
-        high.store.commit("test", Changes().set("run", "stopping", {"mode": "standdown"}), {})
-    if how != "standdown":
-        monkeypatch.setattr(pc, "_run_is_live", lambda run_dir: run_dir.name != "r-high")
-    assert _pass(low) == [] and _reason(low, "LOW").startswith("yields ")
-    with monkeypatch.context() as patch:
-        patch.setattr(pc, "RESTART_GAP_S", 0.0)
-        if how != "standdown":
-            assert _pass(low) == ["LOW"]
-    for values in ({"paused_by": "user"}, {"paused_by": None, "hold": "needs an env name"}):
-        high._task_update("HIGH", status="paused", **values)
-        assert _pass(low) == ["LOW"]
-    high._task_update("HIGH", status="paused", hold=None)
-    assert _pass(low) == []
-    high.store.commit("test", Changes().set("run", "operator_pause", {"paused": True}), {})
-    assert _pass(low) == ["LOW"]
+def test_a_path_that_a_running_task_waits_for_gives_its_holder_the_rank(fleet) -> None:
+    sup = fleet("r-own", [_task("HOLDER", owns=[FILE]), _task("BIG"), *_chain("BIG", 5)])
+    _hold(sup, "HOLDER"), _hold(sup, "BIG")
+    sup._lease_waits = {"BIG": {FILE: "HOLDER"}}       # BIG does not own the file yet
+    _pass(sup)
+    assert sup._score_of("HOLDER") == 5
 
 
-def test_the_time_of_the_gap_runs_from_the_end_of_the_lease() -> None:
-    view = pc.RunView("r", {"T": {"status": "ready"}}, freed={"T": 1000.0})
-    assert pc.keeps_files(view, "T", 1000.0 + pc.RESTART_GAP_S - 1) and not pc.keeps_files(view, "T", 1000.0 + pc.RESTART_GAP_S)
+def test_a_chosen_task_pulls_nothing_through_a_merged_or_skipped_task() -> None:
+    views = [_view("r", TOP={}, DONE={"status": "merged", "deps": ["TOP"]}, OUT={"status": "skipped", "deps": ["TOP"]},
+                   CHOSEN={"deps": ["DONE", "OUT"]})]
+    marks = pc.work_order(views, (), (), [fp.Entry("r", "CHOSEN", "d", "f", "x")])[2]
+    assert set(marks) == {("r", "CHOSEN")}
+
+
+def test_the_title_of_a_run_works_in_both_commands(fleet) -> None:
+    sup = fleet("r-20261231", [_task("A"), _task("B")])
+    sup.store.commit("test", Changes().set("run", "name", "wave-nine"), {})
+    targets = lambda: [e.target for e in fp.Reader(fleet.home).entries()]
+    assert cli.main(["fleet", "prioritize", "wave-nine", "wave-nine:A", "--reason", "x"]) == 0
+    assert targets() == ["r-20261231", "r-20261231:A"]
+    assert cli.main(["fleet", "unprioritize", "wave-nine:A"]) == 0 and targets() == ["r-20261231"]
+    assert cli.main(["fleet", "unprioritize", "wave-nine"]) == 0 and targets() == []
+
+
+def test_a_secret_in_the_reason_is_not_stored_and_not_printed(fleet, capsys) -> None:
+    fleet("r-own", [_task("A"), _task("B")])
+    secret = "sk-" + "invented" * 3
+    record = fleet.home / fp.RECORD
+    old = os.umask(0)
+    try:
+        assert cli.main(["fleet", "prioritize", "A", "--reason", f"fix with {secret}", "--by", secret]) == 0
+    finally:
+        os.umask(old)
+    assert secret not in record.read_text() and record.stat().st_mode & 0o777 == 0o600
+    record.write_text(record.read_text().replace("fix with sk-<redacted>", f"by hand {secret}"))
+    for argv in (["rank"], ["rank", "--json"], ["prioritize", "B", "--reason", "y"], ["unprioritize", "B", "--json"]):
+        assert cli.main(["fleet", *argv]) == 0
+    out, err = capsys.readouterr()
+    assert "by hand sk-<redacted>" in out and secret not in out + err and secret not in record.read_text()
+
+
+def test_the_rank_says_that_a_dead_run_does_not_run(fleet) -> None:
+    fleet("r-live", [_task("A")])
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        dead = fleet("r-dead", [_task("T"), *_chain("T", 1)], pid=child.pid)
+        dead._task_update("T", status="running")
+        rows = lambda: {(r["run"], r["task"]): (r["state"], r["why"]) for r in pc.fleet_rank_rows(fleet.home / "runs")}
+        assert rows()[("r-dead", "T")] == ("running", "")
+        child.kill()
+        for _ in range(200):
+            if not pc._pid_schedules(dead.run_dir):
+                break
+            time.sleep(0.02)
+        why = "no process of this run works; 2 open tasks wait for its start"
+        assert rows()[("r-dead", "T")] == ("not running", why)         # a zombie
+        child.wait(5)
+        assert rows() == {("r-live", "A"): ("ready", "it can start now"), ("r-dead", ""): ("not running", why)}
+        os.utime(dead.run_dir / "run.db", (1e9, 1e9))
+        assert set(rows()) == {("r-live", "A")}
+    finally:
+        child.kill()
+        child.wait(5)
+
+
+def test_the_slots_belong_to_the_jbi_home(fleet, monkeypatch, capsys) -> None:
+    sup = fleet("r-own", [_task("A")])
+    _hold(sup, "A")
+    monkeypatch.delenv("JBI_MODEL_SLOTS_DIR")
+    monkeypatch.setenv("JBI_HOME", str(fleet.home))
+    pool = model_slots.ModelSlotPool(caps_override={"qwen": 1})
+    held = _ask(pool, "OTHER", "r-x")
+    assert _ask(pool, "A", "r-own") is None and list((fleet.home / "model-slots").glob("waiting/*/*.json"))
+    assert cli.main(["fleet", "rank", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["why"] == "waits for a slot of qwen"
+    held.release()
