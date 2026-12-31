@@ -303,6 +303,15 @@ def effective(task: dict, config: dict) -> tuple[str, str]:
     return rigor_name, override.get("profile") or config["profile"]
 
 
+REWRITE_MODEL = "claude-sonnet-5-6"      # it reads the verdict of a finished text with no valid header
+
+
+def rewrite_model(provider: str, model: str | None) -> str | None:
+    """The small receipt model of a session on the `claude` CLI with Opus or Sonnet, else None."""
+    on_cli = str(provider or "").lower() == "claude"
+    return REWRITE_MODEL if on_cli and str(model or "").startswith(("claude-opus-", "claude-sonnet-")) else None
+
+
 def effort_for(role: str, task: dict | None = None, attempts: int = 0, model: str | None = None) -> str:
     """Return the reasoning effort for `role`, a stage role or a stage name such as `review-cascade`.
 

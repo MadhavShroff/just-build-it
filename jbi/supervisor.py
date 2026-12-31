@@ -3080,6 +3080,8 @@ class Supervisor:
                 "usage_path": str(base / "usage.json")}
         if provider:
             spec["provider"] = provider
+        if small := rigor.rewrite_model(provider, model):
+            spec["rewrite_model"] = small
         task_reads = [str(p).strip() for p in (task.get("reads") or ()) if isinstance(p, str) and str(p).strip()]
         if task_reads:
             spec["reads"] = task_reads
