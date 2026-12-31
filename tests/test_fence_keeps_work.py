@@ -67,6 +67,25 @@ class Fence(Trees):
             self.assertEqual(self.guard.reconcile()[1], [])
         self.assertEqual((self.tree / "a.txt").read_text(), "base\n")
 
+    def test_a_name_is_no_pattern_and_the_bytes_stay(self):
+        with open(self.repo / ".git/config", "a") as config:
+            config.write("[core]\n\tautocrlf = input\n")
+        write(self.tree, {"b?txt": "q\n", ":(top)x": "t\n", ":!z": "z\n", "src/mine.ts": "mine\n", ".env": "TOKEN\n"})
+        (self.tree / "crlf.txt").write_bytes(b"x\r\ny\r\n")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.guard.reconcile()[1], [])
+        (ref,) = self.refs()
+        self.assertEqual(sorted(wt.git(self.repo, "ls-tree", "-r", "--name-only", ref).splitlines()), [":!z", ":(top)x", "b?txt", "crlf.txt"])
+        self.assertEqual(wt.git(self.repo, "cat-file", "-s", f"{ref}:crlf.txt"), "6")
+
+    def test_an_empty_ignored_folder_needs_no_copy(self):
+        write(self.tree, {".git-info": "x\n"})
+        self.guard = H.BashGuard(self.tree, ("src", ".gitignore"))
+        write(self.tree, {".gitignore": "ign/\nvoid/\n"})
+        (self.tree / "void/deep").mkdir(parents=True)
+        self.assertEqual(self.guard.reconcile()[1], [])
+        self.assertFalse((self.tree / "void").exists())
+
     def test_a_failed_save_keeps_the_files_and_the_next_command_tries_again(self):
         write(self.tree, {"a.txt": "edit\n", "new.txt": "new\n"})
         with mock.patch.object(wt, "_index_git", side_effect=wt.GitError("disk full")):
@@ -84,6 +103,8 @@ class Fence(Trees):
         self.assertEqual(reverted, [])
         self.assertIn("cannot be saved", errors[0])
         self.assertTrue((self.tree / "inner/a.txt").exists())
+        with self.assertRaises(wt.SaveError):       # as a submodule names it
+            wt.save_files(self.tree, ["inner"], "refs/jbi-saved/x", "s")
 
     def test_a_credential_file_gets_no_copy_and_one_line(self):
         names = [".env.local", "k/Server.PEM", "id.key", ".aws/config", "sub/.config/gh/hosts.yml"]
@@ -110,7 +131,7 @@ class Fence(Trees):
             for n in range(5):
                 write(self.tree, {"new.txt": f"{n}\n"})
                 self.assertEqual(self.guard.reconcile()[1], [])
-                if n:
+                if 0 < n < 4:
                     write(self.tree, {"new.txt": "1\n"})        # used again: it is the newest now
                     self.guard.reconcile()
         self.assertEqual(sorted(wt.git(self.repo, "show", f"{r}:new.txt") for r in self.refs()), ["1", "3", "4"])
@@ -177,15 +198,17 @@ class Sweep(Trees):
         self.assertEqual(self.show("/objects/ab/cd"), "blob")
 
     def test_a_file_a_link_and_an_empty_folder(self):
-        for kind in ("file", "link", "empty"):
+        for kind in ("file", "link", "folder link", "empty"):
             with self.subTest(kind):
                 run = self.run_dir()
                 (run / "set-aside").mkdir()
                 entry = run / "set-aside/t-1-123"
-                entry.write_text("gitdir: /x\n") if kind == "file" else entry.symlink_to("/none") if kind == "link" else entry.mkdir()
+                entry.write_text("gitdir: /x\n") if kind == "file" else entry.mkdir() if kind == "empty" else entry.symlink_to(
+                    "/none" if kind == "link" else self.repo)
                 self.assertEqual(self.gc(run)["set_aside_removed"], [str(entry)])
                 if kind != "empty":
-                    self.assertEqual(self.show(""), "gitdir: /x" if kind == "file" else "/none")
+                    self.assertEqual(self.show(""), {"file": "gitdir: /x", "link": "/none"}.get(kind, str(self.repo)))
+                self.assertTrue((self.repo / "a.txt").exists())
 
     def test_an_entry_that_cannot_be_saved_stays_with_an_error(self):
         for why in ("save fails", "credential", "unreadable", "inner"):

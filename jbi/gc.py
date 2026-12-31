@@ -89,10 +89,9 @@ def _save_aside(repo: Path, entry: Path) -> None:
     names = [path.relative_to(entry.parent).as_posix() for path in found]
     if secret := [name for name in names if is_credential(name)]:
         raise wt.SaveError(f"no copy of a credential file: {', '.join(secret)}")
-    if names:
-        wt.know_repository(repo)
-        wt.save_files(entry.parent, names, f"{wt.SAVED_REFS}/set-aside/{entry.name}", "set aside",
-                      own=(wt._REPOSITORIES[repo.resolve()],) * 2)
+    wt.know_repository(repo)
+    wt.save_files(entry.parent, names, f"{wt.SAVED_REFS}/set-aside/{entry.name}", "set aside",
+                  own=(wt._REPOSITORIES[repo.resolve()],) * 2)
 
 
 def run_gc(
