@@ -79,4 +79,29 @@ class HttpRequest(lite.Base):
         self.assertEqual(sent.payloads[0]["output_config"], {"effort": "xhigh"})
 
 
+class FollowupEffort(cli_t.CliStageHelpers):
+    def efforts(self, main: list[dict], **over) -> list[str]:
+        good = "BRIEF t1 | uncommitted | PASS"
+        fake = self.scripted_cli(main, [[cli_t.assistant("f1", good), cli_t.result_event(good)]])
+        _, path = self.cli_spec(role="review", receipt=str(self.receipts / "t1-review-1.txt"), **over)
+        proc = self.run_main(path, fake)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((self.receipts / "t1-review-1.txt").read_text().strip(), good)
+        return [c["argv"][c["argv"].index("--effort") + 1] for c in self.recorded()]
+
+    def test_the_header_nudge_of_an_xhigh_review_runs_at_medium(self) -> None:
+        bad = "Here is my receipt."
+        self.assertEqual(self.efforts([cli_t.assistant("m1", bad), cli_t.result_event(bad)], effort="xhigh"),
+                         ["xhigh", "medium"])
+
+    def test_the_wrap_up_after_max_turns_of_an_xhigh_review_runs_at_medium(self) -> None:
+        self.assertEqual(self.efforts([self.turn(f"m{i}") for i in range(1, 5)], effort="xhigh", max_turns=2),
+                         ["xhigh", "medium"])
+
+    def test_a_follow_up_never_raises_a_low_effort(self) -> None:
+        bad = "Here is my receipt."
+        self.assertEqual(self.efforts([cli_t.assistant("m1", bad), cli_t.result_event(bad)], effort="low"),
+                         ["low", "low"])
+
+
 del RunFixture

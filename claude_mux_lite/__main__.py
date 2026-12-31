@@ -108,6 +108,7 @@ LIMIT_WINDOW_LABELS = {"5-hour limit": "five_hour", "session limit": "five_hour"
 MCP_SERVER_NAME = "jbi"
 FOLLOWUP_MAX = 2
 FOLLOWUP_TIMEOUT_SEC = 300.0
+FOLLOWUP_EFFORT = "medium"         # a follow-up only writes the receipt of finished work
 TRANSCRIPT_MAX_BYTES = 200_000
 WRAP_UP_TEXT = (FINAL_ORDER + ": do not call any more tools. Emit your complete "
                 "BRIEF <task> | <sha-or-uncommitted> | PASS or FAIL receipt now based on the evidence gathered.")
@@ -460,8 +461,9 @@ def _followup(spec: dict, system_text: str, system_file: Path | None, prompt: st
     """One CLI call with no tools. It ends by FOLLOWUP_TIMEOUT_SEC or by `until`, the shared follow-up bound.
 
     Returns (result event, last assistant text, True when the prompt reached the CLI)."""
+    effort = "low" if spec.get("effort") == "low" else FOLLOWUP_EFFORT
     try:
-        stream = _CliStream(cli_argv(spec, None, system_text, system_file, tools=False),
+        stream = _CliStream(cli_argv({**spec, "effort": effort}, None, system_text, system_file, tools=False),
                             str(spec["workdir"]), prompt)
     except OSError:
         return None, "", False
