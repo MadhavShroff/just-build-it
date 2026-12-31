@@ -169,13 +169,21 @@ class Probe(NoFence):
 
     def test_a_discard_that_cannot_list_the_files_owes_all_of_them(self):
         self.begin()
-        write(self.tree, {"x.txt": "reviewer\n"})
+        write(self.tree, {"x.txt": "reviewer\n", "left.txt": "n\n"})
         with mock.patch.object(wt, "dirty_paths", side_effect=wt.GitError("no")), self.assertRaises(wt.SaveError) as caught:
             wt.discard_changes(self.tree)
         self.sup._owe_revert("a", caught.exception)
         self.assertEqual(self.sup._not_to_commit("a", ["x.txt"], ["x.txt"], []), ["x.txt"])
         self.sup._finish_reverts("a", self.tree)
         self.assertEqual((self.tree / "x.txt").read_text(), "one\n")
+        self.assertFalse((self.tree / "left.txt").exists())
+
+    def test_an_owed_name_that_looks_like_a_pattern_goes(self):
+        self.begin()
+        write(self.tree, {"x?txt": "stray\n"})
+        self.sup._task_update("a", reverts_owed=["x?txt"])
+        self.sup._finish_reverts("a", self.tree)
+        self.assertEqual(wt.dirty_paths(self.tree), [])
 
     def test_other_edits_stay_when_one_file_is_owed(self):
         self.begin()
@@ -202,23 +210,31 @@ class Probe(NoFence):
         self.begin()
         self.sup.control("a", "pause")
         self.sup._task_update("a", save_faults=supervisor.SAVE_PROBES)
+        self.sup._stage_position["a"] = ("high", "implement")
         self.sup._save_failed("a", wt.SaveError("no"))
-        self.assertEqual((self.doc()["status"], self.open_requests()), ("paused", {}))
+        self.assertEqual((self.doc()["status"], self.open_requests(), self.doc()["resume_after"]), ("paused", {}, "implement"))
 
     # F2
     def test_no_stop_or_pause_commits_an_owed_file(self):
         self.begin()
-        for how in ("run pause", "stand down"):
+        for how in ("model switch", "run pause", "stand down"):
             with self.subTest(how):
-                if how == "run pause":
+                if how == "model switch":
                     self.sup._task_lease("a", self.tree)
                 write(self.tree, {"x.txt": "bad hook\n"})
                 self.sup._task_update("a", status="running", reverts_owed=["x.txt"])
                 self.assertEqual(self.sup._not_to_commit("a", ["x.txt", "y"], ["x.txt", "y"], []), ["x.txt"])
                 if how == "stand down":
                     self.sup._stand_down_task("a")
-                else:
+                elif how == "run pause":
                     self.sup.pause_all(force=True)
+                else:
+                    ended = mock.Mock(task="a", done=lambda: True)
+                    with mock.patch.object(self.sup, "_live_sessions", return_value=[ended]), \
+                            mock.patch.object(self.sup, "_signal_single_session"), \
+                            mock.patch.object(self.sup, "_session_model_disallowed", return_value=True):
+                        self.sup.preempt_disallowed_sessions()
+                    self.assertEqual(self.doc()["status"], "ready")
                 refs = wt.git(self.repo, "for-each-ref", "--format=%(refname)", "refs/heads/jbi/a", "refs/heads/jbi-parked").split()
                 self.assertTrue(refs)
                 self.assertEqual({wt.git(self.repo, "show", f"{r}:x.txt") for r in refs}, {"one"})
@@ -301,6 +317,9 @@ class Probe(NoFence):
                            (["x.txt", "ro.txt"], ["x.txt"])):
             eng._task_override("task.override", {"task": "a", "owns": owns})
             self.assertEqual(self.doc()["reverts_owed"], left)
+        self.sup._task_update("a", reads=["lib.part.ts"], reverts_owed=["lib.part.ts"])
+        eng._task_override("task.override", {"task": "a", "owns": ["lib.ts"]})      # a companion file, but read-only
+        self.assertEqual(self.doc()["reverts_owed"], ["lib.part.ts"])
 
     # F3
     def test_the_park_keeps_the_stage(self):
