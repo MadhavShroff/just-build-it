@@ -5,6 +5,8 @@ import re
 from pathlib import Path
 from typing import Callable
 
+from .worktrees import inside
+
 BACKEND = "tangram-backend/nest-backend/src/"
 CENSUS = BACKEND + "bootstrap/startup-assertions.service.ts"
 _ROW_RE = re.compile(r"(\{ site: ')([^':]+):(\d+)(')")
@@ -33,7 +35,7 @@ def refresh(census: str, root: Path, before: Callable[[str], str]) -> str:
     moved: dict[tuple[str, int], int] = {}
     for rel, numbers in rows.items():
         path = root / BACKEND / rel
-        if not path.is_file():
+        if not path.is_file() or not inside(root, path):
             continue
         now = sites(path.read_text(encoding="utf-8"))
         if sorted(numbers) == [n for n, _ in now] or len(numbers) != len(now) or len(set(numbers)) != len(numbers):

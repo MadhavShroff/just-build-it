@@ -182,7 +182,7 @@ def quality_findings(spec: dict) -> list[str]:
             if p and wt.path_owned(p, spec["owns"])
             and not (reads and wt.is_read_only_path(p, spec["owns"], reads))
         ]
-        syntax = [error for p in owned if (error := guards.check_syntax(worktree / p))]
+        syntax = [error for p in owned if wt.inside(worktree, worktree / p) and (error := guards.check_syntax(worktree / p))]
         return [*syntax, *guards.check_code_quality(worktree, owned, base_ref=fork)]
     except (wt.GitError, OSError) as error:         # the host runs the same rules again after the session
         print(f"[jbi.lite] task={spec['task_id']} the receipt check did not run: {error}", flush=True)

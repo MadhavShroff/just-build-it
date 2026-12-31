@@ -45,6 +45,16 @@ def host_tool_env() -> dict[str, str]:
     return {**_host_env(), **{k: os.environ[k] for k in ("NODE_OPTIONS",) if k in os.environ}}
 
 
+def inside(worktree: Path, path: Path) -> bool:
+    """True when `path` stays in `worktree` after each link, also a link of a parent directory.
+
+    An agent can replace a folder with a link. The host then reads and writes no file outside the worktree."""
+    try:
+        return path.resolve().is_relative_to(worktree.resolve())
+    except (OSError, RuntimeError):
+        return False
+
+
 _RUNTIME_GIT: dict[Path, tuple[Path, Path]] = {}
 
 
@@ -828,7 +838,7 @@ def has_conflict_markers(worktree: Path, files: Iterable[str] | None = None) -> 
     found: list[str] = []
     for rel in candidates:
         target = root / rel
-        if not target.is_file() or target.is_symlink():
+        if not target.is_file() or target.is_symlink() or not inside(root, target):
             continue
         try:
             text = target.read_text(encoding="utf-8", errors="replace")
@@ -1621,7 +1631,7 @@ def resolve_additive_conflicts(
             unresolved.append(rel)
             continue
         target = wt_root / rel
-        if not target.is_file() or target.is_symlink():
+        if not target.is_file() or target.is_symlink() or not inside(wt_root, target):
             unresolved.append(rel)
             continue
         try:
@@ -1636,8 +1646,13 @@ def resolve_additive_conflicts(
             unresolved.append(rel)
             continue
 
+        def put(data: bytes) -> None:
+            if not inside(wt_root, target):
+                raise OSError(f"{rel} is outside the worktree")
+            target.write_bytes(data)
+
         try:
-            target.write_text(candidate, encoding="utf-8")
+            put(candidate.encode("utf-8"))
             syntax_err = guards.check_syntax(target)
             markers = has_conflict_markers(wt_root, [rel]) if (wt_root / ".git").exists() else (
                 [rel] if (
@@ -1647,7 +1662,7 @@ def resolve_additive_conflicts(
                 ) else []
             )
             if syntax_err or markers:
-                target.write_bytes(orig_bytes)
+                put(orig_bytes)
                 unresolved.append(rel)
                 continue
             if active_merge:
@@ -1659,13 +1674,13 @@ def resolve_additive_conflicts(
                         capture_output=True, text=True, stdin=subprocess.DEVNULL, env=_host_env(),
                     )
                 if add_proc.returncode != 0:
-                    target.write_bytes(orig_bytes)
+                    put(orig_bytes)
                     unresolved.append(rel)
                     continue
             resolved.append(rel)
         except OSError:
             try:
-                target.write_bytes(orig_bytes)
+                put(orig_bytes)
             except OSError:
                 pass
             unresolved.append(rel)
@@ -2399,7 +2414,7 @@ def prepare_worktree(worktree: Path, *, repo: Path | None = None, setup_commands
     if not commands:
         return notes
     marker = worktree / ".jbi" / ".prepared-key"
-    if cache_key and marker.is_file():
+    if cache_key and marker.is_file() and inside(worktree, marker):
         try:
             if marker.read_text(encoding="utf-8").strip() == cache_key:
                 notes.append(f"setup cache hit ({cache_key[:12]})")
@@ -2413,7 +2428,7 @@ def prepare_worktree(worktree: Path, *, repo: Path | None = None, setup_commands
             detail = (proc.stderr or proc.stdout).strip()[-400:]
             raise GitError(f"worktree setup command failed (rc={proc.returncode}): {cmd}: {detail}")
         notes.append(f"ran setup: {cmd}")
-    if cache_key:
+    if cache_key and inside(worktree, marker):
         try:
             marker.parent.mkdir(parents=True, exist_ok=True)
             marker.write_text(cache_key + "\n", encoding="utf-8")
