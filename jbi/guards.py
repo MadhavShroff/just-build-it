@@ -875,6 +875,20 @@ def _run_fixer(argv: list[str], wt_root: Path, pkg_dir: Path, rels: list[str], *
     return code in finished
 
 
+def _may_format(root: Path, rel: str, owns: list[str], reads: list[str]) -> str | None:
+    """The real place of `rel` in the worktree when the task may format it, else None. A folder can be a link, so
+    the given name and the real place must both pass each rule."""
+    real = Path(os.path.realpath(root / rel))
+    if not real.is_relative_to(root):
+        return None
+    place = real.relative_to(root).as_posix()
+    for name in (rel, place):
+        if (any(p in (".git", "node_modules", "dist") for p in name.split("/")) or is_protected(name)
+                or (owns and not wt.path_owned(name, owns)) or (reads and is_read_only_path(name, owns, reads))):
+            return None
+    return place
+
+
 def _put_back(wt_root: Path, texts: dict[str, bytes], allowed: Callable[[str], bool]) -> None:
     for rel, data in texts.items():
         target = wt_root / rel
@@ -912,21 +926,14 @@ def autofix_worktree_edits(
     reads_list = [p for p in reads if isinstance(p, str) and p.strip()]
 
     def allowed(rel: str) -> bool:
-        """True when the task may format `rel`. A folder can be a link, so the real place of the file must pass each rule too."""
-        real = Path(os.path.realpath(wt_root / rel))
-        if not real.is_relative_to(wt_root):
+        """True when the task may format `rel` as a whole file."""
+        place = _may_format(wt_root, rel, owns_list, reads_list)
+        if place is None:
             return False
-        for name in dict.fromkeys((rel, real.relative_to(wt_root).as_posix())):
-            if (any(p in (".git", "node_modules", "dist") for p in name.split("/")) or is_protected(name)
-                    or (owns_list and not wt.path_owned(name, owns_list))
-                    or (reads_list and is_read_only_path(name, owns_list, reads_list))):
-                return False
-            # Never whole-file reformat pre-existing tracked files in a git worktree:
-            # whole-file Prettier/ESLint wrapping bloats large legacy files past
-            # MAX_APPEND_TO_LARGE_FILE and breaks regex-pinned boot-chain source specs.
-            if is_git_wt and _git_head_line_count(wt_root, name, ref="HEAD") is not None:
-                return False
-        return True
+        # Never whole-file reformat pre-existing tracked files in a git worktree:
+        # whole-file Prettier/ESLint wrapping bloats large legacy files past
+        # MAX_APPEND_TO_LARGE_FILE and breaks regex-pinned boot-chain source specs.
+        return not (is_git_wt and any(_git_head_line_count(wt_root, n, ref="HEAD") is not None for n in (rel, place)))
 
     by_pkg: dict[Path, list[str]] = {}
     seen: set[str] = set()
@@ -1043,9 +1050,7 @@ def undo_reformatting(worktree: Path, base_ref: str, owns: Iterable[str] = (), *
         added, rel = line.split("\t")[0], line.split("\t")[-1]
         path = root / rel
         if (not added.isdigit() or int(added) <= 40 or path.suffix.lower() not in {".ts", ".tsx"}
-                or is_protected(rel) or path.is_symlink() or not path.is_file() or not _inside(root, path)
-                or (owns_list and not wt.path_owned(rel, owns_list))
-                or (reads_list and is_read_only_path(rel, owns_list, reads_list))):
+                or path.is_symlink() or not path.is_file() or _may_format(root, rel, owns_list, reads_list) is None):
             continue
         pkg = _enclosing_package_dir(root, path)
         prettier = _find_autofix_bin(root, pkg, "prettier", source_root=source_root)
@@ -1068,7 +1073,8 @@ def undo_reformatting(worktree: Path, base_ref: str, owns: Iterable[str] = (), *
                                     capture_output=True, text=True, check=False).stdout
         before = len(new.splitlines()) - len(old.splitlines())
         if (merged and merged != new and len(merged.splitlines()) - len(old.splitlines()) < before
-                and _format_text(prettier, pkg, path, merged, root, source_root, log) == new_fmt and _inside(root, path)):
+                and _format_text(prettier, pkg, path, merged, root, source_root, log) == new_fmt
+                and _may_format(root, rel, owns_list, reads_list) is not None):     # the formatter can move a folder
             path.write_text(merged, encoding="utf-8")
             done.append(rel)
     return done
