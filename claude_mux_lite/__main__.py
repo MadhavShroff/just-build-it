@@ -717,8 +717,9 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
                 final, text, delivered = _followup(spec, system_text, system_file, prompt, stop_sig, followup_until)
                 if inbox and delivered:
                     inbox.ack(more_ids)
-                if final is None:
-                    return ""
+                if final is None:                       # a timeout or a dead CLI: the finished work gets one retry
+                    instruction += f"\n\n{more}" if more else ""
+                    continue
                 result.usage = add_usage(result.usage, _cli_usage(final.get("usage")))
                 if final.get("is_error"):
                     return ""

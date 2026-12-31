@@ -2,12 +2,18 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
+import sys
+import textwrap
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
 import tests.test_claude_cli_transport as cli_t
 import tests.test_claude_mux_lite as lite
+from claude_mux_lite import __main__ as lite_main
 from jbi import briefs, rigor, worktrees as wt
 from tests.test_fast_parallel_gates import RunFixture, task
 
@@ -102,6 +108,50 @@ class FollowupEffort(cli_t.CliStageHelpers):
         bad = "Here is my receipt."
         self.assertEqual(self.efforts([cli_t.assistant("m1", bad), cli_t.result_event(bad)], effort="low"),
                          ["low", "low"])
+
+
+class FollowupTimeout(cli_t.CliStageHelpers):
+    """The main call answers with no header. The first `slow` follow-ups hang. The next one gives the receipt."""
+    BAD, GOOD = "The review is complete. No findings.", "BRIEF t1 | uncommitted | PASS"
+
+    def review(self, slow: int):
+        self.calls = self.tmp / "calls.jsonl"
+        fake = self.tmp / "hanging-followup"
+        fake.write_text(textwrap.dedent(f"""\
+            #!{sys.executable}
+            import json, sys, time
+            prompt, tools = sys.stdin.read(), "--mcp-config" in sys.argv
+            with open({str(self.calls)!r}, "a+") as fh:
+                fh.write(json.dumps({{"tools": tools, "prompt": prompt}}) + "\\n")
+                fh.seek(0)
+                count = len(fh.readlines())
+            if not tools and count - 1 <= {slow}:
+                time.sleep(60)
+            text = {self.BAD!r} if tools else {self.GOOD!r}
+            print(json.dumps({{"type": "result", "is_error": False, "result": text, "num_turns": 1}}), flush=True)
+            """))
+        fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+        spec, path = self.cli_spec(role="review", receipt=str(self.receipts / "t1-review-1.txt"))
+        inbox = mock.Mock()
+        inbox.take.side_effect = [("", []), ("Late instruction", [7]), ("", [])]
+        with mock.patch.object(lite_main, "FOLLOWUP_TIMEOUT_SEC", 2.0), \
+                mock.patch.dict(os.environ, {"JBI_CLAUDE_BIN": str(fake)}):
+            return lite_main.run_cli(spec, path, spec["brief"], tracking=self.tracking, timeout_sec=0.0,
+                                     max_turns=0, require_receipt=True, wrap_up=True, inbox=inbox)
+
+    def test_a_follow_up_that_times_out_gets_one_retry_with_the_same_message(self) -> None:
+        result = self.review(slow=1)
+        self.assertEqual((result.exit_code, result.final_text), (0, self.GOOD))
+        self.assertEqual((self.receipts / "t1-review-1.txt").read_text().strip(), self.GOOD)
+        calls = self.recorded()
+        self.assertEqual([c["tools"] for c in calls], [True, False, False])
+        self.assertEqual([c["prompt"].count("Late instruction") for c in calls], [0, 1, 1])
+
+    def test_two_timeouts_end_the_follow_ups_and_keep_the_review_text(self) -> None:
+        result = self.review(slow=9)
+        self.assertEqual(len(self.recorded()), 3)
+        self.assertEqual(result.final_text, self.BAD)
+        self.assertFalse((self.receipts / "t1-review-1.txt").exists())
 
 
 del RunFixture
