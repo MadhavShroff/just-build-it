@@ -249,11 +249,8 @@ def _infra_fault(role: str, detail: str, gates: dict[str, tuple[bool, str]] | No
     text = str(detail or "")
     if role in ("merge", "acceptance") and text.startswith(HOST_CHECK_FAULT):
         return "host check did not run"
-<<<<<<< HEAD
-=======
     if role == "implement" and text.lstrip().startswith(REVIEW_NOT_DONE):
         return None                         # the implementer wrote it: only the host gives this state, to a review
->>>>>>> 7e85cda
     if role == "merge":
         void = re.search(r"^CI void|^verdict VOID", text, re.M)     # CI itself says that its result does not count
         if not void and re.search(r"^\s*FAIL\s+\S|^verdict RED", text, re.M):
