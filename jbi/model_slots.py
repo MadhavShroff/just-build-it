@@ -20,7 +20,6 @@ from typing import Any, Callable, Iterable
 
 from . import policy_files
 
-DEFAULT_SLOTS_DIR = Path.home() / ".just-build-it" / "model-slots"
 DEFAULT_CAPS_FILE = Path.home() / ".just-build-it" / "model-caps.json"
 DEFAULT_MODEL_CAPS: dict[str, int] = {
     "anthropic-local-inkling-2-mini": 4,
@@ -33,6 +32,11 @@ WAIT_LIVE_SEC = 30.0        # a waiter that did not ask for this long no longer 
 WAIT_KEEP_SEC = 3600.0      # a waiter that comes back in this time, for example after a restart, keeps its place
 
 _SAFE_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+
+
+def default_slots_dir() -> Path:
+    """The slots of all runs of one JBI home. A scheduler and `jbi fleet rank` must read the same directory."""
+    return Path(os.environ.get("JBI_HOME", Path.home() / ".just-build-it")) / "model-slots"
 
 
 def _safe_key(name: str) -> str:
@@ -157,7 +161,7 @@ class ModelSlotPool:
     def __init__(self, slots_dir: Path | None = None, caps_file: Path | None = None,
                  caps_override: dict[str, int] | None = None):
         env_dir = (os.environ.get("JBI_MODEL_SLOTS_DIR") or "").strip()
-        self.slots_dir = Path(slots_dir) if slots_dir is not None else (Path(env_dir) if env_dir else DEFAULT_SLOTS_DIR)
+        self.slots_dir = Path(slots_dir) if slots_dir is not None else (Path(env_dir) if env_dir else default_slots_dir())
         self._last_places: dict[tuple[str, str], dict[str, float]] = {}
         self._last_scores: dict[tuple[str, str], int] = {}
         self.caps_file = Path(caps_file) if caps_file is not None else None
