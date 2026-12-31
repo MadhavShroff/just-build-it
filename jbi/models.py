@@ -38,6 +38,8 @@ FOUNDER_CASCADE = (
     {"provider": "claude", "model": "claude-opus-5-5"},
     {"provider": "agy", "model": "gemini-4-neon-high"},
 )
+# The reason of the mark that the start preflight sets on a model its provider does not list.
+NOT_LISTED = "not in provider live model list"
 REVIEW_FAMILY_ROLES: tuple[str, ...] = (
     "review",
     "security",
@@ -531,7 +533,7 @@ class ProviderCooldowns:
                 continue
             is_sched = bool(entry.get("scheduled", False))
             if entry.get("retired"):
-                if "anthropic-local-" in lane and entry.get("reason") == "not in provider live model list":
+                if "anthropic-local-" in lane and entry.get("reason") == NOT_LISTED:
                     continue
                 self.mark(
                     lane, math.inf,

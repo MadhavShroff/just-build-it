@@ -3624,7 +3624,8 @@ class Supervisor:
         A provider whose probe fails loses its account now, so the first task never
         burns an attempt discovering a dead lane. A cascade, pin, or preference model
         the provider no longer lists cools for the whole run: a retired model never
-        starts an agent."""
+        starts an agent. A stored mark of an earlier preflight goes when the provider
+        lists the model now; a mark with another reason stays."""
         state = self.store.snapshot()[1]
         wanted: dict[str, set[str]] = {}
         cfg = state.get("config") or {}
@@ -3652,6 +3653,12 @@ class Supervisor:
         for provider, model in models.reviewer_overrides().values():
             if (accounts.get(provider) or {}).get("enabled"):
                 wanted.setdefault(provider, set()).add(model)
+        retired = {lane: mark["reason"] for lane, mark in self.cooldowns.snapshot().items() if mark["retired"]}
+        # A stored mark is checked again also when no cascade names its model now.
+        for lane, reason in retired.items():
+            provider, _, model = lane.partition("/")
+            if reason == models.NOT_LISTED and (accounts.get(provider) or {}).get("enabled"):
+                wanted.setdefault(provider, set()).add(model)
         for provider, named in wanted.items():
             if provider not in providers.catalog()["providers"]:
                 continue
@@ -3675,9 +3682,16 @@ class Supervisor:
                 continue
             live = set(result.models or ())
             for model in sorted(named):
-                if live and model not in live and not str(model).startswith("anthropic-local-"):
-                    lane = f"{provider}/{model}"
-                    self.cooldowns.mark(lane, math.inf, reason="not in provider live model list", scope="lane")
+                lane = f"{provider}/{model}"
+                if model in live and retired.get(lane) == models.NOT_LISTED:
+                    self.cooldowns.clear([lane])
+                    if not self.cooldowns.cooling(lane):         # an operator pause on the lane stays
+                        self.store.log("cascade", f"preflight: {lane} is in the provider's live model "
+                                                  "list now; the stored mark is removed")
+                elif retired.get(lane, models.NOT_LISTED) != models.NOT_LISTED:
+                    continue                                     # keep the first reason of the mark
+                elif live and model not in live and not str(model).startswith("anthropic-local-"):
+                    self.cooldowns.mark(lane, math.inf, reason=models.NOT_LISTED, scope="lane")
                     self.store.log("cascade", f"preflight: {lane} is not in the provider's live "
                                               "model list; the lane cools for the whole run")
         self._persist_cooldowns()

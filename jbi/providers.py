@@ -132,7 +132,9 @@ def _run(argv: list[str], stdin: str | None = None, timeout: int = PROBE_TIMEOUT
 
 
 def _catalog_models(name: str) -> list[str]:
-    return list(dict.fromkeys(catalog()["providers"][name]["models"].values()))
+    """The tier models of `name`, then its `known` models, which no tier selects."""
+    entry = catalog()["providers"][name]
+    return list(dict.fromkeys([*entry["models"].values(), *(entry.get("known") or ())]))
 
 
 def _probe_claude(_: str) -> ProbeResult:
