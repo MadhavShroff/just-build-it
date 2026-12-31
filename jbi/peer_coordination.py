@@ -135,6 +135,13 @@ def keeps_files_until(task: dict) -> float:
     return at + RETRY_START_S if at and task.get("status") == "ready" and at == task.get("infra_retry_at") else 0.0
 
 
+def claim_holds(until: float) -> bool:
+    """True while a claim of `keeps_files_until` counts. The owner and each peer ask this.
+
+    A retry time farther away than any short wait comes from a clock that stepped back: it is no claim."""
+    return 0 < until - time.time() <= SHORT_RETRY_S + 2 * RETRY_START_S
+
+
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -417,7 +424,7 @@ class PeerFleetMonitor:
             if _run_is_live(resolved):
                 views.append(replace(view, can_start=view.can_start and _pid_schedules(resolved)))
                 for tid, owns in _read_active_leases_ro(resolved / "fleet.db"):
-                    if owns and time.time() < peer_idle.get(tid, float("inf")):
+                    if owns and (tid not in peer_idle or claim_holds(peer_idle[tid])):
                         leases.append(PeerLease(run_name=resolved.name, task_id=tid, owns=tuple(owns),
                                                 awaiting_review=tid in peer_awaiting))
                 waiters.extend(peer_waiters)

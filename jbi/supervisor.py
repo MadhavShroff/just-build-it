@@ -266,6 +266,11 @@ def _infra_fault(role: str, detail: str, gates: dict[str, tuple[bool, str]] | No
     return "provider error or no receipt" if role == "implement" else "review outage"
 
 
+def _review_fault(detail: str) -> str:
+    """The fault of a method review or a diagnosis that gave no answer."""
+    return WINDOW_CLOSED if detail.startswith(WINDOW_CLOSED) else "review outage"
+
+
 def _diagnosis_details(lines: list[str], guidance: list[str]) -> list[str]:
     """The lines of a diagnosis that are no order to JBI: the exact edits, what to leave alone, what passed.
 
@@ -2677,7 +2682,7 @@ class Supervisor:
             self._task_update(tid, resume_after=resume_after)
             return None
         if not detail.strip() or _SESSION_FAULT_RE.search(detail):
-            self._defer_infra_fault(tid, resume_after, rigor.METHOD_REVIEW.name, "review outage", detail)
+            self._defer_infra_fault(tid, resume_after, rigor.METHOD_REVIEW.name, _review_fault(detail), detail)
             return None
         lines = [f"Method review: {line}" for line in detail.splitlines() if line.strip()][:20]
         findings = [*lines, *(task.get("findings") or [])][:100]
@@ -2744,7 +2749,7 @@ class Supervisor:
             self._task_update(tid, resume_after=None)       # "due" stays, so the next start asks again
             return
         if not detail.strip() or _SESSION_FAULT_RE.search(detail):
-            self._defer_infra_fault(tid, None, rigor.DIAGNOSIS.name, "review outage", detail)
+            self._defer_infra_fault(tid, None, rigor.DIAGNOSIS.name, _review_fault(detail), detail)
             return
         state.update(due=False, count=int(state.get("count") or 0) + 1, model=model)
         self._task_update(tid, diagnoses_total=int(task.get("diagnoses_total") or 0) + 1)
@@ -2863,8 +2868,10 @@ class Supervisor:
             # A short wait keeps the files (2026-12-31: W05-B7c took the file of C01-B3b in a wait of 60 s).
             keeps = (delay <= peer_coordination.SHORT_RETRY_S and stage != "merge"
                      and not wt.merge_in_progress(self.run_dir / "worktrees" / tid))
-            self._task_update(tid, status="ready", **values,
-                              retry_keeps_files=values["infra_retry_at"] if keeps else None)
+            with self._lock:                # a pause or a stop of the run sets its mark first, then ends each claim
+                keeps = keeps and not self._stopping and not self._operator_paused
+                self._task_update(tid, status="ready", **values,
+                                  retry_keeps_files=values["infra_retry_at"] if keeps else None)
         else:
             self._task_update(tid, **values)
             self._post_request(tid, f"r-{tid}-infra-{faults}", f"{tid}: {fault} {faults} times in a row at {stage}",
@@ -10116,10 +10123,12 @@ class Supervisor:
             if live_thread or live_session:
                 self._log_kept_lease(tid, str(status), "live session")
                 return False
-            if (time.time() < peer_coordination.keeps_files_until(task)
+            if (peer_coordination.claim_holds(peer_coordination.keeps_files_until(task))
                     and not self._stopping and not self._operator_paused):
                 self._log_kept_lease(tid, str(status), "a retry comes soon")
                 return False
+            if task.get("retry_keeps_files"):       # it ended, so it must not count again after a clock step
+                self.store.commit("task.status", Changes().set("plan", "tasks", tid, "retry_keeps_files", None), {"task": tid})
             if tid in self._handovers:
                 self._log_kept_lease(tid, str(status), "active CI handover")
                 return False
@@ -10265,8 +10274,9 @@ class Supervisor:
             self._task_update(tid, **values)
 
     def _stop(self, mode: str) -> None:
-        for tid in self.store.read("/plan/tasks") or {}:
-            self._end_retry_claim(tid)              # a run that stops starts no retry
+        with self._lock:
+            for tid in self.store.read("/plan/tasks") or {}:
+                self._end_retry_claim(tid)          # a run that stops starts no retry
         if mode == "finish":
             for thread in list(self._running.values()):
                 thread.join()
