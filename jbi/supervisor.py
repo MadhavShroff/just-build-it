@@ -2043,7 +2043,16 @@ class Session:
         return self.finished or self.read().get("ended") is not None
 
 
+OPERATOR_FIELDS = ("owns", "reads", "services", "service_overrides", "goal", "done_criteria", "invariants",
+                   "spec_details", "acceptance")
+
+
+class TaskChanged(Exception):
+    """The operator changed the task after its brief was written and before its session started."""
+
+
 class Supervisor:
+    _briefed: dict[str, dict] = {}              # session id -> the operator fields that its brief holds
     _model_wait_from: dict[str, float] = {}     # task -> when this process first saw it wait for a model
 
     def __init__(self, store: Store, hooks: Hooks, run_dir: Path, repo: Path | None = None, *,
@@ -2146,6 +2155,7 @@ class Supervisor:
         self._folded_methodology: dict[str, bool] = {}
         self._shared_diff_cache: dict[tuple[str, str, str], str] = {}
         self._shared_diff_lock = threading.Lock()
+        self._briefed = {}
         self._conflict_resolver_attempts: dict[tuple[str, str], int] = {}
 
     _summarize_findings = staticmethod(_summarize_findings)
@@ -3127,16 +3137,22 @@ class Supervisor:
             spec["idle_timeout_sec"] = float(idle_timeout_sec)
         Path(f"{base}.spec.json").write_text(json.dumps(spec))
         argv = [sys.executable, "-m", "jbi.shim", f"{base}.spec.json"]
-        opened = self.tmux.open(self.window_name(task, provider), argv)
-        window = opened.name if opened else None
-        session = Session(sid, task, role, Path(spec["status"]), window,
-                          opened.wid if opened else None)
-        if window is None:
-            session.direct = subprocess.Popen(argv, cwd=self.run_dir, start_new_session=True,
-                                              env={**agents.runtime_env(), **agents.extra_env("simulator")},
-                                              stdin=subprocess.DEVNULL)
-        with self._lock:
-            self.sessions[sid] = session
+        session = Session(sid, task, role, Path(spec["status"]), None, None)
+        with self._lock:            # `task.override` and `task.amend` write under this lock
+            if self._briefed.pop(sid, None) not in (None, self._operator_fields(task)):
+                raise TaskChanged(sid)
+            self.sessions[sid] = session        # live from here: a later message waits for the agent in its inbox
+        try:
+            opened = self.tmux.open(self.window_name(task, provider), argv)
+            window = opened.name if opened else None
+            session.window, session.window_id = window, opened.wid if opened else None
+            if window is None:
+                session.direct = subprocess.Popen(argv, cwd=self.run_dir, start_new_session=True,
+                                                  env={**agents.runtime_env(), **agents.extra_env("simulator")},
+                                                  stdin=subprocess.DEVNULL)
+        except BaseException:
+            session.finished = True             # nothing started
+            raise
         self.store.commit("session.status", Changes().set("sessions", sid, {
             "task": task, "role": role, "provider": provider, "model": model,
             "window": window, "window_id": session.window_id,
@@ -4692,6 +4708,18 @@ class Supervisor:
 
     # ---- one task --------------------------------------------------------------------
 
+    def _operator_fields(self, tid: str) -> dict:
+        """The fields that `task.override`, `task.amend` and a change of ownership write, as they are now."""
+        doc = self.store.read(f"/plan/tasks/{tid}")
+        return {k: doc[k] for k in OPERATOR_FIELDS if k in doc} if isinstance(doc, dict) else {}
+
+    def _fresh(self, task: dict) -> dict:
+        """`task` with the present operator fields. The findings and the attempts of the thread stay.
+
+        A thread waits for services, a model or GATE after it read the record (2026-12-31: W04-B8 got a brief
+        without two files that it owned for two minutes)."""
+        return {**task, **self._operator_fields(task["id"])}
+
     def _task_update(self, tid: str, etype: str = "task.status", **values: object) -> None:
         changes = Changes()
         for key, value in values.items():
@@ -5135,6 +5163,9 @@ class Supervisor:
                         self._drop_reserved_slot(tid)
                         self._defer_infra_fault(tid, stage_name, stage.name, "service did not start", failed)
                         return
+                fresh = self._fresh(task)
+                if fresh != task:
+                    task, key = fresh, self._taskkey(tid, stage, base, findings)    # the old key names the old task
                 try:
                     ok, detail, model = self._run_stage(task, stage, level, worktree, findings)
                 finally:
@@ -5927,6 +5958,7 @@ class Supervisor:
                 gate_t0: float | None = None
                 while True:
                     try:
+                        names = self._task_services(self._fresh(task)) or names
                         # Acceptance tests the committed head, never the agent's live files: stop
                         # code-backed services (process / build_context) so they rebuild from
                         # commit:<head>, while reusing already-running image containers (mongo,
@@ -5981,15 +6013,19 @@ class Supervisor:
                             return False, f"exit 1\nservices did not start: {msg}"
                 lease.in_use = True
                 services_dir, extra = lease.sock_dir, lease.env()
-            acc_argv = acceptance_argv(task["acceptance"], worktree, services_dir=services_dir,
-                                       home_allow=(self.services_config.home_allow
-                                                   if self.services_config else None))
             from claude_mux_lite import heavy
-            with heavy.slot(task["acceptance"], stopped=lambda: bool(self._stopping)) as ready:
-                if not ready:
-                    return False, "exit 1\nthe run stopped before acceptance started"
-                result = run_command(acc_argv, cwd=worktree, env=agents.child_env(None, extra=extra),
-                                     timeout=acc_timeout, parent_pid=self.parent_pid, groups=self.groups)
+            result = None
+            while result is None:
+                command = self._fresh(task)["acceptance"]
+                acc_argv = acceptance_argv(command, worktree, services_dir=services_dir,
+                                           home_allow=(self.services_config.home_allow
+                                                       if self.services_config else None))
+                with heavy.slot(command, stopped=lambda: bool(self._stopping)) as ready:
+                    if not ready:
+                        return False, "exit 1\nthe run stopped before acceptance started"
+                    if self._fresh(task)["acceptance"] == command:      # else it changed during the wait
+                        result = run_command(acc_argv, cwd=worktree, env=agents.child_env(None, extra=extra),
+                                             timeout=acc_timeout, parent_pid=self.parent_pid, groups=self.groups)
             problems: list[str] = []
             if names and result.returncode != 0:
                 said = self.services.problem_lines(tid)
@@ -6766,12 +6802,21 @@ class Supervisor:
                 if prior_review_findings is not None
                 else {}
             )
-            for _ in range(1 + REVIEW_RERUNS):
-                ok, detail, model = self._agent_stage_with_choice(
-                    task, stage, worktree, findings, state=state, choice=choice,
-                    discard=discard, delta_from=delta_from,
-                    **extra_kw,
-                )
+            runs = 0
+            while runs <= REVIEW_RERUNS:
+                try:
+                    ok, detail, model = self._agent_stage_with_choice(
+                        task, stage, worktree, findings, state=state, choice=choice,
+                        discard=discard, delta_from=delta_from,
+                        **extra_kw,
+                    )
+                except TaskChanged as changed:
+                    did = self.active_dispatch.pop(str(changed), None)
+                    if did is not None:         # no model ran, so it does not count as a dispatch of the task
+                        self.tracking.finish_dispatch(did, verdict="interrupted")
+                    self.store.log("task", f"{tid}: the task changed before {stage.name} started; new brief", task=tid)
+                    continue
+                runs += 1
                 if not detail.startswith(REVIEW_NOT_DONE):
                     break
                 self.store.log("task", f"{tid}: {stage.name} {detail[:300]}; no attempt counted", task=tid)
@@ -6794,6 +6839,8 @@ class Supervisor:
                                  delta_from: str | None = None,
                                  prior_review_findings: list[str] | None = None) -> tuple[bool, str, str | None]:
         tid, attempt = task["id"], task.get("attempts", 0)
+        self._briefed[f"s-{tid}-{stage.name}-{attempt + 1}"] = fields = self._operator_fields(tid)
+        task = {**task, **fields}
         shared = briefs.discover_shared_helpers(worktree, task.get("owns")) if stage.role == "implement" else None
         limits = rigor.task_timeouts(task)
         ckpt_path = self.run_dir / "checkpoints" / f"{tid}.json"
