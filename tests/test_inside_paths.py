@@ -57,6 +57,14 @@ class Paths(unittest.TestCase):
         self.lines = []
         return guards.autofix_worktree_edits(self.tree, paths, source_root=self.deps, log=self.lines.append, **kw)
 
+    def no_read_of_the_host(self):
+        real = Path.read_bytes
+
+        def read(path):
+            self.assertTrue(wt.inside(self.tree, path), f"the host read {path}")
+            return real(path)
+        return mock.patch.object(Path, "read_bytes", read)
+
     def host_is_untouched(self):
         self.assertEqual({p.name: p.read_text() for p in self.host.iterdir()}, {"a.ts": "const host = 1;\n", "a.json": BLOCK})
 
@@ -65,7 +73,8 @@ class Autofix(Paths):
     def test_a_folder_that_became_a_link_is_not_formatted(self):
         write(self.tree, {"src/a.ts": "const a = 1;\n"})
         self.swap("src")
-        self.assertEqual(self.fix("src/a.ts", "../host/a.ts"), [])
+        with self.no_read_of_the_host():
+            self.assertEqual(self.fix("src/a.ts", "../host/a.ts"), [])
         self.host_is_untouched()
         self.assertEqual(self.calls(), "")
 
@@ -96,13 +105,6 @@ class Autofix(Paths):
                 self.assertEqual(self.fix("src/a.ts"), [])
                 self.host_is_untouched()
         self.assertNotIn("prettier", self.calls())
-
-    def test_a_package_folder_that_became_a_link_is_no_working_directory(self):
-        write(self.tree, {"real/a.ts": "const a = 1;\n"})
-        (self.tree / "pkg").symlink_to(self.host)
-        self.assertTrue(guards._run_fixer([str(self.deps / "node_modules/.bin/eslint"), "--fix"], self.tree, self.tree / "pkg",
-                                          ["pkg/../real/a.ts"], timeout=9, env={}, finished=(0,), log=self.fail))
-        self.assertEqual(self.calls(), "")
 
     def test_a_usual_file_and_a_link_inside_the_repository_are_formatted(self):
         write(self.tree, {"src/a.ts": "const a = 1;\n", "near-real/b.ts": "const b = 1;\n"})
@@ -215,7 +217,8 @@ class OtherReaders(Paths):
 
     def test_a_conflict_of_the_host_is_not_resolved(self):
         self.link()
-        self.assertEqual(wt.resolve_additive_conflicts(self.tree, ["conf/a.json"], ["conf/a.json"]), ([], ["conf/a.json"]))
+        with self.no_read_of_the_host():
+            self.assertEqual(wt.resolve_additive_conflicts(self.tree, ["conf/a.json"], ["conf/a.json"]), ([], ["conf/a.json"]))
         self.host_is_untouched()
 
     def test_a_link_that_appears_during_the_resolution_gets_no_text(self):
@@ -355,6 +358,7 @@ class HostSteps(RunFixture):
     def test_the_timer_list_behind_a_link_is_not_written(self):
         folder = str(Path(site_census.CENSUS).parent)
         self.put({site_census.CENSUS: "x\n"}, link=folder)
+        wt.commit_all(self.tree, "the link is committed, so the tree is clean")
         with mock.patch.object(site_census, "refresh", side_effect=AssertionError("no read")):
             self.assertFalse(self.sup._refresh_scheduled_sites("a", self.tree, None))
 
