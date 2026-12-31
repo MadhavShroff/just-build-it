@@ -78,6 +78,20 @@ class Fence(RunFixture):
         self.assertEqual((list(self.host.iterdir()), self.lines), ([], []))
         self.assertEqual((self.tree / "good/dist/a.js").read_text(), "built")
 
+    def test_a_dist_with_one_config_that_did_not_run_is_not_marked_as_built(self):
+        self.commit({".gitignore": "dist/\n", "pkg/src/a.ts": "a\n", "pkg/tsconfig.a.json": "{}", "pkg/tsconfig.b.json": "{}",
+                     "pkg/package.json": '{"scripts": {"build": "tsc -p tsconfig.a.json && tsc -p tsconfig.b.json"}}'})
+
+        def run(argv, tree, **kw):
+            if argv[-1].endswith("b.json"):
+                raise tool_fence.FenceError("no fence")
+            write(self.tree, {"pkg/dist/a.js": "built"})
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        with mock.patch.object(tool_fence, "run", run):
+            self.assertEqual(wt.refresh_linked_workspace_dists(self.tree, source_root=self.deps, only_packages=["pkg"], log=self.lines.append), [])
+        self.assertEqual(self.lines, ["pkg/dist is not built: tsc did not run: no fence"])
+        self.assertFalse((self.tree / "pkg/dist/.jbi-src-sig").exists())
+
     def test_the_reformat_check_runs_the_config_in_the_fence(self):
         old = "".join(f"let a{i} = {i}; let b{i} = {i};\nplain{i}();\n" for i in range(60))
         self.commit({"pkg/package.json": "{}", "pkg/old.ts": old, "pkg/config.py":
@@ -159,6 +173,9 @@ class Fence(RunFixture):
                     host = subprocess.run(["bash", "-c", command], cwd=self.tree, capture_output=True, text=text, stdin=subprocess.DEVNULL)
                     got = self.run_tool(command, text=text)
                     self.assertEqual((got.returncode, got.stdout, got.stderr), (host.returncode, host.stdout, host.stderr))
+        files = [sys.executable, "-c", "import os; print(sorted(os.listdir('/proc/self/fd')))"]
+        host = subprocess.run(files, cwd=self.tree, capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout
+        self.assertEqual(tool_fence.run(files, self.tree, cwd=self.tree, env=wt.host_tool_env(), timeout=20).stdout, host)
         self.assertEqual(self.run_tool("cat", stdin="given").stdout, "given")
         with self.assertRaises(subprocess.TimeoutExpired):
             self.run_tool("sleep 20", timeout=1)
@@ -210,6 +227,12 @@ class Fence(RunFixture):
         real = (self.tree / ".git").read_text()
         for name in ("box", "wt/worktrees/t"):
             (self.tree / ".git").write_text(f"gitdir: {home}/{name}\n")
+            self.assertEqual(self.run_tool(f"cat {home}/box/x {home}/wt/objects/x").stdout, "")
+        # A record that the agent made in its worktree, or one of a folder that is no repository, opens nothing too.
+        write(self.tree, {"own/gitdir": f"{self.tree}/.git\n", "own/commondir": f"{home}/wt\n"})
+        write(home, {"torn/gitdir": f"{self.tree}/.git\n", "torn/commondir": "../box\n"})
+        for folder in (self.tree / "own", home / "torn"):
+            (self.tree / ".git").write_text(f"gitdir: {folder}\n")
             self.assertEqual(self.run_tool(f"cat {home}/box/x {home}/wt/objects/x").stdout, "")
         (self.tree / ".git").write_text(real)
         self.assertNotEqual(self.run_tool("echo 'gitdir: /' > .git").returncode, 0)

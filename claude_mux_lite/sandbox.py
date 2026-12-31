@@ -387,16 +387,16 @@ def _registered_git_dirs(worktree: Path) -> list[Path]:
     (2026-12-31). The record that `git worktree add` writes in the repository must point back to this worktree."""
     entry = worktree / ".git"
     try:
-        text = entry.read_text(encoding="utf-8", errors="replace").strip() if entry.is_file() and not entry.is_symlink() else ""
+        text = entry.read_text(encoding="utf-8", errors="replace").strip() if entry.is_file() else ""
         if not text.startswith("gitdir:"):
             return []
         own = Path(os.path.realpath(worktree / text.split(":", 1)[1].strip()))
-        common = own.parent.parent
         back = os.path.realpath((own / "gitdir").read_text(encoding="utf-8").strip())
-        link = os.path.realpath(own / (own / "commondir").read_text(encoding="utf-8").strip())
+        common = Path(os.path.realpath(own / (own / "commondir").read_text(encoding="utf-8").strip()))
     except (OSError, ValueError):
         return []
-    if own.parent.name != "worktrees" or back != str(entry) or link != str(common) or not (common / "objects").is_dir():
+    # The agent can make a record of its own in the worktree, so a record there is no proof.
+    if own.is_relative_to(worktree) or back != str(entry) or not (common / "objects").is_dir():
         return []
     return [own, common]
 
