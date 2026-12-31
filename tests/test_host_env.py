@@ -47,7 +47,7 @@ class HostScripts(RunFixture):
         self.assertIn(WANT, notes)
 
     def test_the_census_repin_sees_no_variable_of_jbi(self):
-        out = self.tmp / "repin.txt"
+        out = self.tree / "repin.txt"
         ok, _ = self.checks({f"{BACKEND}/src/platform-direct/native/a.ts": "export const a = 1;\n",
                              f"{BACKEND}/scripts/census-repin/census-repin.cjs":
                                  f"console.log = (t) => require('fs').writeFileSync({str(out)!r}, t);\n" + SAY})

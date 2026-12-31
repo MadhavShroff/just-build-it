@@ -19,7 +19,7 @@ BLOCK = "[\n<<<<<<< ours\n  \"a\",\n=======\n  \"b\",\n>>>>>>> theirs\n]\n"
 FIXER = """#!/usr/bin/env python3
 import os, pathlib, sys, time
 name = pathlib.Path(sys.argv[0]).name
-top = pathlib.Path({top!r})
+top = pathlib.Path({tree!r})
 with open(top / "calls.txt", "a") as f: f.write(name + " " + " ".join(sys.argv[2:]) + "\\n")
 (top / (name + ".env")).write_text(repr((os.environ.get("ACME_API_KEY"), os.environ.get("NODE_OPTIONS"))))
 if sys.argv[1] == "--stdin-filepath":
@@ -43,7 +43,7 @@ class Paths(unittest.TestCase):
 
     def tools(self, **extra):
         for name in ("eslint", "prettier"):
-            write(self.deps, {f"node_modules/.bin/{name}": FIXER.format(top=str(self.top), extra=extra.get(name, ""))})
+            write(self.deps, {f"node_modules/.bin/{name}": FIXER.format(tree=str(self.tree), extra=extra.get(name, ""))})
             (self.deps / "node_modules/.bin" / name).chmod(0o755)
 
     def swap(self, folder, target=None):
@@ -51,7 +51,7 @@ class Paths(unittest.TestCase):
         (self.tree / folder).symlink_to(target or self.host)
 
     def calls(self):
-        return (self.top / "calls.txt").read_text() if (self.top / "calls.txt").exists() else ""
+        return (self.tree / "calls.txt").read_text() if (self.tree / "calls.txt").exists() else ""
 
     def fix(self, *paths, **kw):
         self.lines = []
@@ -116,8 +116,8 @@ class Autofix(Paths):
     def test_the_lint_gets_the_heap_and_no_variable_of_jbi(self):
         write(self.tree, {"a.ts": "const a = 1;\n"})
         self.fix("a.ts")
-        self.assertEqual((self.top / "eslint.env").read_text(), repr((None, HEAP)))
-        self.assertEqual((self.top / "prettier.env").read_text(), repr((None, None)))
+        self.assertEqual((self.tree / "eslint.env").read_text(), repr((None, HEAP)))
+        self.assertEqual((self.tree / "prettier.env").read_text(), repr((None, None)))
 
     def test_a_lint_that_does_not_finish_gives_one_line_and_keeps_the_text(self):
         for extra, want in (("time.sleep(30)", "eslint passed its limit of 1 s"), ("os.abort()", "eslint stopped with exit -6"),
@@ -146,7 +146,7 @@ class Autofix(Paths):
 
     def test_the_limit_of_the_lint_is_90_seconds(self):
         write(self.tree, {"a.ts": "const a = 1;\n"})
-        with mock.patch.object(guards.subprocess, "run", wraps=subprocess.run) as run:
+        with mock.patch.object(guards.tool_fence, "run", wraps=guards.tool_fence.run) as run:
             self.fix("a.ts")
         limits = {Path(c.args[0][0]).name: c.kwargs.get("timeout") for c in run.call_args_list}
         self.assertEqual((limits["eslint"], limits["prettier"]), (90, 30))
@@ -315,7 +315,8 @@ class HostSteps(RunFixture):
             (self.tree / link).symlink_to(self.host)
 
     def test_a_pin_script_behind_a_link_does_not_run(self):
-        ran = self.tmp / "ran.txt"
+        ran = self.tree / "node_modules/ran.txt"
+        ran.parent.mkdir()
         script = f"require('fs').appendFileSync({str(ran)!r}, 'x');\n".replace("require('fs')", "(await import('fs'))")
         self.put({"scripts/lib/ops/refresh-x-pin.mjs": script})
         self.sup._maybe_refresh_derived_pins("a", self.tree)

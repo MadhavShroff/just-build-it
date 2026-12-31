@@ -432,7 +432,7 @@ class F6HostNeverRunsWorktreeTsc(Base):
     def test_a_tsc_under_the_deps_source_root_still_rebuilds(self):
         repo, marker = self._planted()
         source = self.home_fixture("src")
-        good = self.tmp / "GOOD-TSC"
+        good = repo / "GOOD-TSC"
         (source / "node_modules" / ".bin").mkdir(parents=True)
         tsc = source / "node_modules" / ".bin" / "tsc"
         tsc.write_text(f"#!/bin/sh\nmkdir -p dist && echo x > dist/i.js && echo ok > {good}\n")
