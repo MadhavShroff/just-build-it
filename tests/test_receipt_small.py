@@ -35,18 +35,19 @@ class WithField:
 
 class SmallBase(WithField, cli_t.CliStageHelpers):
     def fake(self, small, *, report: str = REPORT, live: str = LIVE, live_sleep: float = 0.0) -> Path:
-        """`small` is the answer of the small call, or "HANG", "CRASH" or "ERROR"."""
+        """`small` is the answer of the small call, or "HANG", "DEAF" (it never reads stdin), "CRASH" or "ERROR"."""
         self.calls = self.tmp / "calls.jsonl"
         script = self.tmp / "fake-small"
         script.write_text(textwrap.dedent(f"""\
             #!{sys.executable}
             import json, sys, time
-            prompt, argv = sys.stdin.read(), sys.argv[1:]
+            argv, small = sys.argv[1:], {small!r}
             kind = "main" if "--mcp-config" in argv else "small" if "--system-prompt" in argv else "live"
+            deaf = kind == "small" and small == "DEAF"
+            prompt = "" if deaf else sys.stdin.read()
             with open({str(self.calls)!r}, "a") as fh:
                 fh.write(json.dumps({{"kind": kind, "argv": argv, "prompt": prompt}}) + "\\n")
-            small = {small!r}
-            if kind == "small" and small == "HANG":
+            if deaf or kind == "small" and small == "HANG":
                 time.sleep(60)
             if kind == "small" and small == "CRASH":
                 sys.exit("API Error: 429 rate limit, hit your weekly limit")
@@ -170,8 +171,41 @@ class TheFallback(SmallBase):
                 mock.patch.object(lite_main, "FOLLOWUP_TIMEOUT_SEC", 3.0):
             self.assert_live(self.run_it("HANG", timeout_sec=1.0, live_sleep=2.0))
 
+    def test_the_time_limit_holds_with_no_limit_of_the_run(self) -> None:
+        """Also for the largest prompt and a child that never reads it."""
+        for small in ("HANG", "DEAF"):
+            started = time.monotonic()
+            with mock.patch.object(lite_main, "REWRITE_TIMEOUT_SEC", 1.5):
+                self.assert_live(self.run_it(small, report=self.largest()))
+            self.assertLess(time.monotonic() - started, 15)
+            self.calls.unlink()
+
+    def largest(self, extra: int = 0) -> str:
+        """A report whose prompt has exactly the permitted size, and `extra` bytes more. é has 2 bytes."""
+        free = lite_main.REWRITE_PROMPT_MAX_BYTES + extra - len(lite_main.verdict_text("t1", "uncommitted", "").encode())
+        return "é" * (free // 2) + "x" * (free % 2)
+
+    def test_a_prompt_above_the_limit_starts_no_small_call(self) -> None:
+        self.assertGreater(lite_main.PIPE_BYTES, 1.3 * lite_main.REWRITE_PROMPT_MAX_BYTES)
+        self.run_it("PASS", report=self.largest())
+        self.assertEqual(self.kinds(), ["main", "small"])
+        self.calls.unlink()
+        result = self.run_it("PASS", report=self.largest(extra=1))
+        self.assertEqual((self.kinds(), result.final_text), (["main", "live"], LIVE))
+
+    def test_a_small_pipe_starts_no_small_call(self) -> None:
+        with mock.patch.object(lite_main.fcntl, "fcntl", return_value=8192):
+            result = self.run_it("PASS")
+        self.assertEqual((self.kinds(), result.final_text), (["main", "live"], LIVE))
+
     def test_a_stop_during_the_small_call_writes_no_receipt(self) -> None:
-        fake = self.fake("HANG")
+        for small in ("HANG", "DEAF"):
+            with self.subTest(small=small):
+                self.stop_during(small)
+                self.calls.unlink()
+
+    def stop_during(self, small: str) -> None:
+        fake = self.fake(small, report=self.largest())
         spec, path = self.cli_spec(receipt=str(self.receipts / "t1-implement-1.txt"))
         env = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.tmp), "JBI_CLAUDE_BIN": str(fake),
                "PYTHONPATH": str(Path(lite_main.__file__).resolve().parent.parent)}
