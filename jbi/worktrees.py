@@ -26,7 +26,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
-from claude_mux_lite.sandbox import GIT_RECORD, _registered_git_dirs, discover_git
+from claude_mux_lite.sandbox import GIT_RECORD, SandboxError, _registered_git_dirs, discover_git
 from . import open_files, tool_fence
 
 MAIN = "main"
@@ -756,7 +756,7 @@ def current_branch_or_none(repo: Path) -> str | None:
 
 
 SAVED_REFS = "refs/jbi-saved"
-SAVED_KEEP = 20
+SAVED_KEEP = 20                         # saves of interrupted merges come on top: the resolver takes them back
 INTERRUPTED_MERGE = "interrupted merge"
 
 
@@ -784,18 +784,31 @@ def saved_refs(path: Path) -> list[str]:
                f"{SAVED_REFS}/{Path(path).name}/", check=False).splitlines()
 
 
+class SaveError(GitError, SandboxError):
+    """JBI could not look at the work, or could not keep it. This is a fault of the host, and nothing may be deleted."""
+    paths: list[str] = []               # what the caller wanted to revert
+
+
 def save_work(path: Path, reason: str) -> str | None:
+    """`_save_work`, where each failure is a `SaveError`. None says that JBI looked and found nothing to save."""
+    try:
+        return _save_work(Path(path), reason)
+    except (GitError, OSError, subprocess.SubprocessError) as error:
+        raise SaveError(f"cannot save the work in {path}: {error}") from error
+
+
+def _save_work(path: Path, reason: str) -> str | None:
     """Keep the uncommitted work of a worktree as a commit under `refs/jbi-saved/<task>/`.
 
     Every step that resets, aborts or removes a worktree calls this first, so no caller can lose an
     edit by a wrong choice (2026-12-24: a restart of five waves deleted the work of five tasks).
     The commit has the edits and the untracked files; an open merge adds MERGE_HEAD as a second
     parent. The worktree and its index do not change. It raises when the work cannot be kept."""
-    path = Path(path)
-    if not os.path.lexists(path / ".git"):
-        return None
-    head_sha = git(path, "rev-parse", "-q", "--verify", "HEAD", check=False)
+    known = task_git(path) is not None or os.path.lexists(path / ".git")        # a pin works without the entry
+    head_sha = git(path, "rev-parse", "-q", "--verify", "HEAD", check=False) if known else ""
     if not head_sha:
+        if _holds_files(path):
+            raise GitError("no Git record or no HEAD, and the folder holds files")
         return None
     merge = git(path, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False)
     dirty = [p for p in dirty_paths(path) if not p.endswith(".yarn/install-state.gz")]
@@ -814,7 +827,8 @@ def save_work(path: Path, reason: str) -> str | None:
     ref = f"{SAVED_REFS}/{path.name}/{time.time_ns()}"
     git(path, "update-ref", ref, sha)
     for stale in refs[SAVED_KEEP - 1:]:
-        git(path, "update-ref", "-d", stale, check=False)
+        if not git(path, "log", "-1", "--format=%s", stale, check=False).startswith(INTERRUPTED_MERGE):
+            git(path, "update-ref", "-d", stale, check=False)
     return ref
 
 
@@ -1808,7 +1822,7 @@ def _work_is_saved(path: Path) -> bool:
     if task_git(path) is None or head(path, "HEAD") is None:
         return False
     ref = save_work(path, "removed worktree")
-    return ref is None or "160000 commit " not in git(path, "ls-tree", "-r", ref)
+    return ref is None or not any(row.startswith("160000 ") for row in git(path, "ls-tree", "-r", "-z", ref).split("\0"))
 
 
 def remove_worktree(repo: Path, path: Path) -> bool:
@@ -2392,7 +2406,9 @@ def preflight_worktree(
         _REPOSITORIES.pop(wt_root, None)
     know_repository(repo_root)
     own = task_git(wt_root)
-    if wt_root.is_dir() and (wt_root / ".git").exists() and (own is None or _names_record(wt_root, own[0])):
+    entry = wt_root / ".git"            # without a record, only a repository of its own is right: a link leads outside
+    alone = own is None and (repo_root in (None, wt_root) or (entry.is_dir() and not entry.is_symlink()))
+    if wt_root.is_dir() and entry.exists() and (alone or (own is not None and _names_record(wt_root, own[0]))):
         chk_dir = subprocess.run(
             ["git", *HOST_CONFIG, "-C", str(wt_root), "rev-parse", "--git-dir"],
             capture_output=True, text=True, stdin=subprocess.DEVNULL, env=task_env(wt_root),

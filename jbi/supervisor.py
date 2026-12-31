@@ -4300,6 +4300,9 @@ class Supervisor:
             runs_root = Path(os.environ.get("JBI_HOME", Path.home() / ".just-build-it")) / "runs"
             reclaimed = resume_mod.reclaim_start_orphans(self.repo, current_run_dir=self.run_dir,
                                                          runs_root=runs_root)
+            for kept in filter(lambda row: row.get("unsaved"), reclaimed.worktrees_kept):
+                self.store.log("run", f"JBI kept the folder {kept['path']} of a dead run: {kept['reason']}. It holds the branch "
+                               f"{kept['unsaved']}, so a task of that name cannot start. Copy its files, then delete the folder")
             if reclaimed.worktrees_removed or reclaimed.branches_removed:
                 self.store.log(
                     "run",
@@ -4982,6 +4985,10 @@ class Supervisor:
             self._run_task_body(tid)
             if hasattr(self, "_infra_retries"):
                 self._infra_retries.pop(tid, None)
+        except wt.SaveError as error:           # nothing was deleted: the same stage runs again later
+            before = self.store.read(f"/plan/tasks/{tid}/resume_after")
+            passed = self._stage_position.get(tid, (None, before))[1]
+            self._defer_infra_fault(tid, passed, passed or "start", "work could not be saved", str(error))
         except (tracking_mod.LeaseError, wt.GitError) as error:
             note = f"{type(error).__name__}: {error}"
             if not hasattr(self, "_infra_retries"):
@@ -5205,6 +5212,7 @@ class Supervisor:
                 return
             level, profile = rigor.effective(task, self.store.read("/config"))
             self._stage_position[tid] = (level, stage_name)
+            self._finish_reverts(tid, worktree)
             cur_attempts = int(task.get("attempts", 0) or 0)
             base_now = self._sync_base_branch(level)
             if last_synced_attempt == -1 and self._still_in_ci(tid, task, worktree, base_now):
@@ -5249,6 +5257,7 @@ class Supervisor:
                     task = self.store.read(f"/plan/tasks/{tid}") or task
             stage = rigor.next_stage(level, stage_name)
             self._stage_position[tid] = (level, stage_name)
+            self._finish_reverts(tid, worktree)         # the sync can owe one
             if stage is None and tid in self._handovers:
                 if self._merge(tid, level, worktree):
                     self._reclaim_worktree(tid, worktree)
@@ -8338,7 +8347,11 @@ class Supervisor:
     def _revert_uncommitted_paths(worktree: Path, paths: list[str]) -> None:
         """Best-effort revert of newly dirtied tracked/untracked files without touching unrelated edits."""
         wt_root = Path(worktree).resolve()
-        wt.save_work(wt_root, "reverted files")
+        try:
+            wt.save_work(wt_root, "reverted files")
+        except wt.SaveError as error:
+            error.paths = list(paths)
+            raise
         for rel in paths:
             tracked = wt.git(wt_root, "ls-files", "--error-unmatch", "--", rel, check=False)
             if tracked:
@@ -8350,6 +8363,17 @@ class Supervisor:
                         target.unlink(missing_ok=True)
                 except OSError:
                     pass
+
+    def _owe_revert(self, tid: str, error: wt.SaveError) -> None:
+        """Keep the paths of a revert whose save failed. `_finish_reverts` does it before the next stage."""
+        self.store.log("task", f"{tid}: the revert of {', '.join(error.paths)} waits: {error}"[:400], task=tid)
+        if (task := self.store.read(f"/plan/tasks/{tid}")) is not None:
+            self._task_update(tid, reverts_owed=sorted({*(task.get("reverts_owed") or []), *error.paths}))
+
+    def _finish_reverts(self, tid: str, worktree: Path) -> None:
+        if owed := self.store.read(f"/plan/tasks/{tid}/reverts_owed"):
+            self._revert_uncommitted_paths(worktree, owed)
+            self._task_update(tid, reverts_owed=None)
 
     def _widen_host_additive_owns(self, tid: str, paths: list[str]) -> None:
         """Best-effort widen `owns` (and lease) for host-refreshed additive pin/registry paths outside `reads`."""
@@ -8538,14 +8562,24 @@ class Supervisor:
         return lambda line: self.store.log("task", f"{tid}: {line}", task=tid)
 
     def _maybe_refresh_derived_pins(self, tid: str, worktree: Path, pinned: tuple | None = None) -> list[str]:
+        """`_refresh_derived_pins`. A failed save costs no session: the finished stage counts, and the revert waits."""
+        done: list[str] = []
+        try:
+            self._refresh_derived_pins(tid, worktree, pinned, done)
+        except wt.SaveError as error:
+            self._owe_revert(tid, error)
+        return done
+
+    def _refresh_derived_pins(self, tid: str, worktree: Path, pinned: tuple | None, refreshed_paths: list[str]) -> None:
         """Run repo deterministic pin scripts (`scripts/lib/ops/refresh-*-pin.mjs`) and sync `ci-tier2-paths`."""
         wt_root = Path(worktree)
         if not wt_root.is_dir() or not (wt_root / ".git").exists():
-            return []
-        refreshed_paths: list[str] = []
+            return
         try:
             if self._refresh_scheduled_sites(tid, wt_root, pinned):
                 refreshed_paths.append(site_census.CENSUS)
+        except wt.SaveError:
+            raise
         except (OSError, UnicodeDecodeError, wt.GitError) as error:
             self.store.log("git", f"{tid}: the scheduled site census was not refreshed: {error}"[:400], task=tid)
         ops_dir = wt_root / "scripts" / "lib" / "ops"
@@ -8613,9 +8647,10 @@ class Supervisor:
         try:
             tier2_synced = self._sync_ci_tier2_expected_indexes(tid, wt_root, pinned)
             refreshed_paths.extend(tier2_synced)
+        except wt.SaveError:
+            raise
         except Exception:
             pass
-        return refreshed_paths
 
     def _post_sync_refresh(
         self,
@@ -9247,8 +9282,9 @@ class Supervisor:
     def _run_host_pre_merge_checks(self, tid: str, worktree: Path, merge_base: str) -> tuple[bool, list[str]]:
         """The pre-merge checks. A fence that does not start blocks the merge as an infrastructure fault, not as a red."""
         try:
+            self._finish_reverts(tid, worktree)
             return self._fenced_pre_merge_checks(tid, worktree, merge_base)
-        except (tool_fence.FenceError, FileNotFoundError) as error:
+        except (tool_fence.FenceError, FileNotFoundError, wt.SaveError) as error:
             self.store.log("ci", f"{tid}: the pre-merge checks did not run: {error}", task=tid)
             return False, [f"{HOST_CHECK_FAULT}{error}"]
 
@@ -9349,7 +9385,11 @@ class Supervisor:
         ]
         dirty_pins, ro_blocked = _split_task_reads(self.store, tid, dirty_pins)
         if ro_blocked:
-            self._revert_uncommitted_paths(worktree, ro_blocked)
+            try:
+                self._revert_uncommitted_paths(worktree, ro_blocked)
+            except wt.SaveError as error:
+                self._owe_revert(tid, error)
+                raise
             self.store.log("ci", f"{tid}: reverted census pin refresh on read-only path(s) {', '.join(ro_blocked)}", task=tid)
         if dirty_pins:
             pinned = wt.task_git(worktree)

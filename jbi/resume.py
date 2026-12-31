@@ -795,13 +795,15 @@ def reclaim_start_orphans(repo: Path | None, *, current_run_dir: Path | None = N
                 shutil.rmtree(wt_path, ignore_errors=True)
                 wt.git(repo, "worktree", "prune", check=False)
             if wt_path.exists():
-                report.worktrees_kept.append({"path": str(wt_path), "reason": "worktree removal left files"})
+                report.worktrees_kept.append({"path": str(wt_path), "reason": "worktree removal left files"} if saved else {
+                    "path": str(wt_path), "reason": "its files cannot be saved", "unsaved": branch_short or "(none)"})
                 if branch_short:
                     live_branches.add(branch_short)
             else:
                 report.worktrees_removed.append(str(wt_path))
         except Exception as error:
-            report.worktrees_kept.append({"path": str(wt_path), "reason": f"{type(error).__name__}: {error}"})
+            report.worktrees_kept.append({"path": str(wt_path), "reason": f"{type(error).__name__}: {error}",
+                                          **({"unsaved": branch_short or "(none)"} if isinstance(error, wt.SaveError) else {})})
             if branch_short:
                 live_branches.add(branch_short)
 

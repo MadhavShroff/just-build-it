@@ -912,6 +912,16 @@ def _put_back(wt_root: Path, texts: dict[str, bytes], allowed: Callable[[str], b
             pass
 
 
+def _kept(root: Path, log: Callable[[str], None]) -> bool:
+    """Save the work before the host rewrites a file. False: the save failed, so the file stays as it is."""
+    try:
+        wt.save_work(root, "before the host formats")
+    except wt.SaveError as error:
+        log(f"host format: skipped: {error}")
+        return False
+    return True
+
+
 def autofix_worktree_edits(
     worktree: Path,
     dirty_paths: Iterable[str],
@@ -965,7 +975,7 @@ def autofix_worktree_edits(
         pkg_dir = _enclosing_package_dir(wt_root, target)
         by_pkg.setdefault(pkg_dir, []).append(rel)
 
-    if not by_pkg:
+    if not by_pkg or ((is_git_wt or wt.task_git(wt_root)) and not _kept(wt_root, log)):
         return []
 
     modified: list[str] = []
@@ -1059,6 +1069,7 @@ def undo_reformatting(worktree: Path, base_ref: str, owns: Iterable[str] = (), *
     owns_list = [p for p in owns if isinstance(p, str) and p.strip()]
     reads_list = [p for p in reads if isinstance(p, str) and p.strip()]
     done: list[str] = wt.drop_install_state(root, base, owns_list)
+    kept = False
     for line in wt.git(root, "diff", "--numstat", "--no-renames", base, check=False).splitlines():
         added, rel = line.split("\t")[0], line.split("\t")[-1]
         path = root / rel
@@ -1087,7 +1098,8 @@ def undo_reformatting(worktree: Path, base_ref: str, owns: Iterable[str] = (), *
         before = len(new.splitlines()) - len(old.splitlines())
         if (merged and merged != new and len(merged.splitlines()) - len(old.splitlines()) < before
                 and _format_text(prettier, pkg, path, merged, root, source_root, log) == new_fmt
-                and _may_format(root, rel, owns_list, reads_list) is not None):     # the formatter can move a folder
+                and _may_format(root, rel, owns_list, reads_list) is not None      # the formatter can move a folder
+                and (kept := kept or _kept(root, log))):
             path.write_text(merged, encoding="utf-8")
             done.append(rel)
     return done
