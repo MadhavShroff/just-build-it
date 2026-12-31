@@ -543,8 +543,9 @@ class Engine:
         for k in fields:
             changes.set("plan", "tasks", payload["task"], k, payload[k])
         changes.set("plan", "tasks", payload["task"], "amendments", [*(task.get("amendments") or []), record])
-        self.store.log("config", f"{payload['task']}: amended {', '.join(fields)}: {reason[:200]}",
-                       extra=changes, etype="task.amend", task=payload["task"])
+        with self._session_start_lock():        # a session starts before this change or after it, never between
+            self.store.log("config", f"{payload['task']}: amended {', '.join(fields)}: {reason[:200]}",
+                           extra=changes, etype="task.amend", task=payload["task"])
         if self.runtime and self.store.read("/run/phase") == "execute":
             if task.get("waits_for") == "change spec" and task.get("status") == "paused":
                 self.runtime.control(payload["task"], "retry")
@@ -618,6 +619,11 @@ class Engine:
         if self.runtime and self.store.read("/run/phase") == "execute":
             self.runtime.wake()
 
+    def _session_start_lock(self):
+        """The lock that the runtime holds while it compares a brief with the record and starts the session."""
+        lock = getattr(self.runtime, "_lock", None)
+        return lock if hasattr(lock, "__enter__") and hasattr(lock, "__exit__") else contextlib.nullcontext()
+
     def _task_override(self, ctype: str, payload: dict) -> None:
         """Apply per-task overrides. Hold the runtime lock across lease and store writes for `owns`."""
         self._task(payload["task"])
@@ -631,13 +637,8 @@ class Engine:
                  if "services" in payload else None)
         if "service_overrides" in payload:
             self._check_service_overrides(payload["service_overrides"])
-        rt_lock = getattr(self.runtime, "_lock", None) if ("owns" in payload and self.runtime) else None
-        lock_ctx = (
-            rt_lock
-            if rt_lock is not None and hasattr(rt_lock, "__enter__") and hasattr(rt_lock, "__exit__")
-            else contextlib.nullcontext()
-        )
-        with lock_ctx:
+        turn = getattr(self.runtime, "owns_turn", None) if "owns" in payload else None
+        with turn(payload["task"], payload["owns"]) if turn else contextlib.nullcontext(), self._session_start_lock():
             if "owns" in payload:
                 owns = list(payload["owns"])
                 if self.runtime and callable(getattr(self.runtime, "update_task_owns", None)):
