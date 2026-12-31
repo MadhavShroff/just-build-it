@@ -65,6 +65,10 @@ MAX_MEMORY_GB = 64.0
 MAX_CPUS = 8.0
 MAX_READY = 1800.0
 LOG_TAIL = 6000
+# The connections of one service at one time. A container has 512 processes and threads at most. A connection uses
+# one for its relay, and a database can use one more. The most that one service had on 2026-12-31 was 70.
+MAX_CONNECTIONS = 200
+CLIENT_GONE_S = 5.0                 # the relay of a client that went away gets this long to deliver its last bytes
 LABEL_RUN, LABEL_TASK, LABEL_SERVICE, LABEL_LEASE = "ai.jbi.run", "ai.jbi.task", "ai.jbi.service", "ai.jbi.lease"
 # The capabilities an official database image needs to drop to its own user. Nothing else.
 CONTAINER_CAPS = ("CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE", "FOWNER")
@@ -529,9 +533,12 @@ def _close(*socks: socket.socket) -> None:
 
 def _pipe(a: socket.socket, b: socket.socket, stop: threading.Event) -> None:
     try:
+        poller, by_fd = select.poll(), {a.fileno(): a, b.fileno(): b}      # `select` refuses a descriptor over 1023
+        for fd in by_fd:
+            poller.register(fd, select.POLLIN)
         while not stop.is_set():
-            ready, _, _ = select.select([a, b], [], [], 1.0)
-            for src in ready:
+            for fd, _event in poller.poll(1000):
+                src = by_fd[fd]
                 data = src.recv(65536)
                 if not data:
                     return
@@ -546,8 +553,10 @@ class Bridge:
     """A host unix listener. Each connection goes to `dial()`: a socket, or a pipe runner."""
 
     def __init__(self, path: Path, dial: Callable[[], Any], name: str):
-        self.path, self.dial = Path(path), dial
+        self.path, self.dial, self.name = Path(path), dial, name
         self.stop = threading.Event()
+        self._count, self._count_lock = 0, threading.Lock()
+        self._said: dict[str, float] = {}
         tmp = self.path.with_name(self.path.name + ".tmp")
         for stale in (tmp, self.path):
             try:
@@ -569,17 +578,43 @@ class Bridge:
                 client, _ = self.listener.accept()
             except socket.timeout:
                 continue
-            except OSError:
-                return
-            try:
-                upstream = self.dial()
-            except Exception:
+            except OSError as error:
+                if self.stop.is_set() or self.listener.fileno() < 0:
+                    return
+                self._say("accept", f"cannot accept a connection, and tries again: {error}")
+                self.stop.wait(0.2)         # no free descriptor (2026-12-31): the service must not end here
+                continue
+            if self._count >= MAX_CONNECTIONS:      # only this thread adds
+                self._say("cap", f"{MAX_CONNECTIONS} connections are open, so the next one is refused. "
+                                 "Look for a client that does not close its connections")
                 _close(client)
                 continue
+            try:
+                upstream = self.dial()
+            except Exception as error:
+                self._say("dial", f"a connection is refused: {type(error).__name__}: {error}")
+                _close(client)
+                continue
+            with self._count_lock:
+                self._count += 1
+            threading.Thread(target=self._carry, args=(client, upstream), daemon=True).start()
+
+    def _carry(self, client: socket.socket, upstream: Any) -> None:
+        try:
             if isinstance(upstream, socket.socket):
-                threading.Thread(target=_pipe, args=(client, upstream, self.stop), daemon=True).start()
+                _pipe(client, upstream, self.stop)
             else:
-                threading.Thread(target=upstream, args=(client, self.stop), daemon=True).start()
+                upstream(client, self.stop)
+        finally:
+            with self._count_lock:
+                self._count -= 1
+
+    def _say(self, kind: str, text: str) -> None:
+        """One line a minute for each kind of fault."""
+        now = time.monotonic()
+        if now - self._said.get(kind, float("-inf")) >= 60:
+            self._said[kind] = now
+            print(f"[jbi.services] {self.name} ({self.path.parent.name}): {text}", file=sys.stderr, flush=True)
 
     def close(self) -> None:
         self.stop.set()
@@ -630,20 +665,34 @@ def exec_dialer(container: str, port: int, docker: str, relay: tuple[str, ...] =
                         proc.stdin.close()
                     except OSError:
                         pass
-            threading.Thread(target=upward, daemon=True).start()
+            reader = threading.Thread(target=upward, daemon=True)
+            reader.start()
             try:
-                while True:
-                    data = proc.stdout.read1(65536)
-                    if not data:
+                # A client can end its input and still read the answer. POLLHUP comes only when it is gone. A
+                # server that ignores the end of the input then held the relay and its descriptors for ever.
+                poller, out = select.poll(), proc.stdout.fileno()
+                poller.register(out, select.POLLIN)
+                poller.register(client, 0)
+                while not stop.is_set():
+                    ready = dict(poller.poll(1000))
+                    if out in ready:
+                        data = os.read(out, 65536)
+                        if not data:
+                            break
+                        client.sendall(data)
+                    elif ready:
+                        proc.wait(CLIENT_GONE_S)
                         break
-                    client.sendall(data)
-            except (OSError, ValueError):
+            except (OSError, ValueError, subprocess.TimeoutExpired):
                 pass
             finally:
-                _close(client)
-                if proc.poll() is None:
-                    proc.kill()
+                proc.kill()
                 proc.wait()
+                # A close alone does not reach the client while `upward` waits on the same socket.
+                with contextlib.suppress(OSError):
+                    client.shutdown(socket.SHUT_RDWR)
+                reader.join()
+                _close(client)
         return run
     return dial
 
