@@ -323,6 +323,20 @@ def threat_model_lines(text: str | None) -> list[str]:
             *lines[:MAX_THREAT_LINES], *cut, ""]
 
 
+METHOD_REVIEW_PREFIX = "Method review: "        # marks its first line in the findings of a task
+METHOD_REVIEW_RULE = (
+    "A fresh session wrote this after several failed review rounds. Follow it. A newer decision, diagnosis or "
+    "finding wins over it."
+)
+
+
+def method_review_lines(task: dict) -> list[str]:
+    """The complete method review of a task. No size limit of the brief cuts it."""
+    review = task.get("method_review")
+    lines = (review.get("result") or []) if isinstance(review, Mapping) else []
+    return [str(line).removeprefix(METHOD_REVIEW_PREFIX) for line in lines]
+
+
 # 2026-12-28: W05-B7. The answer to a request reached one implement attempt only. Two reviews refused the split
 # that the answer ordered, and a later implementer removed it.
 DECISIONS_HEADING = "## Decisions of the conductor on this task"
@@ -532,6 +546,10 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
         header_blocks += [f"Step {step[0]}. {step[1]}", ""]
     if decisions:
         header_blocks += [DECISIONS_HEADING, DECISIONS_RULE, *(f"- {d}" for d in decisions), ""]
+    method = method_review_lines(task) if role == "implement" else []
+    if method:
+        header_blocks += ["## Method review", METHOD_REVIEW_RULE, *(f"- {line}" for line in method), ""]
+        findings = [f for f in findings or [] if not str(f).startswith(METHOD_REVIEW_PREFIX)]
 
     middle_blocks: list[str] = []
     if task.get("done_criteria"):
@@ -554,7 +572,7 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
         error_block = _flatten(["## Stage error", *(f"- {f}" for f in stage_errors[:100]), ""]) if stage_errors else []
         finding_lines = [*review_block, *error_block]
     else:
-        finding_lines = _flatten(["## Findings of each review round" if stage == "method-review" else "## Why the task stopped" if stage == "diagnosis" else "## Findings from the last attempt", *(f"- {f}" for f in findings[:100]), ""]) if findings else []
+        finding_lines = _flatten(["## Findings of each review round" if stage == "method-review" else "## Why the task stopped" if stage == "diagnosis" else "## Findings from the last attempt", *(f"- {f}" for f in (findings if stage == "method-review" else findings[:100])), ""]) if findings else []
         if finding_lines and role == "implement":
             # 2026-12-27: three sessions got exact edits from the last one, proved them again and ended with no edit.
             finding_lines.insert(1, EDIT_FIRST_RULE)
@@ -702,7 +720,7 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
         stable = stable[stable.index("## Rules (common, declared once)"):]
     if finding_lines:
         del middle[findings_at:findings_at + len(finding_lines)]
-        if len(finding_lines) > MAX_FINDING_LINES:
+        if len(finding_lines) > MAX_FINDING_LINES and stage != "method-review":       # it compares whole rounds
             if review_block and error_block:
                 half = MAX_FINDING_LINES // 2
                 err_budget = min(len(error_block), max(half, MAX_FINDING_LINES - len(review_block)))

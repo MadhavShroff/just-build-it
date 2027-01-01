@@ -1963,7 +1963,10 @@ def write_receipt(tracking: Any, task_id: str, receipt: Path | None, final_text:
         tracking.authorize_write(task_id, f"receipts/{path.name}", tool_write=False)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(redact(final_text.strip()[:RECEIPT_MAX], secrets) + "\n")
+            text = final_text.strip()
+            cut = (f"\n... ({len(text) - RECEIPT_MAX} more characters left out; `final_text` in usage.json of this session "
+                   "holds the complete report)") if len(text) > RECEIPT_MAX else ""
+            fh.write(redact(text[:RECEIPT_MAX], secrets) + cut + "\n")
     except Exception:
         return
 

@@ -2810,13 +2810,12 @@ class Supervisor:
         return False
 
     def _review_method(self, tid: str, task: dict, worktree: Path, resume_after: str | None) -> list[str] | None:
-        """Ask one fresh session why the review rounds do not converge. Return its lines for a fresh implementer.
+        """Ask one fresh session why the review rounds do not converge. Return its first line for the findings.
 
         None means that the task stops here: a pause, a stop, or a provider that did not answer. The mark
         "due" stays then, so the next start asks again."""
         rounds = _review_rounds_that_failed(task.get("attempt_history") or [])
-        share = max(2, 20 // max(1, len(rounds)))
-        evidence = [f"Round {n}: {line}" for n, found in enumerate(rounds, 1) for line in found[:share]]
+        evidence = [f"Round {n}: {line}" for n, found in enumerate(rounds, 1) for line in found if line.strip()]
         _ok, detail, model = self._agent_stage(task, rigor.METHOD_REVIEW, worktree, evidence)
         if (self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid)
                 or tid in self._gate_paused):
@@ -2825,11 +2824,14 @@ class Supervisor:
         if not detail.strip() or _SESSION_FAULT_RE.search(detail):
             self._defer_infra_fault(tid, resume_after, rigor.METHOD_REVIEW.name, _review_fault(detail), detail)
             return None
-        lines = [f"Method review: {line}" for line in detail.splitlines() if line.strip()][:20]
-        findings = [*lines, *(task.get("findings") or [])][:100]
+        # The brief of the implementer reads the whole review from `result`. The findings get only its first line:
+        # their limits cut each review to 20 lines, and a long review would push out the findings themselves.
+        result = [line.strip() for line in detail.splitlines() if line.strip()]
+        lines = [f"{briefs.METHOD_REVIEW_PREFIX}{line}" for line in result[:1]]
+        findings = [*lines, *(task.get("findings") or [])]
         # `attempt` marks the implement attempt that starts with no history of the earlier sessions.
         self._task_update(tid, method_review={"attempt": int(task.get("attempts") or 0), "model": model,
-                                              "rounds": len(rounds), "result": lines}, findings=findings)
+                                              "rounds": len(rounds), "result": result}, findings=findings)
         self.store.log("task", f"{tid}: method review done; a fresh implementer starts", task=tid)
         return lines
 
@@ -5478,7 +5480,7 @@ class Supervisor:
                 method = self._review_method(tid, task, worktree, stage_name)
                 if method is None:
                     return
-                findings = [*method, *findings][:100]
+                findings = [*method, *findings]
                 task = self.store.read(f"/plan/tasks/{tid}") or task
             if stage.role in ("review", "security", "verify"):
                 cfg_cur = self.store.read("/config") or {}
@@ -6150,7 +6152,9 @@ class Supervisor:
             # text is free prose and gives only JBI's own phrases and a refused local connection (F1).
             env_reason = services_mod.environment_reason(asks(detail), services_mod.env_names(self.services_config),
                                                          acceptance_output=stage.role == "acceptance")
-            entry = {"stage": stage.name, "findings": findings}
+            # The method review compares the rounds, so it needs each finding of a round, not the 100-line summary.
+            entry = {"stage": stage.name,
+                     "findings": detail.splitlines() if stage.name == rigor.REVIEW_CASCADE_STAGE else findings}
             if w01_flake_retry:
                 entry["w01_flake_retry"] = True
             if preserve_budget:
