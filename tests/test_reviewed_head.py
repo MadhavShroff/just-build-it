@@ -431,6 +431,22 @@ class ReviewedHead(NoFence):
         self.begin()
         self.assertTrue(self.sup._work_was_checked("a", "high", self.run_dir))
 
+    def test_acceptance_records_only_the_head_that_it_tested(self):
+        self.begin()
+        del self.sup._run_acceptance_command
+        self.sup._task_update("a", acceptance="true", acceptance_head=None)
+        real = supervisor.run_command
+        for moves in (True, False):
+            with self.subTest(moves=moves):
+                def command(*a, **k):
+                    done = real(*a, **k)
+                    if moves:
+                        self.wip()
+                    return done
+                with mock.patch.object(supervisor, "run_command", command):
+                    self.assertTrue(self.sup._run_acceptance_command(self.doc(), self.tree)[0])
+                self.assertEqual(self.doc()["acceptance_head"], None if moves else wt.head(self.tree, "HEAD"))
+
     # F4 of review 8
     def test_a_skip_stays_after_a_stand_down_and_a_restart(self):
         for owed in ([], ["x.txt"]):

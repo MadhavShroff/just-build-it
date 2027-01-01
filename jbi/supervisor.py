@@ -6284,7 +6284,7 @@ class Supervisor:
                     lease.in_use = True
                     services_dir, extra = lease.sock_dir, lease.env()
             from claude_mux_lite import heavy
-            result = None
+            result = began_at = None
             while result is None:
                 command = self._fresh(task)["acceptance"]
                 acc_argv = tool_fence.guarded(acceptance_argv(
@@ -6296,6 +6296,7 @@ class Supervisor:
                     if self._paused_before_agent(tid):
                         return False, f"exit 1\n{self._refuse_start(tid)}"
                     if self._fresh(task)["acceptance"] == command:      # else it changed during the wait
+                        began_at = wt.head(worktree, "HEAD")
                         result = run_command(acc_argv, cwd=worktree, env=agents.child_env(None, extra=extra),
                                              timeout=acc_timeout, parent_pid=self.parent_pid, groups=self.groups,
                                              life=True)
@@ -6334,8 +6335,9 @@ class Supervisor:
             return False, (f"exit timeout\nJBI stopped the acceptance command at its limit of {acc_timeout:g} s. The step "
                            "that ran at that moment did not finish. The lines below are the last output before the stop: "
                            f"they are not a failure by themselves.\n{_acceptance_output(out)}")
-        if code == 0 and self.store.read(f"/plan/tasks/{tid}") is not None:
-            self._task_update(tid, acceptance_head=wt.head(worktree, "HEAD"), acceptance_hash=_command_hash(command))
+        # A stop can commit while the command runs. The command did not test that commit.
+        if code == 0 and self.store.read(f"/plan/tasks/{tid}") is not None and wt.head(worktree, "HEAD") == began_at:
+            self._task_update(tid, acceptance_head=began_at, acceptance_hash=_command_hash(command))
         return code == 0, "\n".join([f"exit {code}", *problems, _acceptance_output(out)])
 
     def _back_to_acceptance(self, tid: str) -> bool:
