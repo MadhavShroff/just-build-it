@@ -5273,6 +5273,9 @@ class Supervisor:
                 if not synced:
                     findings = [*sync_findings, *[f for f in findings if f not in sync_findings]][:100]
                     stage_name = None
+                    if self._stopping in (None, "finish"):      # a stop ended the sync: the restart does it again
+                        # A crash after this line must not start at the old position. An implement session is due.
+                        self._task_update(tid, resume_after=None, stage=None, findings=findings)
                 else:
                     task = self.store.read(f"/plan/tasks/{tid}") or task
             stage = rigor.next_stage(level, stage_name)
@@ -5570,7 +5573,8 @@ class Supervisor:
                     elif stage.name == rigor.REVIEW_CASCADE_STAGE:
                         head_rev = wt.head(worktree, "HEAD") or cur_doc.get("commit")
                         self._task_update(tid, full_review_commit=head_rev)
-                        stage_name = pre_merge_name
+                        if not self._dry_run_is_red(tid, level, worktree):      # else the dry run comes next
+                            stage_name = pre_merge_name
                         self.store.log(
                             "task",
                             f"{tid}: post-review delta passed parallel gates; advancing to merge",
@@ -6393,20 +6397,39 @@ class Supervisor:
                 self.store.log("task", f"{tid}: no merge yet: a required review has no pass", task=tid)
                 return False
             heads += [(head, True) for head in dict.fromkeys(reviewed)]
-        for head, each in heads:          # an old run can have no record. Then only work in progress is certain
-            start = head or (self.tracking.get_task(tid) or {}).get("base_commit") or self.base_branch
-            # A lost commit proves nothing: git then lists the whole history. A git fault raises, and the run tries again.
-            # The hash comes first: `wt.git` strips its output, and a commit with no parent lost its empty first field.
-            rows = wt.git(worktree, "log", "--first-parent", "--ignore-missing", "--format=%H%x09%P%x09%s",
-                          "HEAD", f"^{start}", f"^origin/{self._sync_base_branch(level)}").split("\n")
-            for row in filter(None, rows):
-                parents, _, title = row.partition("\t")[2].partition("\t")
-                own = title.startswith(f"{tid}: ") and title != f"{tid}: edits of the conflict resolver"
-                if (own or each and " " not in parents and not title.startswith(("chore(jbi): ", f"{tid}: edits"))) and (
-                        head or title.startswith(f"{tid}: work in progress (")):
-                    self.store.log("task", f"{tid}: no merge yet: acceptance and the reviews did not see {title[:200]!r}", task=tid)
-                    return False
+            if self._dry_run_is_red(tid, level, worktree):
+                self.store.log("task", f"{tid}: no merge yet: the dry run is red on this work", task=tid)
+                return False
+        for head, each in heads:
+            title = self._unseen_work(tid, level, worktree, head, each)
+            if title:
+                self.store.log("task", f"{tid}: no merge yet: acceptance and the reviews did not see {title[:200]!r}", task=tid)
+                return False
         return True
+
+    def _dry_run_is_red(self, tid: str, level: str, worktree: Path) -> bool:
+        """True when the last dry run failed and no task work came after it."""
+        last = self.store.read(f"/plan/tasks/{tid}/stages/{rigor.DRY_RUN_STAGE}") or {}
+        if last.get("status") != "failed" or rigor.stage_index(level, rigor.DRY_RUN_STAGE) < 0:
+            return False
+        head = last.get("reviewed_commit")
+        return not head or not self._unseen_work(tid, level, worktree, head, True)
+
+    def _unseen_work(self, tid: str, level: str, worktree: Path, head: str | None, each: bool) -> str | None:
+        """The title of a commit of task work after `head`, or None. `each`: also a commit with no task name."""
+        # An old run can have no record. Then only work in progress is certain.
+        start = head or (self.tracking.get_task(tid) or {}).get("base_commit") or self.base_branch
+        # A lost commit proves nothing: git then lists the whole history. A git fault raises, and the run tries again.
+        # The hash comes first: `wt.git` strips its output, and a commit with no parent lost its empty first field.
+        rows = wt.git(worktree, "log", "--first-parent", "--ignore-missing", "--format=%H%x09%P%x09%s",
+                      "HEAD", f"^{start}", f"^origin/{self._sync_base_branch(level)}").split("\n")
+        for row in filter(None, rows):
+            parents, _, title = row.partition("\t")[2].partition("\t")
+            own = title.startswith(f"{tid}: ") and title != f"{tid}: edits of the conflict resolver"
+            if (own or each and " " not in parents and not title.startswith(("chore(jbi): ", f"{tid}: edits"))) and (
+                    head or title.startswith(f"{tid}: work in progress (")):
+                return title or "(no title)"
+        return None
 
     def _ci_refused_head(self, tid: str, worktree: Path) -> str | None:
         """Ask CI for the result of this exact head. Return the red record, or None.
