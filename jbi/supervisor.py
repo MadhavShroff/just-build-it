@@ -2215,7 +2215,7 @@ class Supervisor:
         self._handovers: dict[str, ci_mod.HandoverResult] = {}
         self._handover_lock = threading.Lock()
         self.ci_poll_interval = 1.0
-        self._base_conflict: set[str] = set()       # tasks whose queued pull request conflicts with the base
+        self._base_conflict: set[str] = set()       # tasks that go from the merge step back to acceptance
         self.sibling_lease_poll_interval = 1.0
         self._ci_lock = threading.Lock()
         self.session_dispatches: dict[str, int] = {}
@@ -5284,7 +5284,9 @@ class Supervisor:
                     self._progress()
                 elif tid in self._base_conflict:
                     self._base_conflict.discard(tid)
-                    self._task_update(tid, status="verifying")
+                    with self._lock:
+                        if not self._halted(tid):
+                            self._task_update(tid, status="verifying")
                     stage_name, last_synced_attempt = "implement", -2
                     continue
                 return
@@ -5413,6 +5415,7 @@ class Supervisor:
                 if stage.role == "implement":
                     self._keyed[tid] = {"key": key, "args": (tid, stage, base, findings),
                                         "fields": {k: task[k] for k in OPERATOR_FIELDS if k in task}}
+                stage_head = wt.head(worktree, "HEAD")
                 try:
                     ok, detail, model = self._run_stage(task, stage, level, worktree, findings)
                 finally:
@@ -5433,8 +5436,10 @@ class Supervisor:
                 return
             if tid in self._base_conflict:
                 self._base_conflict.discard(tid)
-                if not ok and not self._stopping:       # no failed attempt: the base moved, not the work
-                    self._task_update(tid, status="verifying", findings=[])
+                if not ok and self._stopping in (None, "finish"):       # no failed attempt
+                    with self._lock:            # a pause or a skip that came during the merge step stays
+                        if not self._halted(tid):
+                            self._task_update(tid, status="verifying", findings=[])
                     stage_name, findings, last_synced_attempt = "implement", [], -2
                     continue
             if stage.role == "implement" and model:
@@ -5466,7 +5471,8 @@ class Supervisor:
             if stage.name != rigor.REVIEW_CASCADE_STAGE:
                 # The start of a run reads this commit: without it, a restart sent a commit that CI had
                 # refused back to the merge step and skipped the fix (2026-12-25: S03-B3a).
-                refused = {} if ok or stage.role == "implement" else {"reviewed_commit": wt.head(worktree, "HEAD")}
+                refused = {} if stage.role == "implement" or ok and stage.name != "review-1" else {
+                    "reviewed_commit": stage_head if ok else wt.head(worktree, "HEAD")}
                 stage_ch = Changes().set(
                     "plan", "tasks", tid, "stages",
                     {**(task.get("stages") or {}),
@@ -5550,7 +5556,8 @@ class Supervisor:
                     pre_merge_name = rigor.pipeline(level)[-2].name
                     if stage.name in ("acceptance", "verify"):
                         head_rev = wt.head(worktree, "HEAD")
-                        if head_rev and head_rev == cur_doc.get("full_review_commit"):
+                        if (head_rev and head_rev == cur_doc.get("full_review_commit")
+                                and self._work_was_checked(tid, level, worktree)):
                             stage_name = pre_merge_name
                             self.store.log(
                                 "task",
@@ -9660,6 +9667,35 @@ class Supervisor:
                 self.repo, tid, base, self.run_dir / "worktrees", expected_head=expected_head,
             )
 
+    def _work_was_checked(self, tid: str, level: str, worktree: Path) -> bool:
+        """True when acceptance and the reviews saw each commit of task work in HEAD.
+
+        A stop, a pause or a model switch commits work in progress, and that commit reached a merge with no review
+        (W03-B4c, L02-B6b, S02-B1b). Git and the records of the passed heads decide, so a crash changes nothing.
+        The commits that JBI makes for a merge are no task work: a sync, a pin, the edits of the resolver."""
+        if not (worktree / ".git").exists():
+            return True
+        task, roles = self.store.read(f"/plan/tasks/{tid}") or {}, {s.role for s in rigor.pipeline(level)}
+        heads = []
+        if "acceptance" in roles and str(task.get("acceptance") or "").strip():
+            heads.append(task.get("acceptance_head"))
+        if "review" in roles:
+            one = (task.get("stages") or {}).get("review-1") or {}
+            heads.append((one.get("reviewed_commit") if one.get("status") == "passed" else None) if level == "fast"
+                         else (task.get("passed_gates") or {}).get(rigor.REVIEW_CASCADE_STAGE))
+        for head in heads:          # an old run can have no record. Then only work in progress is certain
+            start = head or (self.tracking.get_task(tid) or {}).get("base_commit") or self.base_branch
+            # A lost commit proves nothing: git then lists the whole history. A git fault raises, and the run tries again.
+            rows = wt.git(worktree, "log", "--first-parent", "--ignore-missing", "--format=%P%x09%s",
+                          "HEAD", f"^{start}", f"^origin/{self._sync_base_branch(level)}").splitlines()
+            for parents, _, title in (row.partition("\t") for row in rows):
+                own = title.startswith(f"{tid}: ") and title != f"{tid}: edits of the conflict resolver"
+                if (own or " " not in parents and not title.startswith(("chore(jbi): ", f"{tid}: edits"))) and (
+                        head or title.startswith(f"{tid}: work in progress (")):
+                    self.store.log("task", f"{tid}: no merge yet: acceptance and the reviews did not see {title[:200]!r}", task=tid)
+                    return False
+        return True
+
     def _merge(self, tid: str, level: str, worktree: Path) -> bool:
         dry_run = bool(self.store.read("/config/dry_run"))
         if dry_run:
@@ -9680,6 +9716,9 @@ class Supervisor:
         target_branch = self.store.read("/config/epic_branch") if level == "wave-epic" else None
         merge_base = target_branch or self._sync_base_branch(level)
         worktree = self._ensure_valid_worktree(tid, worktree, merge_base)
+        if not self._work_was_checked(tid, level, worktree):
+            self._base_conflict.add(tid)        # back to acceptance, and no failed attempt
+            return False
         job = MergeJob(tid, f"jbi/{tid}", level, worktree, target_branch=target_branch)
         handover: ci_mod.HandoverResult | None = None
         backoffs = tuple(self._merge_retry_backoffs)
@@ -9765,6 +9804,9 @@ class Supervisor:
                                 return False
                             if self.store.read(f"/plan/tasks/{tid}/reverts_owed"):
                                 self._merge_failed(job, [f"{HOST_CHECK_FAULT}a file of {tid} waits for its revert"])
+                                return False
+                            if not self._work_was_checked(tid, level, worktree):       # a stop can commit during this step
+                                self._base_conflict.add(tid)
                                 return False
                             handover = self.ci_adapter.handover(self.repo, task, base=merge_base,
                                                                 tracking=self.tracking)
