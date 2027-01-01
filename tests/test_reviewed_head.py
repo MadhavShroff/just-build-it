@@ -417,6 +417,7 @@ class ReviewedHead(NoFence):
                     got = real(task, stage, *a)
                     if stage.name == "review-1" and self.seen.count("review-1") == 1:
                         self.wip()              # a model switch commits while the review ends
+                        self.sup._task_update("a", acceptance_head=wt.head(self.tree, "HEAD"))      # only the review is old
                     return got
                 self.sup._run_stage = stage
                 hit = supervisor.taskkey.Hit("k", "review-1", "r", started, "cached", "m")
