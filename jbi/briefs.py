@@ -648,8 +648,6 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
         "<owned-file-without-ext>.<part>.<ext> (e.g. foo.service.helpers.ts beside foo.service.ts) in the same directory. "
         "You also own the tests of an owned file: __tests__/<owned-file-without-ext>*.spec.<ext> or .test.<ext>."
     )
-    if any(p.endswith(".go") for p in owns_items):
-        companion_rule += " For an owned Go file <name>.go, you also own <name>_test.go in the same directory."
     # The host rejects these by machine after the session, so the implementer must know them before.
     quality_rule = (
         f"Host code rules: a function has {guards.MAX_FUNCTION_LINES} lines or fewer and cyclomatic complexity "

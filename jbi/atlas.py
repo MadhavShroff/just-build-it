@@ -182,7 +182,8 @@ def component_of(path: str) -> tuple[str, str] | None:
 
 def file_kind(path: str) -> str:
     base = path.rsplit("/", 1)[-1].lower()
-    if re.search(r"(\.spec\.|\.test\.|e2e-spec|/__tests__/|/tests?/|_test\.(?:py|go)$|test_.*\.py$)", path.lower()):
+    if re.search(r"(\.spec\.|\.test\.|e2e-spec|/__tests__/|/tests?/|_test\.py$|test_.*\.py$)", path.lower()) \
+            or path.endswith("_test.go"):                # Go builds main_TEST.go as product code
         return "test"
     if base.endswith((".entity.ts", ".entities.ts")):
         return "entity"

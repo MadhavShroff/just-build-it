@@ -575,10 +575,6 @@ def _companion_owned(normalized: str, owns: Iterable[str]) -> bool:
             continue
         own_parent, _, own_name = pattern.rpartition("/")
         stem, ext = os.path.splitext(own_name)
-        # Go keeps the test of `main.go` beside it as `main_test.go`. The name is exact, so `main` is safe here.
-        if ext == ".go" and stem and not stem.endswith("_test") and cand_parent == own_parent \
-                and cand_name == f"{stem}_test.go":
-            return True
         if ext not in _COMPANION_EXTS or len(stem) < 3 or stem in {"index", "main"}:
             continue
         if cand_parent == own_parent:

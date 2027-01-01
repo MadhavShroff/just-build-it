@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import json
+import shutil
+import time
 from pathlib import Path
 
 import pytest
 
-from jbi import atlas, briefs, dag_lint, guards, supervisor, tracking, walkthrough, waves, worktrees as wt
+from claude_mux_lite import harness
+from jbi import atlas, dag_lint, guards, supervisor, walkthrough, worktrees as wt
 from tests.test_deterministic_pipeline import _make_repo_with_origin
+from tests.test_tracking_prune import _make_sup
 
 GO = "deploy/byom-egress/main.go"
 GO_TEST = "deploy/byom-egress/main_test.go"
@@ -65,23 +69,49 @@ def test_the_walkthrough_shows_no_go_test_as_a_part() -> None:
         assert "Async Job Queue" in view(f"deploy/processor/{name}"), name
 
 
-def test_a_task_owns_the_go_test_beside_its_go_file() -> None:
-    assert wt.path_owned(GO_TEST, [GO])
-    for path in ("deploy/byom-egress/other_test.go", "deploy/byom-egress/main_extra_test.go",
-                 "deploy/byom-egress/main.extra.go", "deploy/byom-egress/main_test.gold",
-                 "deploy/other/main_test.go", "deploy/byom-egress/__tests__/main_test.go", "main_test.go"):
-        assert not wt.path_owned(path, [GO]), path
-    assert not wt.path_owned(GO, [GO_TEST])                                   # a test gives no source
-    assert not wt.path_owned("deploy/byom-egress/main_test_test.go", [GO_TEST])
-    # Two tasks cannot hold the source and its test at one time.
-    assert tracking.paths_conflict(GO, GO_TEST)
-    assert waves._owns_overlap([GO], [GO_TEST])
+def test_only_the_lower_case_go_name_is_a_test_in_the_atlas() -> None:
+    assert atlas.file_kind("deploy/x/main_TEST.go") == "code"                 # `go build` compiles it
+    for path in ("src/A.SPEC.ts", "pods/x/foo_TEST.py", "pods/x/TEST_foo.py"):
+        assert atlas.file_kind(path) == "test", path
 
 
-def test_the_brief_names_the_go_test_only_for_a_go_file() -> None:
-    def brief(own: str) -> str:
-        return briefs.render(task={"id": "GOT1", "goal": "g", "owns": [own], "acceptance": "true"},
-                             role="implement", stage="implement", attempt=0, receipt=Path("r.txt"))
+def test_a_go_file_gives_no_right_to_its_test() -> None:
+    assert not wt.path_owned(GO_TEST, [GO])
+    assert not harness.path_matches(GO_TEST, [GO])
+    assert wt.path_owned(GO_TEST, [GO, GO_TEST])
+    assert harness.path_matches(GO_TEST, [GO, GO_TEST])
 
-    assert "you also own <name>_test.go" in brief(GO)
-    assert "_test.go" not in brief("src/a.ts")
+
+@pytest.mark.parametrize("listed", [True, False], ids=["both_listed", "source_only"])
+def test_the_real_fence_keeps_the_go_test_only_when_the_task_lists_it(tmp_path: Path, listed: bool) -> None:
+    repo = tmp_path / "repo"
+    wt.init_repo(repo)
+    (repo / GO).parent.mkdir(parents=True)
+    (repo / GO).write_text("package main\n", encoding="utf-8")
+    base = wt.commit_all(repo, "init")
+    owns = [GO, GO_TEST] if listed else [GO]
+    sup, store = _make_sup(tmp_path, repo, [{"id": "GOT1", "title": "t", "goal": "g", "deps": [], "owns": owns,
+                                             "acceptance": "true"}], name="invented-gotest-run")
+    try:
+        tree = wt.create_worktree(repo, "GOT1", base, sup.run_dir / "worktrees")
+        wt.pin_git_metadata(tree, repo)
+        sup._task_lease("GOT1", tree)
+        executor = harness.ToolExecutor(workdir=tree, task_id="GOT1", tracking=sup.tracking, owns=tuple(owns))
+        try:
+            if listed:
+                wrote = executor._t_write_file({"path": GO_TEST, "content": "package main\n"}, 1e9)
+                assert wrote.startswith("OK:"), wrote
+            else:
+                with pytest.raises(harness.ToolError, match="write refused"):
+                    executor._t_write_file({"path": GO_TEST, "content": "package main\n"}, 1e9)
+                (tree / GO_TEST).write_text("package main\n", encoding="utf-8")
+            out = executor._t_bash({"command": "ls deploy/byom-egress"}, time.monotonic() + 60)
+            assert "main.go" in out or not listed, out
+            assert ("reverted" in out) is not listed, out
+            assert (tree / GO_TEST).exists() is listed
+        finally:
+            executor._private_git.__exit__()
+            shutil.rmtree(executor._shell_root, ignore_errors=True)
+    finally:
+        sup.tracking.close()
+        store.close()
