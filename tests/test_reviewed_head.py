@@ -40,6 +40,9 @@ class ReviewedHead(NoFence):
 
         def stage(task, stage, level, tree, findings):
             self.seen.append(stage.name)
+            if len(self.seen) > 20:             # the task goes round for ever
+                sup._stopping = "quit"
+                return False, "a loop", None
             if stage.role == "merge":
                 return real(task, stage, level, tree, findings)
             sup._task_update("a", stage=stage.name, status="verifying")
