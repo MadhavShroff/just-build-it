@@ -751,6 +751,34 @@ def _signature_line(findings: list[str]) -> str:
     return lines[0] if lines else ""
 
 
+_FINDING_TAG_RE = re.compile(r"\b(?:CRITICAL|HIGH|MEDIUM|LOW|MAJOR|MINOR|BLOCKERS?|BLOCKING)\b|(?i:\bblocking\b)")
+
+
+def _owned_repairs_remain(detail: str, blocked: Iterable[str], owns: Iterable[str], worktree: Path) -> bool:
+    """True when an open review finding names an existing file of the task and no file of `blocked`.
+
+    Such a finding can be repaired now, so the task does not wait or ask for the `blocked` files first."""
+    owns_list, blocked_set = list(owns), set(blocked)
+    lines = []
+    for line in str(detail or "").splitlines():
+        head = _NEGATED_SEVERITY_RE.sub(" ", _STAGE_PREFIX_RE.sub("", line.strip(), count=1))
+        if (_FINDING_TAG_RE.search(head[:60]) and "OUT_OF_SCOPE" not in line
+                and (not _SETTLED_RE.search(line) or _UNSETTLED_RE.search(line))):
+            lines.append([wt._strip_dot_slash(name.strip("()[]")) for name in _FILE_NAME_RE.findall(line)])
+    if not any(lines):
+        return False
+    try:
+        tracked = [f for f in wt.git(worktree, "ls-files", "-z").split("\0") if f]
+    except (wt.GitError, OSError):
+        return False
+    for names in lines:
+        # A reviewer also writes a path from its package, or only the file name.
+        files = {f for f in tracked if any(name and (f == name or f.endswith("/" + name)) for name in names)}
+        if not files & blocked_set and any(wt.path_owned(f, owns_list) for f in files):
+            return True
+    return False
+
+
 def _has_blocking_severity(detail: str) -> bool:
     """True when gate failure text reports CRITICAL/HIGH/BLOCKER findings or an execution error."""
     text = str(detail or "").strip()
@@ -872,6 +900,9 @@ _SERVICE_ALIASES: dict[str, str] = {
     "clamav": "clamd",
     "typst": "typst",
 }
+
+
+_FILE_NAME_RE = re.compile(r"[\w./@()\[\]-]*[\w)\]]\.(?:[cm]?[jt]sx?|json|py|rs|sql|md|s?css|ya?ml|sh)\b")
 
 
 def _gap_names_held_service(gap: str, held: Iterable[str], specs: dict) -> bool:
@@ -5800,6 +5831,13 @@ class Supervisor:
             )
             pruned_set_widen = _normalize_pruned_set(pruned_owns_widen)
             widened_any = False
+            later: dict[str, str] = {}      # a file that this task cannot get now -> the reason
+
+            def goes_on(paths: list[str], granted: list[str] | None = None) -> bool:
+                """True when work remains that needs none of `paths`, so the next attempt starts without them."""
+                return bool(widened_any or granted) or (stage.role in ("review", "security") and _owned_repairs_remain(
+                    asks(detail), [*later, *paths], self.store.read(f"/plan/tasks/{tid}/owns") or [], worktree))
+
             unlisted = _unlisted_owned_gap_paths(
                 asks(detail), current_owns_widen, worktree, reads=reads_widen
             )
@@ -5813,6 +5851,9 @@ class Supervisor:
                     tid, candidates, enforce_agent_cap=True, worktree=worktree
                 )
                 fresh_widened = [p for p in _widened if p not in pruned_set_widen]
+                if sibling_conflicts and goes_on([p for p, _ in sibling_conflicts], fresh_widened):
+                    later.update({p: f"task {holder} holds it" for p, holder in sibling_conflicts})
+                    sibling_conflicts = []
                 if sibling_conflicts:
                     if not self._wait_for_sibling_leases(tid, sibling_conflicts):
                         if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
@@ -5861,6 +5902,8 @@ class Supervisor:
                         gap_files, gap_refused = _resolve_gap_files(
                             worktree, gap_patterns, current_owns_after, pruned_owns=pruned_owns_after
                         )
+                _granted: list[str] = []
+                gap_conflicts: list[tuple[str, str]] = []
                 if gap_files:
                     capped_refused: list[str] = []
                     _granted, gap_conflicts = self._widen_unleased_or_collect_conflicts(
@@ -5868,6 +5911,11 @@ class Supervisor:
                     )
                     if capped_refused:
                         gap_refused = [*gap_refused, *capped_refused]
+                stuck = [p for p, _ in gap_conflicts]
+                if stuck and goes_on(stuck, [p for p in _granted if p not in pruned_set_after]):
+                    later.update({p: f"task {holder} holds it" for p, holder in gap_conflicts})
+                    gap_conflicts = []
+                if gap_files:
                     if gap_conflicts:
                         self.store.log(
                             "lease",
@@ -5892,7 +5940,13 @@ class Supervisor:
                         if any(p not in pruned_set_after for p in granted_all):
                             widened_any = True
                     current_owns_after = self.store.read(f"/plan/tasks/{tid}/owns") or []
-            ownership_gaps = _extract_ownership_gap_findings(asks(detail), current_owns_after, worktree, reads=reads_after)
+            ownership_gaps = _extract_ownership_gap_findings(
+                asks(detail), [*current_owns_after, *later], worktree, reads=reads_after)
+            later_notes = [f"NOT IN THIS ATTEMPT: {path}: {why}. Do not edit it. Close each other finding, and end with "
+                           "PASS when only this file remains." for path, why in later.items()]
+            if later:
+                self.store.log("lease", f"{tid}: the next attempt starts without {', '.join([*later][:6])}; "
+                               "other findings remain", task=tid)
             granted_services: list[str] = []
             if self.services_config is not None:
                 cur_svcs = list((self.store.read(f"/plan/tasks/{tid}") or {}).get("services") or [])
@@ -5920,7 +5974,7 @@ class Supervisor:
                     if self._first_held_gap(tid):
                         granted_services = granted_services or ["(held)"]
             if (widened_any or granted_services) and not ownership_gaps:
-                findings = _summarize_findings(detail)
+                findings = [*later_notes, *_summarize_findings(detail)][:100]
                 self._task_update(tid, findings=findings, resume_after=None)
                 stage_name = None
                 continue
@@ -5962,6 +6016,7 @@ class Supervisor:
             )
             if failure_sig:
                 entry["failure_sig"] = failure_sig
+            findings = [*later_notes, *findings][:100]
             history = [*prev_history, entry]
             self._task_update(tid, attempts=attempts, stage_stall_count=stage_stall_count,
                               findings=findings, attempt_history=history[-20:],
