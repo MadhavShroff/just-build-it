@@ -344,7 +344,7 @@ class ReviewedHead(NoFence):
     def test_a_failed_gate_or_a_lost_record_is_not_an_old_run(self):
         red = {"status": "failed", "detail": "x"}
         for name, values in (("a failed gate", {"failed_gates": [rigor.SECURITY_STAGE]}),
-                             ("no record, a gate failed", {"passed_gates": None, "failed_gates": [CASCADE]}),
+                             ("no record, a gate failed", {"passed_gates": None, "failed_gates": [CASCADE], "stages": {}}),
                              ("no record, a review ran", {"passed_gates": None, "stages": {CASCADE: {"status": "passed"}}}),
                              ("no record, a review was red", {"passed_gates": {}, "stages": {rigor.SECURITY_STAGE: red}})):
             for title in ("a: implement attempt 2", "chore(jbi): refresh derived pin via x (y)", None):
