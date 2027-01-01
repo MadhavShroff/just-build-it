@@ -480,6 +480,126 @@ class ReviewedHead(NoFence):
         self.begin()
         self.assertTrue(self.sup._work_was_checked("a", "high", self.run_dir))
 
+    # Review 2. The records have the form that cfc17d5 wrote: a passed `review-1` has no commit.
+    def old_fast(self, state):
+        self.begin("fast")
+        old = {"status": "passed", "detail": "ok", "model": "m", "provider": "simulator"}
+        self.sup._task_update("a", status="merging", stage="merge", stages={n: dict(old) for n in ("implement", "acceptance", "review-1")})
+        if state:
+            self.sup.tracking.record_ci("a", pr_number=9, head_sha=self.head, base_commit=wt.head(self.repo, "main"), state=state,
+                                        green_run="g" if state == "green" else None, service_reply={"job": "j"})
+
+    def test_an_old_fast_task_keeps_its_ci_run(self):
+        for state in ("submitted", "green"):
+            for moved in (False, True):
+                with self.subTest(state=state, moved=moved):
+                    self.again()
+                    self.old_fast(state)
+                    if moved:
+                        write(self.repo, {"base.txt": "moved\n"})
+                        wt.commit_all(self.repo, "b: implement attempt 1 (#7)")
+                        wt.git(self.repo, "update-ref", "refs/remotes/origin/main", "main")
+                    self.new_process()
+                    syncs, asked = [], []
+                    self.sup._sync_with_origin_base = lambda *a: (syncs.append(1), (True, []))[1]
+                    self.sup._ci_place = lambda _pr: "lane"
+
+                    def confirm(_repo, handover, **_k):
+                        asked.append(handover.head_sha)
+                        self.sup._stopping = "quit"
+                        raise OSError("the test ends here")
+                    self.sup.ci_adapter.confirm_merge = self.sup.ci_adapter.pending = confirm
+                    self.sup._merge_retry_backoffs = ()
+                    self.assertEqual(self.run_task(), ["merge"])
+                    self.assertEqual((self.handed, wt.head(self.tree, "HEAD"), self.doc().get("attempts") or 0), ([], self.head, 0))
+                    self.assertEqual(set(asked), {self.head})
+                    if state == "submitted":
+                        self.assertEqual(syncs, [])
+
+    def test_an_old_fast_record_with_no_proof_goes_back(self):
+        for state, title in ((None, None), ("failed", None), ("submitted", "a: work in progress (stand down)"), ("green", "a: implement attempt 2")):
+            with self.subTest(state=state, title=title):
+                self.again()
+                self.old_fast(state)
+                head = self.wip(title) if title else self.head
+                self.new_process()
+                self.assertEqual(self.run_task(), ["acceptance", "review-1", "merge"])
+                self.assertEqual(self.handed, [head])
+
+    def test_a_red_dry_run_on_this_work_starts_no_merge(self):
+        red = {"status": "failed", "detail": "x", "model": "m", "provider": "simulator"}
+        for later, runs in ((None, True), ("chore(jbi): refresh derived pin via x (y)", True), ("a: implement attempt 2", False)):
+            with self.subTest(later=later):
+                self.again()
+                self.begin()
+                self.sup._task_update("a", stages={LAST: {**red, "reviewed_commit": self.head}})
+                head = self.wip(later) if later else self.head
+                self.sup._task_update("a", acceptance_head=head, passed_gates=self.gates(head))
+                seen = self.run_task()
+                self.assertEqual(seen, ["acceptance", CASCADE, LAST, "merge"] if runs else ["merge"])
+
+    def test_a_failed_sync_stores_the_way_back(self):
+        self.begin()
+        self.sup._sync_with_origin_base = lambda *a: (False, ["conflict in x.txt"])
+        seen = []
+
+        def stage(task, stage, *_a):
+            seen.append((stage.name, self.doc()["resume_after"], self.doc()["findings"]))
+            raise SystemExit("the process ends here")
+        self.sup._run_stage = stage
+        with self.assertRaises(SystemExit):
+            self.run_task()
+        self.assertEqual(seen, [("implement", None, ["conflict in x.txt"])])
+        self.new_process()
+        self.assertEqual(self.run_task()[0], "implement")
+
+    def test_a_position_that_a_person_names_needs_a_review_record(self):
+        from jbi.engine import Engine
+        for level, position, record in (("high", LAST, False), ("high", CASCADE, False), ("fast", "review-1", False), ("high", LAST, True)):
+            with self.subTest(level=level, position=position, record=record):
+                self.again()
+                self.begin(level)
+                head = self.wip("a: implement attempt 1")
+                self.sup._task_update("a", status="paused", full_review_passed=None, full_review_commit=None, acceptance_head=head,
+                                      passed_gates=self.gates(head) if record else None, stages={}, resume_after="implement")
+                engine = Engine(self.store, mock.Mock())
+                engine.runtime = self.sup
+                engine._task_control("task.resume", {"task": "a", "resume_after": position})
+                self.assertEqual((self.doc()["resume_after"], self.doc()["status"]), (position if record else "implement", "ready"))
+                seen = self.run_task()
+                review = CASCADE if level == "high" else "review-1"
+                self.assertEqual(seen[:1] if record else seen[:2], ["merge"] if record else ["acceptance", review])
+                self.assertEqual(self.handed, [head])
+
+    def test_a_red_dry_run_record_alone_is_no_old_run(self):
+        self.begin()
+        self.wip("a: implement attempt 1")
+        self.sup._task_update("a", acceptance_head=None, passed_gates=None,
+                              stages={LAST: {"status": "failed", "detail": "x", "model": "m", "reviewed_commit": "0" * 40}})
+        self.assertEqual(self.run_task()[:2], ["acceptance", CASCADE])
+
+    def test_a_gate_with_no_record_asks_after_three_returns(self):
+        self.begin()
+        real = self.sup._run_stage
+        self.sup._run_stage = lambda task, stage, *a: (self.seen.append(stage.name) or (True, "ok", "m")) if stage.name == CASCADE \
+            else real(task, stage, *a)
+        self.sup._task_update("a", passed_gates={}, failed_gates=[rigor.SECURITY_STAGE])
+        seen = list(self.run_task())
+        self.assertEqual((seen.count(CASCADE), seen.count("merge"), self.handed), (supervisor.SENT_BACK_MAX, 0, []))
+        (request,) = [q for q in self.store.read("/requests").values() if q["status"] == "open"]
+        self.assertIn("sent the same commit back", request["title"])
+        self.assertEqual((self.doc()["status"], self.doc().get("attempts") or 0), ("request", 0))
+        self.new_process()
+        self.assertEqual(self.doc()["status"], "request")
+
+    def test_a_cached_cascade_writes_the_record_of_each_gate(self):
+        self.begin()
+        head = self.wip()
+        hit = supervisor.taskkey.Hit("k", CASCADE, "r", head, "cached", "m")
+        with mock.patch.object(supervisor.taskkey, "consult", lambda _c, _k, st, **_kw: hit if st.name == CASCADE else None):
+            self.assertEqual(self.run_task(), ["acceptance", "merge"])
+        self.assertEqual((self.doc()["passed_gates"], self.handed), (self.gates(head), [head]))
+
     # F4 of review 8
     def test_a_skip_stays_after_a_stand_down_and_a_restart(self):
         for owed in ([], ["x.txt"]):
