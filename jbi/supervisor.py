@@ -909,8 +909,15 @@ def _gap_names_held_service(gap: str, held: Iterable[str], specs: dict) -> bool:
     """True when a gap line names a service the task already holds.
 
     A spec can call a service by its image or build context (`tangram-typst`) while the
-    registry calls it `typst`. The service is granted and running, so the line is not a gap."""
-    low = str(gap or "").lower()
+    registry calls it `typst`. The service is granted and running, so the line is not a gap.
+    The name of a file is no service name (2027-01-01: W05-B7c ran two more attempts, because
+    `tangram-backend/x.service.ts` read as the running service `backend`)."""
+    head = _OUT_OF_SCOPE_HEAD_RE.match(str(gap or "").strip())
+    named = (head.group(1) or "").replace("`", "") if head else ""
+    if (_FILE_NAME_RE.search(named) and ".jbi/services.json" not in named
+            and not re.sub(r":\d+(?:-\d+)?|\band\b|[,\s]", "", _FILE_NAME_RE.sub("", named))):
+        return False                            # the brackets hold files only
+    low = _FILE_NAME_RE.sub(" ", str(gap or "")).lower()
     if not low or not any(w in low for w in ("service", "worker", "granted", "registry")):
         return False
     for name in held:
@@ -5886,6 +5893,7 @@ class Supervisor:
             pruned_set_after = _normalize_pruned_set(pruned_owns_after)
             reads_after = list(task_gap_snap.get("reads") or [])
             gap_patterns = _gap_path_patterns(asks(detail), current_owns_after, worktree, reads=reads_after)
+            refused_files: dict[str, str] = {}
             if gap_patterns:
                 gap_files, gap_refused = _resolve_gap_files(
                     worktree, gap_patterns, current_owns_after, pruned_owns=pruned_owns_after
@@ -5902,19 +5910,26 @@ class Supervisor:
                         gap_files, gap_refused = _resolve_gap_files(
                             worktree, gap_patterns, current_owns_after, pruned_owns=pruned_owns_after
                         )
+                refused_files = {p: "JBI cannot add it by itself (absent or protected)" for p in gap_refused}
                 _granted: list[str] = []
                 gap_conflicts: list[tuple[str, str]] = []
                 if gap_files:
                     capped_refused: list[str] = []
+                    refused_rules: dict[str, str] = {}
                     _granted, gap_conflicts = self._widen_unleased_or_collect_conflicts(
-                        tid, gap_files, enforce_agent_cap=True, worktree=worktree, out_refused=capped_refused
+                        tid, gap_files, enforce_agent_cap=True, worktree=worktree, out_refused=capped_refused,
+                        out_reasons=refused_rules,
                     )
-                    if capped_refused:
-                        gap_refused = [*gap_refused, *capped_refused]
-                stuck = [p for p, _ in gap_conflicts]
+                    holders = self._holders_of(tid, capped_refused) if capped_refused else {}
+                    refused_files.update({
+                        p: f"JBI did not add it ({refused_rules.get(p, 'refused')}); "
+                           + (f"task {holders[p]} holds it" if p in holders else "no task holds it")
+                        for p in capped_refused})
+                stuck = [*(p for p, _ in gap_conflicts), *refused_files]
                 if stuck and goes_on(stuck, [p for p in _granted if p not in pruned_set_after]):
                     later.update({p: f"task {holder} holds it" for p, holder in gap_conflicts})
-                    gap_conflicts = []
+                    later.update(refused_files)
+                    gap_conflicts, refused_files = [], {}
                 if gap_files:
                     if gap_conflicts:
                         self.store.log(
@@ -6034,7 +6049,9 @@ class Supervisor:
             if ownership_gaps:
                 # Unresolvable out-of-scope ownership gap (cannot be safely auto-widened):
                 # pause immediately with a targeted request instead of burning retries.
-                self._open_ownership_gap_request(tid, stage.name, attempts, ownership_gaps, findings)
+                self._open_ownership_gap_request(
+                    tid, stage.name, attempts, ownership_gaps, findings,
+                    files=[f"FILE {path}: {why}." for path, why in refused_files.items()])
                 self._emit_task_terminal_metrics(tid, "request")
                 return
             if stage.role == "implement" and _DECISION_ASKED_RE.search(detail):
@@ -8444,6 +8461,16 @@ class Supervisor:
             wake()
         return dropped
 
+    def _holders_of(self, tid: str, paths: Iterable[str]) -> dict[str, str]:
+        """Each of `paths` that another task holds now, here or in a peer run, with that task."""
+        additive = self._additive_paths()
+        rows = [(str(row["task_id"]), row.get("owns") or []) for row in self.tracking.fleet()["leases"]
+                if row.get("released_at") is None and row.get("task_id") != tid]
+        rows += [(f"{peer.run_name}:{peer.task_id}", peer.owns)
+                 for peer in self._peer_monitor.snapshot(force=True).active_leases]
+        return {path: name for path in paths for name, owns in reversed(rows)
+                if any(tracking_mod.paths_conflict(path, own, additive) for own in owns)}
+
     def _wait_for_sibling_leases(self, tid: str, conflicts: list[tuple[str, str]]) -> bool:
         try:
             return self._sleep_until_leases_free(tid, conflicts)
@@ -10329,14 +10356,16 @@ class Supervisor:
         self._release_paused_lease(tid)
 
     def _open_ownership_gap_request(
-        self, tid: str, stage_name: str, attempts: int, gap_lines: list[str], findings: list[str]
+        self, tid: str, stage_name: str, attempts: int, gap_lines: list[str], findings: list[str],
+        files: Iterable[str] = (),
     ) -> None:
-        if self._diagnosis_due(tid, f"ownership gap at {stage_name}", [*gap_lines, *findings][:100]):
+        files = list(files)
+        if self._diagnosis_due(tid, f"ownership gap at {stage_name}", [*gap_lines, *files, *findings][:100]):
             return
         rid = f"r-{tid}-ownership-{attempts}"
         self.store.commit("request.opened", Changes().set("requests", rid, {
             "title": f"{tid} blocked by ownership gap at {stage_name}",
-            "body": "\n".join(gap_lines[:10]),
+            "body": "\n".join([*gap_lines[:10], *files[:20]]),
             "options": ["retry", "skip", "pause"],
             "status": "open",
             "owner": "runtime",

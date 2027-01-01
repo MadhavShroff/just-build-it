@@ -1,4 +1,6 @@
-"""A finding that names a file of another task does not stop the other work (2027-01-01: C01-B4 waited 73 minutes)."""
+"""A finding that names a file of another task, or a file that the cap refuses, does not stop the other work.
+
+2027-01-01: C01-B4 waited 73 minutes, W05-B7c lost two attempts, and D06-B5 stopped with repairs left to do."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -7,6 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from jbi import peer_coordination as pc, services as services_mod, worktrees as wt
+from jbi.supervisor import AUTO_WIDEN_MAX_PATHS, _gap_names_held_service
 from tests.test_autonomous_recovery import _git, _make_repo_with_origin, _make_supervisor
 
 PKG = "tangram-backend/nest-backend/src/modules/tp-agent"
@@ -52,6 +55,10 @@ def world(tmp_path: Path):
 def hold(sup) -> None:
     peer = pc.PeerLease(run_name="r-peer", task_id="P1", owns=(HELD,))
     sup._peer_monitor.snapshot = lambda force=False: pc.PeerSnapshot(active_leases=(peer,))
+
+
+def spend_cap(sup) -> None:
+    sup._task_update("T1", auto_widened_owns=[f"{PKG}/old{i}.ts" for i in range(AUTO_WIDEN_MAX_PATHS)])
 
 
 def run(sup, *, implement=None, review=None) -> list[list[str]]:
@@ -105,3 +112,49 @@ def test_an_implementer_that_names_only_the_held_file_waits(world) -> None:
     sup, _store = world
     hold(sup)
     assert len(run(sup, implement=GAP)) == 1 and sup.waits
+
+
+def test_a_file_name_is_no_running_service() -> None:
+    spec = {"backend": type("S", (), {"image": "", "build_context": ""})()}
+    assert not _gap_names_held_service(GAP.lstrip("- "), ["backend"], spec)
+    assert not _gap_names_held_service(f"OUT_OF_SCOPE [{OWN}]: the backend service must call it", ["backend"], spec)
+    assert _gap_names_held_service("OUT_OF_SCOPE [.jbi/services.json]: no backend service is granted", ["backend"], spec)
+    assert _gap_names_held_service("OUT_OF_SCOPE [backend worker `src/a.rs`]: it stops", ["backend"], spec)
+
+
+def test_a_refused_file_alone_opens_one_request_with_its_holder(world) -> None:
+    sup, store = world
+    hold(sup)
+    spend_cap(sup)
+    assert len(run(sup, implement=f"The acceptance exits 0. Only this gap remains.\n{GAP}")) == 1
+    (request,) = (store.read("/requests") or {}).values()
+    assert request["kind"] == "ownership_gap" and store.read("/plan/tasks/T1/status") == "request"
+    assert HELD in request["body"] and "r-peer:P1" in request["body"] and "widening cap" in request["body"]
+
+
+def test_the_request_says_when_no_task_holds_the_file(world) -> None:
+    sup, store = world
+    spend_cap(sup)
+    assert len(run(sup, implement=GAP)) == 1
+    (request,) = (store.read("/requests") or {}).values()
+    assert "no task holds it" in request["body"]
+
+
+def test_work_in_an_owned_file_goes_on_when_the_cap_refuses_another(world) -> None:
+    sup, store = world
+    spend_cap(sup)
+    got = run(sup, review=f"{REAL}\n{GAP}")
+    assert len(got) == 2 and not store.read("/requests")
+    assert any(HELD in line and "widening cap" in line for line in got[1]) and REAL in got[1]
+    assert HELD not in store.read("/plan/tasks/T1/owns")
+    assert store.read("/plan/tasks/T1/attempts") == 1            # the attempt limit still sees each round
+
+
+def test_a_file_that_jbi_cannot_create_does_not_stop_the_other_work(world) -> None:
+    """The review of C01-B4 also named a new file in a folder that does not exist."""
+    sup, store = world
+    hold(sup)
+    absent = "tangram-backend/nest-backend/test/c01/continuation.e2e-spec.ts"
+    got = run(sup, review=f"{REAL}\n{GAP}\n- OUT_OF_SCOPE [{absent}]: this file still does not exist.")
+    assert sup.waits == [] and len(got) == 2 and not store.read("/requests")
+    assert any(absent in line and line.startswith("NOT IN THIS ATTEMPT") for line in got[1])
