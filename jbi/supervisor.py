@@ -751,6 +751,12 @@ def _signature_line(findings: list[str]) -> str:
     return lines[0] if lines else ""
 
 
+# "OK, prior HIGH [a.ts]", "NOTE (LOW) ..." and "no change is needed" name no open work. "No change is needed if ..." does.
+_NO_WORK_RE = re.compile(
+    r"^\W*(?:\d+[.)]\s*\W*)?(?:ok|note)(?![\w./-])"
+    r"|\bno (?:code |further |other )?(?:change|action)s? (?:is |are )?(?:needed|required|necessary)\b(?! (?:if|when|once|unless|until)\b)",
+    re.IGNORECASE,
+)
 _FINDING_TAG_RE = re.compile(r"\b(?:CRITICAL|HIGH|MEDIUM|LOW|MAJOR|MINOR|BLOCKERS?|BLOCKING)\b|(?i:\bblocking\b)")
 
 
@@ -762,7 +768,7 @@ def _owned_repairs_remain(detail: str, blocked: Iterable[str], owns: Iterable[st
     lines = []
     for line in str(detail or "").splitlines():
         head = _NEGATED_SEVERITY_RE.sub(" ", _STAGE_PREFIX_RE.sub("", line.strip(), count=1))
-        if (_FINDING_TAG_RE.search(head[:60]) and "OUT_OF_SCOPE" not in line
+        if (_FINDING_TAG_RE.search(head[:60]) and "OUT_OF_SCOPE" not in line and not _NO_WORK_RE.search(head)
                 and (not _SETTLED_RE.search(line) or _UNSETTLED_RE.search(line))):
             lines.append([wt._strip_dot_slash(name.strip("()[]")) for name in _FILE_NAME_RE.findall(line)])
     if not any(lines):

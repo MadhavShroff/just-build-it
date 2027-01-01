@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from jbi import peer_coordination as pc, services as services_mod, worktrees as wt
-from jbi.supervisor import AUTO_WIDEN_MAX_PATHS, _gap_names_held_service
+from jbi.supervisor import AUTO_WIDEN_MAX_PATHS, _gap_names_held_service, _owned_repairs_remain
 from tests.test_autonomous_recovery import _git, _make_repo_with_origin, _make_supervisor
 
 PKG = "tangram-backend/nest-backend/src/modules/tp-agent"
@@ -100,12 +100,33 @@ def test_a_free_file_does_not_wait_for_a_held_file(world) -> None:
 
 @pytest.mark.parametrize("text", [
     GAP, f"{GAP}\n- RESOLVED (HIGH, the earlier finding about the slot): the runner uses a new ID now.",
-    f"{GAP}\n- HIGH, the call in `researcher.service.ts:1113` drops the token count of a replayed row."])
+    f"{GAP}\n- HIGH, the call in `researcher.service.ts:1113` drops the token count of a replayed row.",
+    f"{GAP}\n- HIGH [{OWN}, {HELD}]: both files have to change together.",
+    f"{GAP}\n- RESOLVED, HIGH [{OWN}:84]: the runner uses a new ID now.",
+    f"{GAP}\n- OK, prior HIGH [{OWN}:84]: the slot no longer leaks.",
+    f"{GAP}\n- NOTE (LOW) [{OWN}:84]: the name is long."])
 def test_the_task_waits_when_only_the_held_file_remains(world, text: str) -> None:
     sup, _store = world
     hold(sup)
     assert len(run(sup, review=text)) == 1
     assert sup.waits == [[(HELD, "r-peer:P1")]]
+
+
+def test_a_gap_line_with_a_severity_is_no_open_repair(world) -> None:
+    """The gap names a file that does not exist, so only its OUT_OF_SCOPE word tells it from a repair."""
+    sup, store = world
+    assert len(run(sup, review=f"- OUT_OF_SCOPE [notes/c01.md]: HIGH, `{OWN}` needs it.")) == 1
+    assert [r["kind"] for r in store.read("/requests").values()] == ["ownership_gap"]
+
+
+@pytest.mark.parametrize("line,work", [
+    ("- OK, prior HIGH [{}]: closed.", False), ("review: - **OK** (HIGH) [{}]: it holds.", False),
+    ("1. NOTE (LOW) [{}]: a long name.", False), ("- LOW [{}]: no change needed.", False),
+    ("- HIGH (prior) [{}]: no code change is needed.", False), ("- HIGH [{}]: fixed, no further action is required.", False),
+    ("- HIGH [{}]: no change is needed if the full run passes.", True), ("- HIGH [{}]: is not fixed.", True),
+    ("- HIGH [{}]: the note is lost.", True), ("- note.ts:3, HIGH: `{}` leaks a slot.", True)])
+def test_a_line_that_asks_for_no_change_is_no_open_work(world, line: str, work: bool) -> None:
+    assert _owned_repairs_remain(line.format(OWN), [HELD], [OWN], world[0].repo) is work
 
 
 def test_an_implementer_that_names_only_the_held_file_waits(world) -> None:
