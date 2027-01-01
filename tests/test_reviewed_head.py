@@ -150,7 +150,7 @@ class ReviewedHead(NoFence):
                         first = [s for s in seen if s in CHECKED]
                         self.assertEqual(first, CHECKED)
                         self.assertLess(seen.index(CASCADE), len(seen) - 1 - seen[::-1].index("merge"))
-                        self.assertLessEqual(seen.count("merge"), 2)
+                        self.assertEqual(seen.count("merge"), 1)
                         self.assertEqual(self.doc().get("attempts") or 0, attempts or 0)
                         self.assertEqual({k: v["status"] for k, v in (self.store.read("/requests") or {}).items() if v["status"] == "open"}, {})
 
@@ -175,7 +175,7 @@ class ReviewedHead(NoFence):
                 seen = self.run_task()
                 self.assertEqual([s for s in seen if s in ("acceptance", CASCADE, "review-1")],
                                  [s for s in names if s in ("acceptance", CASCADE, "review-1")])
-                self.assertEqual((seen[0], seen[-1], self.handed), ("merge", "merge", [head]))
+                self.assertEqual((seen.count("merge"), seen[-1], self.handed), (1, "merge", [head]))
 
     def test_an_implement_commit_that_no_review_saw_goes_back(self):
         self.begin()
@@ -207,7 +207,7 @@ class ReviewedHead(NoFence):
         wt.git(self.tree, "commit", "-q", "--allow-empty", "-m", "a: work in progress (stand down)")
         head = wt.head(self.tree, "HEAD")
         self.sup._task_update("a", acceptance_head=head, stages={"review-1": {"status": "failed", "reviewed_commit": head}})
-        self.assertEqual(self.run_task(), ["merge", "acceptance", "review-1", "merge"])
+        self.assertEqual(self.run_task(), ["acceptance", "review-1", "merge"])
         self.assertEqual(self.doc()["stages"]["review-1"]["reviewed_commit"], head)
 
     def test_a_commit_during_the_merge_step_goes_back(self):
@@ -235,14 +235,14 @@ class ReviewedHead(NoFence):
                         raise wt.GitError("disk fault")
                     return real(path, *args, **kw)
                 with mock.patch.object(wt, "git", fault):
-                    self.assertEqual((self.run_task(), self.doc()["status"]), (["merge"], "ready"))     # no session starts
+                    self.assertEqual((self.run_task(), self.doc()["status"]), ([], "ready"))     # no session starts
                     for _ in range(3):
                         if self.doc()["status"] == "ready" and not self.handed:
                             seen = list(self.run_task())
                 if lasts:
-                    self.assertEqual((seen, self.handed, self.doc()["status"]), (["merge"], [], "failed"))
+                    self.assertEqual((seen, self.handed, self.doc()["status"]), ([], [], "failed"))
                 else:
-                    self.assertEqual((seen[:3], len(self.handed)), (["merge", *CHECKED], 1))
+                    self.assertEqual((seen[:2], len(self.handed)), (CHECKED, 1))
                 self.assertFalse(self.doc().get("attempts"))
 
     def test_a_record_of_a_lost_commit_is_no_proof(self):
@@ -279,29 +279,29 @@ class ReviewedHead(NoFence):
         wt.git(self.tree, "commit", "-q", "--allow-empty", "-m", "a: work in progress (stand down)")
         self.assertEqual([s for s in self.run_task() if s in CHECKED], CHECKED)
 
-    def test_a_pause_during_the_merge_step_stays(self):
-        self.begin()
-        wt.git(self.tree, "commit", "-q", "--allow-empty", "-m", "a: work in progress (stand down)")
-        real = self.sup._work_was_checked
+    def test_an_order_during_the_merge_step_stays(self):
+        for order in ("pause", "skip", "finish"):
+            with self.subTest(order):
+                self.again()
+                self.begin()
 
-        def check(*a):
-            with mock.patch.object(self.sup, "_release_paused_lease"):      # the task thread is live
-                self.sup.control("a", "pause")
-            return real(*a)
-        self.sup._work_was_checked = check
-        self.assertEqual((self.run_task(), self.doc()["status"], self.handed), (["merge"], "paused", []))
-
-    def test_the_finish_of_a_run_counts_no_attempt(self):
-        self.begin()
-        wt.git(self.tree, "commit", "-q", "--allow-empty", "-m", "a: work in progress (stand down)")
-        real = self.sup._work_was_checked
-
-        def check(*a):
-            self.sup._stopping = "finish"
-            return real(*a)
-        self.sup._work_was_checked = check
-        self.assertEqual([s for s in self.run_task() if s in CHECKED], CHECKED)
-        self.assertFalse(self.doc().get("attempts"))
+                def checks(*_a):
+                    if self.seen == ["merge"]:
+                        wt.git(self.tree, "commit", "-q", "--allow-empty", "-m", "a: work in progress (stand down)")
+                        if order == "finish":
+                            self.sup._stopping = "finish"
+                        else:
+                            with mock.patch.object(self.sup, "_release_paused_lease"):      # the task thread is live
+                                self.sup.control("a", order)
+                    return True, []
+                self.sup._run_host_pre_merge_checks = checks
+                seen = self.run_task()
+                if order == "finish":
+                    self.assertEqual(([s for s in seen if s in CHECKED], len(self.handed)), (CHECKED, 1))
+                else:
+                    self.assertEqual((seen, self.handed), (["merge"], []))
+                    self.assertEqual(self.doc()["status"], {"pause": "paused", "skip": "skipped"}[order])
+                self.assertFalse(self.doc().get("attempts"))
 
     # F4 of review 8
     def test_a_skip_stays_after_a_stand_down_and_a_restart(self):

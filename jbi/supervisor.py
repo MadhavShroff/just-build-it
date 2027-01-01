@@ -5312,6 +5312,9 @@ class Supervisor:
                         return
                     self._pause_task_for_quota(tid, stage_name, rev_block)
                     return
+            if stage.role == "merge" and not self._work_was_checked(tid, level, worktree):
+                stage_name, findings, last_synced_attempt = "implement", [], -2     # acceptance again, and no failed attempt
+                continue
             if stage.role == "merge" and not task.get("full_review_passed"):
                 head_rev = wt.head(worktree, "HEAD") or task.get("commit")
                 self._task_update(
@@ -6346,19 +6349,19 @@ class Supervisor:
         task, roles = self.store.read(f"/plan/tasks/{tid}") or {}, {s.role for s in rigor.pipeline(level)}
         heads = []
         if "acceptance" in roles and str(task.get("acceptance") or "").strip():
-            heads.append(task.get("acceptance_head"))
+            heads.append((task.get("acceptance_head"), False))      # the merge step tests each new head again
         if "review" in roles:
             one = (task.get("stages") or {}).get("review-1") or {}
-            heads.append((one.get("reviewed_commit") if one.get("status") == "passed" else None) if level == "fast"
-                         else (task.get("passed_gates") or {}).get(rigor.REVIEW_CASCADE_STAGE))
-        for head in heads:          # an old run can have no record. Then only work in progress is certain
+            heads.append(((one.get("reviewed_commit") if one.get("status") == "passed" else None) if level == "fast"
+                          else (task.get("passed_gates") or {}).get(rigor.REVIEW_CASCADE_STAGE), True))
+        for head, each in heads:          # an old run can have no record. Then only work in progress is certain
             start = head or (self.tracking.get_task(tid) or {}).get("base_commit") or self.base_branch
             # A lost commit proves nothing: git then lists the whole history. A git fault raises, and the run tries again.
             rows = wt.git(worktree, "log", "--first-parent", "--ignore-missing", "--format=%P%x09%s",
                           "HEAD", f"^{start}", f"^origin/{self._sync_base_branch(level)}").splitlines()
             for parents, _, title in (row.partition("\t") for row in rows):
                 own = title.startswith(f"{tid}: ") and title != f"{tid}: edits of the conflict resolver"
-                if (own or " " not in parents and not title.startswith(("chore(jbi): ", f"{tid}: edits"))) and (
+                if (own or each and " " not in parents and not title.startswith(("chore(jbi): ", f"{tid}: edits"))) and (
                         head or title.startswith(f"{tid}: work in progress (")):
                     self.store.log("task", f"{tid}: no merge yet: acceptance and the reviews did not see {title[:200]!r}", task=tid)
                     return False
@@ -9716,9 +9719,6 @@ class Supervisor:
         target_branch = self.store.read("/config/epic_branch") if level == "wave-epic" else None
         merge_base = target_branch or self._sync_base_branch(level)
         worktree = self._ensure_valid_worktree(tid, worktree, merge_base)
-        if not self._work_was_checked(tid, level, worktree):
-            self._base_conflict.add(tid)        # back to acceptance, and no failed attempt
-            return False
         job = MergeJob(tid, f"jbi/{tid}", level, worktree, target_branch=target_branch)
         handover: ci_mod.HandoverResult | None = None
         backoffs = tuple(self._merge_retry_backoffs)
