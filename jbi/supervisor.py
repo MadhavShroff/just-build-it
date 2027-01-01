@@ -5332,7 +5332,7 @@ class Supervisor:
             stage_t0 = time.monotonic()
             gate_res: dict[str, tuple[bool, str]] | None = None
             if hit is not None:
-                ok, detail, model = True, hit.detail, hit.model
+                ok, detail, model, stage_head = True, hit.detail, hit.model, hit.commit
                 if stage.name == "implement":
                     # Cache restoration changes the leased branch. Record its exact head.
                     self._task_update(tid, commit=hit.commit)

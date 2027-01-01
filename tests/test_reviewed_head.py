@@ -389,6 +389,43 @@ class ReviewedHead(NoFence):
         self.sup._task_update("a", acceptance_head=None, passed_gates=None, stages={})
         self.assertFalse(self.sup._work_was_checked("a", "high", self.tree))
 
+    def test_acceptance_records_only_the_head_that_it_tested(self):
+        self.begin()
+        del self.sup._run_acceptance_command
+        self.sup._task_update("a", acceptance="true", acceptance_head=None)
+        real = supervisor.run_command
+        for moves in (True, False):
+            with self.subTest(moves=moves):
+                def command(*a, **k):
+                    done = real(*a, **k)
+                    if moves:
+                        self.wip()
+                    return done
+                with mock.patch.object(supervisor, "run_command", command):
+                    self.assertTrue(self.sup._run_acceptance_command(self.doc(), self.tree)[0])
+                self.assertEqual(self.doc()["acceptance_head"], None if moves else wt.head(self.tree, "HEAD"))
+
+    def test_the_record_of_a_fast_review_names_the_head_that_the_review_read(self):
+        for cached in (False, True):
+            with self.subTest(cached=cached):
+                self.again()
+                self.begin("fast")
+                self.sup._task_update("a", stages={}, resume_after="acceptance")
+                real, started = self.sup._run_stage, self.head
+
+                def stage(task, stage, *a):
+                    got = real(task, stage, *a)
+                    if stage.name == "review-1" and self.seen.count("review-1") == 1:
+                        self.wip()              # a model switch commits while the review ends
+                    return got
+                self.sup._run_stage = stage
+                hit = supervisor.taskkey.Hit("k", "review-1", "r", started, "cached", "m")
+                with mock.patch.object(supervisor.taskkey, "consult",
+                                       lambda _c, _k, st, **_kw: hit if cached and st.name == "review-1" else None):
+                    seen = list(self.run_task())
+                self.assertEqual(seen, ["merge"] if cached else ["review-1", "acceptance", "review-1", "merge"])
+                self.assertEqual(self.doc()["stages"]["review-1"]["reviewed_commit"], self.handed[0])
+
     def test_an_order_wins_over_the_way_back(self):
         """Both readers: the merge stage, and a task that CI holds (`next_stage` is None)."""
         for in_ci in (False, True):
@@ -430,22 +467,6 @@ class ReviewedHead(NoFence):
     def test_a_task_with_no_repository_has_no_commit_to_check(self):
         self.begin()
         self.assertTrue(self.sup._work_was_checked("a", "high", self.run_dir))
-
-    def test_acceptance_records_only_the_head_that_it_tested(self):
-        self.begin()
-        del self.sup._run_acceptance_command
-        self.sup._task_update("a", acceptance="true", acceptance_head=None)
-        real = supervisor.run_command
-        for moves in (True, False):
-            with self.subTest(moves=moves):
-                def command(*a, **k):
-                    done = real(*a, **k)
-                    if moves:
-                        self.wip()
-                    return done
-                with mock.patch.object(supervisor, "run_command", command):
-                    self.assertTrue(self.sup._run_acceptance_command(self.doc(), self.tree)[0])
-                self.assertEqual(self.doc()["acceptance_head"], None if moves else wt.head(self.tree, "HEAD"))
 
     # F4 of review 8
     def test_a_skip_stays_after_a_stand_down_and_a_restart(self):
