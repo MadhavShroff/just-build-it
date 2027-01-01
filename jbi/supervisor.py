@@ -10733,7 +10733,7 @@ class Supervisor:
             tries = dict(self.store.read(f"/plan/tasks/{tid}/conflict_resolver_attempts") or {})
             tries[cut["base"]] = cut["used_before"]
             self._task_update(tid, conflict_resolver_attempts=tries, conflict_resolver_open=None)
-        if cur_status != "request":
+        if cur_status not in ("request", "skipped"):        # a skip is an order: the restart must not start the task
             values: dict[str, Any] = {"status": "paused"}
             if tid in self._stage_position:
                 # Without this a stop in the merge step sent an approved task to a new implementer

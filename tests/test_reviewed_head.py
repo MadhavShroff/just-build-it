@@ -300,6 +300,32 @@ class ReviewedHead(NoFence):
         self.assertEqual([s for s in self.run_task() if s in CHECKED], CHECKED)
         self.assertFalse(self.doc().get("attempts"))
 
+    # F4 of review 8
+    def test_a_skip_stays_after_a_stand_down_and_a_restart(self):
+        for owed in ([], ["x.txt"]):
+            with self.subTest(owed=owed):
+                self.again()
+                self.begin()
+                write(self.tree, {"x.txt": "new\n"})
+                with mock.patch.object(self.sup, "_release_paused_lease"):
+                    self.sup.control("a", "skip")
+                self.sup._task_update("a", reverts_owed=owed)
+                self.stand_down()
+                self.assertEqual(self.doc()["status"], "skipped")
+                if owed:
+                    self.assertEqual((self.tree / "x.txt").read_text(), "new\n")
+                else:
+                    (ref,) = wt.git(self.repo, "for-each-ref", "--format=%(refname)", "refs/heads/jbi-parked/").splitlines()
+                    self.assertEqual(wt.git(self.repo, "show", f"{ref}:x.txt"), "new")
+                self.new_process()
+                self.assertEqual(self.doc()["status"], "skipped")
+
+    def test_an_open_request_stays_after_a_stand_down(self):
+        self.begin()
+        self.sup._task_update("a", status="request")
+        self.stand_down()
+        self.assertEqual(self.doc()["status"], "request")
+
 
 for _name in [n for n in dir(NoFence) if n.startswith("test_")]:
     setattr(ReviewedHead, _name, None)          # they run in their own module
