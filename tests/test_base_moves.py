@@ -7,6 +7,7 @@ from unittest import mock
 
 import pytest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import ci_adapter as ci_mod, rigor, worktrees as wt
 from tests.test_autonomous_recovery import _git, _make_repo_with_origin, _make_supervisor
 

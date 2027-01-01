@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import unittest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import models
 
 

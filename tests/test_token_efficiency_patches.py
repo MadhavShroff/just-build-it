@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import models, rigor, supervisor, tracking
 from tests.fixtures.fake_supervisor import make_fake_supervisor
 

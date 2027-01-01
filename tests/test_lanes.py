@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import rigor, worktrees as wt
 from jbi.lanes import CheckResult, run_checks
 

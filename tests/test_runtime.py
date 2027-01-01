@@ -15,6 +15,7 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi.cli reads it)
 from jbi import briefs, ci_adapter as ci_mod, models, protocol, waves, worktrees as wt
 from jbi.lanes import run_checks
 from jbi.shim import Groups

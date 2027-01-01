@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import briefs, ci_adapter, protocol, rigor, waves, worktrees as wt
 from jbi.store import Store, Changes
 from jbi.supervisor import Supervisor

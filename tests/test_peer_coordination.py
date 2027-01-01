@@ -9,6 +9,7 @@ import threading
 import unittest
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import peer_coordination as pc
 from jbi import supervisor as sup_mod
 from jbi import tracking

@@ -8,6 +8,7 @@ from unittest import mock
 
 import pytest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from claude_mux_lite import harness
 from jbi import rigor, supervisor as sup_mod
 from tests.test_services_round2b import _make_repo_with_origin, _make_supervisor

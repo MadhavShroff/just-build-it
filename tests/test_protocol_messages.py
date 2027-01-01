@@ -10,6 +10,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import protocol
 from jbi.engine import Engine
 from jbi.protocol import ProtocolError

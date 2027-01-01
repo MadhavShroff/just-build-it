@@ -20,6 +20,7 @@ import unittest
 import uuid
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import protocol, rigor, taskkey, waves, worktrees as wt
 from jbi.models import Choice
 from jbi.store import Store

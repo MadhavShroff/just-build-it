@@ -6,6 +6,7 @@ import json
 import unittest
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import schema_check
 
 VALID = json.loads((Path(__file__).parent / "fixtures" / "dag_v2_valid.json").read_text())

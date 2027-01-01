@@ -10,6 +10,7 @@ import shutil
 import unittest
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import protocol, supervisor, waves
 from jbi import services as S
 from jbi.store import Changes, Store

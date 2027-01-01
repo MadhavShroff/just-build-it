@@ -4,6 +4,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi.ci_adapter import CIAdapter
 from jbi.supervisor import (
     _PATH_TOKEN_RE,

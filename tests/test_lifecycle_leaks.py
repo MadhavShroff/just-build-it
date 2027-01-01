@@ -9,6 +9,7 @@ import time
 import unittest
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import gc, resume, services, worktrees as wt
 from jbi.tracking import Tracking
 

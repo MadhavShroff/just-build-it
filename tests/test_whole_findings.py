@@ -1,6 +1,7 @@
 """No brief hides a finding: a cut finding gets no repair, and the next review fails on it again."""
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import briefs
 
 TASK = {"id": "a", "title": "A", "goal": "G", "owns": ["src/a.ts"], "acceptance": "true", "deps": []}

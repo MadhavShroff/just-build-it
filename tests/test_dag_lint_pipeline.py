@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi.cli reads it)
 from jbi import cli, dag_tool, planner, protocol
 from jbi.engine import Engine
 from jbi.llm import Completion as LLMResult

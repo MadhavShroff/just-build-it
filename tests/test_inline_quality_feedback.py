@@ -15,6 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from claude_mux_lite.harness import BashGuard, LiteHarness
 from jbi import guards
 from tests.test_claude_mux_lite import FakeTracking, Script, reply, text, use

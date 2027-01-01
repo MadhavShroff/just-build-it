@@ -6,6 +6,7 @@ from unittest import mock
 
 import pytest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import rigor, worktrees as wt
 from tests.test_services_round2b import _make_repo_with_origin, _make_supervisor
 

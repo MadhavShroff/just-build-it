@@ -21,6 +21,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import dag_lint, dag_loader, dag_template, dag_tool, dag_v2, protocol, rigor, schema_check, taskkey
 from jbi.engine import Engine
 from jbi.protocol import ProtocolError

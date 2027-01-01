@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import bootstrap, guards, lanes, services, worktrees as wt
 from tests.test_host_env import write
 from tests.test_host_faults import NoFence

@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import briefs, guards, model_slots, models, protocol, rigor, waves
 from jbi import worktrees as wt
 from jbi.store import Store

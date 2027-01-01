@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from claude_mux_lite import harness as H
 from jbi import peer_coordination as pc, worktrees as wt
 from jbi.supervisor import AUTO_WIDEN_MAX_PATHS, _is_ignored_out_glob, _widen_slots_left

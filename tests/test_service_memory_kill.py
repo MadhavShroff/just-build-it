@@ -9,6 +9,7 @@ from unittest import mock
 
 import pytest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import services as services_mod, supervisor as sup_mod, worktrees as wt
 from tests.test_services_round2b import _make_repo_with_origin, _make_supervisor
 

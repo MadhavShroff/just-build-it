@@ -1,4 +1,5 @@
 """The findings of a failed jest run keep the values that differ (2026-12-26, W05-B7)."""
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import supervisor
 
 # The shape of the W05-T19 failure: the changed values stand five lines under "Error".

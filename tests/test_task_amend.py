@@ -1,6 +1,7 @@
 """task.amend: an owner ruling changes a live task's goal, done criteria or invariants (2026-12-05)."""
 import shutil, tempfile, unittest
 from pathlib import Path
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 
 
 class TaskAmendTest(unittest.TestCase):

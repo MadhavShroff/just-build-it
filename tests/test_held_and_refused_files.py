@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import peer_coordination as pc, services as services_mod, worktrees as wt
 from jbi.supervisor import AUTO_WIDEN_MAX_PATHS, _gap_names_held_service, _owned_repairs_remain
 from tests.test_autonomous_recovery import _git, _make_repo_with_origin, _make_supervisor

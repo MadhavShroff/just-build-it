@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import cli, exhaustion, models, protocol, providers, supervisor as sup_mod, worktrees as wt
 from jbi.engine import Engine
 from jbi.store import Changes, Store

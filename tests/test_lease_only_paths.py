@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import supervisor, tracking, waves
 
 GLOB = "src/privacy/__tests__/**"

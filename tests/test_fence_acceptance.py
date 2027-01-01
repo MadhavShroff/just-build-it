@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from claude_mux_lite import __main__ as lite_main
 from claude_mux_lite import harness as H
 from claude_mux_lite import mcp_tools

@@ -17,6 +17,7 @@ import subprocess
 import unittest
 from html.parser import HTMLParser
 from pathlib import Path
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "web"

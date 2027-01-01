@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import briefs, dag_lint
 from jbi.dag_lint import Tree, lint_tasks
 from jbi.supervisor import (

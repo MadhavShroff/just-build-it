@@ -8,6 +8,7 @@ import threading
 import time
 import unittest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import services as S
 
 

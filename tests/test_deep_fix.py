@@ -23,6 +23,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from claude_mux_lite import credentials
 from jbi import agents, briefs, cli, models, protocol, resume, rigor, shim, waves, worktrees as wt
 from jbi.store import Changes, Store

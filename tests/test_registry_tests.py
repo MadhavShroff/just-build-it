@@ -5,6 +5,7 @@ import json
 import subprocess
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import registry_tests, rigor, supervisor, worktrees as wt
 from tests.test_fast_parallel_gates import RunFixture, task
 

@@ -16,6 +16,7 @@ import unittest
 import warnings
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import budget
 
 warnings.filterwarnings("ignore", category=ResourceWarning)

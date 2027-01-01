@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import ci_adapter, lanes, worktrees as wt
 from jbi.ci_adapter import CIAdapter, CIAdapterError
 from jbi.tracking import Tracking

@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_claude_mux_lite as lite  # noqa: E402
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import models, peer_coordination as pc, rigor, supervisor  # noqa: E402
 
 LANE = ("claude", "claude-opus-5-6")

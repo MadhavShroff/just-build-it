@@ -5,6 +5,7 @@ import sqlite3
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import briefs, store as store_mod
 from jbi.store import Changes, Store
 from tests.test_runtime import RunFixture, task

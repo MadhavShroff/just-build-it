@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import model_slots, models
 from jbi.supervisor import Supervisor
 

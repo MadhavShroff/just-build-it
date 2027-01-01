@@ -6,6 +6,7 @@ import json
 import subprocess
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import briefs, dag_lint, guards
 
 

@@ -17,6 +17,7 @@ import unittest
 import uuid
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import cli, protocol, resume, waves, worktrees as wt
 from jbi.store import Store
 from jbi.tracking import Tracking

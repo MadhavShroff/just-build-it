@@ -6,6 +6,7 @@ import io
 import unittest
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from claude_mux_lite.sandbox import is_credential
 from jbi import guards, supervisor, worktrees as wt
 from jbi.store import Store

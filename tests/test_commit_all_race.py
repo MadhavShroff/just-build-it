@@ -1,6 +1,7 @@
 """`commit_all` scans again when a file goes away while git reads the tree."""
 import pytest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import worktrees as wt
 
 

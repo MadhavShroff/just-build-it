@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import peer_coordination as pc, protocol, tracking as tracking_mod, waves, worktrees as wt
 from jbi.store import Changes, Store, now
 from jbi.supervisor import Supervisor

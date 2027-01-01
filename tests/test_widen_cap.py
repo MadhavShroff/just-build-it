@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import guards, peer_coordination as pc, protocol, rigor, site_census, waves, worktrees as wt
 from jbi.store import Changes, Store, now
 from jbi.supervisor import (

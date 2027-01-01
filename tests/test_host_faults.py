@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from claude_mux_lite import sandbox
 from jbi import bootstrap, briefs, guards, lanes, models, registry_tests, rigor, shim, supervisor, tool_fence, worktrees as wt
 from tests.test_host_env import write

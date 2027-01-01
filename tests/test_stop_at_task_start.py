@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import worktrees as wt
 from tests.test_base_moves import own_work, world  # noqa: F401  (a fixture)
 

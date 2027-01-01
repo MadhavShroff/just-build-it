@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi.supervisor import _DECISION_ASKED_RE, _extract_widenable_paths
 from tests.test_fast_parallel_gates import RunFixture, task
 

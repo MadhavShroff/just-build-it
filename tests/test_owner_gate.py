@@ -17,6 +17,7 @@ from argparse import Namespace
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import cli, peer_coordination, protocol, resume, worktrees as wt
 from jbi.client import Control
 from jbi.store import Store

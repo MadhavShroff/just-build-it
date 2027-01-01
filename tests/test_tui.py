@@ -6,6 +6,7 @@ import io
 import unittest
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import cli, tui
 from tests.test_cli_affordances import _sample_envelope
 

@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import briefs, guards, models, rigor, services as services_mod, waves, worktrees as wt
 from jbi.store import Store
 from jbi.supervisor import Supervisor

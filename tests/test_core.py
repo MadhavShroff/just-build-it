@@ -18,6 +18,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import cli, dag_loader, netinfo, planner
 from jbi import jsonpatch as jp
 from jbi import protocol, rigor, waves
@@ -997,6 +998,7 @@ class InstallAndResumeTest(unittest.TestCase):
             suffix = os.environ.get("PATH", "")
             env = {**os.environ, "HOME": str(fake_home), "SYSTEMCTL": str(fake_ctl),
                    "PATH": os.pathsep.join([str(tools), suffix])}
+            env.pop("JBI_HOME", None)           # the scripts must use the state folder of fake_home
 
             inst = subprocess.run(["bash", str(ROOT / "install.sh")], cwd=str(ROOT), env=env,
                                   capture_output=True, text=True, check=False)
@@ -1009,6 +1011,8 @@ class InstallAndResumeTest(unittest.TestCase):
             self.assertTrue((fake_home / ".local" / "bin" / "just-build-it").is_symlink())
             self.assertIn("--user daemon-reload", ctl_log.read_text())
             self.assertIn("--user enable just-build-it.service", ctl_log.read_text())
+
+            self.assertTrue((fake_home / ".just-build-it" / "runs").is_dir())
 
             uninst = subprocess.run(["bash", str(ROOT / "uninstall.sh"), "--purge"], cwd=str(ROOT), env=env,
                                     capture_output=True, text=True, check=False)

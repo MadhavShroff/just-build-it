@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import registry_tests as rt
 
 CENSUS = "src/projects/storage/__tests__/p02-source-census.spec.ts"

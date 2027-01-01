@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import dag_lint
 from jbi import supervisor as sup_mod
 from jbi import worktrees as wt_mod

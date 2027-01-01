@@ -5,6 +5,7 @@ import time
 import unittest
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from claude_mux_lite import harness as H, heavy
 
 

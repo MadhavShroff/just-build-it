@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import briefs
 
 TASK = {"id": "T1", "title": "T1", "goal": "G", "owns": ["src/a.ts"], "acceptance": "true"}

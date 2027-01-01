@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import dag_loader, dag_template, dag_tool, schema_check
 
 BASE = "0123456789abcdef0123456789abcdef01234567"

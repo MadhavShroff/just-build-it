@@ -12,6 +12,7 @@ from unittest import mock
 
 import pytest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from claude_mux_lite.harness import agent_text_block
 from jbi import inspect_cli, models, supervisor as sup_mod, worktrees as wt
 from jbi.store import Changes

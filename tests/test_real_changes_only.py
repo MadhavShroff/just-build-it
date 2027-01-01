@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import guards, supervisor, worktrees as wt
 
 # A stand-in formatter: one statement for each line.

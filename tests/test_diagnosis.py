@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import briefs, ci_adapter as ci_mod, rigor, supervisor, worktrees as wt
 from jbi.store import Changes
 from tests.test_fast_parallel_gates import RunFixture, task

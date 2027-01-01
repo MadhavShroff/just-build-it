@@ -3,6 +3,7 @@ downstream chain, so a wave file loads without claiming the outside task has mer
 import json
 import unittest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import dag_loader, waves
 
 

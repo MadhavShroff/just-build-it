@@ -4,6 +4,7 @@ from __future__ import annotations
 from argparse import Namespace
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from claude_mux_lite import harness
 from jbi import briefs, rigor, worktrees as wt
 from tests.test_fast_parallel_gates import RunFixture, task

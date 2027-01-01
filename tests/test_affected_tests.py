@@ -16,6 +16,7 @@ from unittest import mock
 
 import pytest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from claude_mux_lite.sandbox import SandboxError
 from jbi import registry_tests as rt, rigor, services as svc, supervisor as sup_mod, worktrees as wt
 from tests.test_accelerators_j2 import FakeGate, _make_config
