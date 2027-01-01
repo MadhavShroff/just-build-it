@@ -697,18 +697,11 @@ class Engine:
         return [str(n) for n in names]
 
     def _task_control(self, ctype: str, payload: dict) -> None:
-        task = self._task(payload["task"])
+        payload = self._reviews_first(payload)
         action = ctype.split(".", 1)[1]
         if action == "resume" and payload.get("resume_after"):
-            after = payload["resume_after"]
-            level = rigor.effective(task, self.store.read("/config") or {})[0]
-            review = next((i for i, s in enumerate(rigor.pipeline(level)) if s.role == "review"), None)
-            if review is not None and rigor.stage_index(level, after) >= review and not rigor.has_review_record(task):
-                self.store.log("task", f"{payload['task']}: no review has a record; the reviews run before {after}",
-                               task=payload["task"])
-                after = "implement"
             self.store.commit("task.status",
-                              Changes().set("plan", "tasks", payload["task"], "resume_after", after),
+                              Changes().set("plan", "tasks", payload["task"], "resume_after", payload["resume_after"]),
                               {"task": payload["task"]})
         self._require_runtime().control(payload["task"], action)
 
@@ -722,6 +715,16 @@ class Engine:
             self.runtime.ci_notice(tid, notice)
             return
         raise ProtocolError("conflict", "The runtime must verify every merge through ci-conductor.")
+
+    def _reviews_first(self, payload: dict) -> dict:
+        """The payload of a task control. A named position after the reviews needs a review record, else acceptance is next."""
+        task, after = self._task(payload["task"]), payload.get("resume_after")
+        level = rigor.effective(task, self.store.read("/config") or {})[0]
+        review = next((i for i, s in enumerate(rigor.pipeline(level)) if s.role == "review"), None)
+        if not after or review is None or rigor.stage_index(level, after) < review or rigor.has_review_record(task):
+            return payload
+        self.store.log("task", f"{payload['task']}: no review has a record; the reviews run before {after}", task=payload["task"])
+        return {**payload, "resume_after": "implement"}
 
     def _request_answer(self, ctype: str, payload: dict) -> None:
         request = self.store.read(f"/requests/{payload['request']}")
