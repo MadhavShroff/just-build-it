@@ -306,3 +306,17 @@ def test_the_refusals_are_saved_with_the_waits(world) -> None:
     sup.cooldowns.record_success("agy", MODEL)
     sup._persist_cooldowns()
     assert not store.read("/config/refused_lanes") and not store.read("/config/cooldowns")
+
+
+@pytest.mark.parametrize("status,after", [("awaiting_review", "acceptance"), ("waiting-model", None)])
+def test_the_scheduler_keeps_the_next_try_true_and_asks(world, status: str, after: str | None) -> None:
+    sup, store = world
+    lanes_of(store, [MODEL], [MODEL])
+    sup._task_update("T1", status=status, resume_after=after, waiting_reason="an old reason")
+    sup.cooldowns.restore_refused({LANE: {"count": 4, "since": 1e9 - 5 * HOUR, "until": 1e9 + 2 * HOUR}})
+    sup.cooldowns.mark(LANE, 2 * HOUR)
+    for _ in range(3):
+        sup._admit()
+    task = store.read("/plan/tasks/T1")
+    assert task["status"] == status and models._iso_utc(1e9 + 2 * HOUR) in task["waiting_reason"]
+    assert len(open_requests(store)) == 1 and not sup._running
