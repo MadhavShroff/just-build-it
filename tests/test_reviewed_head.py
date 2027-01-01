@@ -592,6 +592,16 @@ class ReviewedHead(NoFence):
         self.new_process()
         self.assertEqual(self.doc()["status"], "request")
 
+    def test_a_new_commit_starts_the_count_again(self):
+        self.begin()
+        for number in range(supervisor.SENT_BACK_MAX + 2):
+            self.wip(f"a: implement attempt {number}")
+            self.assertTrue(self.sup._back_to_acceptance("a"))
+            self.assertEqual(self.doc()["sent_back"]["count"], 1)
+        for _ in range(supervisor.SENT_BACK_MAX - 1):
+            self.assertTrue(self.sup._back_to_acceptance("a"))
+        self.assertFalse(self.sup._back_to_acceptance("a"))
+
     def test_a_cached_cascade_writes_the_record_of_each_gate(self):
         self.begin()
         head = self.wip()
