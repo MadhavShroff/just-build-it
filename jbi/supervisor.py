@@ -6368,8 +6368,11 @@ class Supervisor:
         if gates:
             heads = [None] if task.get("failed_gates") else [passed.get(gate.name) for gate in gates]
         else:
+            # An older JBI wrote no commit for a passed `review-1`. The head that it gave to CI after that review stands in.
+            sent = next((row["head_sha"] for row in reversed(self.tracking.fleet()["ci_submissions"])
+                         if row["task_id"] == tid and row["state"] in ("submitted", "green")), None)
             records = [stages.get(s.name) or {} for s in rigor.pipeline(level) if s.role == "review"]
-            heads = [one.get("reviewed_commit") if one.get("status") == "passed" else None for one in records]
+            heads = [(one.get("reviewed_commit") or sent) if one.get("status") == "passed" else None for one in records]
         return heads if all(heads) else None
 
     def _work_was_checked(self, tid: str, level: str, worktree: Path) -> bool:
