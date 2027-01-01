@@ -155,6 +155,7 @@ DEFECT_CHOICES = {
 }
 REVIEW_NOT_DONE = "review not done: "    # a PASS that is no evidence of a review
 REVIEW_RERUNS = 2
+SENT_BACK_MAX = 3       # times that the merge step sends one commit back to acceptance before it asks
 
 
 # The host starts the detail of an acceptance run with its exit code.
@@ -5293,7 +5294,7 @@ class Supervisor:
                     self._progress()
                 elif tid in self._base_conflict:
                     self._base_conflict.discard(tid)
-                    if not self._back_to_acceptance(tid):
+                    if not self._back_to_acceptance(tid, worktree):
                         return
                     stage_name, last_synced_attempt = "implement", -2
                     continue
@@ -5321,7 +5322,7 @@ class Supervisor:
                     self._pause_task_for_quota(tid, stage_name, rev_block)
                     return
             if stage.role == "merge" and not self._work_was_checked(tid, level, worktree):
-                if not self._back_to_acceptance(tid):
+                if not self._back_to_acceptance(tid, worktree):
                     return
                 stage_name, findings, last_synced_attempt = "implement", [], -2
                 continue
@@ -5348,6 +5349,9 @@ class Supervisor:
                     self.tracking.record_commit(tid, hit.commit)
                     if hit.commit:
                         implement_commits.add(str(hit.commit))
+                elif stage.name == rigor.REVIEW_CASCADE_STAGE:      # the merge step reads the record of each gate
+                    self._task_update(tid, failed_gates=[], gate_base_commit=hit.commit, passed_gates={
+                        gate.name: hit.commit for gate in self._required_gates(task, level, worktree)})
                 self.store.log("task", f"{tid}: {detail}", task=tid)
             else:
                 diff_only_stage = (
@@ -5450,7 +5454,7 @@ class Supervisor:
             if tid in self._base_conflict:
                 self._base_conflict.discard(tid)
                 if not ok:
-                    if not self._back_to_acceptance(tid):
+                    if not self._back_to_acceptance(tid, worktree):
                         return
                     stage_name, findings, last_synced_attempt = "implement", [], -2
                     continue
@@ -6350,7 +6354,7 @@ class Supervisor:
             self._task_update(tid, acceptance_head=began_at, acceptance_hash=_command_hash(command))
         return code == 0, "\n".join([f"exit {code}", *problems, _acceptance_output(out)])
 
-    def _back_to_acceptance(self, tid: str) -> bool:
+    def _back_to_acceptance(self, tid: str, worktree: Path) -> bool:
         """Send a task from the merge step back to acceptance, with no failed attempt. False: a stop or a pause ends the work.
 
         The stored position goes in the same write. A restart read the old one, and began at the merge again."""
@@ -6361,7 +6365,17 @@ class Supervisor:
                 working = self.store.read(f"/plan/tasks/{tid}/status") in ("running", "verifying", "queued", "merging")
                 self._task_update(tid, resume_after="implement", **({"status": "ready"} if working else {}))
                 return False
-            self._task_update(tid, status="verifying", findings=[], resume_after=None)
+            head, last = wt.head(worktree, "HEAD"), self.store.read(f"/plan/tasks/{tid}/sent_back") or {}
+            count = int(last.get("count") or 0) + 1 if last.get("head") == head else 1
+            if count > SENT_BACK_MAX:       # the checks pass and the merge still refuses: a repeat changes nothing
+                self._task_update(tid, resume_after="implement", sent_back=None)
+                title = f"{tid}: the merge step sent the same commit back {SENT_BACK_MAX} times"
+                self._post_request(tid, f"r-{tid}-sent-back", title, f"Commit {head}. Acceptance and the reviews ran again each "
+                                   "time, and the merge step still found no full record of a pass. Read the log lines "
+                                   "`no merge yet`. This is a fault of JBI or of a gate, not of the task. No attempt was counted.",
+                                   kind="environment", reason="no full record of a pass", options=["retry", "skip", "pause"])
+                return False
+            self._task_update(tid, status="verifying", findings=[], resume_after=None, sent_back={"head": head, "count": count})
             return True
 
     @staticmethod
@@ -6370,17 +6384,20 @@ class Supervisor:
         other = {"implement", "acceptance", "verify", rigor.DRY_RUN_STAGE, "merge"}
         return bool(task.get("passed_gates") or task.get("failed_gates") or set(task.get("stages") or {}) - other)
 
+    def _required_gates(self, task: dict, level: str, worktree: Path) -> tuple[rigor.Stage, ...]:
+        base = self._sync_base_branch(level)
+        # A sync brings tier-2 files of other tasks. They need no gate that the reviews of this task did not need.
+        tier2 = self._task_touches_tier2(worktree, task, base) and (
+            not wt.head(worktree, f"origin/{base}") or self._task_touches_tier2(worktree, task, f"origin/{base}"))
+        return rigor.parallel_gate_stages(level, task=task, touches_tier2=tier2)
+
     def _reviewed_heads(self, tid: str, level: str, worktree: Path) -> list[str | None] | None:
         """The head that each required review passed on. None: a required review has no pass. [None]: an old run, no record."""
         task = self.store.read(f"/plan/tasks/{tid}") or {}
         stages, passed = task.get("stages") or {}, task.get("passed_gates") or {}
         if not self._has_review_record(task):
             return [None]
-        base = self._sync_base_branch(level)
-        # A sync brings tier-2 files of other tasks. They need no gate that the reviews of this task did not need.
-        tier2 = self._task_touches_tier2(worktree, task, base) and (
-            not wt.head(worktree, f"origin/{base}") or self._task_touches_tier2(worktree, task, f"origin/{base}"))
-        gates = rigor.parallel_gate_stages(level, task=task, touches_tier2=tier2)
+        gates = self._required_gates(task, level, worktree)
         if gates:
             heads = [None] if task.get("failed_gates") else [passed.get(gate.name) for gate in gates]
         else:
