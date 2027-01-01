@@ -215,7 +215,7 @@ def format_summary(data: dict) -> str:
                 s += f" [paused_by={item['paused_by']}]"
             if item.get("open_requests"):
                 s += f" [{item['open_requests']} open req]"
-            if item.get("waiting_reason") and st != "awaiting_review":
+            if item.get("waiting_reason") and (st != "awaiting_review" or models_mod.REFUSED in item["waiting_reason"]):
                 s += f" [{item['waiting_reason']}]"
             elif item.get("not_started") and st != "awaiting_review":
                 s += f" [not started: {item['not_started']['reason']}]"

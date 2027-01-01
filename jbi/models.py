@@ -235,6 +235,12 @@ class CascadeStatus:
     rungs: list[dict] = field(default_factory=list)
 
 
+REFUSED_STEPS_S: tuple[float, ...] = (1800.0, 3600.0, 7200.0, 14400.0)   # one wait for each refusal in a row
+REFUSED_ASK_S = 14400.0          # ask a person when each lane stays refused for longer than this
+REFUSED_IDLE_S = 3600.0          # a lane that nothing tried for this long after its wait starts at the first step again
+REFUSED = "the provider does not know the model"
+
+
 class ProviderCooldowns:
     """Thread-safe per-provider and per-lane cooldown/exhaustion tracker."""
 
@@ -251,6 +257,41 @@ class ProviderCooldowns:
         self._expired_reprobes: set[str] = set()
         self._fail_timestamps: dict[str, list[float]] = {}
         self._trip_count: dict[str, int] = {}
+        self._refused: dict[str, dict] = {}         # lane -> refusals in a row, the first time and the end of the wait
+
+    def refuse(self, lane: str) -> float:
+        """Cool `lane`, because its provider does not know the model. Returns the seconds of the wait.
+
+        The provider can serve the model again some minutes later (2026-12-09), so the wait always ends. Sessions
+        that the provider refuses during one wait count as one refusal."""
+        with self._lock:
+            now = self._wall_clock()
+            rec = self._refused_unlocked(now).get(lane)
+            if rec is None or now >= rec["until"]:
+                count = rec["count"] + 1 if rec else 1
+                rec = {"count": count, "since": rec["since"] if rec else now,
+                       "until": now + REFUSED_STEPS_S[min(count, len(REFUSED_STEPS_S)) - 1]}
+                self._refused[lane] = rec
+            wait = rec["until"] - now
+        self.mark(lane, wait, reason=f"{REFUSED} ({rec['count']} in a row)", scope="lane")
+        return wait
+
+    def _refused_unlocked(self, now: float) -> dict[str, dict]:
+        return {lane: rec for lane, rec in self._refused.items() if now <= rec["until"] + REFUSED_IDLE_S}
+
+    def refused(self) -> dict[str, dict]:
+        """Each lane that its provider refused and that passed no session since: `count`, `since` and `until`."""
+        with self._lock:
+            return {lane: dict(rec) for lane, rec in sorted(self._refused_unlocked(self._wall_clock()).items())}
+
+    def restore_refused(self, saved: object) -> None:
+        """Restore the refusals of an earlier process. `restore` brings the waits back."""
+        with self._lock:
+            for lane, rec in (saved.items() if isinstance(saved, dict) else ()):
+                if isinstance(rec, dict) and all(
+                        isinstance(rec.get(k), (int, float)) for k in ("count", "since", "until")):
+                    self._refused[lane] = {"count": int(rec["count"]), "since": float(rec["since"]),
+                                           "until": float(rec["until"])}
 
     def record_failure(self, provider: str, model: str, reason: str = "") -> float | None:
         """Record a non-passing verdict on `(provider, model)` within a 10-minute window.
@@ -291,6 +332,12 @@ class ProviderCooldowns:
         with self._lock:
             self._fail_timestamps.pop(lane, None)
             self._trip_count.pop(lane, None)
+            rec, meta = self._refused.pop(lane, None), self._meta.get(lane) or {}
+            epoch = meta.get("until_epoch")
+            # End only the wait of the refusal. An operator pause or a longer limit on the lane stays.
+            if rec and not meta.get("scheduled") and isinstance(epoch, (int, float)) and epoch <= rec["until"] + 1:
+                self._until.pop(lane, None)
+                self._meta.pop(lane, None)
 
     def mark(
         self,
@@ -377,7 +424,7 @@ class ProviderCooldowns:
         """Clear scheduled and transient cooldowns for `target` (and `target/*` when a provider)."""
         norm_target, scope = normalize_pause_target(target)
         with self._lock:
-            keys = set(self._until) | set(self._meta)
+            keys = set(self._until) | set(self._meta) | set(self._refused)
             to_clear = [
                 k for k in sorted(keys)
                 if k == norm_target or (scope == "provider" and k.startswith(f"{norm_target}/"))
@@ -581,6 +628,7 @@ class ProviderCooldowns:
                     self._expired_reprobes.clear()
                     self._fail_timestamps.clear()
                     self._trip_count.clear()
+                    self._refused.clear()
                     return
                 targets = [
                     k for k in list(self._until)
@@ -597,6 +645,7 @@ class ProviderCooldowns:
                 self._expired_reprobes.discard(lane)
                 self._fail_timestamps.pop(lane, None)
                 self._trip_count.pop(lane, None)
+                self._refused.pop(lane, None)
 
 
 class ProviderPool:
@@ -1198,6 +1247,13 @@ def parse_cascade(spec: str | list[dict]) -> list[dict[str, str]]:
     return entries
 
 
+def refused_note(cooldowns: ProviderCooldowns | None, lanes: Iterable[str]) -> str:
+    """The lanes that wait because their provider does not know the model, each with its next try. Else ""."""
+    refused = cooldowns.refused() if cooldowns is not None else {}
+    named = [f"{lane}, next try {_iso_utc(refused[lane]['until'])}" for lane in dict.fromkeys(lanes) if lane in refused]
+    return f"; {REFUSED}: {'; '.join(named)}" if named else ""
+
+
 def blocked(
     state: dict,
     task: dict | None = None,
@@ -1232,13 +1288,14 @@ def blocked(
                     default=None,
                 )
                 if ep is not None:
-                    return f"pinned to {provider} / {model}, exhausted until {_iso_utc(ep)}"
+                    return f"pinned to {provider} / {model}, exhausted until {_iso_utc(ep)}" + refused_note(cooldowns, [lane])
                 return f"pinned to {provider} / {model}, exhausted (resets in {int(rem)}s)"
         return None
 
     cs = cascade_status(state, cooldowns, role=role, stage=stage, task=task, attempts=attempts)
     if cs.configured and cs.all_exhausted:
         if cs.earliest_reset_epoch is not None:
-            return f"all cascade models exhausted; paused until {_iso_utc(cs.earliest_reset_epoch)}"
+            return (f"all cascade models exhausted; paused until {_iso_utc(cs.earliest_reset_epoch)}"
+                    + refused_note(cooldowns, [f"{r['provider']}/{r['model']}" for r in cs.rungs]))
         return "all cascade models exhausted or unavailable; update cascade with 'jbi model'"
     return None

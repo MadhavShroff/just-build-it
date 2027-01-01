@@ -97,6 +97,22 @@ def _permanent_model_error(detail: str) -> bool:
     return False
 
 
+# The agy CLI refuses an unknown model with this text. It also does so for a model that it serves again some minutes
+# later (2026-12-09), so the lane only waits. The line has to be the error of the CLI itself: "agy returned non-JSON
+# output: ..." quotes what the model wrote.
+_AGY_REFUSED_RE = re.compile(
+    r"^error: protocolerror: agy (?:exited \d+|error): (?:error: )?invalid model selection \(.*\): "
+    r"model \S+ is not recognized as a known model\b")
+
+
+def _provider_refused_model(detail: str) -> bool:
+    """True when a session failed because agy does not know its model. Needs the "(exit N)" end of the supervisor."""
+    text = str(detail)
+    end = _DETAIL_EXIT.search(text)
+    return bool(end) and end.group("code") not in ("0", "None") and any(
+        _AGY_REFUSED_RE.match(line) for line in _harness_text(text).lower().splitlines())
+
+
 TRANSIENT_PROVIDER_TOKENS = (
     "http 429",
     "rate_limit_error",
@@ -2231,6 +2247,7 @@ class Supervisor:
         saved_cooldowns = store.read("/config/cooldowns")
         if isinstance(saved_cooldowns, dict):
             self.cooldowns.restore(saved_cooldowns)
+        self.cooldowns.restore_refused(store.read("/config/refused_lanes"))
         self._persisted_cooldowns_sig: str = ""
         self.model_slots = model_slots.ModelSlotPool()
         self._reserved_slots: dict[str, tuple[str, models.Choice, model_slots.ModelSlotLease]] = {}
@@ -3832,11 +3849,15 @@ class Supervisor:
             )
             for k, v in snap.items()
         }
-        sig = json.dumps(sig_payload, sort_keys=True)
+        refused = self.cooldowns.refused()
+        sig = json.dumps([sig_payload, refused], sort_keys=True)
         if sig == getattr(self, "_persisted_cooldowns_sig", ""):
             return
         try:
-            self.store.commit("run.config", Changes().set("config", "cooldowns", snap), {})
+            changes = Changes().set("config", "cooldowns", snap)
+            if refused or self.store.read("/config/refused_lanes"):
+                changes.set("config", "refused_lanes", refused)
+            self.store.commit("run.config", changes, {})
             self._persisted_cooldowns_sig = sig
         except Exception:
             pass
@@ -4000,10 +4021,11 @@ class Supervisor:
                         rungs.append(r)
             earliest_ep = min(epochs) if epochs else None
             resume_at = models._iso_utc(earliest_ep) if earliest_ep is not None else None
+            note = models.refused_note(self.cooldowns, [f"{r.get('provider')}/{r.get('model')}" for r in rungs])
             pause_doc = {
                 "paused": True,
                 "reason": (
-                    f"All cascade models exhausted; paused until {resume_at}"
+                    f"All cascade models exhausted; paused until {resume_at}{note}"
                     if resume_at else
                     "All cascade models exhausted or unavailable; update cascade with 'jbi model'"
                 ),
@@ -4029,6 +4051,88 @@ class Supervisor:
             else:
                 self.store.log("cascade", "Quota pause cleared; resuming queued work")
         return False
+
+    def _refresh_refused_reason(self, state: dict, tid: str, task: dict, config: dict) -> None:
+        """Keep the reason and the time of the next try of a waiting task true after each refusal."""
+        if task.get("status") not in ("awaiting_review", "waiting-model") or not self.cooldowns.refused():
+            return
+        due = rigor.next_stage(rigor.effective(task, config)[0], task.get("resume_after"))
+        if task["status"] == "waiting-model" and due is not None and due.role in ("implement", "acceptance"):
+            why = models.blocked(state, task, cooldowns=self.cooldowns, role="implement",
+                                 attempts=int(task.get("attempts") or 0))
+        else:
+            why = self._review_blocked(state, task, config)
+        if why and models.REFUSED in why and why != task.get("waiting_reason"):
+            self._task_update(tid, waiting_reason=why)
+
+    def _stuck_on_refused_lanes(self, state: dict, statuses: Iterable[str] | None) -> tuple[list[str], list[str]]:
+        """The tasks in `statuses` (None: each open task) with a stage whose every lane stays refused for too long, and those lanes.
+
+        A disabled or retired lane cannot help, so it does not stop the question."""
+        refused = self.cooldowns.refused()
+        old = {lane for lane, rec in refused.items() if time.time() - rec["since"] > models.REFUSED_ASK_S}
+        stuck: list[str] = []
+        lanes: set[str] = set()
+        if not old:
+            return stuck, []
+        config = state.get("config") or {}
+        for tid, task in ((state.get("plan") or {}).get("tasks") or {}).items():
+            if task.get("status") in ("merged", "skipped") or (statuses and task.get("status") not in statuses):
+                continue
+            level, attempts = rigor.effective(task, config)[0], int(task.get("attempts") or 0)
+            due = rigor.next_stage(level, task.get("resume_after"))
+            stages = ([("implement", None)] if due is not None and due.role in ("implement", "acceptance")
+                      and task.get("status") != "awaiting_review"
+                      else [(s.role, s.name) for s in self._review_stages_for_task(task, level)])
+            pin = (task.get("override") or {}).get("pin")
+            for role, name in stages:
+                if isinstance(pin, dict) and pin.get("provider"):
+                    rungs = [(f"{str(pin['provider']).strip().lower()}/{pin.get('model')}", "")]
+                else:
+                    rungs = [(f"{r['provider']}/{r['model']}", r["state"]) for r in models.cascade_status(
+                        state, self.cooldowns, role=role, stage=name, task=task, attempts=attempts).rungs]
+                named = {lane for lane, _state in rungs if lane in old}
+                if named and all(lane in old or how in ("disabled", "retired") for lane, how in rungs):
+                    lanes |= named
+                    if tid not in stuck:
+                        stuck.append(tid)
+        return stuck, sorted(lanes)
+
+    def _ask_about_refused_lanes(self) -> None:
+        """Open one request for the run when work waits and each of its lanes stays refused for more than 4 hours.
+
+        The request names no task, so each task still starts by itself when a lane comes back. Then it closes."""
+        requests = self.store.read("/requests") or {}
+        is_open = [rid for rid, r in requests.items() if r.get("kind") == "refused_lanes" and r.get("status") == "open"]
+        refused = self.cooldowns.refused()
+        if not is_open and not refused:
+            return
+        state = self.store.snapshot()[1]
+        if is_open:
+            # A task that tries a lane now is not waiting, but the question stays until a lane passes a session.
+            if not self._stuck_on_refused_lanes(state, None)[0]:
+                changes = Changes()
+                for rid in is_open:
+                    changes.replace("requests", rid, "status", "superseded")
+                    changes.set("requests", rid, "closed_reason", "a lane is free again")
+                self.store.commit("request.closed", changes, {"requests": is_open})
+            return
+        tasks, lanes = self._stuck_on_refused_lanes(state, ("awaiting_review", "waiting-model"))
+        rid = f"r-refused-lanes-{int(min((refused[lane]['since'] for lane in lanes if lane in refused), default=0))}"
+        if not tasks or rid in requests:            # one question for one outage, also after an answer
+            return
+        reason = f"{models.REFUSED} for more than {int(models.REFUSED_ASK_S // 3600)} hours: {', '.join(lanes)}"
+        self.store.commit("request.opened", Changes().set("requests", rid, {
+            "title": f"No model is left for {len(tasks)} task(s)"[:300],
+            "body": "\n".join([
+                f"Reason: {reason}", *(f"LANE {lane}: refused {refused[lane]['count']} times in a row since "
+                                       f"{models._iso_utc(refused[lane]['since'])}, next try "
+                                       f"{models._iso_utc(refused[lane]['until'])}." for lane in lanes if lane in refused),
+                f"Waiting: {', '.join(tasks[:20])}", "Name other models with `jbi model`.",
+                "retry: try these lanes now.", "wait: keep the times above."]),
+            "options": ["retry", "wait"], "status": "open", "owner": "runtime", "kind": "refused_lanes",
+            "reason": reason[:300], "lanes": lanes}), {"request": rid})
+        self.store.log("cascade", f"asked a person: {reason}")
 
     def _park_awaiting_review(
         self,
@@ -4677,6 +4781,7 @@ class Supervisor:
             if callable(reload_policies):
                 reload_policies()
             quota_paused = self._reconcile_quota_pause()
+            self._ask_about_refused_lanes()
             plan, config = self.store.read("/plan"), self.store.read("/config")
             peer_snap = self._reconcile_peer_holds(plan)
             self._reconcile_needs_env(plan)
@@ -4766,6 +4871,8 @@ class Supervisor:
                 if not merge_only and len(active_running) >= config["max_sessions"]:
                     waits[tid] = f"all {config['max_sessions']} session places are in use"
                     continue
+                if not merge_only:
+                    self._refresh_refused_reason(state, tid, task_doc, config)
                 if quota_paused and not merge_only:
                     waits[tid] = "no model has quota"
                     continue
@@ -7628,7 +7735,8 @@ class Supervisor:
             else:
                 detail = f"no valid receipt (exit {code}, agent produced no stderr)"
             cooled_ev = None if closed else self._maybe_cool_lane(tid, choice, session, detail)
-            circuit_s = None if closed else self.cooldowns.record_failure(
+            refused = code not in (None, 0) and _provider_refused_model(detail)     # its lane has a longer wait already
+            circuit_s = None if closed or refused else self.cooldowns.record_failure(
                 choice.provider, choice.model, reason or "no valid receipt")
             if circuit_s is not None:
                 if hasattr(self, "_persist_cooldowns"):
@@ -7638,7 +7746,7 @@ class Supervisor:
                     f"{tid}: {choice.provider}/{choice.model} tripped consecutive-failure circuit breaker ({int(circuit_s)}s)",
                     task=tid,
                 )
-            zero_work = not closed and self._is_zero_work_error(choice, session, detail)
+            zero_work = not closed and (refused or self._is_zero_work_error(choice, session, detail))
             if zero_work:
                 self._zero_work_reroute.add(tid)
             provider_reroutable = (
@@ -7731,7 +7839,11 @@ class Supervisor:
         A model that returns a valid receipt works. A FAIL verdict is about the code or the task, never
         about the model (2026-12-24: correct FAIL receipts of reviewers, and later of implementers that
         reported a missing file, paused the Opus lane). Only a session with no valid receipt counts."""
+        was_refused = f"{choice.provider}/{choice.model}" in self.cooldowns.refused()
         self.cooldowns.record_success(choice.provider, choice.model)
+        if was_refused:
+            self._persist_cooldowns()
+            self.wake()
 
     def _maybe_cool_lane(self, tid: str, choice: models.Choice, session: Session, detail: str) -> exhaustion_mod.ExhaustionEvent | None:
         """Cool a provider/model lane when dispatch failed before productive work or hit a provider limit.
@@ -7759,6 +7871,12 @@ class Supervisor:
                 self._persist_cooldowns()
             self.store.log("cascade", f"{tid}: {lane_key} is retired by its provider; "
                                       "the lane cools for the whole run", task=tid)
+            return None
+        if _provider_refused_model(detail):
+            wait = self.cooldowns.refuse(lane_key)
+            if hasattr(self, "_persist_cooldowns"):
+                self._persist_cooldowns()
+            self.store.log("cascade", f"{tid}: {lane_key} cools for {int(wait)}s; {models.REFUSED}", task=tid)
             return None
         ev = exhaustion_mod.detect_exhaustion(
             detail,
@@ -10409,6 +10527,12 @@ class Supervisor:
 
     def answer(self, request_id: str, answer: str) -> None:
         tid = self.store.read(f"/requests/{request_id}/task")
+        if self.store.read(f"/requests/{request_id}/kind") == "refused_lanes":
+            if (answer or "").strip().lower() == "retry":
+                self.cooldowns.clear(self.store.read(f"/requests/{request_id}/lanes") or [])
+                self._persist_cooldowns()
+                self.wake()
+            return
         if tid:
             raw = (answer or "").strip()
             if raw.lower().startswith("grant-services:") and self.services_config is not None:
