@@ -57,6 +57,7 @@ from . import (
     worktrees as wt,
     tool_fence,
 )
+from claude_mux_lite.harness import is_record_path
 from claude_mux_lite.sandbox import SandboxError
 from . import open_files
 from .contracts import Hooks
@@ -1057,6 +1058,21 @@ def _evidence_out_glob(worktree: Path, norm: str) -> str | None:
     return None
 
 
+def _is_ignored_record(worktree: Path | None, norm: str) -> bool:
+    """True when `norm` names an `.out` folder, or a file in it, that git ignores and that holds no tracked file.
+
+    The fence keeps what a test run writes there, so no task has to own it (2027-01-01: W03-B8b)."""
+    path = norm[:-3] if norm.endswith("/**") else norm.rstrip("/")
+    if worktree is None or not is_record_path(path) or any(ch in path for ch in "*?["):
+        return False
+    probe = f"{path}/_probe" if path.endswith("/.out") else path
+    try:
+        return (bool(Supervisor._git_ignored_paths(worktree, [probe]))
+                and not wt.git(worktree, "--literal-pathspecs", "ls-files", "--", path))
+    except (wt.GitError, OSError):
+        return False
+
+
 def _path_or_dir_owned(path: str, owns_list: list[str]) -> bool:
     """True if `path` is owned directly or covered as a directory prefix by a glob in `owns_list`."""
     if wt.path_owned(path, owns_list):
@@ -1534,6 +1550,8 @@ def _extract_widenable_paths(
                     continue
                 if reads_list and _candidate_hits_reads(norm, owns_list, reads_list):
                     continue
+                if _is_ignored_record(worktree, norm):
+                    continue
                 out_glob = _evidence_out_glob(worktree, norm)
                 if out_glob is not None:
                     if out_glob in seen or _path_or_dir_owned(out_glob[:-3], owns_list):
@@ -1638,7 +1656,7 @@ def _gap_path_patterns(
             owned_effective = _path_or_dir_owned(norm, owns_list) and not (
                 reads_list and _candidate_hits_reads(norm, owns_list, reads_list)
             )
-            if norm not in found and not owned_effective:
+            if norm not in found and not owned_effective and not _is_ignored_record(worktree, norm):
                 found.append(norm)
     return found
 
@@ -1851,6 +1869,7 @@ def _extract_ownership_gap_findings(
                     and not (reads_list and _candidate_hits_reads(p, owns_list, reads_list))
                 )
                 or p.startswith((".github/workflows-parked/", ".planning/"))
+                or _is_ignored_record(worktree, p)
                 or (
                     _glob_gap_resolved(worktree, p, owns_list)
                     and not (reads_list and _candidate_hits_reads(p, owns_list, reads_list))

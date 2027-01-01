@@ -229,6 +229,7 @@ def main(arguments: list[str]) -> int:
         try:
             status_path(spec).write_text(json.dumps({"exit_code": result.exit_code,
                                                      "error": result.final_text,
+                                                     "records": executor.guard.records,
                                                      "ended": time.time()}))
         except OSError:
             pass

@@ -429,6 +429,18 @@ def parent_fence(spec: dict, tracking) -> BashGuard:
                      reads=tuple(str(x) for x in spec.get("reads") or ()))
 
 
+def keep_records(guard: BashGuard, status_file: Path) -> None:
+    """Tell the parent fence which records of test runs the tool server kept, each with its signature.
+
+    The parent saw no command. It still takes back a file with another signature, and a file that git does not ignore."""
+    try:
+        records = json.loads(status_file.read_text(encoding="utf-8")).get("records")
+    except (OSError, ValueError, AttributeError):
+        return
+    if isinstance(records, dict):
+        guard.records.update({rel: sig for rel, sig in records.items() if isinstance(sig, str)})
+
+
 class Inbox:
     """The pending operator messages of one session. `take` reads them, and `ack` marks them delivered.
 
@@ -626,6 +638,7 @@ def run_cli(spec: dict, spec_path: Path, brief: str, *, tracking, timeout_sec: f
                 set_child_subreaper(was_reaper)
             if guard is not None and stream is not None:
                 try:
+                    keep_records(guard, status_file)
                     reverted, errors = guard.reconcile()
                     fence["reverted"] += reverted
                     fence["errors"] += errors

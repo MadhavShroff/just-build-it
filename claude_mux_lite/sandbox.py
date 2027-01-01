@@ -639,7 +639,7 @@ def fenced_bash(guard: object, command: str, private: object, scratch: Path, *,
         result = subprocess.run(argv, capture_output=True, text=True,
                                 stdin=subprocess.DEVNULL, env=fence_env(), timeout=timeout)
     private.checkpoint()
-    reverted, errors = guard.reconcile()
+    reverted, errors = guard.reconcile(command)
     if errors or reverted:
         private.checkpoint_error = "the command changed an unowned path; private commits are refused"
     if reverted or errors:
