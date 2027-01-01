@@ -2,6 +2,7 @@
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import services as services_mod
 from tests.test_autonomous_recovery import _make_repo_with_origin, _make_supervisor
 

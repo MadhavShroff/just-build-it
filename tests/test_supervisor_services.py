@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import rigor, services as services_mod, supervisor as sup_mod, worktrees as wt
 from jbi.store import Changes
 from tests.test_autonomous_recovery import _make_repo_with_origin, _make_supervisor

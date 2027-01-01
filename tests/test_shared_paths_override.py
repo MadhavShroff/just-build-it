@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import tracking
 
 SHA = "a" * 40

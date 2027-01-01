@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import briefs, guards, models, rigor, supervisor, worktrees as wt
 from tests.test_host_env import write
 from tests.test_runtime import RunFixture, task

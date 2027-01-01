@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from claude_mux_lite import harness as H
 from jbi import briefs, ci_adapter as ci_mod, rigor, supervisor, worktrees as wt
 from tests.test_fast_parallel_gates import RunFixture, task

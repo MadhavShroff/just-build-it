@@ -5,6 +5,7 @@ import os
 import time
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi.model_slots import ModelSlotPool
 
 Q = [("glm", "qwen")]

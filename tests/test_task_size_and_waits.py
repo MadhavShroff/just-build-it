@@ -7,6 +7,7 @@ from unittest import mock
 
 import pytest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import cli, dag_lint, dag_loader, inspect_cli, supervisor as sup_mod, waves, worktrees as wt
 from jbi.engine import Engine
 from jbi.protocol import ProtocolError

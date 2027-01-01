@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from claude_mux_lite.__main__ import parent_fence
 from claude_mux_lite.harness import BashGuard, ToolError
 from claude_mux_lite.mcp_tools import build_executor

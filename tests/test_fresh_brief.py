@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from claude_mux_lite import heavy
 from jbi import briefs, models, rigor, supervisor, worktrees as wt
 from jbi.engine import Engine

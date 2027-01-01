@@ -10,6 +10,7 @@ import time
 import unittest
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import cli, protocol, waves
 from jbi import worktrees as wt
 from jbi.engine import Engine

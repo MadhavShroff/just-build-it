@@ -17,6 +17,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from claude_mux_lite import __main__ as lite_main
 from claude_mux_lite import credentials
 from claude_mux_lite.harness import TOOL_NAMES, TOOLS

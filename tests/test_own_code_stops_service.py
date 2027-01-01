@@ -1,6 +1,7 @@
 """A task whose own code stops a service at start gets an agent with the error, not an endless retry."""
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import worktrees as wt
 from tests.test_runtime import RunFixture, task as make_task, wait_for
 

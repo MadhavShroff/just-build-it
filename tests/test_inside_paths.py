@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from claude_mux_lite import __main__ as lite
 from jbi import briefs, guards, models, rigor, services, site_census, tool_fence, worktrees as wt
 from tests.test_host_env import HEAP, SECRET, write

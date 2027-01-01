@@ -4,6 +4,7 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import briefs, supervisor
 from jbi.supervisor import _extract_ownership_gap_findings, _unlisted_owned_gap_paths
 from tests.test_runtime import RunFixture, task as make_task

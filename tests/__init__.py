@@ -1,7 +1,7 @@
 """Each test process has its own JBI home, model slots and caps. The real ones belong to the live runs and to the
 operator. `jbi.cli` reads JBI_HOME one time, at its import, so this must run before a test imports it: a fixture is
 too late. pytest and `unittest tests.<module>` load this package first. `unittest discover -s tests` does not, so
-test_a_own_home.py, the first module of that order, imports it."""
+each test module that imports jbi imports `tests` before it. test_a_own_home.py checks that."""
 import os
 import tempfile
 

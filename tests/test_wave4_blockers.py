@@ -25,6 +25,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import ci_adapter, dag_loader, models, protocol, providers, resume, rigor, taskkey, waves
 from jbi import worktrees as wt
 from jbi.ci_adapter import CIAdapter, CIAdapterError

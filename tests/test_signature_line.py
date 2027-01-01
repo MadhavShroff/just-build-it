@@ -1,4 +1,5 @@
 """A repeated finding is the same finding, not the same opening sentence of a reviewer."""
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi.supervisor import _signature_line
 
 INTRO = "test-audit: I reviewed `7050c10a6c..67d5a7190` by reading only. I ran no tests and edited nothing."

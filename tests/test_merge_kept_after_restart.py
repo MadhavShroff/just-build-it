@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import taskkey, worktrees as wt
 from tests.test_autonomous_recovery import _git, _make_repo_with_origin
 

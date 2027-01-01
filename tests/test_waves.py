@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import waves
 
 

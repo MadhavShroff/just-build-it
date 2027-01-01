@@ -13,6 +13,7 @@ import urllib.error
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import briefs, dag_loader, guards, models, providers, rigor, shim, store, waves, worktrees as wt
 from jbi.ci_adapter import CIAdapter
 from jbi.llm import Prompt

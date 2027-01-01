@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import model_slots, models, protocol, rigor, supervisor, waves
 from jbi import worktrees as wt
 from jbi.store import Changes, Store

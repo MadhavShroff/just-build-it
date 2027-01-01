@@ -1,5 +1,6 @@
-"""No test writes to the real JBI home. The name sorts first: `unittest discover -s tests` loads the modules in
-order and does not load the package, so this import must come before each module that imports jbi."""
+"""No test writes to the real JBI home. `unittest discover -s tests` does not load the package, so each test
+module that imports jbi or claude_mux_lite must import `tests` before it."""
+import ast
 import os
 import subprocess
 import sys
@@ -10,7 +11,22 @@ from pathlib import Path
 import tests
 
 ROOT = Path(__file__).resolve().parent.parent
-PROBE = "import unittest\nfrom jbi import cli\nclass T(unittest.TestCase):\n    def test_home(self):\n        print('HOME=%s' % cli.HOME)\n"
+PROBE = "import unittest\nimport tests\nfrom jbi import cli\nclass T(unittest.TestCase):\n    def test_home(self):\n        print('HOME=%s' % cli.HOME)\n"
+
+
+def _packages(node: ast.AST) -> set[str]:
+    names = [a.name for a in node.names] if isinstance(node, ast.Import) else []
+    if isinstance(node, ast.ImportFrom) and not node.level:
+        names = [node.module]
+    return {name.split(".")[0] for name in names}
+
+
+def unguarded(source: str) -> bool:
+    """True when a module imports jbi, also inside a function, with no import of `tests` at its top before that."""
+    tree = ast.parse(source)
+    product = [n.lineno for n in ast.walk(tree) if _packages(n) & {"jbi", "claude_mux_lite"}]
+    guard = [n.lineno for n in tree.body if "tests" in _packages(n)]
+    return bool(product) and not (guard and min(guard) < min(product))
 
 
 class OwnHomeTest(unittest.TestCase):
@@ -19,8 +35,18 @@ class OwnHomeTest(unittest.TestCase):
         self.assertEqual(cli.HOME, Path(tests._home.name))
         self.assertNotEqual(cli.HOME, Path.home() / ".just-build-it")
 
-    def test_this_module_is_the_first_of_the_discovery_order(self):
-        self.assertEqual(min(p.name for p in Path(__file__).parent.glob("test*.py")), Path(__file__).name)
+    def test_each_module_that_imports_jbi_imports_tests_first(self):
+        modules = sorted(Path(__file__).parent.glob("test*.py"))
+        self.assertGreater(len(modules), 100)
+        self.assertEqual([m.name for m in modules if unguarded(m.read_text(encoding="utf-8"))], [])
+
+    def test_the_import_check_refuses_each_wrong_form(self):
+        for wrong in ("from jbi import cli\n", "import jbi.cli\n", "from claude_mux_lite import sandbox\n",
+                      "from jbi import cli\nimport tests\n", "def f():\n    from jbi import cli\n",
+                      "def f():\n    import tests\n    from jbi import cli\n"):
+            self.assertTrue(unguarded(wrong), wrong)
+        for right in ("import tests\nfrom jbi import cli\n", "from tests.test_x import y\nimport jbi\n", "import os\n"):
+            self.assertFalse(unguarded(right), right)
 
     def test_each_runner_replaces_the_home_of_the_caller(self):
         """A caller with no JBI_HOME, and a caller whose JBI_HOME is the real one, both get a temporary home."""
@@ -36,6 +62,7 @@ class OwnHomeTest(unittest.TestCase):
             base = {k: v for k, v in os.environ.items() if not k.startswith("JBI_")}
             base.update(HOME=str(home), PYTHONDONTWRITEBYTECODE="1")
             runners = {"discover": ["unittest", "discover", "-s", "tests", "-k", "test_home"],
+                       "discover one": ["unittest", "discover", "-s", "tests", "-p", "test_probe.py"],
                        "by name": ["unittest", "tests.test_probe"]}
             for label, argv in runners.items():
                 for real in (None, str(home / ".just-build-it")):

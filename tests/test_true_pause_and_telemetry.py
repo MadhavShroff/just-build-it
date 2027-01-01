@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import cli, engine as engine_mod, protocol
 from jbi.store import Changes, Store
 from jbi.supervisor import Session, Supervisor

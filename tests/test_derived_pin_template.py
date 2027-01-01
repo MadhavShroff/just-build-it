@@ -1,6 +1,7 @@
 """The all-zero template of a derived pin wins a merge conflict on either side (2026-12-25: A02-FX1)."""
 import json
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi.worktrees import DERIVED_PIN_KEYS, _resolve_derived_pin_text
 
 KEYS = next(iter(DERIVED_PIN_KEYS.values()))

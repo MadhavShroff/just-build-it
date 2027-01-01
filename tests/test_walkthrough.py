@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import walkthrough as w
 from jbi.llm import Completion
 

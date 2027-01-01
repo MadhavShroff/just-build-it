@@ -6,6 +6,7 @@ from unittest import mock
 
 import pytest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import rigor, supervisor as sup_mod
 from jbi.engine import Engine
 from jbi.protocol import ProtocolError

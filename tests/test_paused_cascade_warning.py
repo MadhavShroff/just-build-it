@@ -1,6 +1,7 @@
 """A model update must report a cascade model that an operator pause keeps out."""
 from types import SimpleNamespace
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import cli
 
 QWEN = "glm/anthropic-local-qwen4-35b-a3b"

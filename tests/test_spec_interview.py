@@ -3,6 +3,7 @@ the user's own words close a checklist item."""
 import json
 import unittest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import spec_interview as si
 from jbi.llm import Completion
 

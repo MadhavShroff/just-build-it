@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from claude_mux_lite import credentials
 from claude_mux_lite import sandbox
 from jbi import cli, models, providers, supervisor as sup_mod

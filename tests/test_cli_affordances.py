@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import cli, inspect_cli, models, protocol
 from jbi.engine import Engine
 from jbi.store import Changes, Store

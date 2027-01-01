@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import guards, worktrees as wt
 from tests.test_deterministic_pipeline import _git, _make_repo_with_origin, _make_supervisor
 

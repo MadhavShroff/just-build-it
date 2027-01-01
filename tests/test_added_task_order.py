@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import waves
 
 

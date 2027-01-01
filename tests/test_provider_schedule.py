@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import cli, model_slots, models, protocol, rigor, waves, worktrees as wt
 from jbi.engine import Engine
 from jbi.store import Store

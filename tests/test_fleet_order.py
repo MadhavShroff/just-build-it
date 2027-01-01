@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import cli, fleet_priority as fp, model_slots, peer_coordination as pc, protocol, supervisor as sup_mod, waves
 from jbi import worktrees as wt
 from jbi.store import Changes, Store, now

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import model_slots, models, registry_tests
 from tests.test_autonomous_recovery import _make_repo_with_origin, _make_supervisor
 

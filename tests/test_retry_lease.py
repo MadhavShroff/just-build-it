@@ -14,6 +14,7 @@ import uuid
 
 import pytest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import peer_coordination as pc, rigor, supervisor as sup_mod, worktrees as wt
 from jbi.supervisor import Tmux
 from tests.test_fleet_order import FILE, _chain, _pass, _reason, _task, fleet  # noqa: F401  (a fixture)

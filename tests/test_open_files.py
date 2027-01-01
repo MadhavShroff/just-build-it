@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import services as S
 from tests.test_fleet_order import FILE, _task, fleet  # noqa: F401  (a fixture)
 

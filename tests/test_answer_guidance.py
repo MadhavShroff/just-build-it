@@ -5,6 +5,7 @@ from __future__ import annotations
 import unittest
 from unittest.mock import MagicMock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi.supervisor import Supervisor
 
 

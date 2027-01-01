@@ -7,6 +7,7 @@ import threading
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import ci_adapter as ci_mod
 from jbi import peer_coordination as pc
 from jbi import protocol, tracking, waves, worktrees as wt

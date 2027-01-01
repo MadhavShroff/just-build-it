@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import briefs, rigor, worktrees as wt
 from jbi.engine import Engine
 from jbi.protocol import ProtocolError

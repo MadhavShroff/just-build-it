@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import supervisor as sup_mod
 from jbi import worktrees as wt_mod
 from jbi.store import Store

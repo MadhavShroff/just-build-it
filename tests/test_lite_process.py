@@ -15,6 +15,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi.tracking import Tracking
 
 ROOT = Path(__file__).resolve().parent.parent

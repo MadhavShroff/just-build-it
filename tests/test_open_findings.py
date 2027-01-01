@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 import jbi
 from jbi import briefs, models, rigor, supervisor, taskkey, worktrees as wt
 from jbi.store import Changes

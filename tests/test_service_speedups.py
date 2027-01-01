@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import services as services_mod
 
 

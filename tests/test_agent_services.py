@@ -34,6 +34,7 @@ import unittest
 from unittest import mock
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from claude_mux_lite import harness as H
 from claude_mux_lite import sandbox
 from jbi import agents, services as S

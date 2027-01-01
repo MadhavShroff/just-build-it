@@ -4,6 +4,7 @@ from __future__ import annotations
 import sqlite3
 import unittest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import gc, worktrees as wt
 from tests.test_host_env import write
 from tests.test_work_is_kept import Trees

@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import cli, dag_tool, metrics, walkthrough
 from jbi.protocol import initial_state
 from jbi.store import Changes, Store

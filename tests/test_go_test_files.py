@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from claude_mux_lite import harness
 from jbi import atlas, dag_lint, guards, supervisor, walkthrough, worktrees as wt
 from tests.test_deterministic_pipeline import _make_repo_with_origin

@@ -28,6 +28,7 @@ import threading
 import unittest
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from claude_mux_lite.harness import BashGuard
 from jbi import models, rigor, supervisor, taskkey, tracking, waves, worktrees as wt
 from jbi.protocol import initial_state

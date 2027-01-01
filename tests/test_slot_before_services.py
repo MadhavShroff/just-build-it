@@ -7,6 +7,7 @@ import time
 import unittest
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import model_slots, models, rigor
 
 from tests.test_agent_services import HAS_BWRAP

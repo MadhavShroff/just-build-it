@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi.dag_lint import Tree, acceptance_paths, lint_tasks
 
 FILES = ["src/a.ts", "src/b.ts", "app/x/__tests__/a.spec.ts", "scripts/check.sh"]

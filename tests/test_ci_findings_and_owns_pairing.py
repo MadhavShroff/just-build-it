@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import ci_adapter, dag_lint
 from jbi.supervisor import _is_suspected_unrelated_w01_flake
 
