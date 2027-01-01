@@ -216,6 +216,27 @@ def test_the_only_implement_lane_starts_one_session_and_then_waits(world) -> Non
     assert models.REFUSED in task["waiting_reason"] and "next try" in task["waiting_reason"]
 
 
+@pytest.mark.parametrize("turns", [0, 7])
+def test_the_real_failed_session_goes_to_the_next_lane_then_waits(world, turns: int) -> None:
+    """Only the session itself is a stand-in. agy can also lose the model in the middle of a session."""
+    sup, store = world
+    lanes_of(store, [MODEL, OTHER], ["claude-b"])
+
+    def session(*_args, **_kw):
+        sup.ran.append(_args[5])
+        assert len(sup.ran) < 9
+        return Session(sid="s", task="T1", role="implement", status_path=Path("/dev/null"), window=None, status={
+            "exit_code": 1, "turns": turns, "usage": {"input_tokens": turns, "output_tokens": turns},
+            "final_text": f"ERROR: ProtocolError: agy exited 1: error: {refusal(_args[5])}{LISTED}"})
+
+    with mock.patch.object(sup, "run_session", session), \
+            mock.patch.object(sup, "_store_lite_spec", lambda *a, **k: Path("/dev/null")):
+        sup._run_task_body("T1")
+    task = store.read("/plan/tasks/T1")
+    assert sup.ran == [MODEL, OTHER] and task["status"] == "waiting-model" and not task.get("attempts")
+    assert set(sup.cooldowns.refused()) == {LANE, f"agy/{OTHER}"}
+
+
 def test_a_review_with_no_lane_shows_its_reason_and_asks_once_after_four_hours(world) -> None:
     sup, store = world
     lanes_of(store, ["claude-a"], [MODEL, OTHER])

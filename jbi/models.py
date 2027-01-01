@@ -1288,7 +1288,8 @@ def blocked(
                     default=None,
                 )
                 if ep is not None:
-                    return f"pinned to {provider} / {model}, exhausted until {_iso_utc(ep)}" + refused_note(cooldowns, [lane])
+                    return (f"pinned to {provider} / {model}, exhausted until {_iso_utc(ep)}"
+                            + refused_note(cooldowns, [lane]))
                 return f"pinned to {provider} / {model}, exhausted (resets in {int(rem)}s)"
         return None
 

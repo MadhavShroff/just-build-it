@@ -4066,9 +4066,10 @@ class Supervisor:
             self._task_update(tid, waiting_reason=why)
 
     def _stuck_on_refused_lanes(self, state: dict, statuses: Iterable[str] | None) -> tuple[list[str], list[str]]:
-        """The tasks in `statuses` (None: each open task) with a stage whose every lane stays refused for too long, and those lanes.
+        """The tasks with a stage whose every lane stays refused for too long, and those lanes.
 
-        A disabled or retired lane cannot help, so it does not stop the question."""
+        `statuses` limits the tasks; None means each open task. A disabled or retired lane cannot
+        help, so it does not stop the question."""
         refused = self.cooldowns.refused()
         old = {lane for lane, rec in refused.items() if time.time() - rec["since"] > models.REFUSED_ASK_S}
         stuck: list[str] = []
@@ -4125,9 +4126,9 @@ class Supervisor:
         self.store.commit("request.opened", Changes().set("requests", rid, {
             "title": f"No model is left for {len(tasks)} task(s)"[:300],
             "body": "\n".join([
-                f"Reason: {reason}", *(f"LANE {lane}: refused {refused[lane]['count']} times in a row since "
-                                       f"{models._iso_utc(refused[lane]['since'])}, next try "
-                                       f"{models._iso_utc(refused[lane]['until'])}." for lane in lanes if lane in refused),
+                f"Reason: {reason}",
+                *(f"LANE {lane}: refused {rec['count']} times in a row since {models._iso_utc(rec['since'])}, next try "
+                  f"{models._iso_utc(rec['until'])}." for lane, rec in refused.items() if lane in lanes),
                 f"Waiting: {', '.join(tasks[:20])}", "Name other models with `jbi model`.",
                 "retry: try these lanes now.", "wait: keep the times above."]),
             "options": ["retry", "wait"], "status": "open", "owner": "runtime", "kind": "refused_lanes",
