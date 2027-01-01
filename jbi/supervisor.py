@@ -321,6 +321,39 @@ def _review_rounds_that_failed(history: list[dict]) -> list[list[str]]:
             if h.get("stage") == rigor.REVIEW_CASCADE_STAGE and "(host)" not in "".join((h.get("findings") or [])[:1])]
 
 
+# The brief of the method reviewer also holds the diff and the specification, and a session with a context of 200,000
+# tokens compacts at half of it. At 3 characters for each token this is about 67,000 tokens.
+MAX_ROUND_EVIDENCE = 200_000
+
+
+def _round_evidence(rounds: list[list[str]], receipts: str, limit: int = MAX_ROUND_EVIDENCE) -> list[str]:
+    """Each line of each failed round, at most `limit` characters.
+
+    The limit cuts the other lines first, then the details of a blocking, high or medium finding, then such a
+    finding itself. Each round keeps its first lines, because the reader compares the rounds."""
+    ranked = []
+    for n, found in enumerate(rounds, 1):
+        rank = 2
+        for at, line in enumerate(line for line in found if line.strip()):
+            head = _NEGATED_SEVERITY_RE.sub(" ", _STAGE_PREFIX_RE.sub("", line.strip(), count=1))[:60]
+            serious = bool(_SEVERITY_TAG_RE.search(head) or _SERIOUS_START_RE.match(head))
+            if serious:
+                rank = 1
+            elif _strip_gate_prefix(line)[0] or _MINOR_START_RE.match(head):
+                rank = 2            # another finding starts here
+            ranked.append((0 if serious else rank, at, n, f"Round {n}: {line}"))
+    kept, used = set(), 0
+    for item in sorted(ranked):
+        used += len(item[3]) + 3        # the brief adds "- " and a line end
+        if used > limit:
+            break
+        kept.add(item)
+    lost = [item for item in ranked if item not in kept]
+    note = [f"({len(lost)} lines of these rounds are left out by the size limit, {sum(i[0] == 0 for i in lost)} of them "
+            f"blocking, high or medium findings. The complete reports are in {receipts})"] if lost else []
+    return [*note, *(item[3] for item in ranked if item in kept)]
+
+
 _MODEL_UNSET: object = object()
 _PARALLEL_GATE_NAMES: tuple[str, ...] = tuple(s.name for s in rigor.PARALLEL_GATE_STAGES)
 _HOST_CHECK_DETAIL_RE = re.compile(
@@ -749,6 +782,9 @@ _BLOCKING_WORD_RE = re.compile(
 
 
 _SEVERITY_TAG_RE = re.compile(r"\b(?:CRITICAL|HIGH|MEDIUM|BLOCKERS?|BLOCKING)\b|(?i:\bblocking\b)")
+# A finding starts with its severity, in any case: "- **High** [a.ts]", "2. minor: ...".
+_SERIOUS_START_RE = re.compile(r"(?i)\W*(?:\d+[.)]\W*)?(?:critical|high|medium|major|blockers?|blocking)\b")
+_MINOR_START_RE = re.compile(r"(?i)\W*(?:\d+[.)]\W*)?(?:low|minor|nit|info|note)\b")
 _SETTLED_RE = re.compile(r"\bRESOLVED\b|(?i:\b(?:is|are|now)\s+(?:resolved|fixed)\b|:\s*\**\s*resolved\b)")
 _UNSETTLED_RE = re.compile(r"(?i)\b(?:not|un|partly|partially|never)[ -]*(?:resolved|fixed)\b")
 
@@ -2815,7 +2851,8 @@ class Supervisor:
         None means that the task stops here: a pause, a stop, or a provider that did not answer. The mark
         "due" stays then, so the next start asks again."""
         rounds = _review_rounds_that_failed(task.get("attempt_history") or [])
-        evidence = [f"Round {n}: {line}" for n, found in enumerate(rounds, 1) for line in found if line.strip()]
+        evidence = _round_evidence(rounds, f"{self.run_dir / 'receipts'}/{tid}-<gate>-<attempt>.txt")
+        started = time.time()       # an amendment after this can be unknown to the reviewer
         _ok, detail, model = self._agent_stage(task, rigor.METHOD_REVIEW, worktree, evidence)
         if (self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid)
                 or tid in self._gate_paused):
@@ -2830,7 +2867,7 @@ class Supervisor:
         lines = [f"{briefs.METHOD_REVIEW_PREFIX}{line}" for line in result[:1]]
         findings = [*lines, *(task.get("findings") or [])]
         # `attempt` marks the implement attempt that starts with no history of the earlier sessions.
-        self._task_update(tid, method_review={"attempt": int(task.get("attempts") or 0), "model": model,
+        self._task_update(tid, method_review={"attempt": int(task.get("attempts") or 0), "model": model, "at": started,
                                               "rounds": len(rounds), "result": result}, findings=findings)
         self.store.log("task", f"{tid}: method review done; a fresh implementer starts", task=tid)
         return lines
@@ -7516,7 +7553,9 @@ class Supervisor:
             if stage.role == "implement" and _has_open_review_findings(task.get("open_review_findings"))
             else {}
         )
-        brief, receipt = briefs.write(self.run_dir, task=task, role=stage.role, stage=stage.name,
+        # The fields of `task` are fresh here, so the amendments that changed them must be too.
+        amended = {**task, "amendments": self.store.read(f"/plan/tasks/{tid}/amendments") or []}
+        brief, receipt = briefs.write(self.run_dir, task=amended, role=stage.role, stage=stage.name,
                                       attempt=attempt, findings=findings if stage.role == "implement" or stage in (rigor.METHOD_REVIEW, rigor.DIAGNOSIS) else None,
                                       shared_helpers=shared, checkpoint_note=ckpt_note,
                                       base_branch=base_branch, delta_from=delta_from,
@@ -9286,6 +9325,8 @@ class Supervisor:
         resolver_model = f"{frontier_choice.provider}/{frontier_choice.model}" if frontier_choice else "the implement cascade"
         fresh_task = dict(self.store.read(f"/plan/tasks/{tid}") or task_doc or {"id": tid})
         fresh_task.setdefault("id", tid)
+        if is_merge_conflict:
+            fresh_task["method_review"] = None      # it resolves one merge; the review is about the method of the task
         fresh_task["owns"] = list(self.store.read(f"/plan/tasks/{tid}/owns") or fresh_task.get("owns") or norm_files)
         resolver_stage = rigor.Stage(
             "implement",

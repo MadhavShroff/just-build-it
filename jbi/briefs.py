@@ -19,7 +19,9 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import guards, worktrees as wt
+from claude_mux_lite.harness import full_receipt_path
+
+from . import guards, rigor, worktrees as wt
 
 # A task stores at most 100 findings. A cut one never gets a repair, so the next review fails on it again
 # (2026-12-25: S03-B4a and S04-B3b lost attempts to findings that a brief had cut).
@@ -325,9 +327,11 @@ def threat_model_lines(text: str | None) -> list[str]:
 
 METHOD_REVIEW_PREFIX = "Method review: "        # marks its first line in the findings of a task
 METHOD_REVIEW_RULE = (
-    "A fresh session wrote this after several failed review rounds. Follow it. A newer decision, diagnosis or "
-    "finding wins over it."
+    "A fresh session wrote this after several failed review rounds. Follow it where it agrees with the task as it is "
+    "now. The current goal, specification details, invariants, done criteria, acceptance and owned files always win "
+    "over it. A newer decision, diagnosis or finding also wins over it."
 )
+OLD_METHOD_REVIEW_LINES = 20        # an older JBI kept only this many lines, each with the prefix
 
 
 def method_review_lines(task: dict) -> list[str]:
@@ -335,6 +339,25 @@ def method_review_lines(task: dict) -> list[str]:
     review = task.get("method_review")
     lines = (review.get("result") or []) if isinstance(review, Mapping) else []
     return [str(line).removeprefix(METHOD_REVIEW_PREFIX) for line in lines]
+
+
+def method_review_notes(task: dict, receipts: Path) -> list[str]:
+    """What the implementer must know about the age and the completeness of the stored method review."""
+    review = task["method_review"]
+    report = receipts / f"{task['id']}-{rigor.METHOD_REVIEW.name}-{review.get('attempt')}.txt"
+    at = review.get("at") or (report.stat().st_mtime if report.is_file() else None)     # an older JBI kept no time
+    later = [a for a in task.get("amendments") or []
+             if not (a.get("after") or {}).get("added") and (at is None or (a.get("at") or 0) > at)]
+    notes = []
+    if later:
+        fields = ", ".join(sorted({name for a in later for name in a.get("after") or {}}))
+        when = "after this review" if at else "and this review has no time, so it can be older than the amendment"
+        notes.append(f"The task was amended {when} ({fields}). Do nothing from the review that the task now forbids or replaces.")
+    lines = review.get("result") or []
+    if len(lines) == OLD_METHOD_REVIEW_LINES and all(str(line).startswith(METHOD_REVIEW_PREFIX) for line in lines):
+        notes.append(f"This review can be incomplete: an older JBI kept only its first {OLD_METHOD_REVIEW_LINES} lines."
+                     + (f" The full text is in {report}." if report.is_file() else ""))
+    return notes
 
 
 # 2026-12-28: W05-B7. The answer to a request reached one implement attempt only. Two reviews refused the split
@@ -548,8 +571,10 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
         header_blocks += [DECISIONS_HEADING, DECISIONS_RULE, *(f"- {d}" for d in decisions), ""]
     method = method_review_lines(task) if role == "implement" else []
     if method:
-        header_blocks += ["## Method review", METHOD_REVIEW_RULE, *(f"- {line}" for line in method), ""]
-        findings = [f for f in findings or [] if not str(f).startswith(METHOD_REVIEW_PREFIX)]
+        header_blocks += ["## Method review", METHOD_REVIEW_RULE, *method_review_notes(task, receipt.parent),
+                          *(f"- {line}" for line in method), ""]
+        shown = {f"{METHOD_REVIEW_PREFIX}{line}" for line in method}
+        findings = [f for f in findings or [] if str(f) not in shown]
 
     middle_blocks: list[str] = []
     if task.get("done_criteria"):
@@ -764,6 +789,7 @@ def write(run_dir: Path, *, task: dict, role: str, stage: str, attempt: int,
     path.parent.mkdir(parents=True, exist_ok=True)
     receipt.parent.mkdir(parents=True, exist_ok=True)
     receipt.unlink(missing_ok=True)
+    full_receipt_path(receipt).unlink(missing_ok=True)
     path.write_text(render(task=task, role=role, stage=stage, attempt=attempt, receipt=receipt,
                            findings=findings, goal=goal, shared_helpers=shared_helpers,
                            checkpoint_note=checkpoint_note, base_branch=base_branch,

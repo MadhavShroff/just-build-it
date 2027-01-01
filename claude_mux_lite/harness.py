@@ -1948,6 +1948,11 @@ def agent_text_block(text: str) -> str:
     return "\nLast agent text:\n" + "\n".join("> " + line for line in lines)
 
 
+def full_receipt_path(receipt: Path) -> Path:
+    """The complete text of a receipt that RECEIPT_MAX cut. It stays beside the receipt; the session folder does not."""
+    return receipt.with_suffix(".full.txt")
+
+
 def write_receipt(tracking: Any, task_id: str, receipt: Path | None, final_text: str,
                   secrets: Iterable[str]) -> None:
     """Write the receipt when the first line has the conventional shape. Never create a parent."""
@@ -1961,12 +1966,16 @@ def write_receipt(tracking: Any, task_id: str, receipt: Path | None, final_text:
         return
     try:
         tracking.authorize_write(task_id, f"receipts/{path.name}", tool_write=False)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            text = final_text.strip()
-            cut = (f"\n... ({len(text) - RECEIPT_MAX} more characters left out; `final_text` in usage.json of this session "
-                   "holds the complete report)") if len(text) > RECEIPT_MAX else ""
-            fh.write(redact(text[:RECEIPT_MAX], secrets) + cut + "\n")
+        text = redact(final_text.strip(), secrets)      # before the cut, which could split a secret
+        files = {path: text}
+        if len(text) > RECEIPT_MAX:
+            full = full_receipt_path(path)
+            files = {path: f"{text[:RECEIPT_MAX]}\n... ({len(text) - RECEIPT_MAX} more characters left out; "
+                           f"{full} holds the complete report)", full: text}
+        for target, content in files.items():
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content + "\n")
     except Exception:
         return
 
