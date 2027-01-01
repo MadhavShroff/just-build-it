@@ -5166,6 +5166,12 @@ class Supervisor:
             self.tracking.record_commit(tid, head_now)
         findings: list[str] = task.get("findings") or []
         stage_name: str | None = task.get("resume_after")
+        level_now = rigor.effective(task, self.store.read("/config"))[0]
+        first = next((i for i, s in enumerate(rigor.pipeline(level_now)) if s.role == "review"), None)
+        if (first is not None and rigor.stage_index(level_now, str(stage_name)) >= first
+                and not task.get("full_review_passed") and not self._has_review_record(task)):
+            self.store.log("task", f"{tid}: no review has a record; acceptance and the reviews run before {stage_name}", task=tid)
+            stage_name = "implement"            # a person can name a later position (`unpause --resume-after`)
         permanent_reroutes = 0
         transient_reroutes = 0
         exhaustion_reroutes = 0
@@ -6358,11 +6364,17 @@ class Supervisor:
             self._task_update(tid, status="verifying", findings=[], resume_after=None)
             return True
 
+    @staticmethod
+    def _has_review_record(task: dict) -> bool:
+        """True when a required review left a record of any kind. The dry run is no such review."""
+        other = {"implement", "acceptance", "verify", rigor.DRY_RUN_STAGE, "merge"}
+        return bool(task.get("passed_gates") or task.get("failed_gates") or set(task.get("stages") or {}) - other)
+
     def _reviewed_heads(self, tid: str, level: str, worktree: Path) -> list[str | None] | None:
         """The head that each required review passed on. None: a required review has no pass. [None]: an old run, no record."""
         task = self.store.read(f"/plan/tasks/{tid}") or {}
         stages, passed = task.get("stages") or {}, task.get("passed_gates") or {}
-        if not (passed or task.get("failed_gates") or set(stages) - {"implement", "acceptance", "verify", rigor.DRY_RUN_STAGE, "merge"}):
+        if not self._has_review_record(task):
             return [None]
         base = self._sync_base_branch(level)
         # A sync brings tier-2 files of other tasks. They need no gate that the reviews of this task did not need.
