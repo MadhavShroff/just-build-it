@@ -1078,33 +1078,6 @@ def _tree_bytes(top: Path, limit: int) -> int:
     return total
 
 
-RECORD_DIR = ".out"                 # a test run writes its record here, and git ignores the folder
-TEST_RUNNERS = frozenset({"jest", "vitest", "playwright", "pytest"})
-# Programs that write no file by themselves. `rm` can only remove a record. A redirect is checked apart.
-_RUN_FILTERS = frozenset({"cd", "tail", "head", "grep", "rg", "wc", "echo", "true", "cat", "ls", "export", "set", "rm"})
-
-
-def is_record_path(path: str) -> bool:
-    """True for the name of a file or folder in an `.out/` folder that holds no dependency, secret or JBI state."""
-    from .sandbox import is_credential
-    parts = str(path or "").strip("/").split("/")
-    return (RECORD_DIR in parts and not {"..", ".git", ".jbi", "node_modules"} & {*parts} and not is_credential(path))
-
-
-def _is_test_run(words: list[str]) -> bool:
-    """True when the words of one shell segment start a test runner, direct or through a package manager."""
-    words = words[_first_command_index(words):]
-    if words[:1] and re.fullmatch(r"python[\d.]*", words[0]) and words[1:2] == ["-m"]:
-        words = words[2:]
-    elif words[:1] and words[0] in ("yarn", "npm", "npx", "pnpm"):
-        words = words[1:]
-        while words and (words[0].startswith("-") or words[0] in ("run", "exec", "workspace")):
-            words = words[2 if words[0] in ("--cwd", "-C", "--prefix", "workspace") else 1:]
-        if words and re.fullmatch(r"test(?::[\w:-]+)?", words[0]):
-            return True
-    return bool(words) and os.path.basename(words[0]) in TEST_RUNNERS
-
-
 class BashGuard:
     """Conservative fence for shell commands: a parsed pre-check and a git-based post-check."""
 
@@ -1121,7 +1094,6 @@ class BashGuard:
         self.owns = tuple(owns)
         self.reads = tuple(str(p).strip() for p in reads if isinstance(p, str) and str(p).strip())
         self._ignored_backup: dict[str, tuple[str, os.stat_result | None, bytes | None, str | None]] = {}
-        self.records: dict[str, str] = {}           # a record of a test run that stays -> its signature
         self._saves: dict[str, int] = {}            # ref of a copy -> its size, oldest first
         self.authorize = authorize
         self.allow_commits = allow_commits
@@ -1870,56 +1842,8 @@ class BashGuard:
             wt.git(self.root, "update-ref", "-d", old, check=False)
         return "", secret
 
-    def _leaves_records(self, command: str | None) -> bool:
-        """True when `command` is the acceptance or a plain test run, with no shell write into the worktree."""
-        if not command or not self.owns:
-            return False
-        try:
-            tokens = _lex(command)
-        except ValueError:
-            return False
-        if self._acceptance_match(command, tokens):
-            return True
-        scratch = ("$TMPDIR/", "${TMPDIR}/")
-        for i, tok in enumerate(tokens):
-            target = tokens[i + 1] if i + 1 < len(tokens) else ""
-            if tok in REDIRECTS and not (target in SAFE_DEV or target.startswith(scratch)
-                                         or tok == ">&" and (target.isdigit() or target == "-")):
-                return False
-        ran = False
-        for words in filter(None, _split_segments(tokens)):
-            if _is_test_run(words):
-                ran = True
-            elif words[0] == "tee":
-                if not all(w.startswith((*scratch, "-")) for w in words[1:]):
-                    return False
-            elif words[0] not in _RUN_FILTERS:
-                return False
-        return ran
-
-    def _keep_record(self, rel: str, ran: bool) -> bool:
-        """Accept an ignored `.out/` file that a test run wrote: it is the new baseline. Else return False.
-
-        2027-01-01: W03-B8b ran its suite five times. Each time the fence wrote the failed record of an older run
-        back, and each review failed on that record."""
-        full = self._safe(rel)
-        if full is None or rel.endswith("/") or not is_record_path(rel) or full.is_symlink() or not full.is_file():
-            return False
-        signature = self._signature(rel)
-        if not ran and self.records.get(rel) != signature:
-            return False
-        self.records[rel] = signature
-        self.baseline[rel] = ("!!", signature)
-        self._ignored_backup.pop(rel, None)
-        with contextlib.suppress(OSError):
-            if full.stat().st_size <= 4_000_000:
-                self._ignored_backup[rel] = ("file", full.stat(), full.read_bytes(), None)
-        return True
-
-    def reconcile(self, command: str | None = None) -> tuple[list[str], list[str]]:
-        """Compare with the baseline. Revert new unowned changes. Return (reverted, errors).
-
-        `command` is the shell command that just ended. The record of a test run stays (`_keep_record`)."""
+    def reconcile(self) -> tuple[list[str], list[str]]:
+        """Compare with the baseline. Revert new unowned changes. Return (reverted, errors)."""
         reverted: list[str] = []
         errors: list[str] = []
         now = self._rev()
@@ -1943,7 +1867,6 @@ class BashGuard:
         except GuardError as exc:
             return reverted, errors + [f"{exc}. Left for the dispatcher lease check"]
         todo: list[tuple[str, str, bool]] = []
-        ran = self._leaves_records(command)
         for xy, path, orig in entries:
             for rel, is_orig in ((path, False), (orig, True)):
                 if not rel or self.owned(rel):
@@ -1955,8 +1878,6 @@ class BashGuard:
                     # leaf appears. Its leaves and owned descendants are judged alone.
                     continue
                 if self.baseline.get(rel) != (xy, self._signature(rel)):
-                    if xy == "!!" and self._keep_record(rel, ran):
-                        continue
                     todo.append((xy, rel, is_orig))
         unsaved, secret = self._save_first([rel for _xy, rel, _orig in todo])
         for xy, rel, is_orig in todo:
@@ -2433,7 +2354,7 @@ class ToolExecutor:
             self._shell_rejected.append("command failed after writing")
         if len(out) > BASH_OUT_MAX:
             out = out[:BASH_OUT_MAX // 2] + "\n...[truncated]...\n" + out[-BASH_OUT_MAX // 2:]
-        reverted, errors = self.guard.reconcile(cmd)
+        reverted, errors = self.guard.reconcile()
         reverted = [r for r in reverted if not _is_ephemeral_cache_path(r)]
         body = f"{note}\n{out}"
         if reverted or errors:

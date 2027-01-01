@@ -57,7 +57,6 @@ from . import (
     worktrees as wt,
     tool_fence,
 )
-from claude_mux_lite.harness import is_record_path
 from claude_mux_lite.sandbox import SandboxError
 from . import open_files
 from .contracts import Hooks
@@ -1058,19 +1057,25 @@ def _evidence_out_glob(worktree: Path, norm: str) -> str | None:
     return None
 
 
-def _is_ignored_record(worktree: Path | None, norm: str) -> bool:
-    """True when `norm` names an `.out` folder, or a file in it, that git ignores and that holds no tracked file.
+def _is_ignored_out_glob(worktree: Path | None, norm: str) -> bool:
+    """True when `norm` is `<folder>/.out/**`, git ignores the folder, and it holds no tracked file.
 
-    The fence keeps what a test run writes there, so no task has to own it (2027-01-01: W03-B8b)."""
-    path = norm[:-3] if norm.endswith("/**") else norm.rstrip("/")
-    if worktree is None or not is_record_path(path) or any(ch in path for ch in "*?["):
+    Nothing below it can enter a commit, so its grant spends no slot of the cap (2027-01-01: W03-B8b)."""
+    if worktree is None or not norm.endswith("/.out/**") or any(ch in norm[:-3] for ch in "*?["):
         return False
-    probe = f"{path}/_probe" if path.endswith("/.out") else path
+    folder = norm[:-3]
+    if {"..", ".git", ".jbi", "node_modules"} & set(folder.split("/")):
+        return False
     try:
-        return (bool(Supervisor._git_ignored_paths(worktree, [probe]))
-                and not wt.git(worktree, "--literal-pathspecs", "ls-files", "--", path))
+        return (bool(Supervisor._git_ignored_paths(worktree, [f"{folder}/_probe"]))
+                and not wt.git(worktree, "--literal-pathspecs", "ls-files", "--", folder))
     except (wt.GitError, OSError):
         return False
+
+
+def _widen_slots_left(auto_widened: Iterable[str], worktree: Path | None) -> int:
+    """The slots of the cap that `auto_widened` leaves. An ignored `.out/**` folder spends none."""
+    return max(0, AUTO_WIDEN_MAX_PATHS - sum(not _is_ignored_out_glob(worktree, p) for p in auto_widened))
 
 
 def _path_or_dir_owned(path: str, owns_list: list[str]) -> bool:
@@ -1345,9 +1350,10 @@ def _filter_auto_widen_candidates(
     `current_owns` without spending a slot or triggering line or module refusals. When
     `name_owned=True`, an unlisted companion already covered by `current_owns` is allowed with
     zero cap slots spent. Previously pruned plain files (`pruned_owns`) return free: they spend
-    no cap slot and get no cap, line-limit, or cross-module refusal. Without a diagnosis, all
-    other paths obey `max_paths` (6), `max_lines` (2,500), and the module limit. No host-pin
-    or additive exemption applies here.
+    no cap slot and get no cap, line-limit, or cross-module refusal. An ignored `.out/**` folder
+    spends no slot, but it obeys each other rule. Without a diagnosis, all other paths obey
+    `max_paths` (6), `max_lines` (2,500), and the module limit. No host-pin or additive
+    exemption applies here.
     """
     owns_list = [str(p).strip() for p in current_owns if isinstance(p, str) and str(p).strip()]
     reads_list = [str(p).strip() for p in reads if isinstance(p, str) and str(p).strip()]
@@ -1397,7 +1403,8 @@ def _filter_auto_widen_candidates(
             already_owned_companion = False
         is_pruned = norm in pruned_set
         if not already_owned_companion and not is_pruned:
-            if max_paths is not None and new_count >= max_paths:
+            spends_slot = not _is_ignored_out_glob(worktree, norm)
+            if spends_slot and max_paths is not None and new_count >= max_paths:
                 _refuse(norm, f"automatic widening cap ({AUTO_WIDEN_MAX_PATHS} paths)")
                 continue
             if not has_diagnosis and worktree is not None and _file_exceeds_line_limit(worktree, norm, max_lines):
@@ -1406,7 +1413,7 @@ def _filter_auto_widen_candidates(
             if not has_diagnosis and _is_cross_module(norm, owns_list, worktree=worktree):
                 _refuse(norm, "cross-module path")
                 continue
-            new_count += 1
+            new_count += spends_slot
         allowed.append(norm)
     return allowed, refused
 
@@ -1550,8 +1557,6 @@ def _extract_widenable_paths(
                     continue
                 if reads_list and _candidate_hits_reads(norm, owns_list, reads_list):
                     continue
-                if _is_ignored_record(worktree, norm):
-                    continue
                 out_glob = _evidence_out_glob(worktree, norm)
                 if out_glob is not None:
                     if out_glob in seen or _path_or_dir_owned(out_glob[:-3], owns_list):
@@ -1656,7 +1661,7 @@ def _gap_path_patterns(
             owned_effective = _path_or_dir_owned(norm, owns_list) and not (
                 reads_list and _candidate_hits_reads(norm, owns_list, reads_list)
             )
-            if norm not in found and not owned_effective and not _is_ignored_record(worktree, norm):
+            if norm not in found and not owned_effective:
                 found.append(norm)
     return found
 
@@ -1869,7 +1874,6 @@ def _extract_ownership_gap_findings(
                     and not (reads_list and _candidate_hits_reads(p, owns_list, reads_list))
                 )
                 or p.startswith((".github/workflows-parked/", ".planning/"))
-                or _is_ignored_record(worktree, p)
                 or (
                     _glob_gap_resolved(worktree, p, owns_list)
                     and not (reads_list and _candidate_hits_reads(p, owns_list, reads_list))
@@ -5762,7 +5766,7 @@ class Supervisor:
             pruned_owns_pre = list(task_pre_snap.get("pruned_owns") or [])
             reads_pre = list(task_pre_snap.get("reads") or [])
             auto_widened_pre = list(task_pre_snap.get("auto_widened_owns") or [])
-            pre_remaining = max(0, AUTO_WIDEN_MAX_PATHS - len(auto_widened_pre))
+            pre_remaining = _widen_slots_left(auto_widened_pre, worktree)
             shared_oos_files = _extract_shared_registry_oos_paths(
                 asks(detail),
                 worktree,
@@ -5845,7 +5849,7 @@ class Supervisor:
             pruned_owns_widen = list(task_widen_snap.get("pruned_owns") or [])
             reads_widen = list(task_widen_snap.get("reads") or [])
             auto_widened_so_far = list(task_widen_snap.get("auto_widened_owns") or [])
-            widen_remaining = max(0, AUTO_WIDEN_MAX_PATHS - len(auto_widened_so_far))
+            widen_remaining = _widen_slots_left(auto_widened_so_far, worktree)
             candidates = _extract_widenable_paths(
                 asks(detail),
                 worktree,
@@ -8063,7 +8067,7 @@ class Supervisor:
                     str(p).strip() for p in (pre_doc.get("auto_widened_owns") or ())
                     if isinstance(p, str) and str(p).strip()
                 ]
-            pre_remaining = max(0, AUTO_WIDEN_MAX_PATHS - len(pre_auto))
+            pre_remaining = _widen_slots_left(pre_auto, wt_path)
             pre_needed, refused = _filter_auto_widen_candidates(
                 cand_list,
                 wt_path,
@@ -8119,7 +8123,7 @@ class Supervisor:
                         or reads_list != pre_reads
                         or auto_widened_prior != pre_auto
                     ):
-                        remaining = max(0, AUTO_WIDEN_MAX_PATHS - len(auto_widened_prior))
+                        remaining = _widen_slots_left(auto_widened_prior, wt_path)
                         extra_reasons: dict[str, str] = {}
                         needed, extra_refused = _filter_auto_widen_candidates(
                             pre_needed,
