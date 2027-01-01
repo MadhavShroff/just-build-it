@@ -328,7 +328,8 @@ def _v1_node_from_tasks(node_id: str, node_tasks: list[dict], doc: dict) -> dict
             low = path.lower()
             base = Path(path).name
             stem = Path(path).stem
-            if "__tests__" in path or ".spec." in low or ".test." in low or path.startswith("tangram-ui/e2e/"):
+            if "__tests__" in path or ".spec." in low or ".test." in low or low.endswith("_test.go") \
+                    or path.startswith("tangram-ui/e2e/"):
                 continue
             if path.startswith("tangram-ui/app/") or path.startswith("tangram-ui/components/"):
                 add_res("res-ui-app", "Next.js Web Surface", "page", "changed", tid, "tangram-ui")

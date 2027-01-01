@@ -972,7 +972,7 @@ def _is_safe_widenable_path(rel: str) -> bool:
     name = parts[-1]
     if any(seg in ("__tests__", "test", "e2e", "__mocks__") for seg in parts[:-1]):
         return True
-    if name.endswith((".spec.ts", ".spec.tsx", ".test.ts", ".test.tsx", ".e2e-spec.ts", ".module.ts", ".p02-rows.ts", ".expected-indexes.ts")):
+    if name.endswith((".spec.ts", ".spec.tsx", ".test.ts", ".test.tsx", ".e2e-spec.ts", "_test.go", ".module.ts", ".p02-rows.ts", ".expected-indexes.ts")):
         return True
     if clean in SAFE_WIDENABLE_EXACT or any(clean.startswith(p) for p in SAFE_WIDENABLE_PREFIXES):
         return True
@@ -6512,7 +6512,7 @@ class Supervisor:
         name = norm.rsplit("/", 1)[-1]
         if "/__tests__/" in norm or norm.startswith("__tests__/") or "/tests/" in norm or norm.startswith("tests/"):
             return True
-        return ".spec." in name or ".test." in name or name.startswith("test_")
+        return ".spec." in name or ".test." in name or name.startswith("test_") or name.endswith("_test.go")
 
     def _delta_touches_tests(self, worktree: Path, gate_base: str) -> bool:
         changed = self._delta_changed_files(worktree, gate_base)

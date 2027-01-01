@@ -148,7 +148,7 @@ _TEST_DIR_SEGMENTS = frozenset({"test", "tests", "__tests__", "e2e", "__mocks__"
 _TEST_FILE_SUFFIXES = (
     ".spec.ts", ".spec.tsx", ".spec.js", ".spec.cjs", ".spec.mjs",
     ".test.ts", ".test.tsx", ".test.js", ".test.cjs", ".test.mjs",
-    ".e2e-spec.ts", ".e2e-spec.js",
+    ".e2e-spec.ts", ".e2e-spec.js", "_test.go",
 )
 _TEST_CONFIG_NAMES = re.compile(r"^(?:jest[^/]*\.json|playwright\.config\.[^/]+|vitest\.config\.[^/]+)$")
 _DOC_PREFIXES = ("docs/", ".planning/")
