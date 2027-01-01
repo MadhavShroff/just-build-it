@@ -5284,9 +5284,8 @@ class Supervisor:
                     self._progress()
                 elif tid in self._base_conflict:
                     self._base_conflict.discard(tid)
-                    with self._lock:
-                        if not self._halted(tid):
-                            self._task_update(tid, status="verifying")
+                    if not self._back_to_acceptance(tid):
+                        return
                     stage_name, last_synced_attempt = "implement", -2
                     continue
                 return
@@ -5313,7 +5312,9 @@ class Supervisor:
                     self._pause_task_for_quota(tid, stage_name, rev_block)
                     return
             if stage.role == "merge" and not self._work_was_checked(tid, level, worktree):
-                stage_name, findings, last_synced_attempt = "implement", [], -2     # acceptance again, and no failed attempt
+                if not self._back_to_acceptance(tid):
+                    return
+                stage_name, findings, last_synced_attempt = "implement", [], -2
                 continue
             if stage.role == "merge" and not task.get("full_review_passed"):
                 head_rev = wt.head(worktree, "HEAD") or task.get("commit")
@@ -5439,10 +5440,9 @@ class Supervisor:
                 return
             if tid in self._base_conflict:
                 self._base_conflict.discard(tid)
-                if not ok and self._stopping in (None, "finish"):       # no failed attempt
-                    with self._lock:            # a pause or a skip that came during the merge step stays
-                        if not self._halted(tid):
-                            self._task_update(tid, status="verifying", findings=[])
+                if not ok:
+                    if not self._back_to_acceptance(tid):
+                        return
                     stage_name, findings, last_synced_attempt = "implement", [], -2
                     continue
             if stage.role == "implement" and model:
@@ -6338,8 +6338,40 @@ class Supervisor:
             self._task_update(tid, acceptance_head=wt.head(worktree, "HEAD"), acceptance_hash=_command_hash(command))
         return code == 0, "\n".join([f"exit {code}", *problems, _acceptance_output(out)])
 
+    def _back_to_acceptance(self, tid: str) -> bool:
+        """Send a task from the merge step back to acceptance, with no failed attempt. False: a stop or a pause ends the work.
+
+        The stored position goes in the same write. A restart read the old one, and began at the merge again."""
+        with self._lock:            # a pause or a skip that came during the merge step stays
+            if self._stopping in ("quit", "kill", "standdown"):
+                return False
+            if self._halted(tid) or self._is_task_interrupted_by_pause(tid):
+                working = self.store.read(f"/plan/tasks/{tid}/status") in ("running", "verifying", "queued", "merging")
+                self._task_update(tid, resume_after="implement", **({"status": "ready"} if working else {}))
+                return False
+            self._task_update(tid, status="verifying", findings=[], resume_after=None)
+            return True
+
+    def _reviewed_heads(self, tid: str, level: str, worktree: Path) -> list[str | None] | None:
+        """The head that each required review passed on. None: a required review has no pass. [None]: an old run, no record."""
+        task = self.store.read(f"/plan/tasks/{tid}") or {}
+        stages, passed = task.get("stages") or {}, task.get("passed_gates") or {}
+        if not (passed or task.get("failed_gates") or set(stages) - {"implement", "acceptance", "verify", "merge"}):
+            return [None]
+        base = self._sync_base_branch(level)
+        # A sync brings tier-2 files of other tasks. They need no gate that the reviews of this task did not need.
+        tier2 = self._task_touches_tier2(worktree, task, base) and (
+            not wt.head(worktree, f"origin/{base}") or self._task_touches_tier2(worktree, task, f"origin/{base}"))
+        gates = rigor.parallel_gate_stages(level, task=task, touches_tier2=tier2)
+        if gates:
+            heads = [None] if task.get("failed_gates") else [passed.get(gate.name) for gate in gates]
+        else:
+            records = [stages.get(s.name) or {} for s in rigor.pipeline(level) if s.role == "review"]
+            heads = [one.get("reviewed_commit") if one.get("status") == "passed" else None for one in records]
+        return heads if all(heads) else None
+
     def _work_was_checked(self, tid: str, level: str, worktree: Path) -> bool:
-        """True when acceptance and the reviews saw each commit of task work in HEAD.
+        """True when acceptance and each required review saw each commit of task work in HEAD.
 
         A stop, a pause or a model switch commits work in progress, and that commit reached a merge with no review
         (W03-B4c, L02-B6b, S02-B1b). Git and the records of the passed heads decide, so a crash changes nothing.
@@ -6347,19 +6379,23 @@ class Supervisor:
         if not (worktree / ".git").exists():
             return True
         task, roles = self.store.read(f"/plan/tasks/{tid}") or {}, {s.role for s in rigor.pipeline(level)}
-        heads = []
+        heads: list[tuple[str | None, bool]] = []
         if "acceptance" in roles and str(task.get("acceptance") or "").strip():
             heads.append((task.get("acceptance_head"), False))      # the merge step tests each new head again
         if "review" in roles:
-            one = (task.get("stages") or {}).get("review-1") or {}
-            heads.append(((one.get("reviewed_commit") if one.get("status") == "passed" else None) if level == "fast"
-                          else (task.get("passed_gates") or {}).get(rigor.REVIEW_CASCADE_STAGE), True))
+            reviewed = self._reviewed_heads(tid, level, worktree)
+            if reviewed is None:
+                self.store.log("task", f"{tid}: no merge yet: a required review has no pass", task=tid)
+                return False
+            heads += [(head, True) for head in dict.fromkeys(reviewed)]
         for head, each in heads:          # an old run can have no record. Then only work in progress is certain
             start = head or (self.tracking.get_task(tid) or {}).get("base_commit") or self.base_branch
             # A lost commit proves nothing: git then lists the whole history. A git fault raises, and the run tries again.
-            rows = wt.git(worktree, "log", "--first-parent", "--ignore-missing", "--format=%P%x09%s",
-                          "HEAD", f"^{start}", f"^origin/{self._sync_base_branch(level)}").splitlines()
-            for parents, _, title in (row.partition("\t") for row in rows):
+            # The hash comes first: `wt.git` strips its output, and a commit with no parent lost its empty first field.
+            rows = wt.git(worktree, "log", "--first-parent", "--ignore-missing", "--format=%H%x09%P%x09%s",
+                          "HEAD", f"^{start}", f"^origin/{self._sync_base_branch(level)}").split("\n")
+            for row in filter(None, rows):
+                parents, _, title = row.partition("\t")[2].partition("\t")
                 own = title.startswith(f"{tid}: ") and title != f"{tid}: edits of the conflict resolver"
                 if (own or each and " " not in parents and not title.startswith(("chore(jbi): ", f"{tid}: edits"))) and (
                         head or title.startswith(f"{tid}: work in progress (")):

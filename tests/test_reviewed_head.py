@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from jbi import cli, resume, rigor, supervisor, worktrees as wt
@@ -25,8 +26,12 @@ class ReviewedHead(NoFence):
         self.sup.tracking.record_commit("a", self.head)
         self.stub(self.sup)
         self.sup._task_update("a", status="ready", acceptance_head=self.head, full_review_passed=True,
-                              full_review_commit=self.head, passed_gates={CASCADE: self.head}, resume_after=self.last,
+                              full_review_commit=self.head, passed_gates=self.gates(self.head), resume_after=self.last,
                               stages={"review-1": {"status": "passed", "reviewed_commit": self.head}}, **values)
+
+    def gates(self, head, **other):
+        """What the real gates write for a pass on `head`."""
+        return {**{s.name: head for s in rigor.parallel_gate_stages("high", task={"id": "a"})}, **other}
 
     def stub(self, sup):
         sup.base_branch = sup.branch = "main"
@@ -50,7 +55,7 @@ class ReviewedHead(NoFence):
             if stage.name == "acceptance":
                 return (*self.acceptance(sup, tree), None)
             if stage.name == CASCADE:
-                sup._task_update("a", passed_gates={CASCADE: head}, gate_base_commit=head)
+                sup._task_update("a", passed_gates=self.gates(head), failed_gates=[], gate_base_commit=head)
             return True, "ok", None
         sup._run_stage = stage
 
@@ -189,7 +194,7 @@ class ReviewedHead(NoFence):
                 self.begin()
                 wt.git(self.tree, "commit", "-q", "--allow-empty", "-m", "a: work in progress (stand down)")
                 head = wt.head(self.tree, "HEAD")
-                self.sup._task_update("a", **({"acceptance_head": head} if field == "acceptance" else {"passed_gates": {CASCADE: head}}))
+                self.sup._task_update("a", **({"acceptance_head": head} if field == "acceptance" else {"passed_gates": self.gates(head)}))
                 self.assertEqual([s for s in self.run_task() if s in CHECKED], CHECKED)
 
     def test_an_old_run_has_no_record_of_the_head(self):
@@ -247,7 +252,7 @@ class ReviewedHead(NoFence):
 
     def test_a_record_of_a_lost_commit_is_no_proof(self):
         self.begin()
-        self.sup._task_update("a", passed_gates={CASCADE: "d" * 40})
+        self.sup._task_update("a", passed_gates=self.gates("d" * 40))
         self.assertEqual([s for s in self.run_task() if s in CHECKED], CHECKED)
 
     def test_a_branch_that_starts_again_on_the_base_shows_no_work_of_another_task(self):
@@ -302,6 +307,129 @@ class ReviewedHead(NoFence):
                     self.assertEqual((seen, self.handed), (["merge"], []))
                     self.assertEqual(self.doc()["status"], {"pause": "paused", "skip": "skipped"}[order])
                 self.assertFalse(self.doc().get("attempts"))
+
+    def wip(self, title="a: work in progress (stand down)"):
+        wt.git(self.tree, "commit", "-q", "--allow-empty", "-m", title)
+        return wt.head(self.tree, "HEAD")
+
+    def test_each_required_gate_must_pass_on_the_work(self):
+        for gate in self.gates(""):
+            for value in ("old head", None):
+                with self.subTest(gate=gate, value=value):
+                    self.again()
+                    self.begin()
+                    old, head = self.head, self.wip("a: implement attempt 2")
+                    passed = self.gates(head, **{gate: old if value else None})
+                    self.sup._task_update("a", acceptance_head=head, passed_gates=passed)
+                    self.assertEqual([s for s in self.run_task() if s in CHECKED], CHECKED)
+                    self.assertEqual(self.handed, [head])
+
+    def test_a_tier_2_task_needs_the_separate_methodology_audit(self):
+        self.begin()
+        with mock.patch.object(self.sup, "_task_touches_tier2", return_value=True):
+            self.assertIsNone(self.sup._reviewed_heads("a", "high", self.tree))
+            self.sup._task_update("a", passed_gates=self.gates(self.head, **{rigor.METHODOLOGY_AUDIT_STAGE: self.head}))
+            self.assertEqual(set(self.sup._reviewed_heads("a", "high", self.tree)), {self.head})
+
+    def test_a_tier_2_file_that_only_the_sync_brought_needs_no_new_gate(self):
+        self.begin()
+        write(self.repo, {"scripts/lib/ci-tier2-paths": "auth\n", "auth/x.py": "1\n"})
+        wt.commit_all(self.repo, "another task")
+        wt.git(self.repo, "update-ref", "refs/remotes/origin/main", "main")
+        wt.git(self.tree, "merge", "-q", "--no-ff", "-m", "chore(jbi): sync origin/main (1)", "main")
+        wt.git(self.repo, "reset", "-q", "--hard", "HEAD~1")        # the local base is old, as after a fetch
+        self.assertTrue(self.sup._task_touches_tier2(self.tree, self.doc(), "main"))
+        self.assertEqual(self.run_task(), ["merge"])
+
+    def test_a_failed_gate_or_a_lost_record_is_not_an_old_run(self):
+        red = {"status": "failed", "detail": "x"}
+        for name, values in (("a failed gate", {"failed_gates": [rigor.SECURITY_STAGE]}),
+                             ("no record, a gate failed", {"passed_gates": None, "failed_gates": [CASCADE]}),
+                             ("no record, a review ran", {"passed_gates": None, "stages": {CASCADE: {"status": "passed"}}}),
+                             ("no record, a review was red", {"passed_gates": {}, "stages": {rigor.SECURITY_STAGE: red}})):
+            for title in ("a: implement attempt 2", "chore(jbi): refresh derived pin via x (y)", None):
+                with self.subTest(name, title=title):
+                    self.again()
+                    self.begin()
+                    if title:
+                        self.wip(title)
+                    self.sup._task_update("a", **values)
+                    self.assertEqual([s for s in self.run_task() if s in CHECKED], CHECKED)
+                    self.assertEqual(len(self.handed), 1)
+
+    def test_a_stop_between_two_gates_does_not_start_again_at_the_merge(self):
+        """Security is red on the new head, and the stop comes before the loop reads the verdict."""
+        for level in ("high", "fast"):
+            with self.subTest(level):
+                self.again()
+                self.begin(level)
+                head, real = self.wip(), self.sup._run_stage
+
+                def stage(task, stage, lvl, tree, findings):
+                    if stage.name not in (CASCADE, "review-1"):
+                        return real(task, stage, lvl, tree, findings)
+                    self.sup._task_update("a", stage=stage.name, passed_gates={CASCADE: head}, failed_gates=[rigor.SECURITY_STAGE],
+                                          stages={stage.name: {"status": "failed", "reviewed_commit": head}})
+                    self.sup._stopping = "quit"
+                    return False, "security: red", "m"
+                self.sup._run_stage = stage
+                self.run_task()
+                self.assertIsNone(self.doc()["resume_after"])
+                self.new_process()
+                seen = self.run_task()
+                self.assertNotEqual(seen[0], "merge")
+                self.assertTrue({"acceptance", CASCADE if level == "high" else "review-1"} <= set(seen[:seen.index("merge")]), seen)
+
+    def test_the_first_commit_of_a_shallow_repository_is_read(self):
+        self.begin()
+        self.wip()
+        (Path(wt.git(self.repo, "rev-parse", "--absolute-git-dir")) / "shallow").write_text(wt.head(self.tree, "HEAD") + "\n")
+        self.assertEqual(wt.git(self.tree, "log", "--format=%P"), "")
+        self.assertFalse(self.sup._work_was_checked("a", "high", self.tree))
+        self.sup._task_update("a", acceptance_head=None, passed_gates=None, stages={})
+        self.assertFalse(self.sup._work_was_checked("a", "high", self.tree))
+
+    def test_an_order_wins_over_the_way_back(self):
+        """Both readers: the merge stage, and a task that CI holds (`next_stage` is None)."""
+        for in_ci in (False, True):
+            for order in ("pause", "skip", "quit", "standdown", "run pause", "finish", None):
+                with self.subTest(in_ci=in_ci, order=order):
+                    self.again()
+                    self.begin()
+                    if in_ci:
+                        self.sup._task_update("a", resume_after="merge")
+                        self.sup._handovers["a"] = mock.Mock()
+                    started = []
+
+                    def merge(*_a):
+                        if started:
+                            self.sup._stopping = "quit"
+                            return False
+                        started.append(1)
+                        self.sup._task_update("a", status="queued")
+                        if order in ("pause", "skip"):
+                            with mock.patch.object(self.sup, "_release_paused_lease"):
+                                self.sup.control("a", order)
+                        elif order == "run pause":
+                            self.sup._operator_paused = True
+                        elif order:
+                            self.sup._stopping = order
+                        self.sup._base_conflict.add("a")
+                        return False
+                    self.sup._merge = merge
+                    seen = [s for s in self.run_task() if s != "merge"]
+                    want = {"pause": "paused", "skip": "skipped", "run pause": "ready", "quit": "queued", "standdown": "queued"}
+                    if order in want:
+                        self.assertEqual((seen, self.doc()["status"]), ([], want[order]))
+                    else:
+                        self.assertEqual(seen, ["acceptance"])      # the reviews passed on this head
+                    if order == "run pause":
+                        self.assertEqual(self.doc()["resume_after"], "implement")
+                    self.assertFalse(self.doc().get("attempts"))
+
+    def test_a_task_with_no_repository_has_no_commit_to_check(self):
+        self.begin()
+        self.assertTrue(self.sup._work_was_checked("a", "high", self.run_dir))
 
     # F4 of review 8
     def test_a_skip_stays_after_a_stand_down_and_a_restart(self):
