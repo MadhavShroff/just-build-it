@@ -11,7 +11,13 @@ from pathlib import Path
 import tests
 
 ROOT = Path(__file__).resolve().parent.parent
-PROBE = "import unittest\nimport tests\nfrom jbi import cli\nclass T(unittest.TestCase):\n    def test_home(self):\n        print('HOME=%s' % cli.HOME)\n"
+PROBE = """import unittest
+import tests
+from jbi import cli, host_paths
+class T(unittest.TestCase):
+    def test_home(self):
+        print('HOME=%s LEDGER=%s' % (cli.HOME, host_paths.provenance_ledger()))
+"""
 
 
 def _packages(node: ast.AST) -> set[str]:
@@ -35,6 +41,10 @@ class OwnHomeTest(unittest.TestCase):
         self.assertEqual(cli.HOME, Path(tests._home.name))
         self.assertNotEqual(cli.HOME, Path.home() / ".just-build-it")
 
+    def test_the_provenance_ledger_of_this_process_is_temporary(self):
+        from jbi import host_paths
+        self.assertEqual(host_paths.provenance_ledger(), Path(tests._home.name) / "model-provenance.jsonl")
+
     def test_each_module_that_imports_jbi_imports_tests_first(self):
         modules = sorted(Path(__file__).parent.glob("test*.py"))
         self.assertGreater(len(modules), 100)
@@ -49,7 +59,7 @@ class OwnHomeTest(unittest.TestCase):
             self.assertFalse(unguarded(right), right)
 
     def test_each_runner_replaces_the_home_of_the_caller(self):
-        """A caller with no JBI_HOME, and a caller whose JBI_HOME is the real one, both get a temporary home."""
+        """A caller with no JBI variable, and a caller whose variables name the real files, both get temporary ones."""
         with tempfile.TemporaryDirectory() as tmp:
             copy, home = Path(tmp) / "copy", Path(tmp) / "account"
             (copy / "tests").mkdir(parents=True)
@@ -67,7 +77,8 @@ class OwnHomeTest(unittest.TestCase):
             for label, argv in runners.items():
                 for real in (None, str(home / ".just-build-it")):
                     with self.subTest(runner=label, jbi_home=real):
-                        env = {**base, **({"JBI_HOME": real} if real else {})}
+                        given = {"JBI_HOME": real, "JBI_PROVENANCE_LEDGER": str(home / "ledger.jsonl")} if real else {}
+                        env = {**base, **given}
                         done = subprocess.run([sys.executable, "-m", *argv], cwd=copy, env=env, capture_output=True,
                                               text=True, timeout=60)
                         self.assertEqual(done.returncode, 0, done.stderr)
