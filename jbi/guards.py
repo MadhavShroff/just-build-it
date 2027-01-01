@@ -303,7 +303,7 @@ _TEST_DIR_PARTS = frozenset({"test", "tests", "__tests__", "e2e", "__mocks__", "
 _TEST_SUFFIXES = (
     ".spec.ts", ".spec.tsx", ".spec.js", ".spec.mjs",
     ".test.ts", ".test.tsx", ".test.js", ".test.mjs",
-    ".e2e-spec.ts", "_test.py",
+    ".e2e-spec.ts", "_test.py", "_test.go",
 )
 _TS_FUNC_HEADER_RE = re.compile(
     r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?"
