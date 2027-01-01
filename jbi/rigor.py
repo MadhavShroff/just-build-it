@@ -265,6 +265,13 @@ def next_stage(level: str, current: str | None) -> Stage | None:
     return stages[index] if index < len(stages) else None
 
 
+def has_review_record(task: dict) -> bool:
+    """True when a review left a record of any kind. A dry run that passed is no review; a red one is."""
+    stages, other = task.get("stages") or {}, {"implement", "acceptance", "verify", DRY_RUN_STAGE, "merge"}
+    return bool(task.get("passed_gates") or task.get("failed_gates") or set(stages) - other
+                or (stages.get(DRY_RUN_STAGE) or {}).get("status") == "failed")
+
+
 def stage(level: str, name: str) -> Stage:
     return next(s for s in PIPELINES[level] if s.name == name)
 

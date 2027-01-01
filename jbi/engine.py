@@ -16,7 +16,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Callable
 
-from . import architecture, ci_adapter, dag_lint, dag_loader, planner, providers, protocol, stack, waves, worktrees
+from . import architecture, ci_adapter, dag_lint, dag_loader, planner, providers, protocol, rigor, stack, waves, worktrees
 from .contracts import Runtime
 from .llm import Completer, CompletionError
 from .protocol import ProtocolError
@@ -697,11 +697,18 @@ class Engine:
         return [str(n) for n in names]
 
     def _task_control(self, ctype: str, payload: dict) -> None:
-        self._task(payload["task"])
+        task = self._task(payload["task"])
         action = ctype.split(".", 1)[1]
         if action == "resume" and payload.get("resume_after"):
+            after = payload["resume_after"]
+            level = rigor.effective(task, self.store.read("/config") or {})[0]
+            review = next((i for i, s in enumerate(rigor.pipeline(level)) if s.role == "review"), None)
+            if review is not None and rigor.stage_index(level, after) >= review and not rigor.has_review_record(task):
+                self.store.log("task", f"{payload['task']}: no review has a record; the reviews run before {after}",
+                               task=payload["task"])
+                after = "implement"
             self.store.commit("task.status",
-                              Changes().set("plan", "tasks", payload["task"], "resume_after", payload["resume_after"]),
+                              Changes().set("plan", "tasks", payload["task"], "resume_after", after),
                               {"task": payload["task"]})
         self._require_runtime().control(payload["task"], action)
 
