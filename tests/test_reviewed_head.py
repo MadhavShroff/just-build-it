@@ -207,6 +207,17 @@ class ReviewedHead(NoFence):
                 self.assertEqual([s for s in self.run_task() if s in CHECKED], want)
                 self.assertEqual(len(self.handed), 1)
 
+    def test_a_dry_run_is_no_review_record(self):
+        """The dry run is no required gate. A run that has only its record is an old run, and it must not go round for ever."""
+        for title, want in (("a: implement attempt 1", []), ("a: work in progress (stand down)", CHECKED)):
+            with self.subTest(title):
+                self.again()
+                self.begin()
+                self.wip(title)
+                self.sup._task_update("a", acceptance_head=None, passed_gates=None, stages={LAST: {"status": "passed"}})
+                self.assertEqual([s for s in self.run_task() if s in CHECKED], want)
+                self.assertEqual(len(self.handed), 1)
+
     def test_a_failed_fast_review_is_no_review(self):
         self.begin("fast")
         wt.git(self.tree, "commit", "-q", "--allow-empty", "-m", "a: work in progress (stand down)")

@@ -6358,7 +6358,7 @@ class Supervisor:
         """The head that each required review passed on. None: a required review has no pass. [None]: an old run, no record."""
         task = self.store.read(f"/plan/tasks/{tid}") or {}
         stages, passed = task.get("stages") or {}, task.get("passed_gates") or {}
-        if not (passed or task.get("failed_gates") or set(stages) - {"implement", "acceptance", "verify", "merge"}):
+        if not (passed or task.get("failed_gates") or set(stages) - {"implement", "acceptance", "verify", rigor.DRY_RUN_STAGE, "merge"}):
             return [None]
         base = self._sync_base_branch(level)
         # A sync brings tier-2 files of other tasks. They need no gate that the reviews of this task did not need.
