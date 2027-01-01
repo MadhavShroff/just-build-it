@@ -329,7 +329,7 @@ METHOD_REVIEW_PREFIX = "Method review: "        # marks its first line in the fi
 METHOD_REVIEW_RULE = (
     "A fresh session wrote this after several failed review rounds. Follow it where it agrees with the task as it is "
     "now. The current goal, specification details, invariants, done criteria, acceptance and owned files always win "
-    "over it. A newer decision, diagnosis or finding also wins over it."
+    "over it. Newer decisions, diagnoses or findings also win over it."
 )
 OLD_METHOD_REVIEW_LINES = 20        # an older JBI kept only this many lines, each with the prefix
 

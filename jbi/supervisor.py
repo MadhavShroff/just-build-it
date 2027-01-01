@@ -58,7 +58,7 @@ from . import (
     tool_fence,
 )
 from claude_mux_lite.sandbox import SandboxError
-from . import open_files
+from . import lifecycle_metrics, open_files
 from .contracts import Hooks
 from .lanes import MergeJob
 from .protocol import ProtocolError
@@ -336,7 +336,7 @@ def _round_evidence(rounds: list[list[str]], receipts: str, limit: int = MAX_ROU
         rank = 2
         for at, line in enumerate(line for line in found if line.strip()):
             head = _NEGATED_SEVERITY_RE.sub(" ", _STAGE_PREFIX_RE.sub("", line.strip(), count=1))[:60]
-            serious = bool(_SEVERITY_TAG_RE.search(head) or _SERIOUS_START_RE.match(head))
+            serious = _is_serious(head, line)
             if serious:
                 rank = 1
             elif _strip_gate_prefix(line)[0] or _MINOR_START_RE.match(head):
@@ -344,10 +344,10 @@ def _round_evidence(rounds: list[list[str]], receipts: str, limit: int = MAX_ROU
             ranked.append((0 if serious else rank, at, n, f"Round {n}: {line}"))
     kept, used = set(), 0
     for item in sorted(ranked):
-        used += len(item[3]) + 3        # the brief adds "- " and a line end
-        if used > limit:
-            break
-        kept.add(item)
+        size = len(item[3]) + 3         # the brief adds "- " and a line end
+        if used + size <= limit:        # a line that is too long does not stop the shorter ones after it
+            used += size
+            kept.add(item)
     lost = [item for item in ranked if item not in kept]
     note = [f"({len(lost)} lines of these rounds are left out by the size limit, {sum(i[0] == 0 for i in lost)} of them "
             f"blocking, high or medium findings. The complete reports are in {receipts})"] if lost else []
@@ -782,9 +782,20 @@ _BLOCKING_WORD_RE = re.compile(
 
 
 _SEVERITY_TAG_RE = re.compile(r"\b(?:CRITICAL|HIGH|MEDIUM|BLOCKERS?|BLOCKING)\b|(?i:\bblocking\b)")
-# A finding starts with its severity, in any case: "- **High** [a.ts]", "2. minor: ...".
-_SERIOUS_START_RE = re.compile(r"(?i)\W*(?:\d+[.)]\W*)?(?:critical|high|medium|major|blockers?|blocking)\b")
-_MINOR_START_RE = re.compile(r"(?i)\W*(?:\d+[.)]\W*)?(?:low|minor|nit|info|note)\b")
+# A finding starts with its severity, in any case: "- **High** [a.ts]", "2. minor: ...", "FINDING 2 [high]", "F1 (medium, ...".
+_FINDING_START = r"(?i)\W*(?:\d+[.)]\W*)?(?:(?:finding|f)[ -]*\d*\W+)?"
+_SERIOUS_START_RE = re.compile(_FINDING_START + r"(?:critical|high|medium|major|blockers?|blocking)\b")
+_MINOR_START_RE = re.compile(_FINDING_START + r"(?:low|minor|nit|info|note|p[3-9])\b")
+_SEVERITY_FIELD_RE = re.compile(r"(?i)\bseverity\W{1,6}(?:critical|high|medium|major|blocker|blocking)\b")
+
+
+def _is_serious(head: str, line: str) -> bool:
+    """True when a review line is a blocking, high or medium finding. `head` is its start with no negated severity."""
+    return bool(_SEVERITY_TAG_RE.search(head) or _SERIOUS_START_RE.match(head) or _SEVERITY_FIELD_RE.search(line)
+                or any(pattern.search(head) for name, pattern in lifecycle_metrics._SEVERITY_PATTERNS
+                       if name in ("critical", "high", "medium")))
+
+
 _SETTLED_RE = re.compile(r"\bRESOLVED\b|(?i:\b(?:is|are|now)\s+(?:resolved|fixed)\b|:\s*\**\s*resolved\b)")
 _UNSETTLED_RE = re.compile(r"(?i)\b(?:not|un|partly|partially|never)[ -]*(?:resolved|fixed)\b")
 

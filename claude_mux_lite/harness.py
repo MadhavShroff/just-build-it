@@ -1953,6 +1953,12 @@ def full_receipt_path(receipt: Path) -> Path:
     return receipt.with_suffix(".full.txt")
 
 
+def _write_text(path: Path, text: str) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text + "\n")
+
+
 def write_receipt(tracking: Any, task_id: str, receipt: Path | None, final_text: str,
                   secrets: Iterable[str]) -> None:
     """Write the receipt when the first line has the conventional shape. Never create a parent."""
@@ -1967,15 +1973,17 @@ def write_receipt(tracking: Any, task_id: str, receipt: Path | None, final_text:
     try:
         tracking.authorize_write(task_id, f"receipts/{path.name}", tool_write=False)
         text = redact(final_text.strip(), secrets)      # before the cut, which could split a secret
-        files = {path: text}
         if len(text) > RECEIPT_MAX:
             full = full_receipt_path(path)
-            files = {path: f"{text[:RECEIPT_MAX]}\n... ({len(text) - RECEIPT_MAX} more characters left out; "
-                           f"{full} holds the complete report)", full: text}
-        for target, content in files.items():
-            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(content + "\n")
+            try:
+                _write_text(full, text)
+                where = f"{full} holds the complete report"
+            except OSError as error:
+                where = f"no complete copy: {error.strerror or type(error).__name__}"
+                with contextlib.suppress(OSError):
+                    full.unlink(missing_ok=True)        # a part of the text is not the complete report
+            text = f"{text[:RECEIPT_MAX]}\n... ({len(text) - RECEIPT_MAX} more characters left out; {where})"
+        _write_text(path, text)
     except Exception:
         return
 

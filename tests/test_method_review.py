@@ -170,6 +170,23 @@ def test_a_cut_receipt_names_a_complete_copy_that_stays(tmp_path) -> None:
     assert path.read_text() == first + "y\n" and not full.exists()
 
 
+def test_a_receipt_names_no_complete_copy_when_that_write_failed(tmp_path, monkeypatch) -> None:
+    path, real, order = tmp_path / "r.txt", harness._write_text, []
+
+    def write(target, text):
+        order.append(target.name)
+        if target != path:
+            target.write_text("a part")
+            raise OSError(28, "No space left on device")
+        real(target, text)
+    monkeypatch.setattr(harness, "_write_text", write)
+    harness.write_receipt(Namespace(authorize_write=lambda *a, **k: None), "a", path,
+                          "BRIEF a | uncommitted | PASS\n" + "x" * harness.RECEIPT_MAX, ())
+    last = path.read_text().splitlines()[-1]
+    assert order == ["r.full.txt", "r.txt"] and not harness.full_receipt_path(path).exists()
+    assert "no complete copy: No space left on device" in last and "r.full.txt" not in last
+
+
 def brief(doc, receipt=Path("r"), **kw) -> str:
     return briefs.render(**{"task": doc, "role": "implement", "stage": "implement", "attempt": 4, "receipt": receipt, **kw})
 
@@ -182,7 +199,7 @@ def test_the_present_task_and_newer_findings_win_over_the_method_review() -> Non
     text = brief(reviewed())
     assert ("The current goal, specification details, invariants, done criteria, acceptance and owned files always win "
             "over it.") in text
-    assert "A newer decision, diagnosis or finding also wins over it." in text
+    assert "Newer decisions, diagnoses or findings also win over it." in text
 
 
 def test_only_an_implementer_gets_the_method_review() -> None:
@@ -240,7 +257,27 @@ def test_the_round_evidence_cuts_the_least_useful_lines_first() -> None:
         assert any(gone in line for line in whole if line not in kept), limit
         found = [line for line in kept if "hole " in line[:40] and "High" in line or "MEDIUM" in line]
         assert len(found) == 6 - serious, limit
-    assert kept == [f"Round {n}: {rounds[0][1][:-1]}{n}" for n in (1, 2)]
+    assert kept == ["Round 1: I read the diff.", *(f"Round {n}: {rounds[0][1][:-1]}{n}" for n in (1, 2))]
+
+
+def test_each_form_of_a_severity_counts_as_serious() -> None:
+    def cut(line):      # room for one line only
+        return supervisor._round_evidence([["I read the whole diff first.", line]], "R", len(line) + 12)
+    for line in ("FINDING [high] a.ts has a hole in it", "FINDING 2 [Medium, a.ts] the hole is there", "F1 (medium, a.ts) a hole",
+                 "- F3 [blocking] a.ts has a hole", "[P1] a.ts has a hole in it", "- **[P2]** a.ts has a hole in it",
+                 "severity: high, a.ts has a hole", "a.ts: " + "the hole is long " * 5 + "Severity: **medium**"):
+        note, *kept = cut(line)
+        assert kept == [f"Round 1: {line}"] and ", 0 of them" in note, line
+    for line in ("FINDING [low] a.ts has a bad name", "F1 (low, a.ts) a bad name here", "[P3] a.ts has a bad name here",
+                 "severity: low, a.ts has a bad name", "F4 [non-blocking] a.ts has a bad name", "the high load of a.ts is fine here"):
+        assert cut(line)[1:] == ["Round 1: I read the whole diff first."], line
+
+
+def test_a_line_over_the_limit_does_not_stop_the_shorter_lines() -> None:
+    rounds = [["HIGH " + "x" * 500, "MEDIUM [b.ts] race", "a detail"], ["LOW " + "y" * 500, "HIGH [c.ts] leak"]]
+    note, *kept = supervisor._round_evidence(rounds, "R", 120)
+    assert kept == ["Round 1: MEDIUM [b.ts] race", "Round 1: a detail", "Round 2: HIGH [c.ts] leak"]
+    assert note.startswith("(2 lines") and "1 of them" in note
 
 
 def test_three_rounds_of_full_receipts_fit_the_context_of_the_method_reviewer() -> None:
@@ -268,3 +305,12 @@ class Resolver(RunFixture):
         self.assertEqual([(label, "copy the old rows" in text) for label, text in seen],
                          [("Conflict resolver", False), ("Scope-gap resolver", True)])
         self.assertEqual(self.store.read("/plan/tasks/a/method_review/result"), ["copy the old rows"])
+
+
+def test_the_brief_asks_for_the_method_and_lists_the_rounds() -> None:
+    text = briefs.render(task=task("a"), role="review", stage="method-review", attempt=3,
+                         receipt=Path("r"), findings=["Round 1: x"])
+    assert "Review the method, not the code" in text and "- Round 1: x" in text
+
+
+del RunFixture
