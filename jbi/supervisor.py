@@ -5288,7 +5288,7 @@ class Supervisor:
                     self._progress()
                 elif tid in self._base_conflict:
                     self._base_conflict.discard(tid)
-                    if not self._back_to_acceptance(tid, worktree):
+                    if not self._back_to_acceptance(tid):
                         return
                     stage_name, last_synced_attempt = "implement", -2
                     continue
@@ -5316,7 +5316,7 @@ class Supervisor:
                     self._pause_task_for_quota(tid, stage_name, rev_block)
                     return
             if stage.role == "merge" and not self._work_was_checked(tid, level, worktree):
-                if not self._back_to_acceptance(tid, worktree):
+                if not self._back_to_acceptance(tid):
                     return
                 stage_name, findings, last_synced_attempt = "implement", [], -2
                 continue
@@ -5448,7 +5448,7 @@ class Supervisor:
             if tid in self._base_conflict:
                 self._base_conflict.discard(tid)
                 if not ok:
-                    if not self._back_to_acceptance(tid, worktree):
+                    if not self._back_to_acceptance(tid):
                         return
                     stage_name, findings, last_synced_attempt = "implement", [], -2
                     continue
@@ -6348,7 +6348,7 @@ class Supervisor:
             self._task_update(tid, acceptance_head=began_at, acceptance_hash=_command_hash(command))
         return code == 0, "\n".join([f"exit {code}", *problems, _acceptance_output(out)])
 
-    def _back_to_acceptance(self, tid: str, worktree: Path) -> bool:
+    def _back_to_acceptance(self, tid: str) -> bool:
         """Send a task from the merge step back to acceptance, with no failed attempt. False: a stop or a pause ends the work.
 
         The stored position goes in the same write. A restart read the old one, and began at the merge again."""
@@ -6359,7 +6359,7 @@ class Supervisor:
                 working = self.store.read(f"/plan/tasks/{tid}/status") in ("running", "verifying", "queued", "merging")
                 self._task_update(tid, resume_after="implement", **({"status": "ready"} if working else {}))
                 return False
-            head, last = wt.head(worktree, "HEAD"), self.store.read(f"/plan/tasks/{tid}/sent_back") or {}
+            head, last = wt.head(self.repo, f"jbi/{tid}"), self.store.read(f"/plan/tasks/{tid}/sent_back") or {}
             count = int(last.get("count") or 0) + 1 if last.get("head") == head else 1
             if count > SENT_BACK_MAX:       # the checks pass and the merge still refuses: a repeat changes nothing
                 self._task_update(tid, resume_after="implement", sent_back=None)
