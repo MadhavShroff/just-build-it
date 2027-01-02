@@ -6061,6 +6061,27 @@ class Supervisor:
                 rest, optional = _split_optional_gaps(detail)
                 return set(paths) & (named(optional) - named(rest)) if optional else set()
 
+            def needed_file_refused() -> bool:
+                """True when JBI must refuse a file that the FAIL receipt of the implementer needs.
+
+                The task then stops, so it does not wait for a held file first. The gap step makes the request."""
+                if not own_verdict:
+                    return False
+                doc = self.store.read(f"/plan/tasks/{tid}") or {}
+                owned, text = list(doc.get("owns") or []), _split_optional_gaps(detail)[0]
+                for synced in (False, True):
+                    files, absent = _resolve_gap_files(
+                        worktree, _gap_path_patterns(text, owned, worktree, reads=reads_widen), owned,
+                        pruned_owns=pruned_owns_widen)
+                    if not absent:
+                        break
+                    # The base branch can have the absent file already.
+                    if synced or not self._sync_with_origin_base(tid, worktree, self._sync_base_branch(level))[0]:
+                        return True
+                return bool(_filter_auto_widen_candidates(
+                    files, worktree, owned, pruned_owns=pruned_owns_widen, reads=reads_widen,
+                    max_paths=_widen_slots_left(list(doc.get("auto_widened_owns") or []), worktree))[1])
+
             unlisted = _unlisted_owned_gap_paths(
                 asks(detail), current_owns_widen, worktree, reads=reads_widen
             )
@@ -6077,6 +6098,8 @@ class Supervisor:
                 spare = optional_of(p for p, _ in sibling_conflicts)
                 later.update({p: f"task {holder} holds it" for p, holder in sibling_conflicts if p in spare})
                 sibling_conflicts = [(p, holder) for p, holder in sibling_conflicts if p not in spare]
+                if sibling_conflicts and needed_file_refused():
+                    sibling_conflicts = []          # the gap step below names these files again, in the request
                 if sibling_conflicts and goes_on([p for p, _ in sibling_conflicts], fresh_widened):
                     later.update({p: f"task {holder} holds it" for p, holder in sibling_conflicts})
                     sibling_conflicts = []

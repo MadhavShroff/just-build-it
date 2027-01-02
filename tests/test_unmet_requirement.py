@@ -53,6 +53,34 @@ def test_the_request_does_not_wait_for_a_held_file(crossing) -> None:
     assert sup.waits == [] and OTHER in request["body"]
 
 
+@pytest.mark.parametrize("text", [f"{NEED}\n{GAP}", f"{GAP}\n{NEED}", f"{GAP}\nOUT_OF_SCOPE [notes/c01.md]: the goal needs it."])
+def test_a_refused_and_a_held_file_with_no_free_file_open_one_request(crossing, text: str) -> None:
+    sup, store = crossing
+    hold(sup)
+    assert len(run(sup, implement=text)) == 1 and sup.waits == []
+    (request,) = requests(store)
+    assert store.read("/plan/tasks/T1/status") == "request"
+    assert f"FILE {HELD}: task r-peer:P1 holds it." in request["body"]
+    assert f"FILE {OTHER}: " in request["body"] or "FILE notes/c01.md: " in request["body"]
+
+
+def test_a_needed_file_that_the_base_has_does_not_stop_the_wait(crossing) -> None:
+    """The worktree is old: the file exists after the sync, so only the held file is left to wait for."""
+    sup, store = crossing
+    hold(sup)
+    late = "notes/late.md"
+
+    def sync(_tid, tree, _branch):
+        (tree / "notes").mkdir(exist_ok=True)
+        (tree / late).write_text("x\n")
+        return True, []
+
+    sup._sync_with_origin_base = sync
+    sup._task_update("T1", pruned_owns=[late])              # it returns free, whatever its module is
+    run(sup, implement=f"{GAP}\nOUT_OF_SCOPE [{late}]: the goal needs it.")
+    assert sup.waits == [[(HELD, "r-peer:P1")]] and not requests(store)
+
+
 def test_a_diagnosis_runs_before_a_person_is_asked(crossing) -> None:
     sup, store = crossing
     sup._task_update("T1", diagnosis=None)
