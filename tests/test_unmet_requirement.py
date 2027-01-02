@@ -1,0 +1,106 @@
+"""A refused file that a requirement needs opens a request. JBI must not tell the implementer to end with PASS.
+
+2027-01-02: S04-B5a reported FAIL, because an invariant needed a file of another module. JBI added the other file,
+refused this one and told the agent to end with PASS. The next attempt passed with the invariant unmet."""
+from __future__ import annotations
+
+import pytest
+
+import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
+from jbi import briefs
+from tests.test_held_and_refused_files import FREE, GAP, HELD, OWN, REAL, hold, run, spend_cap, world  # noqa: F401
+
+OTHER = "tangram-backend/nest-backend/src/startup/checks.service.ts"
+NEED = f"OUT_OF_SCOPE [{OTHER}]: the invariant \"Startup verifies all collections\" is not met without it."
+FREE_NEED = f"OUT_OF_SCOPE [{FREE}]: each new call needs a row."
+OPTIONAL = f"OUT_OF_SCOPE [{OTHER}]: OPTIONAL: the old name in a comment can go."
+
+
+@pytest.fixture
+def crossing(world):  # noqa: F811
+    sup, store = world
+    target = sup.repo / OTHER
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("export const y = 1;\n")
+    from jbi import worktrees as wt
+    assert wt.commit_all(sup.repo, "seed 2")
+    return sup, store
+
+
+def requests(store) -> list[dict]:
+    return list((store.read("/requests") or {}).values())
+
+
+@pytest.mark.parametrize("text", [f"{NEED}\n{FREE_NEED}", f"{FREE_NEED}\n- **{NEED}",
+                                  f"{FREE_NEED}\n- {NEED}\n{OPTIONAL}"])
+def test_a_refused_file_of_a_failed_implementer_opens_one_request(crossing, text: str) -> None:
+    sup, store = crossing
+    assert len(run(sup, implement=text)) == 1                    # no second attempt, so no PASS
+    (request,) = requests(store)
+    assert request["kind"] == "ownership_gap" and store.read("/plan/tasks/T1/status") == "request"
+    assert OTHER in request["reason"] and "Startup verifies all collections" in request["reason"]
+    assert f"FILE {OTHER}: JBI did not add it (cross-module path)" in request["body"]
+    owns = store.read("/plan/tasks/T1/owns")
+    assert FREE in owns and OTHER not in owns                    # the other file stays granted
+    assert not any("NOT IN THIS ATTEMPT" in line for line in store.read("/plan/tasks/T1/findings"))
+
+
+def test_the_request_does_not_wait_for_a_held_file(crossing) -> None:
+    sup, store = crossing
+    hold(sup)
+    assert len(run(sup, implement=f"{FREE_NEED}\n{GAP}\n{NEED}")) == 1
+    (request,) = requests(store)
+    assert sup.waits == [] and OTHER in request["body"]
+
+
+def test_a_diagnosis_runs_before_a_person_is_asked(crossing) -> None:
+    sup, store = crossing
+    sup._task_update("T1", diagnosis=None)
+    seen = []
+    sup._diagnose = lambda tid, task, _tree: (seen.append(list(task["findings"])), setattr(sup, "_stopping", "quit"))
+    assert len(run(sup, implement=f"{NEED}\n{FREE_NEED}")) == 1
+    assert store.read("/plan/tasks/T1/diagnosis/due") and not requests(store)
+    assert any(OTHER in line for line in store.read("/plan/tasks/T1/findings"))
+
+
+@pytest.mark.parametrize("text", [f"{FREE_NEED}\n{OPTIONAL}", f"The suite is red.\n- {OPTIONAL}"])
+def test_an_optional_note_of_an_implementer_does_not_stop_the_task(crossing, text: str) -> None:
+    sup, store = crossing
+    got = run(sup, implement=text)
+    assert len(got) == 2 and not requests(store)
+    assert any(line.startswith(f"NOT IN THIS ATTEMPT: {OTHER}") for line in got[1])
+    assert OTHER not in store.read("/plan/tasks/T1/owns")
+
+
+def test_an_optional_held_file_causes_no_wait(crossing) -> None:
+    sup, store = crossing
+    hold(sup)
+    got = run(sup, implement=f"The suite is red.\n- OUT_OF_SCOPE [{HELD}]: **OPTIONAL**: a shorter name.")
+    assert len(got) == 2 and sup.waits == [] and not requests(store)
+
+
+def test_an_optional_file_beside_a_needed_one_is_not_asked_for(crossing) -> None:
+    sup, store = crossing
+    absent = "notes/c01.md"
+    assert len(run(sup, implement=f"{NEED}\n- OUT_OF_SCOPE [{absent}]: OPTIONAL: a note.")) == 1
+    (request,) = requests(store)
+    assert OTHER in request["body"] and absent not in request["body"]
+
+
+def test_a_note_of_a_review_does_not_stop_the_repairs(crossing) -> None:
+    sup, store = crossing
+    got = run(sup, review=f"{REAL}\n- OUT_OF_SCOPE [{OTHER}]: a small note.")
+    assert len(got) == 2 and not requests(store) and REAL in got[1]
+    (note,) = [line for line in got[1] if line.startswith("NOT IN THIS ATTEMPT")]
+    assert note.index("end with FAIL") < note.index("end with PASS")     # PASS only when no requirement needs it
+
+
+def test_old_findings_of_a_session_with_no_receipt_are_no_verdict(crossing) -> None:
+    sup, store = crossing
+    text = f"Prior implement attempt ended without a receipt (exit 1, unproductive read-only spin); continue:\n{NEED}\n{FREE_NEED}"
+    assert len(run(sup, implement=text)) == 2 and not requests(store)
+
+
+def test_the_brief_tells_the_implementer_both_forms() -> None:
+    text = briefs.step_directive("implement", "implement")[1]
+    assert "OUT_OF_SCOPE [<path>]: OPTIONAL: <reason>" in text and "done criterion or the invariant" in text

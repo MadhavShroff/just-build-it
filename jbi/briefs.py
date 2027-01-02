@@ -106,7 +106,10 @@ ROLE_DIRECTIVES: dict[str, tuple[int, str]] = {
     "implement": (8, "Write the code for this task inside the owned paths. "
                      "Keep the change small and clear. "
                      "If a requirement or finding needs edits to unowned files, stop and report "
-                     "OUT_OF_SCOPE [<path>]: <reason> in a FAIL receipt instead of adding workarounds."),
+                     "OUT_OF_SCOPE [<path>]: <reason> in a FAIL receipt instead of adding workarounds. "
+                     "In the reason, quote the done criterion or the invariant that is not met without the file. "
+                     "Never report PASS while one is not met. For a file that no requirement needs, write "
+                     "OUT_OF_SCOPE [<path>]: OPTIONAL: <reason>; it does not stop the task."),
     "verify": (9, "Check the result against the goal and acceptance from outside. "
                   "Do not edit any file."),
     "review": (10, "Assess the diff against main for correctness, cohesion, DRY, SOLID, N+1 query/loop efficiency, "

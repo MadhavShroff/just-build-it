@@ -258,7 +258,7 @@ def _no_receipt_note(code: object, reason: str | None, excerpt: str) -> str:
     first = (excerpt.splitlines() or [""])[0]
     stop = _AGENT_AT_FAULT_RE.search(first) if first.startswith("ERROR: ") else None
     why = "".join(f", {part}" for part in (reason, stop.group(0) if stop else None) if part)
-    return f"Prior implement attempt ended without a receipt (exit {code}{why}); continue fixing the remaining findings below:"
+    return f"{NO_RECEIPT} (exit {code}{why}); continue fixing the remaining findings below:"
 
 
 def _infra_fault(role: str, detail: str, gates: dict[str, tuple[bool, str]] | None = None) -> str | None:
@@ -945,6 +945,8 @@ def _is_frontier_model(model: str | None) -> bool:
 
 
 _OUT_OF_SCOPE_HEAD_RE = re.compile(r"^OUT_OF_SCOPE(?:\s*\[([^\]]+)\])?\s*:\s*(.+)$")
+_OPTIONAL_GAP_RE = re.compile(r"^OUT_OF_SCOPE\s*\[[^\]]+\]\s*:\s*[*`]*OPTIONAL\b[*`]*\s*:")     # the brief gives this form
+NO_RECEIPT = "Prior implement attempt ended without a receipt"
 _BLOCKED_OWNERSHIP_HEAD_RE = re.compile(r"^BLOCKED(?:\s*\[[^\]]+\])?\s*:\s*(.+)$")
 _OWNERSHIP_PHRASE_RE = re.compile(
     r"(?:outside\s+(?:the\s+|this\s+|[A-Za-z0-9._-]+\s+)?(?:current\s+)?(?:owned\s+paths?\b|owns\b|write[- ]lease\b|lease\b)|unowned\s+(?:path|file)s?\b|not\s+in\s+(?:the\s+)?(?:task'?s\s+)?owns\b|unleased\s+(?:path|file)s?\b)",
@@ -1955,6 +1957,11 @@ def _extract_ownership_gap_findings(
             seen.add(body)
             gaps.append(body)
     return gaps
+
+
+def _without_optional_gaps(detail: str) -> str:
+    """`detail` without its `OUT_OF_SCOPE [<path>]: OPTIONAL: <reason>` lines."""
+    return "\n".join(line for line in str(detail or "").splitlines() if not _OPTIONAL_GAP_RE.match(_gap_line_body(line)))
 
 
 def _bracket_paths(bracket: str | None) -> list[str]:
@@ -5925,6 +5932,10 @@ class Supervisor:
                 """The text that can ask for a file or a service. An older suite prints what it likes, so its text asks
                 for nothing (2026-12-31). The worker asks in its receipt."""
                 return "" if silent else text
+            # A FAIL receipt of the implementer says that the task is not done without each file that it names, except
+            # an OPTIONAL one (2027-01-02: S04-B5a passed with an unmet invariant, because JBI told it to). The text of
+            # a guard or of a session with no receipt is no verdict: it repeats older findings.
+            own_verdict = stage.role == "implement" and not guard_failed and not detail.startswith(NO_RECEIPT)
             task_pre_snap = self.store.read(f"/plan/tasks/{tid}") or {}
             current_owns_pre = list(task_pre_snap.get("owns") or [])
             pruned_owns_pre = list(task_pre_snap.get("pruned_owns") or [])
@@ -6032,6 +6043,15 @@ class Supervisor:
                 return bool(widened_any or granted) or (stage.role in ("review", "security") and _owned_repairs_remain(
                     asks(detail), [*later, *paths], self.store.read(f"/plan/tasks/{tid}/owns") or [], worktree))
 
+            def optional_of(paths: Iterable[str]) -> set[str]:
+                """Those of `paths` that the FAIL receipt of the implementer names only as OPTIONAL."""
+                if not own_verdict:
+                    return set()
+                owned = self.store.read(f"/plan/tasks/{tid}/owns") or []
+                needed = _gap_path_patterns(_without_optional_gaps(detail), owned, worktree, reads=reads_widen)
+                found, absent = _resolve_gap_files(worktree, needed, owned, pruned_owns=pruned_owns_widen)
+                return set(paths) - {*needed, *found, *absent}
+
             unlisted = _unlisted_owned_gap_paths(
                 asks(detail), current_owns_widen, worktree, reads=reads_widen
             )
@@ -6045,6 +6065,9 @@ class Supervisor:
                     tid, candidates, enforce_agent_cap=True, worktree=worktree
                 )
                 fresh_widened = [p for p in _widened if p not in pruned_set_widen]
+                spare = optional_of(p for p, _ in sibling_conflicts)
+                later.update({p: f"task {holder} holds it" for p, holder in sibling_conflicts if p in spare})
+                sibling_conflicts = [(p, holder) for p, holder in sibling_conflicts if p not in spare]
                 if sibling_conflicts and goes_on([p for p, _ in sibling_conflicts], fresh_widened):
                     later.update({p: f"task {holder} holds it" for p, holder in sibling_conflicts})
                     sibling_conflicts = []
@@ -6113,7 +6136,17 @@ class Supervisor:
                            + (f"task {holders[p]} holds it" if p in holders else "no task holds it")
                         for p in capped_refused})
                 stuck = [*(p for p, _ in gap_conflicts), *refused_files]
-                if stuck and goes_on(stuck, [p for p in _granted if p not in pruned_set_after]):
+                spare = optional_of(stuck)
+                later.update({p: f"task {holder} holds it" for p, holder in gap_conflicts if p in spare})
+                later.update({p: why for p, why in refused_files.items() if p in spare})
+                gap_conflicts = [(p, holder) for p, holder in gap_conflicts if p not in spare]
+                refused_files = {p: why for p, why in refused_files.items() if p not in spare}
+                stuck = [p for p in stuck if p not in spare]
+                if own_verdict and refused_files:
+                    # Only a diagnosis or a person can add this file, so a wait for a held file helps nothing.
+                    refused_files.update({p: f"task {holder} holds it" for p, holder in gap_conflicts})
+                    gap_conflicts = []
+                elif stuck and goes_on(stuck, [p for p in _granted if p not in pruned_set_after]):
                     later.update({p: f"task {holder} holds it" for p, holder in gap_conflicts})
                     later.update(refused_files)
                     gap_conflicts, refused_files = [], {}
@@ -6143,9 +6176,12 @@ class Supervisor:
                             widened_any = True
                     current_owns_after = self.store.read(f"/plan/tasks/{tid}/owns") or []
             ownership_gaps = _extract_ownership_gap_findings(
-                asks(detail), [*current_owns_after, *later], worktree, reads=reads_after)
-            later_notes = [f"NOT IN THIS ATTEMPT: {path}: {why}. Do not edit it. Close each other finding, and end with "
-                           "PASS when only this file remains." for path, why in later.items()]
+                _without_optional_gaps(detail) if own_verdict else asks(detail),
+                [*current_owns_after, *later], worktree, reads=reads_after)
+            later_notes = [f"NOT IN THIS ATTEMPT: {path}: {why}. Do not edit it. Close each other finding. If a done "
+                           "criterion, an invariant or the goal is not met without this file, end with FAIL and its "
+                           "OUT_OF_SCOPE line. If not, end with PASS when only this file remains."
+                           for path, why in later.items()]
             if later:
                 self.store.log("lease", f"{tid}: the next attempt starts without {', '.join([*later][:6])}; "
                                "other findings remain", task=tid)
@@ -7838,7 +7874,7 @@ class Supervisor:
                     pass
             if stage.role == "implement" and findings and not provider_reroutable and not closed:
                 note = _no_receipt_note(code, reason, excerpt)
-                preserved = [f for f in findings if not f.startswith("Prior implement attempt ended without a receipt")]
+                preserved = [f for f in findings if not f.startswith(NO_RECEIPT)]
                 detail = "\n".join([note, *preserved[:80]])
             return False, detail, choice.model
         check_noop_ci = (
