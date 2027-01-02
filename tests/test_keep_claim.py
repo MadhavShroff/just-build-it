@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
-from jbi import peer_coordination as pc, services, supervisor as sup_mod
+from jbi import peer_coordination as pc, services, supervisor as sup_mod, worktrees as wt
 from tests.test_fleet_order import _pass, _reason, _task, fleet  # noqa: F401  (a fixture)
 from tests.test_retry_lease import _held, _peer_sees, _run
 
@@ -83,7 +83,9 @@ def test_after_the_limit_the_files_are_free_and_a_second_wait_gets_no_new_limit(
     assert _pass(sup) == ["OTHER"]
     sup.started.clear()
     sup._running.clear()
+    wt.git(tree, "checkout", "-q", "-B", "jbi/MERGE")
     sup._task_lease("MERGE", tree)
+    sup._task_update("MERGE", status="ready")           # a status change gives no new limit
     sup._task_update("MERGE", status="running")
     sup._defer_for_gate_capacity("MERGE", None, FULL, tree)
     assert not _held(sup, "MERGE")
@@ -95,6 +97,13 @@ def test_a_start_of_the_services_ends_the_count(pair) -> None:
     sup._task_update("MERGE", status="running")
     sup._services_started("MERGE")
     assert sup.store.read("/plan/tasks/MERGE/gate_keeps_files") is None
+
+
+def test_an_open_pull_request_counts_when_a_slot_wait_wrote_another_stage(pair) -> None:
+    sup, _room = pair
+    sup._task_update("MERGE", pr_number=7)
+    _wait(sup, "MERGE", "implement")
+    assert _held(sup, "MERGE")
 
 
 @pytest.mark.parametrize("stage", ["implement", "review-1", None])
@@ -122,7 +131,8 @@ def test_a_paused_or_stopped_task_frees_its_files_at_once(pair, fleet, end) -> N
     else:
         sup._task_update("MERGE", status=end)
     assert not _held(sup, "MERGE") and _peer_sees(peer) == []
-    assert sup.store.read("/plan/tasks/MERGE/gate_keeps_files") is None
+    sup._stopping, sup._operator_paused = None, False
+    assert not pc.keeps_files({**sup.store.read("/plan/tasks/MERGE"), "status": "ready"})
 
 
 @pytest.mark.parametrize("field,value", [("_stopping", "finish"), ("_operator_paused", True)])
@@ -131,6 +141,7 @@ def test_a_wait_that_starts_during_a_stop_keeps_nothing(pair, field, value) -> N
     setattr(sup, field, value)
     _wait(sup, "MERGE")
     assert not _held(sup, "MERGE")
+    assert not sup.store.read("/plan/tasks/MERGE/gate_keeps_files")      # a peer run reads this record
 
 
 def test_a_pause_during_the_end_of_the_services_wins(pair) -> None:
@@ -197,6 +208,17 @@ def test_a_reason_that_comes_and_goes_writes_no_line_for_each_change(pair) -> No
         for reason in ("OTHER holds src/x.ts", GATE):
             sup._record_not_started(sup.store.read("/plan"), {"MERGE": reason})
     assert len(_lines(sup, "MERGE")) == before + 1
+
+
+def test_the_last_line_is_true_after_each_new_gate_line(pair) -> None:
+    sup, _room = pair
+    _wait(sup, "MERGE", "implement")
+    for _ in range(2):
+        sup._record_not_started(sup.store.read("/plan"), {"MERGE": GATE})
+        sup._log_gate_wait("MERGE", "full", periodic_only=True)
+        sup._record_not_started(sup.store.read("/plan"), {"MERGE": "OTHER holds src/x.ts"})
+        assert _lines(sup, "MERGE")[-1].endswith("OTHER holds src/x.ts")
+        sup._gate_log_interval = 0.0
 
 
 def test_a_task_that_does_not_wait_for_gate_gets_no_line(pair) -> None:

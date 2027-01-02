@@ -150,6 +150,7 @@ MERGE_TRANSIENT_BACKOFFS: tuple[float, ...] = (5.0, 15.0, 30.0)
 GATE_RETRY_BACKOFFS: tuple[float, ...] = (20.0, 40.0, 60.0, 120.0)
 GATE_RELEASE_AFTER_S: float = 120.0
 GATE_LOG_INTERVAL_S: float = 300.0
+GATE_CLAIM_ENDED: float = 1.0       # `gate_keeps_files` of a task whose claim ended while its wait for GATE goes on
 # The host makes these files from the other code. A branch with only these files carries no work of its task.
 HOST_WRITTEN_PATHS = frozenset({
     "scripts/lib/ci-tier2-paths",
@@ -2341,6 +2342,7 @@ class Supervisor:
         self._gate_log_interval: float = GATE_LOG_INTERVAL_S
         self._gate_wait_logs: dict[str, tuple[str, float]] = {}
         self._gate_deferred: dict[str, str] = {}
+        self._gate_reasons: dict[str, set[str]] = {}    # task in a GATE wait -> the other reasons that it told
         self._gate_paused: set[str] = set()
         self._wake = threading.Event()
         self._stopping: str | None = None
@@ -2736,7 +2738,14 @@ class Supervisor:
         started = [n for n in self.services.running().get(tid) or () if n not in before]
         if started:
             self.store.log("services", f"{tid}: services up: {', '.join(started)}", task=tid)
+        if failed is None:
+            self._services_started(tid)
         return failed
+
+    def _services_started(self, tid: str) -> None:
+        """The wait for GATE ended, so the next one has the full time again."""
+        if self.store.read(f"/plan/tasks/{tid}/gate_keeps_files"):
+            self._task_update(tid, gate_keeps_files=None)
 
     def _gate_backoff(self, retry_index: int) -> float:
         """Return the wait before the next GATE capacity retry: 20 s, 40 s, 60 s, then 120 s.
@@ -2795,6 +2804,7 @@ class Supervisor:
             elif prev[0] == reason and elapsed < interval:
                 return False
         logs[tid] = (reason, now_m)
+        self.__dict__.setdefault("_gate_reasons", {}).pop(tid, None)        # after this line another reason is news again
         self.store.log("services", f"{tid}: {prefix} ({reason})", task=tid)
         return True
 
@@ -2808,7 +2818,10 @@ class Supervisor:
         return waited
 
     def _defer_for_gate_capacity(self, tid: str, stage_name: str | None, detail: str, worktree: Path) -> None:
-        """Release services and claim after a prolonged GATE refusal while keeping the worktree and commits."""
+        """Release services and claim after a prolonged GATE refusal while keeping the worktree and commits.
+
+        A task whose work was in the merge stage keeps its files for GATE_KEEPS_FILES_S, counted from the first time
+        here until its services start (2027-01-02: S04-F1b gave its files back, and R01-FX5 took them one second later)."""
         self._end_task_services(tid)
         head = (wt.head(worktree, "HEAD") if (worktree / ".git").exists()
                 and wt.current_branch_or_none(worktree) == f"jbi/{tid}" else None)
@@ -2816,12 +2829,16 @@ class Supervisor:
         if head:
             updates["commit"] = head
         with self._lock:
+            task = self.store.read(f"/plan/tasks/{tid}") or {}
             if self._halted(tid):               # a pause or a skip came during the stop of the services, and it stays
                 del updates["status"], updates["gate_wait"]
+            elif (task.get("stage") == "merge" or task.get("pr_number")) and not self._stopping and not self._operator_paused:
+                updates["gate_keeps_files"] = task.get("gate_keeps_files") or time.time() + peer_coordination.GATE_KEEPS_FILES_S
             self._task_update(tid, **updates)
         released = self._release_paused_lease(tid, gate_wait=True, log=False)
         reason = " ".join(str(detail or "").split())[:160]
         self.__dict__.setdefault("_gate_wait_logs", {})[tid] = (reason, time.monotonic())
+        self.__dict__.setdefault("_gate_reasons", {}).pop(tid, None)
         if released:
             why = reason if service_hold.is_hold(detail) else "waiting for GATE capacity"
             self.store.log(
@@ -5381,6 +5398,10 @@ class Supervisor:
                     active_holders.append(tid)
                 thread.start()
             self._record_not_started(plan, waits)
+            for tid, why in waits.items():      # a task never keeps files while it waits for a file: two could wait for ever
+                if peer_coordination.gate_keeps_files_until(plan["tasks"][tid]) and peer_coordination.waits_for_files(why):
+                    self._end_gate_claim(tid)
+                    self._release_paused_lease(tid)
 
     def _count_lease_waiters(
         self,
@@ -5464,7 +5485,10 @@ class Supervisor:
     def _record_not_started(self, plan: dict, waits: dict[str, str]) -> None:
         """Write why each ready task did not start (audit R9 d). A write wakes the scheduler, so only a
         changed reason is written, and a reason holds no number that changes by itself. Keep the first
-        wait timestamp across reason changes so ready aging never resets."""
+        wait timestamp across reason changes so ready aging never resets.
+
+        The timeline of a task in a GATE wait says "waiting for GATE capacity". When another reason keeps it from
+        the start, one line tells that reason, one time until the next line about GATE."""
         changes, new = Changes(), {}
         for tid, task in (plan.get("tasks") or {}).items():
             existing = task.get("not_started")
@@ -5476,6 +5500,12 @@ class Supervisor:
                             {"reason": waits[tid], "since": since} if tid in waits else None)
         if new:
             self.store.commit("task.not_started", changes, {"reasons": new})
+        for tid, reason in new.items():
+            told = self.__dict__.setdefault("_gate_reasons", {}).setdefault(tid, set())
+            if (reason and plan["tasks"][tid].get("gate_wait") and reason not in told
+                    and reason != "waiting for GATE capacity" and not service_hold.is_hold(reason)):
+                told.add(reason)
+                self.store.log("services", f"{tid}: does not wait for GATE now: {reason}", task=tid)
 
     def _release_long_model_waits(self, plan: dict) -> None:
         """Release the paths of a task that waits for a model for more than one hour.
@@ -5506,10 +5536,20 @@ class Supervisor:
         without two files that it owned for two minutes)."""
         return {**task, **self._operator_fields(task["id"])}
 
+    def _end_gate_claim(self, tid: str) -> bool:
+        """Mark the claim of `tid` as ended. The same wait for GATE gets no new one: `_services_started` clears the mark."""
+        if self.store.read(f"/plan/tasks/{tid}/gate_keeps_files") in (None, GATE_CLAIM_ENDED):
+            return False
+        self.store.commit("task.status", Changes().set("plan", "tasks", tid, "gate_keeps_files", GATE_CLAIM_ENDED),
+                          {"task": tid})
+        return True
+
     def _end_retry_claim(self, tid: str) -> None:
-        """End the claim of a task that kept its files for a short retry, and release its lease as before."""
-        if self.store.read(f"/plan/tasks/{tid}/retry_keeps_files"):
+        """End the claim of a task that kept its files for a short retry or for GATE, and release its lease as before."""
+        task = self.store.read(f"/plan/tasks/{tid}") or {}
+        if task.get("retry_keeps_files"):
             self.store.commit("task.status", Changes().set("plan", "tasks", tid, "retry_keeps_files", None), {"task": tid})
+        if self._end_gate_claim(tid) or task.get("retry_keeps_files"):
             self._release_paused_lease(tid)
 
     def _task_update(self, tid: str, etype: str = "task.status", **values: object) -> None:
@@ -6994,6 +7034,7 @@ class Supervisor:
                                     self.services.end_task(tid)
                                 lease = self.services.up(tid, names, f"commit:{head}",
                                                          config=self._services_for(tid), worktree=worktree)
+                        self._services_started(tid)
                         self.__dict__.setdefault("_gate_wait_logs", {}).pop(tid, None)
                         break
                     except (services_mod.ServiceError, services_mod.ServicesConfigError) as error:
@@ -11506,10 +11547,12 @@ class Supervisor:
             if live_thread or live_session:
                 self._log_kept_lease(tid, str(status), "live session")
                 return False
-            if (peer_coordination.claim_holds(peer_coordination.keeps_files_until(task))
-                    and not self._stopping and not self._operator_paused):
-                self._log_kept_lease(tid, str(status), "a retry comes soon")
+            if peer_coordination.keeps_files(task) and not self._stopping and not self._operator_paused:
+                self._log_kept_lease(tid, str(status), f"its work was in the merge stage: at most "
+                                     f"{peer_coordination.GATE_KEEPS_FILES_S / 60:.0f} minutes of the wait for GATE"
+                                     if peer_coordination.gate_keeps_files_until(task) else "a retry comes soon")
                 return False
+            self._end_gate_claim(tid)
             if task.get("retry_keeps_files"):       # it ended, so it must not count again after a clock step
                 self.store.commit("task.status", Changes().set("plan", "tasks", tid, "retry_keeps_files", None), {"task": tid})
             if tid in self._handovers:

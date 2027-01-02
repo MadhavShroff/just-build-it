@@ -44,6 +44,11 @@ _HOLDS_RE = re.compile(r"(\S+)\s+holds\s+(.+)$")
 YIELD_REASON = "yields "
 
 
+def waits_for_files(reason: str) -> bool:
+    """True when the reason of a wait names a task that holds a file."""
+    return not reason.startswith(YIELD_REASON) and _HOLDS_RE.match(reason) is not None
+
+
 def extract_lease_wait(
     task: dict,
     tasks: dict[str, dict] | None = None,
@@ -127,6 +132,9 @@ def repo_identity(repo_path: Path | str) -> str:
 
 SHORT_RETRY_S = 120.0       # a task keeps its files when its wait for an automatic retry starts this short
 RETRY_START_S = 10.0        # and this much longer, so that the scheduler can start it with its files
+# A task of the merge stage keeps its files for this time in a wait for GATE. Run records to 2 January 2027: 28 of
+# the 33 waits that only GATE caused ended within 20 minutes (26 within 15, 29 within 30).
+GATE_KEEPS_FILES_S = 1200.0
 
 
 def keeps_files_until(task: dict) -> float:
@@ -137,11 +145,21 @@ def keeps_files_until(task: dict) -> float:
     return at + RETRY_START_S if at and task.get("status") == "ready" and at == task.get("infra_retry_at") else 0.0
 
 
-def claim_holds(until: float) -> bool:
-    """True while a claim of `keeps_files_until` counts. The owner and each peer ask this.
+def claim_holds(until: float, longest: float = SHORT_RETRY_S + RETRY_START_S) -> bool:
+    """True while a claim that ends at `until` counts. The owner and each peer ask this.
 
-    A retry time farther away than any short wait comes from a clock that stepped back: it is no claim."""
-    return 0 < until - time.time() <= SHORT_RETRY_S + 2 * RETRY_START_S
+    An end farther away than the `longest` claim comes from a clock that stepped back: it is no claim."""
+    return 0 < until - time.time() <= longest + RETRY_START_S
+
+
+def gate_keeps_files_until(task: dict) -> float:
+    """Until when a `ready` task of the merge stage keeps its lease in a wait for GATE. 0.0 when it keeps nothing."""
+    return float(task.get("gate_keeps_files") or 0.0) if task.get("status") == "ready" else 0.0
+
+
+def keeps_files(task: dict) -> bool:
+    """True while a task with no session keeps its files: for a short retry, or in a wait for GATE."""
+    return claim_holds(keeps_files_until(task)) or claim_holds(gate_keeps_files_until(task), GATE_KEEPS_FILES_S)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -389,9 +407,9 @@ class PeerFleetMonitor:
                     str(x.get("task")) for x in (state.get("sessions") or {}).values()
                     if isinstance(x, dict) and x.get("status") == "running"
                 }
-                # The value is the time until which an idle task still keeps its files.
+                # The value holds the times until which an idle task still keeps its files: for a retry, and for GATE.
                 peer_idle = {
-                    str(tid): keeps_files_until(td) for tid, td in tasks.items()
+                    str(tid): (keeps_files_until(td), gate_keeps_files_until(td)) for tid, td in tasks.items()
                     if isinstance(td, dict) and str(tid) not in in_session
                     and td.get("status") in ("paused", "waiting-model", "request", "ready", "merged", "skipped")
                 }
@@ -426,7 +444,8 @@ class PeerFleetMonitor:
             if _run_is_live(resolved):
                 views.append(replace(view, can_start=view.can_start and _pid_schedules(resolved)))
                 for tid, owns in _read_active_leases_ro(resolved / "fleet.db"):
-                    if owns and (tid not in peer_idle or claim_holds(peer_idle[tid])):
+                    if owns and (tid not in peer_idle or claim_holds(peer_idle[tid][0])
+                                 or claim_holds(peer_idle[tid][1], GATE_KEEPS_FILES_S)):
                         leases.append(PeerLease(run_name=resolved.name, task_id=tid, owns=tuple(owns),
                                                 awaiting_review=tid in peer_awaiting))
                 waiters.extend(peer_waiters)
