@@ -79,6 +79,17 @@ def test_an_optional_held_file_causes_no_wait(crossing) -> None:
     assert len(got) == 2 and sup.waits == [] and not requests(store)
 
 
+def test_a_held_file_that_only_a_sentence_names_is_not_optional(crossing) -> None:
+    sup, _store = crossing
+    hold(sup)
+    assert len(run(sup, implement=f"Blocked by lease scope: does not own '{HELD}'")) == 1 and sup.waits
+
+
+def test_a_file_with_both_forms_is_needed(crossing) -> None:
+    sup, store = crossing
+    assert len(run(sup, implement=f"{FREE_NEED}\n{OPTIONAL}\n{NEED}")) == 1 and len(requests(store)) == 1
+
+
 def test_an_optional_file_beside_a_needed_one_is_not_asked_for(crossing) -> None:
     sup, store = crossing
     absent = "notes/c01.md"

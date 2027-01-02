@@ -1959,9 +1959,13 @@ def _extract_ownership_gap_findings(
     return gaps
 
 
-def _without_optional_gaps(detail: str) -> str:
-    """`detail` without its `OUT_OF_SCOPE [<path>]: OPTIONAL: <reason>` lines."""
-    return "\n".join(line for line in str(detail or "").splitlines() if not _OPTIONAL_GAP_RE.match(_gap_line_body(line)))
+def _split_optional_gaps(detail: str) -> tuple[str, str]:
+    """`detail` without its `OUT_OF_SCOPE [<path>]: OPTIONAL: <reason>` lines, and those lines."""
+    rest: list[str] = []
+    optional: list[str] = []
+    for line in str(detail or "").splitlines():
+        (optional if _OPTIONAL_GAP_RE.match(_gap_line_body(line)) else rest).append(line)
+    return "\n".join(rest), "\n".join(optional)
 
 
 def _bracket_paths(bracket: str | None) -> list[str]:
@@ -6048,9 +6052,14 @@ class Supervisor:
                 if not own_verdict:
                     return set()
                 owned = self.store.read(f"/plan/tasks/{tid}/owns") or []
-                needed = _gap_path_patterns(_without_optional_gaps(detail), owned, worktree, reads=reads_widen)
-                found, absent = _resolve_gap_files(worktree, needed, owned, pruned_owns=pruned_owns_widen)
-                return set(paths) - {*needed, *found, *absent}
+
+                def named(text: str) -> set[str]:
+                    patterns = _gap_path_patterns(text, owned, worktree, reads=reads_widen)
+                    found, absent = _resolve_gap_files(worktree, patterns, owned, pruned_owns=pruned_owns_widen)
+                    return {*patterns, *found, *absent}
+
+                rest, optional = _split_optional_gaps(detail)
+                return set(paths) & (named(optional) - named(rest)) if optional else set()
 
             unlisted = _unlisted_owned_gap_paths(
                 asks(detail), current_owns_widen, worktree, reads=reads_widen
@@ -6176,7 +6185,7 @@ class Supervisor:
                             widened_any = True
                     current_owns_after = self.store.read(f"/plan/tasks/{tid}/owns") or []
             ownership_gaps = _extract_ownership_gap_findings(
-                _without_optional_gaps(detail) if own_verdict else asks(detail),
+                _split_optional_gaps(detail)[0] if own_verdict else asks(detail),
                 [*current_owns_after, *later], worktree, reads=reads_after)
             later_notes = [f"NOT IN THIS ATTEMPT: {path}: {why}. Do not edit it. Close each other finding. If a done "
                            "criterion, an invariant or the goal is not met without this file, end with FAIL and its "
