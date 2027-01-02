@@ -10,7 +10,7 @@ import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import briefs
 from tests.test_held_and_refused_files import FREE, GAP, HELD, OWN, REAL, hold, run, spend_cap, world  # noqa: F401
 
-OTHER = "tangram-backend/nest-backend/src/startup/checks.service.ts"
+OTHER = OWN.split("/src/")[0] + "/src/startup/checks.service.ts"     # the same package, another module
 NEED = f"OUT_OF_SCOPE [{OTHER}]: the invariant \"Startup verifies all collections\" is not met without it."
 FREE_NEED = f"OUT_OF_SCOPE [{FREE}]: each new call needs a row."
 OPTIONAL = f"OUT_OF_SCOPE [{OTHER}]: OPTIONAL: the old name in a comment can go."
