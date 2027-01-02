@@ -146,6 +146,19 @@ An optional per-service `export` map adds suite names, for example
 and `{port}`. A key must match `[A-Z][A-Z0-9_]*`, and two services cannot set the same key.
 Acceptance and agent bash both see the mapped names.
 
+## A quiet machine for some minutes
+
+`jbi service-hold set --reason "<text>" --until 20m` stops new service starts of all runs on this host. It is for a
+measurement that needs a quiet machine.
+
+- Running services and agents continue. Idle pooled containers stop.
+- A task that needs a service waits. It shows the reason, counts no attempt and holds no file and no model slot.
+- An agent that asks for a service waits with heartbeats, as it does for a full GATE. One call waits at most 15 minutes.
+  A longer hold gives the answer `started: false` with the reason and `call_again_in_s`. It is no error.
+- The hold ends at its end time, also when nobody clears it. The longest hold is 2 hours.
+- `jbi service-hold show` prints the hold. `jbi service-hold clear` removes it. `clear --by <owner>` leaves the hold of
+  another owner, and `set` refuses to replace one.
+
 ## Isolation of the services themselves
 
 - GATE admits every service with `gatectl run`. A refusal returns to the agent as a tool

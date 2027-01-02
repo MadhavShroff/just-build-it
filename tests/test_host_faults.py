@@ -14,7 +14,7 @@ from unittest import mock
 
 import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from claude_mux_lite import sandbox
-from jbi import bootstrap, briefs, guards, lanes, models, registry_tests, rigor, shim, supervisor, tool_fence, worktrees as wt
+from jbi import bootstrap, briefs, guards, lanes, models, registry_tests, rigor, service_hold, shim, supervisor, tool_fence, worktrees as wt
 from tests.test_host_env import write
 from tests.test_real_place import RealPlace
 from tests.test_runtime import RunFixture, task
@@ -182,6 +182,52 @@ class NoFence(RunFixture):
         self.assertEqual((ok, len(notes), notes[0].startswith(WHY)), (False, 1, True), notes)
         self.assertEqual(wt.git(self.tree, "show", "HEAD:x.txt").strip(), "both")
         self.assertTrue(self.doc()["acceptance_owed"])
+
+    def waits_after_a_solved_conflict(self, why):
+        self.start({"x.txt": "ours\n"})
+        write(self.repo, {"x.txt": "theirs\n"})
+        theirs = wt.commit_all(self.repo, "theirs")
+        self.sup._task_update("a", acceptance="true", resume_after="implement", status="ready")
+        self.sup._task_lease("a", self.tree)
+        self.sup._agent_stage = lambda *a, **k: write(self.tree, {"x.txt": "both\n"}) or (True, "", "m")
+        solved, tested = [], []
+
+        def sync(tid, tree, base):
+            if solved:
+                return True, []
+            wt.start_merge_no_commit(tree, theirs)
+            solved.append(self.sup._run_conflict_resolver_subagent(tid, tree, ["x.txt"], theirs, "merge_conflict"))
+            return solved[0]
+
+        def acceptance(task, tree):
+            tested.append(wt.head(tree, "HEAD"))
+            self.sup._gate_deferred["a"] = why              # as the real wait for GATE ends
+            return False, f"exit 1\nwaiting for GATE capacity: {why}"
+        self.sup._sync_with_origin_base, self.sup._run_acceptance_command = sync, acceptance
+        seen, real = [], self.sup._run_stage
+        self.sup._run_stage = lambda t, stage, *a: seen.append(stage.name) or real(t, stage, *a)
+        self.sup._run_task("a")
+        doc = self.doc()
+        self.assertEqual(solved, [(True, [])])
+        self.assertEqual(wt.git(self.repo, "show", doc["commit"] + ":x.txt").strip(), "both")
+        self.assertEqual((seen, doc["status"], doc["resume_after"]), (["acceptance"], "ready", "implement"))
+        self.assertFalse(doc.get("findings") or doc.get("attempts"))
+        self.assertEqual(tested, [doc["commit"]] * 2)
+        self.assertEqual(self.sup._gate_deferred, {})
+
+    def test_a_solved_conflict_that_waits_for_gate_gives_no_finding_and_no_second_implement_stage(self):
+        self.waits_after_a_solved_conflict("GATE refused: no room")
+
+    def test_a_solved_conflict_that_waits_for_the_end_of_a_hold_does_the_same(self):
+        self.waits_after_a_solved_conflict(service_hold.MARK + "12:00: speed test (hold by probe)")
+
+    def test_an_old_mark_of_gate_does_not_drop_the_result_of_the_next_stage(self):
+        self.start({"x.txt": "a\n"})
+        self.sup._gate_deferred["a"] = "full"
+        self.sup._run_acceptance_command = lambda *a: (True, "exit 0")
+        ok, _detail, _model = self.sup._run_stage(self.doc(), rigor.stage("high", "acceptance"), "high", self.tree, [])
+        self.assertTrue(ok)
+        self.assertEqual(self.sup._gate_deferred, {})
 
     def test_only_a_red_result_with_the_words_of_bwrap_asks_for_a_probe(self):
         probe = mock.Mock(return_value=shim.CompletedResult(1, "bwrap: no"))

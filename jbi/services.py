@@ -29,6 +29,7 @@ import hashlib
 import contextlib
 import fcntl
 import json
+import math
 import os
 import re
 import select
@@ -44,7 +45,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from . import policy_files
+from . import policy_files, service_hold
 
 SERVICES_FILE = ".jbi/services.json"
 NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,30}\Z")
@@ -490,6 +491,8 @@ TURN_KEEP_S = 3600.0        # but it keeps its place for this time (a wait for a
 
 def gate_is_full(detail: str) -> bool:
     """True when GATE refused a job only because the machine has no room at this time."""
+    if service_hold.is_hold(detail):        # the host holds each start for some minutes: wait for it in the same way
+        return True
     low = str(detail or "").lower()
     if "gate refused" not in low:
         return False
@@ -1072,6 +1075,8 @@ class ServiceManager:
                 if rebuild and lease else []
             have = (set(lease.running) if lease else set()) - {s.name for s in again}
             specs = [config.services[n] for n in config.order(list(names)) if n not in have]
+            if specs:                           # also for a pooled container, and before a rebuild stops a server
+                self._refuse_during_hold()
             specs = [s for s in specs if not (_is_poolable(s) and self._warm_pool.get(s.name))]
         free = self.gate.free() if specs else None
         if free is None or task in self._starts:
@@ -1690,8 +1695,15 @@ class ServiceManager:
                 pass
         return len(pooled)
 
+    @staticmethod
+    def _refuse_during_hold() -> None:
+        hold = service_hold.active()
+        if hold is not None:
+            raise ServiceError(hold.text)
+
     def _gate_run(self, job: str, command: str, cap_gb: float, cpus: float) -> str:
         """Admit a service through GATE, evicting idle pooled containers and retrying once on refusal."""
+        self._refuse_during_hold()
         try:
             return self.gate.run(job, command, cap_gb, cpus)
         except ServiceError:
@@ -1962,7 +1974,8 @@ class ServiceManager:
                     now = self.clock()
                     # An idle pooled service keeps its CPU share in GATE, and CI waited for it (2026-12-25).
                     waits = getattr(self.gate, "ci_waits", None)
-                    if self._warm_pool and callable(waits) and waits() is True:
+                    # During a hold on service starts nobody can use the pool, and the host wants to be quiet.
+                    if self._warm_pool and (service_hold.active() or callable(waits) and waits() is True):
                         self._evict_warm_pool()
                     for task, lease in list(self.leases.items()):
                         if now - lease.last_used >= ttl and not lease.in_use:
@@ -2072,6 +2085,7 @@ class ControlServer:
                 raise ServiceError("up needs at least one name")
             wait = request.get("gate_wait_s")
             until = time.monotonic() + (min(float(wait), GATE_WAIT_MAX_S) if isinstance(wait, (int, float)) else 0.0)
+            held = False
             while True:
                 try:
                     with self.manager.room(self.task, names, config=self.config):
@@ -2081,9 +2095,14 @@ class ControlServer:
                 except ServiceError as error:
                     # GATE has no room now. The refusal stands, and the same request asks again later, as the
                     # host does at a stage start (2026-12-27: D06-B4h gave up its last attempt at one refusal).
-                    if not gate_is_full(str(error)) or time.monotonic() + self.gate_retry_s > until:
+                    if not gate_is_full(str(error)):
                         raise
-                    beat(f"waiting for GATE capacity ({str(error)[:160]})")
+                    held = held or service_hold.is_hold(str(error))
+                    if time.monotonic() + self.gate_retry_s > until:
+                        if not held:
+                            raise
+                        return _call_again(str(error))      # the hold used the wait, so this is no failed start
+                    beat(f"{'waiting' if service_hold.is_hold(str(error)) else 'waiting for GATE capacity'} ({str(error)[:160]})")
                     self.manager.evict_warm_pool()
                     if self.stop.wait(self.gate_retry_s):
                         raise
@@ -2107,6 +2126,15 @@ class ControlServer:
             self.path.unlink()
         except OSError:
             pass
+
+
+def _call_again(reason: str) -> dict:
+    """The answer to a start that a hold delayed for longer than one call can wait."""
+    hold = service_hold.active()
+    wait_s = math.ceil(max(0.0, hold.until - time.time())) if hold is not None else 0
+    return {"started": False, "reason": reason, "call_again_in_s": wait_s,
+            "next": "No service started, and nothing failed. Do work that needs no service, then call `up` again with "
+                    "the same names. The call itself waits, so you can also call it at once."}
 
 
 def call_control(path: Path | str, request: dict, *, on_beat: Callable[[str], None] | None = None,

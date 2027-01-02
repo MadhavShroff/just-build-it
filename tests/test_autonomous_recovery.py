@@ -592,6 +592,46 @@ def test_shared_registry_out_of_scope_gap_auto_widens_and_resolves_without_parki
         sup.tracking.close()
 
 
+def test_a_scope_gap_resolver_that_waits_for_gate_is_followed_by_acceptance_and_not_by_implement(tmp_path: Path) -> None:
+    _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
+    reg_rel = "packages/app/src/shared/deletion-attestation.demo.ts"
+    (repo / reg_rel).parent.mkdir(parents=True, exist_ok=True)
+    (repo / reg_rel).write_text("export const REGISTRY = [];\n", encoding="utf-8")
+    assert wt.commit_all(repo, "seed registry") is not None
+    _git(repo, "push", "-q", "origin", "develop:develop")
+    sup, store = _make_supervisor(
+        tmp_path, repo,
+        [{"id": "T1", "title": "T1", "goal": "G", "deps": [], "owns": ["packages/app/src/shared/t1.ts"], "acceptance": "true"}],
+        rigor_level="high", name="oos-gate-wait", base_branch="develop", enable_agy=True,
+    )
+    try:
+        agents_run: list[str] = []
+        stages: list[str] = []
+
+        def fake_agent_stage(task, stage, wt_path, findings, *, discard=True, forced_choice=None, delta_from=None):
+            agents_run.append(stage.label if forced_choice else stage.name)
+            if forced_choice is None:
+                return False, f"OUT_OF_SCOPE [{reg_rel}]: add the new row", "m"
+            return True, "paired update completed", "m"
+
+        def no_room(task, tree):
+            sup._gate_deferred["T1"] = "GATE refused: not enough memory"        # as the real wait for GATE ends
+            return False, "exit 1\nwaiting for GATE capacity: GATE refused: not enough memory"
+
+        real = sup._run_stage
+        sup._run_stage = lambda task, stage, *a: stages.append(stage.name) or real(task, stage, *a)
+        sup._agent_stage, sup._run_acceptance_command = fake_agent_stage, no_room
+        sup._sync_with_origin_base = MagicMock(return_value=(True, []))
+        sup._run_task_body("T1")
+        task = store.read("/plan/tasks/T1")
+        assert stages[-2:] == ["implement", "acceptance"] and agents_run.count("implement") == 1, (stages, agents_run)
+        assert task["status"] == "ready" and task["resume_after"] == "implement" and task["acceptance_owed"] is True
+        assert not task.get("findings") and not task.get("attempts") and sup._gate_deferred == {}
+    finally:
+        store.close()
+        sup.tracking.close()
+
+
 def test_shared_registry_out_of_scope_waits_for_sibling_lease_without_parking(tmp_path: Path) -> None:
     _origin, repo, _base = _make_repo_with_origin(tmp_path, branch="develop")
     reg_rel = "tangram-backend/nest-backend/src/shared/privacy/deletion-attestation.registry.ts"

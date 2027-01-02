@@ -184,6 +184,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     fleet.add_argument("--json", action="store_true", help="with an action, emit machine-readable JSON")
     fleet.add_argument("--run-dir", type=Path)
     fleet.add_argument("--offline", action="store_true", help="read the SQLite record directly")
+    hold = sub.add_parser(
+        "service-hold", help="stop new service starts of all runs on this host until an end time",
+        description="Running services and agents continue. A task that needs a service waits, shows the reason, counts "
+                    "no attempt and holds no file. The hold ends at its end time, also when nobody clears it.")
+    hold.add_argument("action", choices=("set", "show", "clear"))
+    hold.add_argument("--reason", help="with 'set': why (required)")
+    hold.add_argument("--until", help="with 'set': the end (required), for example '20m' or an ISO-8601 time; at most 2 hours")
+    hold.add_argument("--by", help="the owner (default: the user name). 'clear' with --by leaves a hold of another owner")
+    hold.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     send = sub.add_parser("send", help="send one protocol command or agent message")
     send.add_argument("type", nargs="?", help="protocol command type")
     send.add_argument("payload", nargs="?", default="{}")
@@ -1379,6 +1388,29 @@ def _fleet_order(args: argparse.Namespace) -> int:
     return 0
 
 
+def _service_hold(args: argparse.Namespace) -> int:
+    """`jbi service-hold set`, `show` and `clear`. They need no running dashboard."""
+    from . import models, service_hold
+    try:
+        if args.action == "set":
+            if not (args.reason or "").strip() or not args.until:
+                return _fail("payload_invalid", "Give --reason \"<text>\" and --until <time>.")
+            service_hold.place(HOME, reason=args.reason, by=args.by or getpass.getuser(),
+                               until=models.parse_until_spec(args.until))
+        elif args.action == "clear" and not service_hold.clear(HOME, by=args.by):
+            return _fail("hold_of_another_owner", "A hold of another owner is in force and stays. See 'service-hold show'.")
+    except ValueError as error:
+        return _fail("payload_invalid", str(error))
+    except OSError as error:
+        return _fail("record_not_written", f"{HOME / service_hold.RECORD} is not changed: {error.strerror or error}")
+    hold = service_hold.active(HOME)
+    if args.json:
+        print(json.dumps(hold.__dict__ if hold else None))
+    else:
+        print(hold.text if hold else "No hold is in force. Services start as usual.")
+    return 0
+
+
 def _fleet_offline(run_dir: Path | None) -> int:
     """Read the SQLite store directly. The store must exist; a read never creates it."""
     from .tracking import Tracking
@@ -2021,6 +2053,8 @@ def main(argv: list[str] | None = None) -> int:
         "links", "send", "fleet", "model", "provider",
     ):
         return client_command(args)
+    if args.command == "service-hold":
+        return _service_hold(args)
     if args.command == "resume":
         return resume_command(args)
     if args.command == "execute":

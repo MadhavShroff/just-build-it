@@ -50,6 +50,7 @@ from . import (
     registry_tests,
     site_census,
     rigor,
+    service_hold,
     services as services_mod,
     taskkey,
     tracking as tracking_mod,
@@ -2819,9 +2820,10 @@ class Supervisor:
         reason = " ".join(str(detail or "").split())[:160]
         self.__dict__.setdefault("_gate_wait_logs", {})[tid] = (reason, time.monotonic())
         if released:
+            why = reason if service_hold.is_hold(detail) else "waiting for GATE capacity"
             self.store.log(
                 "services",
-                f"{tid}: waiting for GATE capacity; lease released, resumes after {stage_name or 'start'}",
+                f"{tid}: {why}; lease released, resumes after {stage_name or 'start'}",
                 task=tid,
             )
 
@@ -5252,6 +5254,7 @@ class Supervisor:
                     waits[tid] = "an earlier wave is not finished"
             gate_free: list[float] | None = None
             gate_checked = False
+            start_hold = service_hold.active()
             for tid in candidates:
                 if tid in running:
                     continue
@@ -5340,6 +5343,9 @@ class Supervisor:
                         if task_doc["status"] == "waiting-model" and self._review_blocked(state, task_doc, config):
                             waits[tid] = "no review model is free"
                             continue
+                if start_hold and not merge_only and not is_awaiting_review and self._task_services(task_doc):
+                    waits[tid] = start_hold.text
+                    continue
                 if not merge_only and not is_awaiting_review and task_doc.get("gate_wait"):
                     needs_fn = getattr(self, "_task_service_needs", None)
                     need_gb, need_cpus = needs_fn(tid, task_doc) if callable(needs_fn) else (0.0, 0.0)
@@ -5994,7 +6000,8 @@ class Supervisor:
                         if gate_t0 is None:
                             gate_t0 = now_m
                         release_after = float(getattr(self, "_gate_release_after", GATE_RELEASE_AFTER_S))
-                        if gate_retry > 0 and max(gate_waited, now_m - gate_t0) >= release_after:
+                        if service_hold.is_hold(failed) or (
+                                gate_retry > 0 and max(gate_waited, now_m - gate_t0) >= release_after):
                             self._defer_for_gate_capacity(tid, stage_name, failed, worktree)
                             return
                         self._log_gate_wait(tid, failed)
@@ -6402,7 +6409,7 @@ class Supervisor:
                             pipe_names = [s.name for s in rigor.pipeline(level)]
                             cur_t = self.store.read(f"/plan/tasks/{tid}") or task
                             has_acc = "acceptance" in pipe_names and bool(str(cur_t.get("acceptance") or "").strip())
-                            stage_name = "acceptance" if has_acc else "implement"
+                            stage_name = "acceptance" if has_acc and not cur_t.get("acceptance_owed") else "implement"
                             findings = []
                             self._task_update(
                                 tid,
@@ -7009,7 +7016,8 @@ class Supervisor:
                         if gate_t0 is None:
                             gate_t0 = now_m
                         release_after = float(getattr(self, "_gate_release_after", GATE_RELEASE_AFTER_S))
-                        if gate_retry > 0 and max(gate_waited, now_m - gate_t0) >= release_after:
+                        if service_hold.is_hold(msg) or (
+                                gate_retry > 0 and max(gate_waited, now_m - gate_t0) >= release_after):
                             self.__dict__.setdefault("_gate_deferred", {})[tid] = msg
                             return False, f"exit 1\nwaiting for GATE capacity: {msg}"
                         self._log_gate_wait(tid, msg, prefix="acceptance waiting for GATE capacity")
@@ -7206,6 +7214,7 @@ class Supervisor:
         self.__dict__.setdefault("_last_gate_results", {}).pop(tid, None)
         self.__dict__.setdefault("_gate_paused", set()).discard(tid)
         stops = self.__dict__.setdefault("_pause_stops", set())
+        self.__dict__.setdefault("_gate_deferred", {}).pop(tid, None)      # an old mark says nothing about this stage
         with self._lock:            # a command cannot change the status between this check and the write
             doc = self.store.read(f"/plan/tasks/{tid}") or {}
             ends = (self._halted(tid) or bool(self._open_input(doc))) and not (stage.role == "merge" and doc.get("status") == "merged")
@@ -9924,7 +9933,7 @@ class Supervisor:
                     self.tracking.record_commit(tid, new_head)
             if str(fresh_task.get("acceptance") or "").strip():
                 acc_ok, acc_detail = self._accept_unless_parked(fresh_task, worktree)
-                if not acc_ok:
+                if not acc_ok and not self._acceptance_waits(tid):
                     self.store.log(
                         "git",
                         f"{tid}: conflict merge finalized at {(new_head or '')[:10]} but acceptance failed",
@@ -9947,7 +9956,7 @@ class Supervisor:
             return False, _summarize_findings(turn_detail)
         if str(fresh_task.get("acceptance") or "").strip():
             acc_ok, acc_detail = self._accept_unless_parked(fresh_task, worktree)
-            if not acc_ok:
+            if not acc_ok and not self._acceptance_waits(tid):
                 return False, _summarize_findings(acc_detail)
         self.store.log(
             "lease",
@@ -9956,6 +9965,14 @@ class Supervisor:
             task=tid,
         )
         return True, []
+
+    def _acceptance_waits(self, tid: str) -> bool:
+        """True when acceptance after a resolver did not run, because no service could start. The work of the resolver
+        stays, and the task owes the acceptance. The mark must not stay: it would end the next stage without its result."""
+        if self._gate_deferred.pop(tid, None) is None:
+            return False
+        self._task_update(tid, acceptance_owed=True)
+        return True
 
     def _receipt_of(self, tid: str) -> Path:
         """The receipt path of the last agent stage of `tid`. A missing file gives no receipt."""
