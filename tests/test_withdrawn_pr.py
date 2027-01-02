@@ -372,14 +372,15 @@ def test_a_green_that_merged_nothing_is_no_order(live) -> None:
     assert live.task()["status"] == "request" and not live.task().get("ci_resubmit")
 
 
-@pytest.mark.parametrize("how", ["resume", "watch", "watch while paused", "start"])
+@pytest.mark.parametrize("how", ["resume", "watch", "watch, job of another head", "watch while paused", "start"])
 def test_a_merge_by_hand_is_recorded_and_opens_no_second_pull_request(live, how) -> None:
     live.sup._run_task("T1")
     if how == "watch while paused":
         live.sup.control("T1", "pause")
     squash, sent = merged_by_hand(live), sends(live)
     if how.startswith("watch"):
-        live.answers["job"] = WITHDRAWN         # the last CI job is still the old one
+        # The last CI job is still an old one. GitHub is the proof.
+        live.answers["job"] = data("prs: #7@0000000\nverdict RED") if "another" in how else WITHDRAWN
         live.sup._watch_withdrawn()
     else:
         live.sup.control("T1", "resume") if how == "resume" else live.sup._task_update("T1", status="ready")
