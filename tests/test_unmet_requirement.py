@@ -139,6 +139,19 @@ def test_a_needed_file_gets_the_last_slots_before_an_optional_one(crossing, left
     assert any(line.startswith(f"NOT IN THIS ATTEMPT: {FREE}") and "widening cap" in line for line in got[1])
 
 
+def test_a_needed_pattern_gets_the_last_slot_before_an_optional_file(crossing) -> None:
+    """Only the gap step reads a pattern, so its own order counts."""
+    sup, store = crossing
+    (sup.repo / PKG / "needed.part.ts").write_text("export const n = 1;\n")
+    from jbi import worktrees as wt
+    assert wt.commit_all(sup.repo, "seed 3")
+    sup._task_update("T1", auto_widened_owns=[f"{PKG}/old{i}.ts" for i in range(AUTO_WIDEN_MAX_PATHS - 1)])
+    text = f"OUT_OF_SCOPE [{FREE}]: OPTIONAL: a rename.\nOUT_OF_SCOPE [{PKG}/needed.p*.ts]: the goal needs it."
+    assert len(run(sup, implement=text)) == 2 and not requests(store)
+    owns = store.read("/plan/tasks/T1/owns")
+    assert f"{PKG}/needed.part.ts" in owns and FREE not in owns
+
+
 def test_a_wide_optional_pattern_refuses_no_needed_file(crossing) -> None:
     sup, store = crossing
     for i in range(AUTO_GRANT_MAX_FILES + 1):
