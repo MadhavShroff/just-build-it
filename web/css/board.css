@@ -217,10 +217,23 @@ body[data-phase="complete"] .progress span { background: var(--green); }
 .request[data-status="open"] { background: linear-gradient(180deg, var(--amber-soft), transparent 80%), var(--surface-2); box-shadow: 0 0 0 1px color-mix(in srgb, var(--amber) 30%, transparent), var(--shadow-card); }
 .request-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--text-xs); }
 .request-title { font-size: var(--text-md); }
-.request-body { font-size: var(--text-sm); }
+.request-body { font-size: var(--text-sm); white-space: pre-line; }
+.request-details summary { display: flex; align-items: center; min-height: 40px; font-size: var(--text-sm); font-weight: 600; color: var(--text-2); cursor: pointer; }
+.request-details summary::before { content: ""; width: 6px; height: 6px; margin: 0 10px 0 2px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); }
+.request-details[open] summary::before { transform: rotate(45deg); }
+.request-details summary::-webkit-details-marker { display: none; }
+.request-details p { padding-bottom: var(--space-2); font-size: var(--text-sm); white-space: pre-line; overflow-wrap: anywhere; }
 .request-options { display: flex; flex-wrap: wrap; gap: 6px; }
 .request-option { white-space: normal; height: auto; min-height: 28px; padding: 5px 10px; text-align: left; }
 .request-free .input { height: 30px; font-size: var(--text-sm); }
+.request-confirm { display: grid; gap: 8px; font-size: var(--text-sm); }
+.request-confirm[hidden] { display: none; }
+.request-confirm-row { display: grid; grid-template-columns: 96px minmax(0, 1fr); align-items: center; gap: 8px; }
+.request-confirm-row .input { height: 40px; font-size: var(--text-sm); }
+.request-confirm-hint { margin: -4px 0 0 104px; }
+@media (max-width: 480px) { .request-confirm-row { grid-template-columns: minmax(0, 1fr); gap: 4px; } .request-confirm-hint { margin-left: 0; } }
+.request-confirm-send { justify-self: start; height: 40px; padding: 0 16px; }
+.request-confirm + .request-options .request-option { min-height: 40px; }
 .request-answer { font-size: var(--text-sm); color: var(--green); display: flex; align-items: center; gap: 4px; }
 
 .timeline-card { padding-bottom: var(--space-3); }

@@ -1,4 +1,4 @@
-"""Typed DAG loader backed by `/home/madhavshroff/src/devloop-cli/wave-compiler`.
+"""Typed DAG loader backed by `~/src/devloop-cli/wave-compiler`.
 
 Imports the canonical `wave-compiler` module as a library instead of duplicating its
 restricted-YAML parser, schema validator, or Kahn cycle detector, and also normalizes
@@ -12,6 +12,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import pwd
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -19,9 +20,17 @@ from typing import Any
 from . import dag_v2, waves
 from .protocol import ProtocolError
 
-WAVE_COMPILER_PATH = Path(
-    os.environ.get("JBI_WAVE_COMPILER", "/home/madhavshroff/src/devloop-cli/wave-compiler")
-)
+
+
+def _account_home() -> Path:
+    """The home folder of the account. `HOME` can name another folder, for example in a test or a sandbox."""
+    try:
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        return Path.home()
+
+
+WAVE_COMPILER_PATH = Path(os.environ.get("JBI_WAVE_COMPILER", _account_home() / "src/devloop-cli/wave-compiler"))
 
 
 def _load_wave_compiler(path: Path = WAVE_COMPILER_PATH) -> ModuleType:

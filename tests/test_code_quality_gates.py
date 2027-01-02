@@ -149,7 +149,7 @@ def test_p1_await_in_loop_and_mongoose_find_scoped_to_non_test(tmp_path: Path) -
 
 
 def test_p2_workspace_commands_json_valid() -> None:
-    path = Path("/home/madhavshroff/tangram-workspace/.jbi/commands.json")
+    path = Path.home() / Path("tangram-workspace/.jbi/commands.json")
     assert path.is_file()
     data = json.loads(path.read_text(encoding="utf-8"))
     assert isinstance(data, dict)

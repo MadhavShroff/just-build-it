@@ -43,6 +43,16 @@ FOLDED_METHODOLOGY_CHECK = (
 )
 RECEIPT_HEAD = re.compile(r"^BRIEF\s+(\S+)\s*\|\s*(\S+)\s*\|\s*(PASS|FAIL)\s*$")
 
+# 2026-12-31 (founder): two tasks each failed five times for a value that only a person can supply.
+NEEDS_HUMAN_RULE = (
+    "If the task needs a credential, a consent, an account or another act that only a person can supply, first finish "
+    "all code that needs no person. Then write one line for each missing value or act, "
+    "`NEEDS_HUMAN [<NAME or act>]: <what a person must do>`, in a FAIL receipt, and stop. Start the line with that word: "
+    "no list mark, no quotes, no code block. Name an environment variable exactly as the task or its services write it. "
+    "For each other case write one of these acts: credential, consent, attended run, other. Never invent a value, and never "
+    "write a value in the receipt. JBI stores only that name or act, asks the person to read the receipt, and keeps your work. "
+    "A JBI service, an unowned file or a failure of the code is not a case for this line.")
+
 # A shared instruction is declared ONCE, at the top level, and
 # carries a number. Numbers 1 to 4 are frozen; a new common instruction takes 5.
 COMMON: tuple[tuple[int, str], ...] = (
@@ -97,8 +107,11 @@ STAGE_DIRECTIVES: dict[str, tuple[int, str]] = {
         "gate, or to loosen an authorization, privacy or audit rule. The host merges the base branch before the next "
         "attempt. Choose `ask` only when a person must decide: product scope, legal text, spend, a secret, an "
         "outside action, two requirements that contradict each other, or a change to what an existing test expects. For "
-        "a test, name the file, the lines, the clause of the plan and the new expectation. Then write one line `QUESTION: <the exact "
-        "question and the options>`. PASS in line 1 means that this diagnosis is complete."
+        "a test, name the file, the lines, the clause of the plan and the new expectation. Then write one line `QUESTION [<topic>]: <the exact "
+        "question>`. The topic is scope, legal, spend, outside action, requirements or test. Below it, write two to four lines "
+        "`CHOICE [<short name>]: <what this choice means>`, with the choice that you recommend first. When the only open cause is a missing credential, consent or account, write "
+        "`NEEDS_HUMAN [<NAME or act>]: <what a person must do>` for each one in place of the QUESTION line. An act is "
+        "credential, consent, attended run or other. Never write a value. Put FAIL in line 1 then. In each other case, PASS in line 1 means that this diagnosis is complete."
     ),
 }
 
@@ -106,7 +119,8 @@ ROLE_DIRECTIVES: dict[str, tuple[int, str]] = {
     "implement": (8, "Write the code for this task inside the owned paths. "
                      "Keep the change small and clear. "
                      "If a requirement or finding needs edits to unowned files, stop and report "
-                     "OUT_OF_SCOPE [<path>]: <reason> in a FAIL receipt instead of adding workarounds."),
+                     "OUT_OF_SCOPE [<path>]: <reason> in a FAIL receipt instead of adding workarounds. "
+                     + NEEDS_HUMAN_RULE),
     "verify": (9, "Check the result against the goal and acceptance from outside. "
                   "Do not edit any file."),
     "review": (10, "Assess the diff against main for correctness, cohesion, DRY, SOLID, N+1 query/loop efficiency, "
@@ -685,6 +699,12 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
             *([f"Run the acceptance exactly as written: `{task['acceptance']}`. Add no pipe, redirect or `cd`; "
                "the bash fence allows only that text."] if task.get("acceptance") else []), "",
         ]
+    outside = [str(n) for n in (task.get("needs_env") or [])] if role == "implement" else []
+    if outside:
+        acceptance_blocks += [
+            f"Main runs the live case with these values outside JBI: {', '.join(outside)}. No command of this task gets them. "
+            "Prove your code with each test that needs no value. Do not ask for these values again, except when the acceptance "
+            "command itself needs one.", ""]
     tail_blocks = [
         *(reviewer_service_blocks if diff_only_stage else service_blocks),
         *acceptance_blocks,
@@ -845,8 +865,10 @@ def review_not_done(receipt: Receipt, head: str | None) -> str | None:
     return None
 
 
-def parse_receipt(path: Path) -> Receipt | None:
-    """Parse a receipt file. Returns None when the file is absent or the first line is malformed."""
+def parse_receipt(path: Path, declared: Iterable[str] = ()) -> Receipt | None:
+    """Parse a receipt file. Returns None when the file is absent or the first line is malformed.
+
+    A receipt that asks for a person gives host text only: see `person_text`. `declared` are the names that it can hold."""
     try:
         lines = path.read_text().splitlines()
     except OSError:
@@ -854,5 +876,146 @@ def parse_receipt(path: Path) -> Receipt | None:
     match = RECEIPT_HEAD.match(lines[0].strip()) if lines else None
     if not match:
         return None
-    findings = [line.strip() for line in lines[1:] if line.strip()]
-    return Receipt(match.group(1), match.group(2), match.group(3) == "PASS", findings)
+    passed = match.group(3) == "PASS"
+    text = person_text("\n".join(lines[1:]), declared, path, passed=passed)
+    return Receipt(match.group(1), match.group(2), passed, [line.strip() for line in text.splitlines() if line.strip()])
+
+
+# ---- input that only a person can supply (founder, 2026-12-31) ---------------------------
+
+ENV_NAME = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
+CREDENTIAL_ACT, CONSENT_ACT, ATTENDED_ACT, OTHER_ACT = "credential", "consent", "attended run", "other"
+# The lower-case words count too, but not as a part of a file name or of an identifier.
+_ASKS_A_PERSON = re.compile(r"NEEDS[_ -]HUMAN|(?i:needs[_ -]human)\W{0,6}[\[:]|(?i:(?<![\w./-])needs[_-]human(?![\w(-]|\.\w))")
+# In a PASS receipt, "needs-human" is a usual word: a label, a state, a branch. It counts there only with a bracket or a value.
+_ASKS_IN_A_PASS = re.compile(r"NEEDS[_ -]HUMAN|(?i:needs[_ -]human)(?:\W{0,6}[\[:]|[^\n]*=)|(?i:(?<![\w./-])needs_human(?![\w(-]|\.\w))")
+_NEEDS_HUMAN = re.compile(r"^(?:\*\*)?NEEDS_HUMAN(?:\*\*)? \[([^\]]*)\]")
+_CREDENTIAL_WORD = re.compile(r"credential|key|token|secret|password|account|login", re.I)
+_CREDENTIAL = (r"(?!TEST_|FAKE_|MOCK_|DUMMY_)[A-Z][A-Z0-9_]*(?:CLIENT_ID|CLIENT_SECRET|REFRESH_TOKEN|API_KEY|SECRET_KEY|"
+               r"ACCESS_TOKEN|AUTH_TOKEN|API_TOKEN|BOT_TOKEN)")
+_CREDENTIAL_RE = re.compile(rf"\b{_CREDENTIAL}\b")
+_CREDENTIALS = rf"\b{_CREDENTIAL}\b(?:(?:,? and |, ){_CREDENTIAL}\b)*"
+_ABSENT = r"(?:absent|missing|unset|required|not (?:set|present|provided|available|defined))\b"
+_ABSENT_CREDENTIAL = re.compile(rf"({_CREDENTIALS}) (?:is|are|was|were) {_ABSENT}"
+                                rf"|\b(?:credentials?|variables?|values?|secrets?) (?:is |are )?{_ABSENT}:? ({_CREDENTIALS})")
+_REAL_CREDENTIAL_TASK = re.compile(
+    r"\bneeds?\b[^.;]*\bcredentials?\b|\bcredentials? (?:is|are) absent\b|\bdesignated \w+ accounts?\b", re.I)
+_NO_REAL_CREDENTIAL = re.compile(r"\b(?:no|not|never|without|fake|mock\w*|stub\w*|dummy)\b", re.I)
+_ATTENDED = re.compile(r"(?:[-*] )?(?:main|the founder|a person|a human|an operator) (?:must run|runs) this task attended"
+                       r"(?: \([^()]*\))?[.!]?", re.I)
+_QUOTED = re.compile(r'"[^"]*"|`[^`]*`|\u201c[^\u201d]*\u201d|(?<!\w)\'[^\']*\'(?!\w)')
+_NOT_THE_CAUSE = re.compile(r"\boptional\b|\bfalls? back\b|\bno (?:test|live)\b|\bmock", re.I)
+# Lines of a test report that quote code, a title, an expectation or a log. They state no cause.
+_REPORT_NOISE = re.compile(r"^\s*(?:>|\d+\s*\||[●✕✓×•+-]|at\s|E\s|expected\b|received\b)|\b(?:WARN|INFO|LOG|DEBUG)\b|^[\w-]+: (?:ERROR|FATAL)\b"
+                           r"|\bfailed: |›|\bassert|\bmock", re.I)
+# A test runner, a diff or an error that code threw. The code of the task can print each message in such an output.
+_TEST_COMMAND = re.compile(
+    r"\b(?:jest|vitest|mocha|ava|tap|karma|cypress|playwright|pytest|unittest|tox|nose2?|rspec|phpunit|ctest)\b|--test\b"
+    r"|\b(?:go|cargo|yarn|npm|pnpm|bun|deno|make|swift|dotnet|mvn|gradle)\b[^&|;]*\b\w*[:-]?tests?\b", re.I)
+_FROM_CODE = re.compile(
+    r"^\s*(?:[●✕✖✗✘×✓✔ℹ▶]|E\s{2,}|(?:FAIL|PASS)(?:ED)?\b|--- FAIL|=== RUN|=+ (?:FAILURES|ERRORS|test session)|Tests?:\s"
+    r"|Test (?:Suites|Files)\b|(?:not )?ok \d|# (?:tests|pass|fail) \d|\d+ (?:passing|failing|passed|failed)\b|\d+\) "
+    r"|diff --git |@@ |at \S|Traceback \(|File \".*\", line \d|panic: |Node\.js v\d|\[Nest\]|node:internal)"
+    r"|^\s*(?:\S+: )?(?:Uncaught |Unhandled )?(?:\([^)]*\) )?[\w.]*(?:Error|Exception|Rejection)\b[^:\n]{0,60}:", re.M)
+_TASK_TEXT_FIELDS = ("goal", "spec_details", "notes", "done_criteria", "test_cases", "acceptance")
+
+
+def _task_text(task: Mapping) -> str:
+    values = [task.get(key) for key in _TASK_TEXT_FIELDS]
+    return "\n".join(str(item) for value in values for item in (value if isinstance(value, list) else [value]) if item)
+
+
+def _sentences(task: Mapping) -> list[str]:
+    return [part.strip() for part in re.split(r"(?<=[.;!?])\s+|\n", _task_text(task)) if part.strip()]
+
+
+def declared_names(task: Mapping) -> set[str]:
+    """Each variable name that the specification or `needs_env` of the task writes."""
+    return {*ENV_NAME.findall(_task_text(task)), *map(str, task.get("needs_env") or ())}
+
+
+def needs_human_lines(text: str, declared: Iterable[str] = ()) -> list[str]:
+    """What the NEEDS_HUMAN lines of an agent ask for: names of `declared`, and acts of the fixed list. Never its words.
+
+    A line counts only at the start of a line and outside a code block."""
+    declared, found, fenced = set(declared), [], False
+    for line in str(text or "").splitlines():
+        fenced ^= bool(re.match(r"\s*(?:```|~~~)", line))
+        match = None if fenced else _NEEDS_HUMAN.match(line)
+        if not match or not match.group(1).strip(" `*") or match.group(1).startswith("<"):
+            continue
+        for part in re.split(r",|\s+and\s+", match.group(1)):
+            part = part.strip(" `*")
+            lead = ENV_NAME.match(part)
+            if lead and re.match(r"\s*(?:$|[=:])", part[lead.end():]):
+                found.append(lead.group(0) if lead.group(0) in declared else CREDENTIAL_ACT)
+                if lead.end() < len(part):
+                    break                           # a value follows the name, and it can hold a comma
+            elif part:
+                low = part.lower()
+                found.append(CONSENT_ACT if "consent" in low else ATTENDED_ACT if "attended" in low
+                             else CREDENTIAL_ACT if _CREDENTIAL_WORD.search(low) else OTHER_ACT)
+    return list(dict.fromkeys(found))
+
+
+def person_text(text: str, declared: Iterable[str], receipt: Path | str, *, passed: bool = False,
+                own: bool = True) -> str:
+    """The text to store of an agent that asks for a person. Each other text stays as it is.
+
+    JBI cannot tell a value from a word, so it stores no text of such an agent: only names, acts and the receipt path.
+    `own` is False for a text that is no receipt of this task: it asks nothing."""
+    if not (_ASKS_IN_A_PASS if passed else _ASKS_A_PERSON).search(str(text or "")):
+        return text
+    asked = [] if passed or not own else needs_human_lines(text, declared)
+    if not asked:
+        return ("The agent asks for a person, but not in a FAIL receipt with a line of the correct form at the start of a line. "
+                f"JBI stores no text of it. Receipt: {receipt}")
+    return "\n".join([*(f"NEEDS_HUMAN [{name}]" for name in asked), f"JBI stores no other text of the agent. Receipt: {receipt}"])
+
+
+def attended_sentence(task: Mapping) -> str | None:
+    """The sentence of the task that says that a person runs it attended, or None.
+
+    The whole sentence must say it. A negation, a comparison or a quotation has other words, so it does not count."""
+    plain = _QUOTED.sub('""', _task_text(task))
+    return next((part.strip() for part in re.split(r"(?<=[.!?])\s+|\n", plain) if _ATTENDED.fullmatch(part.strip())), None)
+
+
+def _asks_real_credential(sentence: str) -> bool:
+    return bool(_REAL_CREDENTIAL_TASK.search(sentence)) and not _NO_REAL_CREDENTIAL.search(sentence)
+
+
+def needs_real_credential(task: Mapping) -> bool:
+    """True when a sentence of the task says that it needs a real credential or a designated account."""
+    return any(map(_asks_real_credential, _sentences(task)))
+
+
+def supply_sentences(task: Mapping) -> list[str]:
+    """The sentences of the specification that say what a person must supply, for the request."""
+    return list(dict.fromkeys(s for s in _sentences(task) if _asks_real_credential(s) and not re.search(r"\babsent\b", s, re.I)))
+
+
+def supply_list(task: Mapping) -> tuple[str, bool]:
+    """What a person must supply, in a few words ("a Globex test account and Globex credentials"), and if it needs a consent."""
+    text = " ".join(supply_sentences(task))
+    account, value = re.search(r"\bdesignated (\w+) accounts?\b", text), re.search(r"\b([A-Z]\w+) credentials?\b", text)
+    found = [f"a {account.group(1)} test account"] if account else []
+    return " and ".join([*found, *([f"{value.group(1)} credentials"] if value else [])]), bool(re.search(r"\bconsent\b", text))
+
+
+def absent_credentials(output: str, task: Mapping) -> list[str]:
+    """The credentials that the acceptance command itself reports as absent, in order.
+
+    Only an exact name counts that `needs_env` lists or that a sentence about a real credential writes. An output of a test
+    runner or of code that threw never counts."""
+    named = {str(n) for n in task.get("needs_env") or ()}
+    named |= {n for s in _sentences(task) if _asks_real_credential(s) for n in _CREDENTIAL_RE.findall(s)}
+    if not named or _TEST_COMMAND.search(str(task.get("acceptance") or "")) or _FROM_CODE.search(str(output or "")):
+        return []
+    found: list[str] = []
+    for raw in str(output or "").splitlines():
+        if raw[:1].isspace() or _NOT_THE_CAUSE.search(raw) or _REPORT_NOISE.search(raw):
+            continue
+        for match in _ABSENT_CREDENTIAL.finditer(re.sub(r"[`*]", "", raw)):
+            found += _CREDENTIAL_RE.findall(match.group(1) or match.group(2))
+    return [n for n in dict.fromkeys(found) if n in named]

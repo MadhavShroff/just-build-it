@@ -241,7 +241,7 @@ class SeverityAndOutput(LockIn):
 
 class RealFiles(unittest.TestCase):
     """Read-only run on the live wave files. Prints counts and asserts only that the run completes."""
-    REPO = Path("/home/madhavshroff/tangram-workspace")
+    REPO = Path.home() / Path("tangram-workspace")
     EVID = Path.home() / ".tangram-dev/evidence"
 
     def test_real_dag_counts(self):

@@ -5,7 +5,7 @@ Every mutating command validates the edited DAG before writing to disk and refus
 ```bash
 # 1. Create a new DAG file with an initial task
 python3 -m jbi.dag_tool new /tmp/feature-dag.json \
-  --project tangram-v1 --repo /home/madhavshroff/tangram-workspace \
+  --project tangram-v1 --repo /path/to/repository \
   --mode existing --waves auto \
   --id D01 --title "Native table contracts" --acceptance "npx tsc --noEmit"
 

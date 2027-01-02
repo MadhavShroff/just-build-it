@@ -519,7 +519,7 @@ def near(repo: Path, worktree: Path, base_sha: str, changed: Iterable[str], entr
             room = NEAR_MAX_SUITES
             for part in parts:
                 now, room = part[:room], room - len(part[:room])
-                if now:
+                if now and not stopped():
                     rest = end - time.monotonic()
                     code, output = _run_near(root, group, now, services=given, timeout=rest, **kw) if rest > 1 else (None, "")
                     codes.append(code)

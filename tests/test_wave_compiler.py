@@ -1,7 +1,7 @@
 """Independent CLI tests for the devloop wave compiler reconciled into just-build-it.
 
 Loads `wave_compiler` through `jbi.dag_loader` (imported from
-`/home/madhavshroff/src/devloop-cli/wave-compiler`) and runs all 39 tests in-process.
+`~/src/devloop-cli/wave-compiler`) and runs all 39 tests in-process.
 """
 
 from __future__ import annotations

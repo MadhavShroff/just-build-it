@@ -10,19 +10,47 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
+import pwd
+import re
 import threading
 import time
 import traceback
 from pathlib import Path
 from typing import Any, Callable
 
-from . import architecture, ci_adapter, dag_lint, dag_loader, planner, providers, protocol, rigor, stack, waves, worktrees
+from . import architecture, ci_adapter, dag_lint, dag_loader, outlet, planner, policy_files, providers, protocol, rigor, stack, waves, worktrees
 from .contracts import Runtime
 from .llm import Completer, CompletionError
 from .protocol import ProtocolError
 from .store import Changes, Store, now
 
+# The dashboard sends a UUID as the command id (web/js/api.js). The command line sends `cli-<hex>`.
+_DASHBOARD_ID = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
 Handler = Callable[[str, dict], None]          # (command type, validated payload)
+
+
+def _owner_names(text: str) -> list[str]:
+    names = json.loads(text)["names"]
+    if not (isinstance(names, list) and all(isinstance(n, str) for n in names)):
+        raise ValueError('"names" must be a list of strings')
+    return names
+
+
+def _names_a_person(letters: str) -> bool:
+    """True when the letters of a sender hold the name of the founder. The host gives the names: its account, and
+    `<JBI home>/owner-names.json` (`{"names": ["..."]}`) for a name that the account does not show."""
+    try:
+        account = pwd.getpwuid(os.getuid())
+        login, full = account.pw_name, account.pw_gecos.split(",")[0]
+    except KeyError:                                    # a container can have no account for its user
+        login, full = "", ""
+    home = Path(os.environ.get("JBI_HOME", Path.home() / ".just-build-it"))
+    given = policy_files.DEFAULT.load(home / "owner-names.json", _owner_names, [], key="owner-names")
+    plain = [re.sub(r"[^a-z]", "", n.lower()) for n in (login, full, *full.split())]
+    names = {"founder", *(n for n in plain if len(n) > 3), *filter(None, (re.sub(r"[^a-z]", "", n.lower()) for n in given))}
+    # An account such as `annexample` holds two names, so its start and its end count too.
+    return any(n in letters for n in names) or len(letters) > 3 and (plain[0].startswith(letters) or plain[0].endswith(letters))
 
 
 class Engine:
@@ -70,12 +98,30 @@ class Engine:
                                     f"{ctype} needs phase {' or '.join(protocol.COMMANDS[ctype].phases)}; "
                                     f"the run is in phase '{phase}'.",
                                     expected=list(protocol.COMMANDS[ctype].phases), actual=phase)
+            if "sender" in protocol.COMMANDS[ctype].fields:
+                payload = self._with_sender(cid, payload)
             self._handlers[ctype](ctype, payload)
             result = {"protocol": protocol.PROTOCOL_VERSION, "accepted": True, "id": cid, "seq": self.store.seq}
             self.store.record_command(cid, ctype, protocol.redact(ctype, payload), result)
             return result
 
     # ---- helpers ---------------------------------------------------------------------
+
+    @staticmethod
+    def _with_sender(cid: str, payload: dict) -> dict:
+        """Name the sender of a pause or an answer. 2026-12-31: main reported a pause of the founder that an agent sent.
+
+        JBI cannot prove who runs a command, so no command can claim to be the founder or the old value "user"."""
+        claimed = payload.get("sender")
+        sender = claimed or ("cli" if cid.startswith("cli-") else "dashboard" if _DASHBOARD_ID.match(cid) else None)
+        if sender is None:
+            return payload
+        letters = re.sub(r"[^a-z]", "", sender.lower())
+        if (not protocol.SENDER.match(sender) or sender in protocol.HOST_PAUSES or letters == "user"
+                or claimed == "dashboard" or _names_a_person(letters)):
+            raise ProtocolError("payload_invalid", "sender must name the session that sends the command. Put an order of "
+                                "the founder in the reason.", field="sender")
+        return {**payload, "sender": sender}
 
     def _phase(self, phase: str, text: str) -> None:
         self.store.log("phase", text, extra=Changes().replace("run", "phase", phase),
@@ -526,28 +572,40 @@ class Engine:
         """Replace a task's goal, done criteria or invariants. Each change keeps the old value and
         the reason in `amendments`, so the brief of the next attempt and the audit trail agree."""
         task = self._task(payload["task"])
-        fields = [k for k in ("goal", "done_criteria", "invariants", "spec_details", "acceptance") if k in payload]
+        fields = [k for k in ("goal", "done_criteria", "invariants", "spec_details", "acceptance", "needs_env")
+                  if k in payload]
         if not fields:
-            raise ProtocolError("payload_invalid", "task.amend needs goal, done_criteria, invariants, spec_details or acceptance", task=payload["task"])
+            raise ProtocolError("payload_invalid", "task.amend needs goal, done_criteria, invariants, spec_details, acceptance or needs_env", task=payload["task"])
         reason = str(payload.get("reason") or "").strip()
         if not reason:
             raise ProtocolError("payload_invalid", "task.amend needs a reason", task=payload["task"])
         for k in ("done_criteria", "invariants", "spec_details"):
             if k in payload and not all(isinstance(x, str) and x.strip() for x in payload[k]):
                 raise ProtocolError("payload_invalid", f"{k} must be a list of non-empty strings", task=payload["task"])
+        if not all(protocol.ENV_NAME.match(x) for x in payload.get("needs_env") or ()):
+            # The text shows no entry: a person can paste NAME=value by mistake.
+            raise ProtocolError("payload_invalid", "needs_env takes names of environment variables only, never a value",
+                                task=payload["task"])
         if "acceptance" in payload and not str(payload["acceptance"]).strip():
             raise ProtocolError("payload_invalid", "acceptance must be a non-empty command", task=payload["task"])
+        self._proof(payload)                    # the command log keeps these fields, so check them also when no input needs them
         changes = Changes()
-        record = {"at": time.time(), "reason": reason,
-                  "before": {k: task.get(k) for k in fields}, "after": {k: payload[k] for k in fields}}
-        for k in fields:
-            changes.set("plan", "tasks", payload["task"], k, payload[k])
-        changes.set("plan", "tasks", payload["task"], "amendments", [*(task.get("amendments") or []), record])
-        with self._session_start_lock():        # a session starts before this change or after it, never between
+        # A session starts before this change or after it, never between. A park of the task also waits for this check.
+        with self._session_start_lock():
+            task = self._task(payload["task"])
+            proof = self._keep_input(changes, payload["task"], {k: payload[k] for k in fields}, payload)
+            record = {"at": time.time(), "reason": reason, **({"confirmation": proof} if proof else {}),
+                      "before": {k: task.get(k) for k in fields}, "after": {k: payload[k] for k in fields}}
+            for k in fields:
+                changes.set("plan", "tasks", payload["task"], k, payload[k])
+            changes.set("plan", "tasks", payload["task"], "amendments", [*(task.get("amendments") or []), record])
             self.store.log("config", f"{payload['task']}: amended {', '.join(fields)}: {reason[:200]}",
                            extra=changes, etype="task.amend", task=payload["task"])
         if self.runtime and self.store.read("/run/phase") == "execute":
-            if task.get("waits_for") == "change spec" and task.get("status") == "paused":
+            if callable(getattr(self.runtime, "amended", None)):
+                self.runtime.amended(payload["task"])
+            if (task.get("waits_for") == "change spec" and task.get("status") == "paused"
+                    and not self._input_refusal(payload["task"])):
                 self.runtime.control(payload["task"], "retry")
             tell = getattr(self.runtime, "tell_implementer", None)
             if tell is not None:                        # a live agent read its brief before this change
@@ -696,14 +754,32 @@ class Engine:
             raise ProtocolError("payload_invalid", str(exc), field="services", task=tid) from exc
         return [str(n) for n in names]
 
+    def _keep_input(self, changes: Changes, tid: str, fields: dict, payload: dict) -> dict | None:
+        """Refuse a change that drops an open input of a task with no confirmation. Record the confirmation in the task."""
+        check = getattr(self.runtime, "amend_refusal", None)
+        refusal = check(tid, fields) if callable(check) else None
+        if not refusal:
+            return None
+        proof = self._proof(payload)
+        if not proof:
+            raise ProtocolError("conflict", refusal, task=tid)
+        changes.set("plan", "tasks", tid, "release_confirmation", proof)
+        return proof
+
+    def _input_refusal(self, tid: str) -> str | None:
+        """Why a parked task must stay parked, or None. The text names each missing value or act."""
+        check = getattr(self.runtime, "input_refusal", None)
+        return check(tid) if callable(check) else None
+
     def _task_control(self, ctype: str, payload: dict) -> None:
         payload = self._reviews_first(payload)
         action = ctype.split(".", 1)[1]
-        if action == "resume" and payload.get("resume_after"):
-            self.store.commit("task.status",
-                              Changes().set("plan", "tasks", payload["task"], "resume_after", payload["resume_after"]),
-                              {"task": payload["task"]})
-        self._require_runtime().control(payload["task"], action, **({"stop": True} if payload.get("stop") else {}))
+        refusal = self._input_refusal(payload["task"]) if action in ("resume", "retry") else None
+        if refusal:
+            raise ProtocolError("conflict", refusal, task=payload["task"])
+        names = {"pause": ("sender", "reason", "stop"), "resume": ("resume_after",)}.get(action, ())    # a refused resume writes nothing
+        named = {k: payload[k] for k in names if payload.get(k)}
+        self._require_runtime().control(payload["task"], action, **named)
 
     def _ci_notice(self, ctype: str, payload: dict) -> None:
         notice = {**(payload.get("data") or {}), **{k: v for k, v in payload.items() if k != "data"}}
@@ -730,14 +806,44 @@ class Engine:
         request = self.store.read(f"/requests/{payload['request']}")
         if request is None or request.get("status") != "open":
             raise ProtocolError("conflict", "That request is not open.", request=payload["request"])
+        if payload.get("revision") not in (None, outlet.revision(request)):
+            raise ProtocolError("conflict", "The request changed after this question. Read it again.", request=payload["request"])
         if str(payload["answer"]).strip() == "guidance":
             raise ProtocolError("payload_invalid", "Write the guidance as the answer.", request=payload["request"])
+        self._proof(payload)                    # as in `task.amend`: also for `skip`
         changes = (Changes().replace("requests", payload["request"], "status", "answered")
                    .set("requests", payload["request"], "answer", payload["answer"]))
+        if payload.get("sender"):
+            changes.set("requests", payload["request"], "answered_by", payload["sender"])
+        if request.get("kind") == "needs-input" and payload["answer"].strip() != "skip":
+            changes.set("requests", payload["request"], "confirmation", self._confirm_input(request, payload))
         self.store.log("request", f"Answered: {request['title']}", extra=changes,
                        etype="request.answered", request=payload["request"])
         if request.get("owner") == "runtime" and self.runtime:
             self.runtime.answer(payload["request"], payload["answer"])
+
+    def _confirm_input(self, request: dict, payload: dict) -> dict:
+        """Check the answer to a needs-input request before anything changes. Return its record, or refuse it."""
+        proof = self._proof(payload)
+        self._require_runtime().confirm_input(request["task"], proof, confirms=payload["answer"].strip() == "done",
+                                             seen=(payload["request"], outlet.revision(request)))
+        return {**(proof or {}), "sender": payload.get("sender")}
+
+    @staticmethod
+    def _proof(payload: dict) -> dict | None:
+        """The record of who confirmed the act of a person, or None. It holds no words: they can hold a value."""
+        by, card = payload.get("confirmed_by"), payload.get("card")
+        if card and not protocol.CARD_ID.match(card):
+            raise ProtocolError("payload_invalid", "card must be the id of a board card, for example card-12", field="card")
+        if by and not protocol.CONFIRMER.match(by):
+            raise ProtocolError("payload_invalid", "confirmed_by must be a short name", field="confirmed_by")
+        words = str(payload.get("founder_words") or "")
+        if re.search(r"[A-Za-z_]\w*[\"']?\s*=\s*\S", words):         # the error does not repeat the text: it can hold a value
+            raise ProtocolError("payload_invalid", "founder_words must not hold NAME=value. Write what the founder said, with no value",
+                                field="founder_words")
+        if not by or not (card or words.strip()):
+            return None
+        return {"by": by, "card": card, "words_given": bool(payload.get("founder_words")), "at": now()}
 
     def _message_send(self, ctype: str, payload: dict) -> None:
         try:

@@ -440,10 +440,10 @@ def waves_closed_states():
 
 
 class NeedsEnvTest(RunFixture):
-    """A task that lists `needs_env` parks at once when a variable is absent, counts no attempt,
-    and releases itself when the variable appears."""
+    """A task that lists `needs_env` parks at once and counts no attempt. A variable in the JBI environment does not
+    release it (main, 2026-12-31: `needs_env` means that a person or main must act)."""
 
-    def test_parks_with_no_attempt_and_no_request(self):
+    def test_parks_with_no_attempt_and_one_request(self):
         t = make_task("T1")
         t["needs_env"] = ["JBI_TEST_SECRET_X"]
         sup = self.make([t], use_tmux=False)
@@ -456,17 +456,19 @@ class NeedsEnvTest(RunFixture):
         self.assertEqual(task["paused_by"], "needs-input")
         self.assertIn("JBI_TEST_SECRET_X", task["hold"])
         self.assertEqual(int(task.get("attempts") or 0), 0)
-        self.assertEqual(self.store.read("/requests") or {}, {})
+        (request,) = self.store.read("/requests").values()         # founder, 2026-12-31: the park asks at once
+        self.assertEqual((request["kind"], request["status"], request["task"]), ("needs-input", "open", "T1"))
+        self.assertIn("JBI_TEST_SECRET_X", request["body"])
 
-    def test_passes_when_variable_is_set(self):
+    def test_parks_when_variable_is_set(self):
         t = make_task("T1")
         t["needs_env"] = ["JBI_TEST_SECRET_X"]
         sup = self.make([t], use_tmux=False)
         with mock.patch.dict("os.environ", {"JBI_TEST_SECRET_X": "v"}):
-            self.assertTrue(sup._needs_env_preflight("T1", self.store.read("/plan/tasks/T1")))
-        self.assertNotEqual(self.store.read("/plan/tasks/T1/status"), "paused")
+            self.assertFalse(sup._needs_env_preflight("T1", self.store.read("/plan/tasks/T1")))
+        self.assertEqual(self.store.read("/plan/tasks/T1/status"), "paused")
 
-    def test_releases_when_variable_appears(self):
+    def test_stays_parked_when_variable_appears(self):
         t = make_task("T1")
         t["needs_env"] = ["JBI_TEST_SECRET_X"]
         sup = self.make([t], use_tmux=False)
@@ -478,8 +480,7 @@ class NeedsEnvTest(RunFixture):
         with mock.patch.dict("os.environ", {"JBI_TEST_SECRET_X": "v"}):
             sup._reconcile_needs_env(self.store.read("/plan"))
         task = self.store.read("/plan/tasks/T1")
-        self.assertEqual(task["status"], "ready")
-        self.assertIsNone(task["paused_by"])
+        self.assertEqual((task["status"], task["paused_by"]), ("paused", "needs-input"))
 
     def test_user_pause_is_never_released_by_the_reconciler(self):
         t = make_task("T1")

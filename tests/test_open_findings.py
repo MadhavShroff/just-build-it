@@ -13,8 +13,10 @@ from jbi import briefs, models, rigor, supervisor, taskkey, worktrees as wt
 from jbi.store import Changes
 from tests.test_autonomous_recovery import _make_repo_with_origin, _make_supervisor
 
-FC02044_FIRST_BRIEF_SHA256 = "e834478d9d332da0a92ed6abe77d80f327c890b6ebd7cc6c4bfdf45f75e1d5bc"
-FC02044_RETRY_BRIEF_SHA256 = "c4a8146c0935b301f5dab46b8a340b45ffcae0a70afd135dfbe2a09a52d1dafb"
+# The brief of commit fc02044 plus `briefs.NEEDS_HUMAN_RULE` (2026-12-31). Without that rule, the hashes are the old
+# ones: e834478d... and c4a8146c...
+FIRST_BRIEF_SHA256 = "d0424fce4f89044b99550431b3425e319c208f8470974097130fdd1d2a0f040f"
+RETRY_BRIEF_SHA256 = "281a0f51c31a548efe030181ab3b3b3a2404e46aa86f8b69222c59291987bc0c"
 
 F1_TEXT = "HIGH: F1 guard null tenantId in src/app.ts:12"
 F2_TEXT = "HIGH: F2 scrub raw token from audit log in src/app.ts:44"
@@ -334,14 +336,14 @@ def test_long_brief_shares_budget_between_open_findings_and_stage_errors(tmp_pat
 
 
 def test_task_with_no_open_finding_gets_unchanged_brief_and_cache_key(tmp_path: Path) -> None:
-    """A task with no open finding matches commit fc02044's exact brief and cache key, and changes once findings open."""
+    """A task with no open finding keeps the exact pinned brief and commit fc02044's cache key, and changes once findings open."""
     task = {"id": "T1", "title": "T1", "goal": "Fix app", "owns": ["src/app.ts"], "acceptance": "true"}
     receipt = Path("/fixed/r.txt")
     plain_first = briefs.render(task=task, role="implement", stage="implement", attempt=0, receipt=receipt)
     empty_first = briefs.render(
         task=task, role="implement", stage="implement", attempt=0, receipt=receipt, open_review_findings={}
     )
-    assert hashlib.sha256(plain_first.encode("utf-8")).hexdigest() == FC02044_FIRST_BRIEF_SHA256
+    assert hashlib.sha256(plain_first.encode("utf-8")).hexdigest() == FIRST_BRIEF_SHA256
     assert empty_first == plain_first
     assert "## Open review findings" not in empty_first
     assert "## Stage error" not in empty_first
@@ -355,7 +357,7 @@ def test_task_with_no_open_finding_gets_unchanged_brief_and_cache_key(tmp_path: 
         task=task, role="implement", stage="implement", attempt=1, receipt=receipt,
         findings=err, open_review_findings={},
     )
-    assert hashlib.sha256(plain_retry.encode("utf-8")).hexdigest() == FC02044_RETRY_BRIEF_SHA256
+    assert hashlib.sha256(plain_retry.encode("utf-8")).hexdigest() == RETRY_BRIEF_SHA256
     assert empty_retry == plain_retry
     assert "## Findings from the last attempt" in empty_retry
     assert "## Open review findings" not in empty_retry

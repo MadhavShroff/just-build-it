@@ -28,7 +28,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
@@ -58,10 +58,10 @@ from . import (
     tool_fence,
 )
 from claude_mux_lite.sandbox import SandboxError
-from . import lifecycle_metrics, open_files
+from . import lifecycle_metrics, open_files, outlet
 from .contracts import Hooks
 from .lanes import MergeJob
-from .protocol import ProtocolError
+from .protocol import ProtocolError, sent_pause
 from .shim import Groups, alive, process_start, run_command
 from .store import Changes, Store, now
 from .tracking import Tracking
@@ -169,6 +169,17 @@ DEFECT_CHOICES = {
     "change spec": "change spec: the task pauses. It starts again when task.amend changes it.",
     "guidance": "guidance: write the guidance as the answer. The next attempt gets it as its first finding.",
 }
+ATTENDED_ACT = briefs.ATTENDED_ACT
+UNKNOWN_ACT = "check of the credentials of this task"
+LIVE_RUN = ("JBI gives no credential value to a command of a task, also when the JBI environment has the variable. The acceptance "
+            "command has no network, so JBI cannot test a live provider. The founder provides: {needs}. Main runs the live case "
+            "outside JBI. After a pass, main uses task.amend to give the task an acceptance command that needs no value and no "
+            "network, with the result of the live run as the reason, and answers this request. JBI then tests, reviews and merges "
+            "the kept commit.")
+INPUT_RELEASE = ("Only an answer continues the task: `jbi answer <request> done --confirmed-by <who> --founder-words \"<words>\"` or "
+                 "`--card <board card id>`. A variable in the JBI environment does not. JBI cannot "
+                 "tell the founder from an agent, so it asks for one of the two. It does not store the words. Never write a value "
+                 "in an answer.")
 REVIEW_NOT_DONE = "review not done: "    # a PASS that is no evidence of a review
 REVIEW_RERUNS = 2
 SENT_BACK_MAX = 3       # times that the merge step sends one commit back to acceptance before it asks
@@ -2357,7 +2368,7 @@ class Supervisor:
         self._waves_done: set[int] = set()
         self._all_merged = False
         self._scheduler: threading.Thread | None = None
-        self._handovers: dict[str, ci_mod.HandoverResult] = {}
+        self._handovers: dict[str, ci_mod.HandoverResult | None] = {}      # None: the push runs
         self._handover_lock = threading.Lock()
         self.ci_poll_interval = 1.0
         self._base_conflict: set[str] = set()       # tasks that go from the merge step back to acceptance
@@ -2912,8 +2923,9 @@ class Supervisor:
             return False
         self._task_update(tid, resume_after=None, findings=findings, diagnosis={
             "due": True, "count": done, "signature": signature, "reason": reason[:300]})
-        if doc.get("status") != "paused":
-            self._task_update(tid, status="ready")
+        with self._lock:                        # a pause, a skip or a park can come after the first read
+            if self.store.read(f"/plan/tasks/{tid}/status") not in ("paused", "skipped", "merged"):
+                self._task_update(tid, status="ready")
         self.store.log("task", f"{tid}: stopped ({reason[:160]}); a diagnosis runs before a person is asked", task=tid)
         self.wake()
         return True
@@ -2962,13 +2974,21 @@ class Supervisor:
             return
         state.update(due=False, count=int(state.get("count") or 0) + 1, model=model)
         self._task_update(tid, diagnoses_total=int(task.get("diagnoses_total") or 0) + 1)
+        declared = self._declared_names(tid, task)
+        detail = briefs.person_text(detail, declared, briefs.receipt_path(
+            self.run_dir, tid, rigor.DIAGNOSIS.name, int(task.get("attempts") or 0)), passed=_ok)
+        if briefs.needs_human_lines(detail, declared):
+            self._task_update(tid, diagnosis=state)
+            level = rigor.effective(task, self.store.read("/config") or {})[0]
+            if self._input_case(tid, rigor.DIAGNOSIS, False, detail, level):
+                return
         lines = [line.strip().lstrip("-* ").replace("**", "") for line in detail.splitlines() if line.strip()]
         guidance = [line for line in lines if re.match(r"GUIDANCE:\s*\S", line)][:20]
         if not guidance or not any(re.match(r"ACTION:\s*`?fix\b", line) for line in lines):
             self._task_update(tid, diagnosis={**state, "ask": True})
-            asked = [line for line in lines if line.startswith("QUESTION:")] or lines[:10]
+            asked = [line for line in lines if re.match(r"(?:QUESTION|CHOICE)\b.*:", line)] or lines[:10]
             self._open_request(tid, int(task.get("attempts") or 0), [*asked, *findings][:10],
-                               reason="a diagnosis found a choice that a person must make")
+                               reason=outlet.CHOICE_REASON)
             return
         wanted = [m.group(1).strip("` ") for line in lines if (m := re.match(r"OWNS\s*\[([^\]]+)\]", line))]
         exact = [p for p in wanted if p and not re.search(r"[*?{}\s]", p) and not p.endswith("/")]
@@ -3006,15 +3026,16 @@ class Supervisor:
             # A wait here kept the files of the task for 86 minutes (2027-01-02). The task now owns the held
             # files in the plan only. Its thread ends and frees its lease, and the scheduler starts it when they are free.
             doc = self.store.read(f"/plan/tasks/{tid}") or {}
-            values: dict[str, Any] = {}
+            values: dict[str, Any] = {"status": "ready", "paused_by": None, "paused_from": None, "hold": None, "gate_wait": None}
             if held:
                 owns = tracking_mod.normalize_owns([*(doc.get("owns") or []), *(path for path, _ in held)])
-                values = {"owns": owns, "pruned_owns": [p for p in doc.get("pruned_owns") or [] if p not in owns]}
-            # A pause or a skip that came during the diagnosis stays. One write holds all: the process can end after each.
+                values.update(owns=owns, pruned_owns=[p for p in doc.get("pruned_owns") or [] if p not in owns])
+            # A pause, a skip or a park that came during the diagnosis stays. One write holds all: the process can end after each.
             stopped = ({k: doc.get(k) for k in ("status", "paused_by", "paused_from", "hold")}
                        if doc.get("status") in ("paused", "skipped") else {})
-            self._task_update(tid, **{**self._retry_fields(tid, doc), **values, **stopped, "diagnosis": state, "findings": [
+            self._task_update(tid, **{**self._retry_values(tid, doc), **values, **stopped, "diagnosis": state, "findings": [
                 *(f"Diagnosis {g}" for g in guidance), *_diagnosis_details(lines, guidance), *findings][:100]})
+        self._parks_in_wait(tid)                # the task got an open input, so it stays parked with this guidance
         self.wake()
 
     def _grant_diagnosed_services(self, tid: str, wanted: list[str]) -> None:
@@ -3144,37 +3165,306 @@ class Supervisor:
                            options=["retry", "skip", "pause"])
         self.store.log("task", f"{tid} paused: {title[:300]}", task=tid)
 
+    # ---- input that only a person can supply (founder, 2026-12-31) --------------------
+
+    def _service_names(self, tid: str) -> tuple[set[str], set[str]]:
+        """The names that the services of this task give to its acceptance command, and the names that only a service gets."""
+        try:
+            task = self.store.read(f"/plan/tasks/{tid}") or {}
+            changed = task.get("service_overrides") or self.store.read("/config/service_overrides")
+            config = self._services_for(tid) if changed else self.services_config
+            names = services_mod.ServicesConfig.order(config, self._task_services(task)) if config else []
+        except services_mod.ServicesConfigError:
+            return set(), set()                 # the capability check reports it
+        specs = [config.services[n] for n in names]
+        keys = [n.upper().replace("-", "_") for n in names]
+        return ({k for spec in specs for k, _ in getattr(spec, "export", ())} | {f"JBI_SVC_{k}_{end}" for k in keys for end in ("URI", "PORT")},
+                {k for spec in specs for k, _ in getattr(spec, "env", ())})
+
+    def _declared_names(self, tid: str, task: Mapping) -> set[str]:
+        """Each variable name that JBI can store from the text of an agent."""
+        return briefs.declared_names(task).union(*self._service_names(tid))
+
     @staticmethod
-    def _missing_needs_env(task: dict) -> list[str]:
-        """Names in the task's `needs_env` list that the run environment does not set."""
-        return [n for n in (str(x) for x in task.get("needs_env") or []) if not os.environ.get(n)]
+    def _open_input(task: Mapping) -> list[tuple[str, str]]:
+        """Each name or act that the task still waits for, as (name, what a person must do).
 
-    def _needs_env_preflight(self, tid: str, task: dict) -> bool:
-        """True when every variable in `needs_env` is set. A task whose acceptance needs a secret
-        that only a person can supply (a Google refresh token, a consent step) lists the names.
-        Without them, no code change passes acceptance, so retries only burn attempts and model
-        spend (2026-12-04: I02-B6b failed 5 times for six absent Google variables). The task
-        parks as paused_by=needs-input with no request and no attempt counted, and
-        `_reconcile_needs_env` releases it when the variables appear."""
-        missing = self._missing_needs_env(task)
-        if not missing:
-            return True
-        self._task_update(tid, status="paused", paused_by="needs-input",
-                          hold=f"needs env: {', '.join(missing)}")
-        self.store.log("task", f"{tid} parked: needs env {', '.join(missing)}; no attempt counted", task=tid)
-        return False
+        `needs_env` holds names only. A person or main must act for each one, and only an answer confirms it. JBI does not
+        look for the variable in its own environment and gives no value to a command (main, 2026-12-31)."""
+        confirmed = set(task.get("input_confirmed") or ())
+        out = [(n, "a person or main must supply it for the live case, which main runs outside JBI")
+               for n in dict.fromkeys(map(str, task.get("needs_env") or ()))]
+        out += [(a["what"], a["how"]) for a in (task.get("needs_input") or {}).get("acts") or ()]
+        attended = briefs.attended_sentence(task)
+        if attended:
+            out = [(n, how) for n, how in out if n != ATTENDED_ACT] + [(ATTENDED_ACT, f"the specification says: {attended}")]
+        return [(n, how) for n, how in out if n not in confirmed]
 
-    def _reconcile_needs_env(self, plan: dict) -> None:
-        """Release every task parked by `_needs_env_preflight` once its variables are set."""
-        for tid, doc in (plan.get("tasks") or {}).items():
-            if not isinstance(doc, dict) or doc.get("status") != "paused" or doc.get("paused_by") != "needs-input":
+    @staticmethod
+    def _waits_for_input(task: Mapping) -> bool:
+        """True for a parked task, also for one that a version with no `needs_input` field parked."""
+        return bool(task.get("needs_input")) or (task.get("status") == "paused" and task.get("paused_by") == "needs-input")
+
+    def input_refusal(self, tid: str) -> str | None:
+        """Why a parked task cannot start now, or None. Only the input releases it, never a command."""
+        task = self.store.read(f"/plan/tasks/{tid}") or {}
+        still = self._open_input(task) if self._waits_for_input(task) else []
+        if not still or task.get("status") == "skipped":        # a retry of a skipped task parks it and asks again
+            return None
+        return (f"{tid} waits for input that only a person can supply: " + "; ".join(f"{n} ({how[:160]})" for n, how in still)
+                + f". A command does not release it. {INPUT_RELEASE}")
+
+    def amend_refusal(self, tid: str, fields: dict) -> str | None:
+        """Why this change needs a confirmation, or None. It must not drop an input that nobody confirmed.
+
+        The content of the task decides, not its park: a task that is blocked, ready, running or paused by a command
+        can lose its input too, and then it starts (review of 270eced)."""
+        task = self.store.read(f"/plan/tasks/{tid}") or {}
+        if task.get("status") == "merged":              # a skipped task can start again: `task.retry`
+            return None
+        after = {n for n, _ in self._open_input({**task, **fields})}
+        dropped = [n for n, _ in self._open_input(task) if n not in after]
+        return (f"{tid} needs {', '.join(dropped)} from a person, and this change drops it. Send confirmed_by, and founder_words or "
+                "card, with the change.") if dropped else None
+
+    def confirm_input(self, tid: str, proof: dict | None, *, confirms: bool, seen: tuple[str, str] | None = None) -> None:
+        """Accept the answer to a needs-input request, or raise. Only `done` with a proof confirms the open names and acts.
+
+        `seen` is the request and its revision that the person answered. A name that arrived later is not confirmed."""
+        with self._lock:                        # an agent can ask for one more name at the same moment
+            task = self.store.read(f"/plan/tasks/{tid}") or {}
+            names = [n for n, _ in self._open_input(task)]
+            if not confirms or not proof:
+                raise ProtocolError("conflict", self.input_refusal(tid) or f"{tid}: answer `done` with a confirmation, or `skip`", task=tid)
+            if seen:
+                request = self.store.read(f"/requests/{seen[0]}") or {}
+                asked = {n["name"] for n in request["needs"]} if request.get("needs") else set(names)
+                if request.get("status") != "open" or outlet.revision(request) != seen[1] or not asked.issuperset(names):
+                    raise ProtocolError("conflict", "The request changed after this question. Read it again.", request=seen[0])
+            self._task_update(tid, input_confirmed=list(dict.fromkeys([*(task.get("input_confirmed") or ()), *names])))
+            self.store.log("request", f"{tid}: {proof['by']} confirmed: {', '.join(names)}", task=tid)
+
+    def _needs_env_preflight(self, tid: str, task: dict, **values: object) -> bool:
+        """True when the task waits for no person. Otherwise it parks before a session starts: no attempt is
+        counted, and one request names each value or act. Only an answer or a confirmed amendment releases it.
+
+        2026-12-04: one task failed 5 times for six absent variables, and another for one absent key."""
+        return not self._open_input(task) or not self._park_for_input(tid, **values)
+
+    def _parks_in_wait(self, tid: str, state: dict | None = None) -> bool:
+        """Park a task that got an open input after its thread began a wait. True when no work of it may start.
+
+        The snapshot `state` only starts the park: `_park_for_input` decides on the present record."""
+        doc = (self.store.read(f"/plan/tasks/{tid}") if state is None
+               else ((state.get("plan") or {}).get("tasks") or {}).get(tid))
+        return bool(tid) and not self._needs_env_preflight(tid, doc or {})
+
+    def _park_for_input(self, tid: str, *, asked: Iterable[str] = (), acts: Iterable[dict] = (), **values: object) -> bool:
+        """Stop the task until a person answers. The commit, the findings and the stage position stay.
+
+        `asked` are the names and acts that this result asks for. An older confirmation of one of them is not sufficient.
+        False means that nothing is open: a person answered after the caller read the task."""
+        slow = self._change_park(tid, "park", asked=asked, acts=acts, values=lambda _task: values)
+        if slow is not None:
+            slow()
+        return slow is not None
+
+    def _change_park(self, tid: str, act: str, *, asked: Iterable[str] = (), acts: Iterable[dict] = (), only: tuple | None = None,
+                     values: Callable[[dict], dict] = lambda _task: {}) -> Callable[[], None] | None:
+        """The only code that writes `needs_input` or takes a task out of a park.
+
+        `act` is park, pause, skip, resume, retry, answer or release (by the scheduler). `only` names the pause that a resume
+        of the run ends (`_pause_of`): a later pause or skip stays. Under the run lock it reads the
+        present task, decides, and writes the status and the open input together, so no act loses what another act wrote.
+        It returns the slow work (service stop, lease). Do that work after the lock. None means: nothing to do."""
+        asked = set(asked)
+        with self._lock:
+            task = self.store.read(f"/plan/tasks/{tid}") or {}
+            status, by, old = task.get("status"), task.get("paused_by"), task.get("needs_input") or {}
+            if only is not None and self._pause_of(task) != only:
+                return None
+            ended, new = status in ("skipped", "merged"), dict(values(task))
+            parked = bool(asked or acts) or self._waits_for_input(task)
+            if asked:
+                known = {"needs_env": list(dict.fromkeys([*map(str, task.get("needs_env") or ()),
+                                                          *(n for n in asked if briefs.ENV_NAME.fullmatch(n))])),
+                         "input_confirmed": [n for n in task.get("input_confirmed") or () if n not in asked]}
+                new = known if ended else {**new, **known}      # a skipped task takes no other value of a late result
+            park = {"acts": list({a["what"]: a for a in [*(old.get("acts") or ()), *acts]}.values()), "since": old.get("since") or now()}
+            still = self._open_input({**task, **new, "needs_input": park})
+            parked = parked or act == "park" and bool(still)
+            if (act == "park" and not still or act == "release" and (status, by) != ("paused", "needs-input")
+                    or act == "answer" and not (parked and status == "paused")):
+                return None
+            if act == "park" and ended:                         # a park must not open it again; a later retry asks
+                if status == "skipped" and parked:
+                    self._task_update(tid, **new, needs_input=park)
+                return lambda: None
+            refusal = self.input_refusal(tid) if act in ("resume", "retry") else None
+            if refusal:
+                raise ProtocolError("conflict", refusal, task=tid)
+            if act == "skip":                                   # `needs_input` stays for a later retry
+                self._task_update(tid, **new, status="skipped", **({"needs_input": task.get("needs_input")} if parked else {}))
+                self._block_dependents(tid)                     # it writes from the plan that it reads
+            elif act == "pause":
+                self._task_update(tid, **{"paused_from": status, **new, "status": "paused", "paused_by": "user"},
+                                  **({"needs_input": park} if parked else {}))
+            elif act == "park" or parked and still:
+                names = ", ".join(n for n, _ in still)
+                if act not in ("release", "answer") or not old or task.get("hold") != f"needs input: {names}":    # else a write on each pass
+                    ordered = status == "paused" and sent_pause(by)         # an order to pause stays an order to pause
+                    self._task_update(tid, **{**new, "status": "paused", "needs_input": park, "hold": f"needs input: {names}",
+                                              "paused_by": by if ordered else "needs-input"})
+                    self.store.log("task", f"{tid} parked: a person must supply {names}; no session starts until then", task=tid)
+            elif act == "answer" and status == "paused" and sent_pause(by):
+                self._task_update(tid, needs_input=None, hold=None)         # the ordered pause stays
+                self._close_stale_requests(tid, "no input is open")
+            else:
+                tasks = self.store.read("/plan/tasks") or {}
+                ready = all((tasks.get(d) or {}).get("status") == waves.DONE for d in task.get("deps") or [])
+                reviews = ready and (task.get("paused_from") == "awaiting_review" or bool(task.get("awaiting_review_commit")))
+                goes = "ready" if ready else "blocked"
+                goes = (("awaiting_review" if status == "awaiting_review" else "ready") if act == "retry"
+                        else "awaiting_review" if reviews else goes)
+                self._task_update(tid, **new, status=goes, paused_by=None, paused_from=None, hold=None, gate_wait=None,
+                                  **({"needs_input": None} if parked else {}))
+                if act == "release":
+                    self.store.log("task", f"{tid}: no input is open; it continues from {str(task.get('commit') or 'the base')[:12]}", task=tid)
+                if act != "retry" and reviews and (self.repo / ".git").exists():
+                    return lambda: self._ensure_awaiting_review_lease(tid, self.store.read(f"/plan/tasks/{tid}") or task)
+                return lambda: None
+            if act != "skip" and parked:
+                self._sync_input_request(tid)
+
+        def slow() -> None:
+            if act == "pause":
+                self._release_paused_lease(tid)
+            self._end_idle_task_services(tid)
+            if act != "pause":
+                self._release_paused_lease(tid, include_skipped=act == "skip")
+        return slow
+
+    @staticmethod
+    def _pause_of(task: Mapping) -> tuple:
+        """The pause that holds a task now. Each `task.pause` writes a new record, so a second pause is not equal."""
+        return task.get("status"), task.get("paused_by"), task.get("pause_record")
+
+    def amended(self, tid: str) -> None:
+        """An amendment can close an input or add one: the hold text and the request of a parked task follow it."""
+        slow = self._change_park(tid, "answer")
+        if slow is not None:
+            slow()
+
+    def _person_steps(self, task: Mapping, still: list[tuple[str, str]]) -> list[str]:
+        """What the person must do and where, in at most three short lines. JBI writes them from fields, not from agent text."""
+        names = [n for n, _ in still if briefs.ENV_NAME.fullmatch(n)]
+        acts = [n for n, _ in still if n not in names]
+        supply, consent = briefs.supply_list(task)
+        live = bool(names) or bool({ATTENDED_ACT, briefs.CREDENTIAL_ACT} & set(acts))
+        what = (", ".join(names) if 0 < len(names) < 4 else supply or (f"the {len(names)} variables in Details" if names else
+                "the credential that the receipt names" if briefs.CREDENTIAL_ACT in acts else ""))
+        steps = [f"Prepare for main: {what}."] if live and what else []
+        if briefs.CONSENT_ACT in acts or (live and consent):
+            steps.append("Do the consent step" + (" when main asks for it." if live else "."))
+        rest = [n for n in acts if n not in (ATTENDED_ACT, briefs.CREDENTIAL_ACT, briefs.CONSENT_ACT)]
+        if rest:
+            steps.append(f"Do this: {', '.join(rest)}. Details names the receipt.")
+        steps.append("Main runs the live case outside JBI. Confirm below after it passes." if live else "Then confirm below.")
+        return steps if len(steps) < 4 else [*steps[:2], "Do the other steps in Details. Then confirm below."]
+
+    def _sync_input_request(self, tid: str) -> None:
+        """Keep ONE open request that names each value or act of a parked task."""
+        task = self.store.read(f"/plan/tasks/{tid}") or {}
+        still = self._open_input(task)
+        requests = self.store.read("/requests") or {}
+        rid = next((r for r, q in requests.items() if q.get("task") == tid and q.get("status") == "open"
+                    and q.get("kind") == "needs-input"), None)
+        rid = rid or f"r-{tid}-input-{1 + sum(q.get('task') == tid and q.get('kind') == 'needs-input' for q in requests.values())}"
+        names = ", ".join(n for n, _ in still)
+        values = [n for n, _ in still if briefs.ENV_NAME.fullmatch(n)] or list(map(str, task.get("needs_env") or ()))
+        says = briefs.supply_sentences(task)
+        needs = ", ".join(values) or ("what these sentences of the specification name" if says
+                                     else "each value, account or consent that the specification or the receipt names")
+        details = "\n".join([*(f"{n}: {how}" for n, how in still),
+                          *(["The specification says what a person must supply:", *(f"- {line}" for line in says)] if says else []), LIVE_RUN.format(needs=needs),
+                          f"Attempts so far: {int(task.get('attempts') or 0)}. Kept commit: {str(task.get('commit') or 'none')[:12]}. "
+                          "No session of this task runs until the answer. The other tasks continue.", INPUT_RELEASE])
+        doc = {"title": f"{tid} needs input from a person: {names}"[:300], "body": "\n".join(self._person_steps(task, still)), "details": details,
+               "options": ["skip"], "status": "open", "owner": "runtime", "task": tid, "kind": "needs-input",
+               "needs": [{"name": n, "how": how} for n, how in still],
+               "reason": f"needs input: {names}"[:300]}
+        if still and requests.get(rid) != doc:
+            self.store.commit("request.opened", Changes().set("requests", rid, doc), {"request": rid, "task": tid})
+
+    def _reconcile_needs_env(self, plan: dict, later: list | None = None) -> None:
+        """Park each task that is due and waits for a person, and release each parked task with nothing open.
+
+        `later` gets the slow work of a caller that holds the run lock."""
+        tasks, work = plan.get("tasks") or {}, []
+        for tid, doc in tasks.items():
+            if not isinstance(doc, dict):
                 continue
-            if self._missing_needs_env(doc):
-                continue
-            deps = doc.get("deps") or []
-            ready = all(((plan["tasks"].get(d) or {}).get("status") == "merged") for d in deps)
-            self._task_update(tid, status="ready" if ready else "blocked", paused_by=None, hold=None)
-            self.store.log("task", f"{tid}: needs-env variables are set; released", task=tid)
+            act = "release" if doc.get("status") == "paused" and doc.get("paused_by") == "needs-input" else None
+            if doc.get("status") in ("ready", "blocked", "waiting-model") and self._open_input(doc) and all(
+                    (tasks.get(d) or {}).get("status") == "merged" for d in doc.get("deps") or []):
+                thread = self._running.get(tid)
+                act = "park" if thread is None or not thread.is_alive() else None
+            work.append(self._change_park(tid, act) if act else None)
+        work = [w for w in work if w is not None]
+        if later is not None:
+            later.extend(work)
+            return
+        for slow in work:
+            slow()
+
+    def _input_case(self, tid: str, stage: rigor.Stage, ok: bool, detail: str, level: str) -> bool:
+        """True when the result of this stage asks for input that only a person can supply. The task is then parked."""
+        acceptance = stage.role == "acceptance"
+        if acceptance and detail.startswith(registry_tests.NEAR_FAILED):
+            return False                        # the text of an older suite asks for nothing
+        if ok or (stage.role not in ("implement", "acceptance") and stage.name != rigor.DIAGNOSIS.name):
+            return False                        # a line counts only in a FAIL receipt
+        task = self.store.read(f"/plan/tasks/{tid}") or {}
+        # The words of the agent stay in its receipt: they can hold a value.
+        asked = briefs.absent_credentials(detail, task) if acceptance else briefs.needs_human_lines(detail, self._declared_names(tid, task))
+        exported = self._service_names(tid)[0] if asked else set()
+        asked = [n for n in asked if n not in exported]
+        if not asked:
+            return False
+        said = re.search(r"Receipt: (\S.*)", detail)
+        receipt = said.group(1) if said else task.get("receipt") or "none"
+        names = [n for n in asked if briefs.ENV_NAME.fullmatch(n)]
+        acts = [{"what": n, "how": f"a person must do this. Read the receipt: {receipt}"
+                 + (". For an environment variable, add its name with task.amend needs_env" if n == briefs.CREDENTIAL_ACT else "")}
+                for n in asked if n not in names]
+        findings = _summarize_findings(detail)
+        history = [*(task.get("attempt_history") or []), {"stage": stage.name, "findings": findings, "needs_input": True}]
+        counted = stage.name != rigor.DIAGNOSIS.name
+        self._park_for_input(
+            tid, asked=asked, acts=acts, findings=findings,
+            # The kept commit goes to the acceptance command. Without that stage, only a new attempt can prove it.
+            resume_after="implement" if self._has_acceptance(level) else None,
+            **({"attempts": int(task.get("attempts") or 0) + 1, "attempt_history": history[-20:]} if counted else {}))
+        return True
+
+    def _ask_for_unnamed_credential(self, tid: str, stage: str) -> bool:
+        """Ask a person after two failures at one stage of a task that needs a real credential. JBI asks this one time.
+
+        2026-12-04: a task said in other words each time that the values were absent. No rule for the words sees that."""
+        task = self.store.read(f"/plan/tasks/{tid}") or {}
+        answered = {UNKNOWN_ACT, ATTENDED_ACT, briefs.CREDENTIAL_ACT, *map(str, task.get("needs_env") or ())}
+        if answered & set(task.get("input_confirmed") or ()) or not briefs.needs_real_credential(task):
+            return False                        # after such an answer, a failure is a failure of the code
+        self._park_for_input(tid, resume_after=None, acts=[{"what": UNKNOWN_ACT, "how": (
+            f"the task failed two times at {stage} with no progress, and its specification says that it needs a real credential. "
+            "Read the receipt. Name each absent variable with task.amend needs_env. If the acceptance command needs a value, "
+            "main runs that case outside JBI and amends the acceptance. Then confirm that the check is done. "
+            f"Receipt: {task.get('receipt') or 'none'}")}])
+        return True
+
+    @staticmethod
+    def _has_acceptance(level: str) -> bool:
+        return any(stage.role == "acceptance" for stage in rigor.pipeline(level))
 
     def _capability_preflight(self, tid: str) -> bool:
         """True when every listed service has an entry in `.jbi/services.json`. Otherwise the task
@@ -3401,7 +3691,8 @@ class Supervisor:
         session = Session(sid, task, role, Path(spec["status"]), None, None)
         with self._lock:            # `task.override` and `task.amend` write under this lock
             briefed = self._briefed.pop(sid, None)
-            if briefed is not None and self._paused_before_agent(task):
+            # `_refuse_start` parks after the lock: a park ends services, and that can take seconds.
+            if briefed is not None and (self._stopped_in_wait(task) or self._open_input(self.store.read(f"/plan/tasks/{task}") or {})):
                 raise TaskHalted(sid)
             if briefed not in (None, self._operator_fields(task)):
                 raise TaskChanged(sid)
@@ -4259,6 +4550,8 @@ class Supervisor:
     def _ensure_awaiting_review_lease(self, tid: str, task: dict) -> None:
         """Ensure an `awaiting_review` task holds its worktree and live `owns` lease after restart."""
         with self._lock:
+            if self.store.read(f"/plan/tasks/{tid}/status") != "awaiting_review":
+                return                          # a pause or a skip came after the resume
             if any(row["task_id"] == tid and row["released_at"] is None for row in self.tracking.fleet()["leases"]):
                 return
             base = wt.head(self.repo, self.store.read("/bootstrap/base_branch") or self.base_branch)
@@ -4568,6 +4861,7 @@ class Supervisor:
             elif task.get("status") == "awaiting_review" and (self.repo / ".git").exists():
                 self._ensure_awaiting_review_lease(tid, task)
         self._diagnose_open_requests()
+        outlet.Outlet(self.store, self.run_dir).start()
         self._scheduler = threading.Thread(target=self._schedule, name="jbi-scheduler", daemon=True)
         self._scheduler.start()
         threading.Thread(target=self._watch_base, name="jbi-base-watch", daemon=True).start()
@@ -4669,11 +4963,14 @@ class Supervisor:
                 except BlockingIOError:
                     pass
             # A run in `finish` still lands its running tasks, so they keep their wait.
-            if (not wait or self._stopping in ("quit", "kill", "standdown")
-                    or self.store.read(f"/plan/tasks/{tid}/status") == "paused"):
+            doc = self.store.read(f"/plan/tasks/{tid}") or {}
+            asked = wait and bool(Supervisor._open_input(doc))
+            if not wait or self._stopping in ("quit", "kill", "standdown") or doc.get("status") == "paused" or asked:
                 if line is not None:
                     line.leave(*place)
                 handle.close()
+                if asked:
+                    self._refuse_start(tid)
                 return not wait
             if not waited:
                 waited = True
@@ -4756,7 +5053,7 @@ class Supervisor:
             if not isinstance(task_doc, dict) or task_doc.get("status") != "paused":
                 continue
             hold = task_doc.get("hold")
-            if not hold:
+            if not hold or self._waits_for_input(task_doc):
                 continue
             waits = peer_coordination.parse_hold_deps(hold)
             if waits and all(w in snap.merged_ids for w in waits):
@@ -4784,6 +5081,10 @@ class Supervisor:
         """True when a task that waits for a model slot must stop: no agent runs, so the pause takes effect now.
 
         2026-12-27: C01-B3a and R02-B2a stayed in the wait after a pause and kept the paths of S04-B3b."""
+        return self._stopped_in_wait(tid) or self._parks_in_wait(tid)
+
+    def _stopped_in_wait(self, tid: str) -> bool:
+        """True when a pause, a skip or a request stops the task. Acceptance asks only this: it starts no session."""
         return self._is_task_interrupted_by_pause(tid) or bool(tid) and self._halted(tid)
 
     def _halted(self, tid: str, state: dict | None = None) -> bool:
@@ -4794,8 +5095,20 @@ class Supervisor:
 
     def _refuse_start(self, tid: str) -> str:
         """Mark a start that a new status refused. `_run_task_body` then returns with no failed attempt."""
+        if not self._halted(tid):
+            self._parks_in_wait(tid)
         self.__dict__.setdefault("_gate_paused", set()).add(tid)
         return "not started: the task was stopped during a wait"
+
+    def _leave_refused(self, tid: str, resume_after: str | None) -> bool:
+        """True when `_refuse_start` refused a start of the task, also when an answer came since. It counts no attempt."""
+        if tid not in self._gate_paused:
+            return False
+        self._gate_paused.discard(tid)
+        with self._lock:            # a pause of the run keeps the status, so its resume must find the task
+            working = self.store.read(f"/plan/tasks/{tid}/status") in ("running", "verifying", "queued", "merging")
+            self._task_update(tid, resume_after=resume_after, **({"status": "ready"} if working else {}))
+        return True
 
     def _score_of(self, tid: str) -> int:
         """The place of `tid` in the order of work of all runs. Each scheduler pass computes it again."""
@@ -4842,6 +5155,14 @@ class Supervisor:
         return spent < YIELD_MAX_S
 
     def _admit(self) -> None:
+        later: list[Callable[[], None]] = []
+        try:
+            self._admit_pass(later)
+        finally:
+            for slow in later:              # a service stop can take seconds, so it waits for the end of the run lock
+                slow()
+
+    def _admit_pass(self, later: list) -> None:
         if self._stopping == "finish" and not self._operator_paused:
             with self._lock:                        # no task starts, but the order for slots and merges must change
                 state = self.store.snapshot()[1]
@@ -4856,7 +5177,7 @@ class Supervisor:
             self._ask_about_refused_lanes()
             plan, config = self.store.read("/plan"), self.store.read("/config")
             peer_snap = self._reconcile_peer_holds(plan)
-            self._reconcile_needs_env(plan)
+            self._reconcile_needs_env(plan, later)
             self._retry_due_infra_requests()
             plan = self.store.read("/plan")
             state = self.store.snapshot()[1]
@@ -5185,10 +5506,16 @@ class Supervisor:
     def _task_update(self, tid: str, etype: str = "task.status", **values: object) -> None:
         if values.get("status") in ("ready", "paused", "request", "waiting-model", "failed", "blocked", "skipped"):
             self._end_retry_claim(tid)          # the task still says `ready` here
-        changes = Changes()
-        for key, value in values.items():
-            changes.set("plan", "tasks", tid, key, value)
-        self.store.commit(etype, changes, {"task": tid})
+        with self._lock if "status" in values else contextlib.nullcontext():
+            task = self.store.read(f"/plan/tasks/{tid}") or {}
+            if (values.get("status") not in (None, "paused", "merged") and "needs_input" not in values
+                    and task.get("status") == "paused" and self._waits_for_input(task)):
+                # A late result of a task thread. Only `_change_park` takes a task out of a park.
+                values["status"] = "paused"
+            changes = Changes()
+            for key, value in values.items():
+                changes.set("plan", "tasks", tid, key, value)
+            self.store.commit(etype, changes, {"task": tid})
         state = values.get("status")
         if state is not None and state != "request":
             self._close_stale_requests(tid, f"task is now {state}")
@@ -5224,6 +5551,9 @@ class Supervisor:
                 task = tasks.get(target)
                 if task is not None and task.get("status") == "request":
                     continue
+                if (task is not None and req.get("kind") == "needs-input" and task.get("status") == "paused"
+                        and task.get("needs_input")):
+                    continue                    # a parked task waits on this request until its input exists
                 changes.replace("requests", rid, "status", "superseded")
                 changes.set("requests", rid, "closed_reason", reason)
                 closed.append(rid)
@@ -5536,7 +5866,8 @@ class Supervisor:
                 # Approved code with no finding is finished too: a stop during its merge clears the stage.
                 finished = task.get("full_review_passed") and (stage_name is not None or not findings)
                 if finished and not self._take_turn(tid, worktree, base_now):
-                    self._task_update(tid, resume_after=stage_name)
+                    if not self._leave_refused(tid, stage_name):
+                        self._task_update(tid, resume_after=stage_name)
                     return
                 synced, sync_findings = self._sync_with_origin_base(
                     tid, worktree, self._sync_base_branch(level)
@@ -5544,6 +5875,8 @@ class Supervisor:
                 # A pause can come during the sync. Without this check the next stage started an agent for
                 # the paused task, and that agent held the paths of a waiting task (2026-12-25: S03-B1b).
                 # A stop of the session can end the sync too, also when a resume came after it: a new thread starts here.
+                if self._leave_refused(tid, stage_name):
+                    return
                 if self._halted(tid) or tid in stops:
                     self._task_update(tid, resume_after=stage_name)
                     return
@@ -5572,10 +5905,14 @@ class Supervisor:
                         return
                     stage_name, last_synced_attempt = "implement", -2
                     continue
+                self._leave_refused(tid, rigor.pipeline(level)[-2].name)
                 return
             if stage is None:
                 self._reclaim_worktree(tid, worktree)
                 return
+            if not self._needs_env_preflight(
+                    tid, self.store.read(f"/plan/tasks/{tid}") or task, resume_after=stage_name):
+                return                      # a command named the input while the task ran
             if (task.get("diagnosis") or {}).get("due"):        # also when a restart kept a later stage position
                 self._diagnose(tid, task, worktree)
                 return
@@ -5714,16 +6051,14 @@ class Supervisor:
                     self._drop_reserved_slot(tid)           # a stage that ran no agent did not take it
                     if stage.name == rigor.REVIEW_CASCADE_STAGE:
                         gate_res = self.__dict__.setdefault("_last_gate_results", {}).pop(tid, None)
+            if stage.role == "implement":
+                now_doc = self.store.read(f"/plan/tasks/{tid}") or task
+                detail = briefs.person_text(detail, self._declared_names(tid, now_doc), now_doc.get("receipt") or "none", passed=ok)
             deferred_gate = getattr(self, "_gate_deferred", {}).pop(tid, None)
             if deferred_gate is not None:
                 self._defer_for_gate_capacity(tid, stage_name, deferred_gate, worktree)
                 return
-            gate_paused = getattr(self, "_gate_paused", None)
-            if gate_paused and tid in gate_paused:
-                gate_paused.discard(tid)
-                with self._lock:            # a pause of the run keeps the status, so its resume must find the task
-                    working = self.store.read(f"/plan/tasks/{tid}/status") in ("running", "verifying", "queued")
-                    self._task_update(tid, resume_after=stage_name, **({"status": "ready"} if working else {}))
+            if self._leave_refused(tid, stage_name):
                 return
             if tid in self._base_conflict:
                 self._base_conflict.discard(tid)
@@ -5791,6 +6126,9 @@ class Supervisor:
                         if next_open != cur_open:
                             stage_ch.set("plan", "tasks", tid, "open_review_findings", next_open)
                 self.store.commit("task.stage", stage_ch, {"task": tid})
+            if tid not in self._guard_failed and self._input_case(tid, stage, ok, detail, level):
+                self._emit_task_terminal_metrics(tid, "request")
+                return
             if ok:
                 if task.get("infra_faults"):
                     self._task_update(tid, infra_faults=0, infra_retry_at=None)
@@ -6046,8 +6384,14 @@ class Supervisor:
                         )
                     if self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid):
                         return
-                    if self._halted(tid):
-                        self._task_update(tid, resume_after=None)
+                    # The resolver changed the code, so after an input acceptance and each review run again.
+                    after = stage_name and "implement"
+                    doc = self.store.read(f"/plan/tasks/{tid}") or {}       # one read decides: an answer can come at any time
+                    if self._halted(tid, {"plan": {"tasks": {tid: doc}}}):
+                        self._gate_paused.discard(tid)
+                        self._task_update(tid, resume_after=after if self._waits_for_input(doc) else None)      # None: as before for a pause
+                        return
+                    if self._leave_refused(tid, after):
                         return
                     if res_ok:
                         updated_owns_res = list(self.store.read(f"/plan/tasks/{tid}/owns") or [])
@@ -6342,6 +6686,11 @@ class Supervisor:
                               resume_after=stage_name if transient_merge_infra else None,
                               awaiting_review_commit=None if not transient_merge_infra else latest_task.get("awaiting_review_commit"),
                               awaiting_review_since=None if not transient_merge_infra else latest_task.get("awaiting_review_since"))
+            if (stage.role in ("implement", "acceptance") and not ownership_gaps and not preserve_budget
+                    and not env_reason and stage_stall_count >= 2 and (prev_history[-1:] or [{}])[0].get("stage") == stage.name
+                    and self._ask_for_unnamed_credential(tid, stage.name)):
+                self._emit_task_terminal_metrics(tid, "request")
+                return
             if not transient_merge_infra:
                 stage_name = None
             else:
@@ -6583,12 +6932,22 @@ class Supervisor:
         taskkey.remember(self._task_cache, key, stage, task=tid, worktree=worktree,
                          ok=ok, detail=detail, model=model)
 
+    def _accept_unless_parked(self, task: dict, worktree: Path) -> tuple[bool, str]:
+        """The acceptance of a merge step or a resolver. An input that came since the stage started stops it."""
+        if self._parks_in_wait(task["id"]):
+            return False, f"exit 1\n{self._refuse_start(task['id'])}"
+        return self._run_acceptance_command(task, worktree)
+
     def _run_acceptance_command(self, task: dict, worktree: Path) -> tuple[bool, str]:
         tid = task["id"]
+        before = self._open_input(self.store.read(f"/plan/tasks/{tid}") or {})
         wt.refresh_linked_workspace_dists(worktree, source_root=wt.deps_source_root(self.repo), log=self._tool_log(tid))
         wt.purge_tsbuildinfo(worktree)
         self._task_lease(tid, worktree)
         acc_timeout = rigor.acceptance_timeout(task) or ACCEPTANCE_TIMEOUT
+
+        def halted() -> bool:                   # also for an input that came during a wait of this command
+            return self._stopped_in_wait(tid) or self._open_input(self.store.read(f"/plan/tasks/{tid}") or {}) != before
         sid = f"s-{tid}-acceptance-{task.get('attempts', 0) + 1}"
         self._stage_dispatch(sid, tid, worktree, "acceptance", attempt=task.get("attempts", 0))
         try:
@@ -6643,8 +7002,8 @@ class Supervisor:
                         msg = str(error)
                         if not self._is_transient_gate_refusal(msg) or self._stopping:
                             return False, f"exit 1\nservices did not start: {msg}"
-                        if self._paused_before_agent(tid):
-                            self.__dict__.setdefault("_gate_paused", set()).add(tid)
+                        if halted():
+                            self._refuse_start(tid)
                             return False, f"exit 1\nservices did not start: {msg}"
                         now_m = time.monotonic()
                         if gate_t0 is None:
@@ -6661,8 +7020,8 @@ class Supervisor:
                         gate_waited += self._sleep_gate_backoff(tid, delay)
                         if self._stopping:
                             return False, f"exit 1\nservices did not start: {msg}"
-                        if self._paused_before_agent(tid):
-                            self.__dict__.setdefault("_gate_paused", set()).add(tid)
+                        if halted():
+                            self._refuse_start(tid)
                             return False, f"exit 1\nservices did not start: {msg}"
                 if lease is not None:
                     lease.in_use = True
@@ -6674,10 +7033,10 @@ class Supervisor:
                 acc_argv = tool_fence.guarded(acceptance_argv(
                     command, worktree, services_dir=services_dir,
                     home_allow=self.services_config.home_allow if self.services_config else None))
-                with heavy.slot(command, stopped=lambda: bool(self._stopping)) as ready:
-                    if not ready:
+                with heavy.slot(command, stopped=lambda: bool(self._stopping) or halted()) as ready:
+                    if not ready and self._stopping:
                         return False, "exit 1\nthe run stopped before acceptance started"
-                    if self._paused_before_agent(tid):
+                    if not ready or halted():
                         return False, f"exit 1\n{self._refuse_start(tid)}"
                     if self._fresh(task)["acceptance"] == command:      # else it changed during the wait
                         began_at = wt.head(worktree, "HEAD")
@@ -6848,15 +7207,18 @@ class Supervisor:
         self.__dict__.setdefault("_gate_paused", set()).discard(tid)
         stops = self.__dict__.setdefault("_pause_stops", set())
         with self._lock:            # a command cannot change the status between this check and the write
-            if self._halted(tid) and not (stage.role == "merge" and self.store.read(f"/plan/tasks/{tid}/status") == "merged"):
-                return False, self._refuse_start(tid), None
-            if stage.role == "merge":       # a resume came after the stop, and a stop never touches a merge
+            doc = self.store.read(f"/plan/tasks/{tid}") or {}
+            ends = (self._halted(tid) or bool(self._open_input(doc))) and not (stage.role == "merge" and doc.get("status") == "merged")
+            if stage.role != "merge":
+                ends = ends or tid in stops
+            elif not ends:                  # a resume came after the stop, and a stop never touches a merge
                 stops.discard(tid)
                 self.__dict__.setdefault("_in_merge", set()).add(tid)
-            elif tid in stops:
-                return False, self._refuse_start(tid), None
-            self._task_update(tid, "task.stage", stage=stage.name, error=None,
-                              status=STAGE_STATUS.get(stage.role, "verifying"))
+            if not ends:
+                self._task_update(tid, "task.stage", stage=stage.name, error=None,
+                                  status=STAGE_STATUS.get(stage.role, "verifying"))
+        if ends:
+            return False, self._refuse_start(tid), None
         if stage.role == "implement":
             self._leave_queue(tid)
         if stage.role not in ("implement", "merge"):
@@ -6884,6 +7246,8 @@ class Supervisor:
                               "are red. Change only what they name, and leave the code that passed as it is.")
                     return False, judged("\n".join([*notes, passed])), None
                 if wt.head(worktree, "HEAD") != tested:      # a refreshed pin moved the head
+                    if self._paused_before_agent(tid):
+                        return False, self._refuse_start(tid), None
                     ok, detail = self._run_acceptance_command(self.store.read(f"/plan/tasks/{tid}") or task, worktree)
                 if ok:
                     ok, notes = self._run_near_tests(tid, worktree, self._sync_base_branch(level))
@@ -7471,12 +7835,12 @@ class Supervisor:
                 idx, lease = acquired
                 return candidates[idx], lease
             last_choice = candidates[0]
-            if self._halted(tid, state):
-                return last_choice, None            # no slot: the caller starts nothing, also after a quick resume
             if self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid):
                 return last_choice, model_slots.ModelSlotLease(provider=last_choice.provider, model=last_choice.model)
             time.sleep(max(0.02, float(getattr(self, "_slot_poll_interval", 1.0))))
             state = self.store.snapshot()[1]
+            if self._halted(tid, state) or self._parks_in_wait(tid, state):
+                return last_choice, None            # no slot: the caller starts nothing, also after a quick resume
 
     def _frontier_resolver_available(self) -> bool:
         """True when at least one uncooled resolver model is enabled or hooked."""
@@ -7543,12 +7907,12 @@ class Supervisor:
                 state, role, stage=stage, task=task, attempts=attempts,
                 pool=self.provider_pool, cooldowns=self.cooldowns,
             )
-            if self._halted(tid, state):
-                return last_choice, None            # no slot: the caller starts nothing, also after a quick resume
             if self._stopping in ("quit", "kill", "standdown") or self._is_task_interrupted_by_pause(tid):
                 return last_choice, model_slots.ModelSlotLease(provider=last_choice.provider, model=last_choice.model)
             time.sleep(max(0.02, float(self._slot_poll_interval)))
             state = self.store.snapshot()[1]
+            if self._halted(tid, state) or self._parks_in_wait(tid, state):
+                return last_choice, None            # no slot: the caller starts nothing, also after a quick resume
 
     def _agent_stage(self, task: dict, stage: rigor.Stage, worktree: Path,
                      findings: list[str], *, discard: bool = True,
@@ -7776,7 +8140,10 @@ class Supervisor:
                 wt.discard_changes(worktree)    # the edits of a reviewer are not the work of the task
             return False, f"interrupted by {pause_label}", choice.model
         reason = session.status.get("reason")
-        result = briefs.parse_receipt(receipt)
+        declared = self._declared_names(tid, task)
+        result = briefs.parse_receipt(receipt, declared)
+        if result is not None and result.task != tid:       # a line in the receipt of another task asks nothing here
+            result = replace(result, findings=briefs.person_text("\n".join(result.findings), (), receipt, own=False).splitlines())
         wip_sha: str | None = None
         if stage.role == "implement":
             owns = task.get("owns") or []
@@ -7901,6 +8268,7 @@ class Supervisor:
             wt.discard_changes(worktree)        # verifiers and reviewers never edit code
         if result is None:
             excerpt = str(session.status.get("final_text") or session.status.get("stderr_excerpt") or "").strip()
+            excerpt = briefs.person_text(excerpt, (), receipt, own=False)
             code = session.status.get("exit_code")
             closed = reason == "sighup"         # somebody ended the tmux server: no fault of the model or its lane
             if closed:
@@ -8242,7 +8610,8 @@ class Supervisor:
         last_conflict: tuple[str, str] | None = None
         try:
             while not self._stopping:
-                if self.store.read(f"/plan/tasks/{tid}/status") == "paused" or wait_t0 is not None and self._halted(tid):
+                if self.store.read(f"/plan/tasks/{tid}/status") == "paused" or wait_t0 is not None and (
+                        self._halted(tid) or self._parks_in_wait(tid)):
                     return False
                 try:
                     if not self._take_lease(tid, worktree):
@@ -8823,7 +9192,7 @@ class Supervisor:
         self._drop_turn(tid)                    # the holder of the file can wait for this turn
         released = False
         while not self._stopping:
-            if self.store.read(f"/plan/tasks/{tid}/status") == "paused":
+            if self._halted(tid) or self._parks_in_wait(tid):
                 return False
             live_leases = [
                 row for row in self.tracking.fleet()["leases"]
@@ -9554,7 +9923,7 @@ class Supervisor:
                 if self.tracking.get_task(tid) is not None:
                     self.tracking.record_commit(tid, new_head)
             if str(fresh_task.get("acceptance") or "").strip():
-                acc_ok, acc_detail = self._run_acceptance_command(fresh_task, worktree)
+                acc_ok, acc_detail = self._accept_unless_parked(fresh_task, worktree)
                 if not acc_ok:
                     self.store.log(
                         "git",
@@ -9577,7 +9946,7 @@ class Supervisor:
         if not ok:
             return False, _summarize_findings(turn_detail)
         if str(fresh_task.get("acceptance") or "").strip():
-            acc_ok, acc_detail = self._run_acceptance_command(fresh_task, worktree)
+            acc_ok, acc_detail = self._accept_unless_parked(fresh_task, worktree)
             if not acc_ok:
                 return False, _summarize_findings(acc_detail)
         self.store.log(
@@ -10082,6 +10451,12 @@ class Supervisor:
 
         def ending() -> bool:                   # `finish` lets each running task go on
             return self._stopping in ("quit", "kill", "standdown")
+        ended: list[bool] = []                  # a cut run proves nothing, also when the task continues at once
+
+        def cut() -> bool:                      # a new input ends the suites that run; any other pause waits for their end
+            if self._open_input(self.store.read(f"/plan/tasks/{tid}") or {}):
+                ended.append(True)
+            return bool(ended)
 
         def log(m: str) -> None:
             self.store.log("ci", f"{tid}: {m}"[:1000], task=tid)
@@ -10095,7 +10470,7 @@ class Supervisor:
                 done = registry_tests.near(
                     Path(self.repo), worktree, base_sha, changed, entry, log=log,
                     services=(lambda: self._near_services(tid, names)) if has_mongo else None,
-                    stopped=lambda: ending() or self._paused_before_agent(tid),
+                    stopped=lambda: ending() or bool(ended) or self._paused_before_agent(tid), cut=cut,
                     parent_pid=self.parent_pid, groups=self.groups)
                 if done.stopped:
                     return False, ["exit 1", "the run stopped before the near tests ended" if ending()
@@ -10108,11 +10483,15 @@ class Supervisor:
                 if done.complete and was_clean:
                     passes.add(key)
         except SandboxError as error:
+            if ended:                           # the cut came before the fence started
+                return False, ["exit 1", self._refuse_start(tid)]
             log(f"near tests did not run: {error}")
             return False, [f"{HOST_CHECK_FAULT}{error}"]
         except (OSError, ValueError, KeyError, RuntimeError) as error:
             if ending():                        # the next start runs this stage again
                 return False, ["exit 1", "the run stopped before the near tests ended"]
+            if ended:
+                return False, ["exit 1", self._refuse_start(tid)]
             if getattr(error, "errno", None) in (errno.EMFILE, errno.ENFILE):
                 return False, [f"{HOST_CHECK_FAULT}{type(error).__name__}: {error}"]
             lines.append(f"near tests: not complete: they did not run: {type(error).__name__}: {error}"[:400])
@@ -10201,6 +10580,23 @@ class Supervisor:
                 self.repo, tid, base, self.run_dir / "worktrees", expected_head=expected_head,
             )
 
+    def _hand_over(self, tid: str, task: dict, base: str) -> ci_mod.HandoverResult | None:
+        """The only way to CI. None means that the task has an open input, so no pull request goes out.
+
+        The push takes a minute, and no command waits for it. The key of `tid` in `_handovers`, still with no value, marks
+        its start, in one step with the check: an input that comes later is an input after the handover. The key keeps the
+        lease. A crash loses it, and no code reads it in place of the input. The caller holds `_handover_lock`."""
+        with self._lock:
+            if self._open_input(self.store.read(f"/plan/tasks/{tid}") or {}):
+                return None
+            self._handovers[tid] = None
+        try:
+            self._handovers[tid] = self.ci_adapter.handover(self.repo, task, base=base, tracking=self.tracking)
+        finally:
+            if self._handovers.get(tid) is None:
+                self._handovers.pop(tid, None)
+        return self._handovers[tid]
+
     def _merge(self, tid: str, level: str, worktree: Path) -> bool:
         dry_run = bool(self.store.read("/config/dry_run"))
         if dry_run:
@@ -10283,7 +10679,7 @@ class Supervisor:
                                 and any(s.role == "acceptance" for s in rigor.pipeline(level)))
                     if head_after and (owed or untested or head_after != head_before):
                         if str(task_for_acc.get("acceptance") or "").strip():
-                            acc_ok, acc_detail = self._run_acceptance_command(task_for_acc, worktree)
+                            acc_ok, acc_detail = self._accept_unless_parked(task_for_acc, worktree)
                             if not acc_ok:
                                 if acc_detail.startswith(HOST_CHECK_FAULT):
                                     self._task_update(tid, acceptance_owed=True)
@@ -10310,9 +10706,10 @@ class Supervisor:
                             if self.store.read(f"/plan/tasks/{tid}/reverts_owed"):
                                 self._merge_failed(job, [f"{HOST_CHECK_FAULT}a file of {tid} waits for its revert"])
                                 return False
-                            handover = self.ci_adapter.handover(self.repo, task, base=merge_base,
-                                                                tracking=self.tracking)
-                            self._handovers[tid] = handover
+                            handover = self._hand_over(tid, task, merge_base)
+                    if handover is None:            # the park is slow, so it waits for the end of the locks
+                        self._refuse_start(tid)
+                        return False
                 with self._handover_lock:
                     self._task_update(tid, status="merging", pr_number=handover.pr_number,
                                       commit=handover.head_sha)
@@ -10727,6 +11124,15 @@ class Supervisor:
             return
         if tid:
             raw = (answer or "").strip()
+            sender = self.store.read(f"/requests/{request_id}/answered_by")
+            by = {"sender": sender} if isinstance(sender, str) else {}
+            if self.store.read(f"/requests/{request_id}/kind") == "needs-input":
+                if raw == "skip":
+                    self.control(tid, "skip")
+                elif (slow := self._change_park(tid, "answer")) is not None:
+                    slow()
+                    self.wake()
+                return
             if raw.lower().startswith("grant-services:") and self.services_config is not None:
                 req_names = [s.strip() for s in re.split(r"[,\s]+", raw.split(":", 1)[1]) if s.strip()]
                 valid = [s for s in req_names if s in self.services_config.services]
@@ -10742,12 +11148,15 @@ class Supervisor:
             if raw in ("split", "change spec"):
                 self._task_update(tid, waits_for=raw)
                 self.store.log("request", DEFECT_CHOICES[raw], task=tid)
-                self.control(tid, "pause")
+                self.control(tid, "pause", reason=f"answer to {request_id}: {raw}", **by)
                 return
             action = {"skip": "skip", "pause": "pause", "resume": "resume", "retry": "retry"}.get(answer)
             if action is None and raw:
                 existing = list((self.store.read(f"/plan/tasks/{tid}") or {}).get("findings") or [])
                 self._task_update(tid, findings=[f"Operator guidance: {raw}", *existing][:25])
+            if action == "pause":
+                self.control(tid, "pause", reason=f"answer to {request_id}: pause", **by)
+                return
             self.control(tid, action or "retry")
 
     def update_task_owns(self, task_id: str, owns: list[str]) -> list[str]:
@@ -10895,12 +11304,13 @@ class Supervisor:
         for th in live_threads.values():
             rem = max(0.05, deadline - time.monotonic())
             th.join(timeout=rem)
+        paused: list[str] = []
         with self._lock:
             for tid in active_tids:
                 cur = self.store.read(f"/plan/tasks/{tid}/status")
                 if cur in ("merged", "awaiting_review", "skipped"):
                     continue
-                if cur == "paused" and self.store.read(f"/plan/tasks/{tid}/paused_by") in ("user", "hold"):
+                if cur == "paused" and self.store.read(f"/plan/tasks/{tid}/paused_by") not in (None, "run_pause"):
                     continue
                 worktree = self.run_dir / "worktrees" / tid
                 if (worktree / ".git").exists():
@@ -10918,9 +11328,11 @@ class Supervisor:
                             pass
                 prior = prior_by_tid.get(tid) or cur
                 self._task_update(tid, status="paused", paused_by="run_pause", paused_from=prior)
-                self._release_paused_lease(tid)
-                self._end_idle_task_services(tid)
+                paused.append(tid)
             self._paused_interrupting.difference_update(active_tids)
+        for tid in paused:                      # after the lock: a service stop can take seconds
+            self._release_paused_lease(tid)
+            self._end_idle_task_services(tid)
         return active_tids
 
     def resume_all(self, *, include_user: bool = False) -> list[str]:
@@ -10934,129 +11346,85 @@ class Supervisor:
             self.store.commit("run.config", Changes().set("run", "operator_pause", None), {})
             tasks = (self.store.read("/plan/tasks") or {})
             allowed_sources = ("run_pause", "user") if include_user else ("run_pause",)
-            for tid in sorted(tasks):
-                td = tasks.get(tid) or {}
-                if td.get("status") == "paused" and td.get("paused_by") in allowed_sources:
-                    self.control(tid, "resume")
+            pauses = {tid: self._pause_of(tasks[tid] or {}) for tid in sorted(tasks)}
+        for tid, pause in pauses.items():       # `control` decides again under the lock; its slow work runs after the lock
+            if pause[0] != "paused" or pause[1] not in allowed_sources:
+                continue
+            try:
+                if self.control(tid, "resume", only=pause):
                     resumed.append(tid)
+            except ProtocolError as refusal:            # one parked task must not stop the resume of the others
+                self.store.log("task", str(refusal), task=tid)
         for pid, start, is_group in targets:
             self._verified_signal(pid, start, signal.SIGCONT, group=is_group)
         self.groups.signal_all(signal.SIGCONT)
         self.wake()
         return resumed
 
-    def control(self, task: str, action: str, *, stop: bool = False) -> None:
+    def control(self, task: str, action: str, *, stop: bool = False, sender: str | None = None, reason: str = "",
+                resume_after: str | None = None, only: tuple | None = None) -> bool | None:
+        """Do one command of a person or of the run. With `only`, tell if the pause that it names was still there.
+
+        A pause with `stop` also ends the live session of the task."""
         self.__dict__.setdefault("_gate_wait_logs", {}).pop(task, None)
+        values: Callable[[dict], dict] = lambda _task: {}
         if action == "pause":
             # `paused_by` keeps a user pause across a restart (F3); `paused_from` keeps the
             # lease of a task that was merging (F2).
-            with self._lock:            # a task thread tests the status and writes its own under this lock
-                doc = self.store.read(f"/plan/tasks/{task}") or {}
-                prior = doc.get("status")
-                if stop and prior == "paused":      # a pause with no stop came first
-                    prior = doc.get("paused_from") or prior
-                thread = self._running.get(task)
-                if stop and thread is not None and thread.is_alive():
-                    # A merge and a CI handover go on, and they keep the lease. The update below changes the fleet state.
-                    goes_on = (prior in ("merging", "queued") or task in self._handovers or task in self._in_merge
-                               or (self.tracking.get_task(task) or {}).get("state") == "merging"
-                               and bool(self.tracking.pending_ci(task)))
-                    if not goes_on:
-                        self._pause_stops.add(task)     # its thread keeps the work and frees the lease: `_end_pause_stop`
-                    self.store.log("task", f"{task}: paused; " + ("a merge or a CI handover is not stopped" if goes_on
-                                                                  else "its live session ends now"), task=task)
-                self._task_update(task, status="paused", paused_by="user", paused_from=prior, gate_wait=None)
-            self._release_paused_lease(task)
-            self._end_idle_task_services(task)
+            record = {"sender": sender, "reason": reason or None, "at": now(), "seq": self.store.seq}   # two pauses in one ms differ
+            values = lambda doc: {"gate_wait": None, "pause_record": record,
+                                  **({"paused_from": self._stop_session(task, doc)} if stop else {})}
         elif action == "skip":
-            with self._lock:
-                self._task_update(
-                    task,
-                    status="skipped",
-                    awaiting_review_commit=None,
-                    awaiting_review_since=None,
-                    gate_wait=None,
-                )
-            self._block_dependents(task)
-            self._end_idle_task_services(task)
-            self._release_paused_lease(task, include_skipped=True)
+            values = lambda _task: {"awaiting_review_commit": None, "awaiting_review_since": None, "gate_wait": None}
         elif action == "resume":
-            # Continue from the stage after the last completed one, with the same attempts.
-            # A released lease is taken again the normal way when the scheduler admits the task.
-            # A task whose in-run dependencies are not yet merged returns to "blocked", never "ready",
-            # so summary views stay truthful while ready_tasks waits for its deps.
-            task_doc = self.store.read(f"/plan/tasks/{task}") or {}
-            tasks = (self.store.read("/plan/tasks") or {})
-            deps = task_doc.get("deps") or []
-            deps_met = all((tasks.get(d) or {}).get("status") == waves.DONE for d in deps)
-            if deps_met and (
-                task_doc.get("paused_from") == "awaiting_review" or task_doc.get("awaiting_review_commit")
-            ):
-                self._task_update(task, status="awaiting_review", paused_by=None, paused_from=None, hold=None,
-                                  gate_wait=None)
-                if (self.repo / ".git").exists():
-                    self._ensure_awaiting_review_lease(task, self.store.read(f"/plan/tasks/{task}") or task_doc)
-            else:
-                next_status = "ready" if deps_met else "blocked"
-                self._task_update(task, status=next_status, paused_by=None, paused_from=None, hold=None,
-                                  gate_wait=None)
+            values = lambda _task: {"resume_after": resume_after} if resume_after else {}
         else:
-            task_doc = self.store.read(f"/plan/tasks/{task}") or {}
-            cur_attempts = int(task_doc.get("attempts", 0) or 0)
-            cur_dispatches = self._raw_llm_dispatch_count(task, task_doc)
-            if task_doc.get("status") == "awaiting_review":
-                self._refresh_review_lanes_for_task(task_doc)
-                self._task_update(
-                    task,
-                    status="awaiting_review",
-                    stage_stall_count=0,
-                    retry_attempts_anchor=cur_attempts,
-                    retry_dispatches_anchor=cur_dispatches,
-                    review_rounds=0,
-                    infra_faults=0,
-                    infra_retry_at=None,
-                    waits_for=None,
-                    waiting_reason=None,
-                    paused_by=None,
-                    paused_from=None,
-                    hold=None,
-                    gate_wait=None,
-                )
-            else:
-                self._task_update(task, **self._retry_fields(task, task_doc))
+            # Resume continues from the stage after the last completed one, with the same attempts. A released lease is
+            # taken again the normal way. A task whose in-run dependencies are not yet merged returns to "blocked".
+            action, doc = "retry", self.store.read(f"/plan/tasks/{task}") or {}
+            if doc.get("status") == "awaiting_review":
+                self._refresh_review_lanes_for_task(doc)
+            values = lambda doc: self._retry_values(task, doc)
+        slow = self._change_park(task, action, values=values, only=only)
+        if slow is not None:
+            slow()
         self.wake()
+        return None if only is None else slow is not None
 
-    def _retry_fields(self, tid: str, doc: dict) -> dict[str, Any]:
-        """The fields of a retry: back to implement. Attempts and attempt_history stay for escalation;
-        consecutive stage_stall_count, frontier escalation, conflict resolver, and retry anchors reset."""
+    def _retry_values(self, tid: str, task: dict) -> dict:
+        """What a retry sets back. Attempts and attempt_history stay for escalation."""
+        attempts = int(task.get("attempts", 0) or 0)
+        values = dict(stage_stall_count=0, retry_attempts_anchor=attempts,
+                      retry_dispatches_anchor=self._raw_llm_dispatch_count(tid, task), review_rounds=0, infra_faults=0,
+                      infra_retry_at=None, waits_for=None, waiting_reason=None)
+        if task.get("status") == "awaiting_review":
+            return values
+        # Back to implement: frontier escalation and the conflict resolver start again too.
         attempts_cache = getattr(self, "_conflict_resolver_attempts", None)
         if isinstance(attempts_cache, dict):
             for key in [k for k in attempts_cache if k[0] == tid]:
                 attempts_cache.pop(key, None)
-        return dict(
-            status="ready",
-            stage=None,
-            resume_after=None,
-            awaiting_review_commit=None,
-            awaiting_review_since=None,
-            waiting_reason=None,
-            stage_stall_count=0,
-            retry_attempts_anchor=int(doc.get("attempts", 0) or 0),
-            retry_dispatches_anchor=self._raw_llm_dispatch_count(tid, doc),
-            review_rounds=0,
-            infra_faults=0,
-            infra_retry_at=None,
-            waits_for=None,
-            frontier_escalation_count=0,
-            frontier_escalate=False,
-            frontier_escalation_stage=None,
-            conflict_resolver_attempts={},
-            diagnosis=None,             # an answer of a person opens a new set of diagnoses
-            paused_by=None,
-            paused_from=None,
-            hold=None,
-            gate_wait=None,
-        )
+        return {**values, "stage": None, "resume_after": None, "awaiting_review_commit": None, "awaiting_review_since": None,
+                "frontier_escalation_count": 0, "frontier_escalate": False, "frontier_escalation_stage": None,
+                "conflict_resolver_attempts": {},
+                "diagnosis": None}          # an answer of a person opens a new set of diagnoses
+
+    def _stop_session(self, task: str, doc: dict) -> str | None:
+        """Mark the live session of a paused task to end. The caller holds the run lock. Return the status before the pause."""
+        prior = doc.get("status")
+        if prior == "paused":                   # a pause with no stop came first
+            prior = doc.get("paused_from") or prior
+        thread = self._running.get(task)
+        if thread is not None and thread.is_alive():
+            # A merge and a CI handover go on, and they keep the lease. The pause itself changes the fleet state.
+            goes_on = (prior in ("merging", "queued") or task in self._handovers or task in self._in_merge
+                       or (self.tracking.get_task(task) or {}).get("state") == "merging"
+                       and bool(self.tracking.pending_ci(task)))
+            if not goes_on:
+                self._pause_stops.add(task)     # its thread keeps the work and frees the lease: `_end_pause_stop`
+            self.store.log("task", f"{task}: paused; " + ("a merge or a CI handover is not stopped" if goes_on
+                                                          else "its live session ends now"), task=task)
+        return prior
 
     def _end_idle_task_services(self, tid: str) -> None:
         """Stop the services of a task that has no live session thread. A live thread stops

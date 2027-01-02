@@ -140,15 +140,15 @@ POST /api/v1/commands
 | `provider.pause` | any | `target`: string, `until`: string, optional `reason`: string, optional `implement_ahead`: bool |
 | `provider.resume` | any | `target`: string |
 | `run.start` | configure, execute | — |
-| `task.override` | configure, execute | `task`: id, optional `rigor`, optional `profile`, optional `model`, optional `service_overrides` (service name to `env` and `depends_on`) |
-| `task.amend` | configure, execute | `task`: id, `reason`: string, optional `goal`, optional `done_criteria` (list), optional `invariants` (list), optional `spec_details` (list), optional `acceptance` |
+| `task.override` | configure, execute | `task`: id, optional `rigor`, optional `profile`, optional `model`, optional `services` (list), optional `service_overrides` (service name to `env` and `depends_on`) |
+| `task.amend` | configure, execute | `task`: id, `reason`: string, optional `goal`, optional `done_criteria` (list), optional `invariants` (list), optional `spec_details` (list), optional `acceptance`, optional `needs_env` (list of variable names, never a value), optional `confirmed_by`, `founder_words`, `card` (as in `request.answer`) |
 | `task.add` | configure, execute | `spec`: object (one DAG task), `reason`: string, optional `dependents`: list of blocked task ids |
 | `task.retry` | execute | `task`: id |
-| `task.pause` | execute | `task`: id, optional `stop`: bool. With `stop`, the live session ends now, its work is kept, and the lease is released. A merge or a CI handover goes on. |
+| `task.pause` | execute | `task`: id, optional `sender`: string (40 characters or fewer), optional `reason`: string (2000 characters or fewer), optional `stop`: bool. With `stop`, the live session ends now, its work is kept, and the lease is released. A merge or a CI handover goes on. |
 | `task.resume` | execute | `task`: id |
 | `task.skip` | execute | `task`: id |
 | `ci.notice` | execute | all optional: `task`: id, `schema`: string, `job_id`: string, `pr_number`: int, `head_sha`: string, `develop_sha`: string, `verdict`: `red` \| `void` \| `merge-blocked` \| `green` \| `merged`, `failed_gates`: list of strings, `evidence_url`: string, `first_failure_excerpt`: string, `owner_slot`: string, `retry_allowed`: bool, `merge_sha`: string, `data`: object |
-| `request.answer` | any | `request`: id (64 characters or fewer), `answer`: string (4000 characters or fewer) |
+| `request.answer` | any | `request`: id (64 characters or fewer), `answer`: string (4000 characters or fewer), optional `sender`: string (40), optional `revision`: string (64), optional `confirmed_by`: string (40), optional `founder_words`: string (2000, secret), optional `card`: board card id (64) |
 | `message.send` | any | `target`: session id (64 characters or fewer), `text`: string, optional `all_sessions`: bool |
 | `account.set` | any | `provider`: id, `enabled`: bool, optional `api_key`: string |
 | `account.probe` | any | `provider`: id |
@@ -157,7 +157,39 @@ POST /api/v1/commands
 | `run.resume` | execute | optional `include_user`: bool |
 | `run.stop` | any | `mode`: `quit` \| `standdown` \| `finish` \| `kill` |
 
+### Input from a person
+
+- A task that needs a credential or an act of a person has the status `paused` and `paused_by: needs-input`. One open request of the kind `needs-input` names each variable or act. `body` holds at most three short lines, and `details` holds the rest.
+- `needs_env` holds names only. Each name means that a person or main must act. JBI gives no credential value to a command of a task. A variable in the JBI environment does not release the task and is not passed on.
+- Main runs the live case outside JBI. Then main uses `task.amend` to change the acceptance command, and answers the request. The task continues from the kept commit.
+- `task.retry`, `task.resume` and `request.answer` give `409 conflict` while an input is open. The answer `skip` is always possible.
+- Only the answer `done` confirms. It needs `confirmed_by`, and `founder_words` or `card`. Each other answer gives `409 conflict`.
+- `task.amend` needs the same confirmation when it drops a name of `needs_env` or the attended sentence and nobody confirmed that input. This is true in each status, except `merged`. A skipped task needs it too, because `task.retry` can start that task again. `task.skip` needs no confirmation, and it keeps what the task waits for. An amendment that keeps them is free.
+- No other command changes these fields: `run.configure` and `task.override` take no confirmation, and a service setting releases nothing.
+- A `task.pause` of a parked task keeps the park and its request. After the answer, the task stays paused until `task.resume`.
+- When a later attempt asks for a confirmed name again, the task parks again after that attempt.
+- From an agent that asks for a person, the task, its findings, its requests and the log hold only variable names that the task or its services declare, one act of the list `credential`, `consent`, `attended run`, `other`, and the path of the receipt. In a PASS receipt, the prose "needs-human" with no bracket, colon or value stays.
+- Limit: the receipt file and the session records are not filtered. `usage.final_text` in `run.db` and the session history in `fleet.db` hold the raw text of the agent. An agent must never write a value.
+- Limit: a hold of an older version (`needs env: A, B`, with no `needs_input` field) can be read as a wait for tasks with these names in another run.
+- JBI stores who confirmed, the card id, and that words were given. It does not store the words. Words that hold `NAME=value` give `payload_invalid`, and the error does not repeat them.
+- A sign-in link or the bearer token is open to each process of the host user. JBI cannot tell the founder from an agent, so the dashboard asks for the same fields.
+- `jbi amend <task> --needs-env NAME_A,NAME_B --reason "<ruling>"` replaces the list of names.
+- `sender` names the session that sends a pause or an answer. The default is `cli` or `dashboard`, else the sender is unknown. A name of the founder, `user` and `dashboard` are refused. JBI takes the names from the account of the host and from `<JBI home>/owner-names.json`, `{"names": ["..."]}`. `paused_by` stays `user`, and `pause_record` holds the sender.
+
 An `api_key` goes to the keychain. The server never echoes the key, never stores the key in the event log, and never logs the key.
+
+### The outlet for requests
+
+`<JBI home>/request-command.json` names one command of the host: `{"command": ["/absolute/path", "argument"]}`. With no file, nothing runs. A change of the file needs no restart.
+
+- JBI runs the command one time for each new, changed or ended request, with one JSON document on stdin. Exit 0 within 30 seconds means that the command stored the document. After a failure JBI tries again, and the request stays open.
+- The command can get a document two times, for example after a restart. Use `run.id` and `request` as the key.
+- Each document has `schema` (1), `event` (`open` or `closed`), `run` (`id`, `name`, `dir`), `task` (`id`, `title`, `goal`, or null), `request`, `revision`, `kind` and `seq` (the last event that it shows).
+- An `open` document also has `audience`, `audience_reason`, `title`, `question`, `needs` (`name`, `how`), `sentences` (what the specification says that a person supplies), `receipt`, `waiting` (the tasks that wait for this one) and `choices`.
+- `audience` is `person`, `operator` or `unclear`. A `person` question is a `needs-input` request with a known need, or a question of a diagnosis with the topic scope, legal, spend or outside action and two to four choices. Each technical stop is for the `operator`. The receiver must show an `unclear` question to the operator.
+- A choice has `name`, `text`, `effect`, `recommended` and `answer`. Send `answer` with `request.answer`. A null `answer` means that the operator must act first, so send nothing.
+- Send `revision` with the answer. `409 conflict` means that the request ended or changed. An answer `done` confirms only the names that the request held when JBI read it. A name that arrives in that moment gives the same error.
+- A `closed` document has `status`, `answered_by` and `closed_reason`. It never has the text of the answer.
 
 ## Event catalog
 
@@ -174,7 +206,7 @@ An `api_key` goes to the keychain. The server never echoes the key, never stores
 | `task.status` | A task status changed. |
 | `task.stage` | A task stage started, passed, or failed. |
 | `task.override` | A per-task override changed. |
-| `task.amend` | A task goal, done criteria or invariants changed by an owner ruling. |
+| `task.amend` | A task goal, done criteria, invariants or `needs_env` names changed by an owner ruling. |
 | `session.status` | An agent session started, changed, or ended. |
 | `lane.status` | A CI lane changed. |
 | `request.opened` | The run needs an answer from the user. |

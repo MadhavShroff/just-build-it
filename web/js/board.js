@@ -232,7 +232,7 @@ export function mountBoard(ctx, root, { onOpenTask }) {
   });
 }
 
-function createRequest(ctx, request) {
+export function createRequest(ctx, request) {
   const slot = errorSlot();
   const field = h('input', { class: 'input', placeholder: 'Or write an answer', 'aria-label': `Answer: ${request.title}` });
   const submit = h('button', { class: 'btn btn-sm btn-primary', type: 'button' }, 'Answer');
@@ -240,29 +240,56 @@ function createRequest(ctx, request) {
     payloadFor(ctx.store.schema, 'request.answer', { request: request.id, answer: value })));
   submit.addEventListener('click', () => (field.value.trim() ? answer(submit, field.value) : slot.show('Write an answer or pick an option.')));
   field.addEventListener('keydown', (event) => { if (event.key === 'Enter') submit.click(); });
+  // A request for input from a person. JBI cannot tell the founder from an agent, so the form asks for the words or a card.
+  const input = (label, hint) => h('input', { class: 'input', placeholder: hint, 'aria-label': `${label}: ${request.title}`, autocomplete: 'off' });
+  const by = input('Confirmed by', 'Your name');
+  const words = input('Your words', '');
+  const hint = `request-hint-${request.id}`;
+  words.setAttribute('aria-describedby', hint);
+  const card = input('Board card', 'card-12');
+  const confirm = h('button', { class: 'btn btn-sm btn-primary request-confirm-send', type: 'button' }, 'Confirm');
+  confirm.addEventListener('click', () => {
+    if (!by.value.trim()) { slot.show('Write who confirms this.'); return; }
+    if (!words.value.trim() && !card.value.trim()) { slot.show('Write your words, or the id of the board card.'); return; }
+    act(confirm, slot, () => ctx.api.send('request.answer', payloadFor(ctx.store.schema, 'request.answer',
+      { request: request.id, answer: 'done', confirmed_by: by.value, founder_words: words.value, card: card.value })));
+  });
+  const row = (text, control) => h('label', { class: 'request-confirm-row' }, h('span', { text }), control);
+  const options = h('div', { class: 'request-options' });
+  const person = request.kind === 'needs-input';           // skip comes after Confirm there
   const el = h('article', { class: 'request' },
     h('div', { class: 'request-top' }, h('span', { class: 'request-badge' }), h('span', { class: 'request-task faint' })),
     h('h3', { class: 'request-title' }), h('p', { class: 'request-body muted' }),
-    h('div', { class: 'request-options' }),
+    h('details', { class: 'request-details', hidden: true }, h('summary', null, 'Details'), h('p', { class: 'muted' })),
+    person ? null : options,
     h('div', { class: 'request-free input-group' }, field, submit),
+    h('div', { class: 'request-confirm', hidden: true }, row('Confirmed by', by), row('Your words', words),
+      h('p', { class: 'request-confirm-hint faint', id: hint, text: 'Write what you did, for example: I gave consent for the test account.' }), row('or board card', card),
+      h('p', { class: 'faint', text: 'JBI needs your words or a card id, because an agent can also open this page. It does not store the words. Never write a password or a key.' }), confirm),
+    person ? options : null,
     h('p', { class: 'request-answer' }), slot);
   el.answer = answer;
   return el;
 }
 
-function updateRequest(el, request, state) {
+export function updateRequest(el, request, state) {
   const open = request.status === 'open';
   el.dataset.status = request.status;
   el.querySelector('.request-badge').replaceChildren(pill(open ? 'Needs you' : 'Answered', open ? 'amber' : 'green'));
   setText(el.querySelector('.request-task'), request.task ? (state.plan.tasks[request.task]?.title || request.task) : '');
   setText(el.querySelector('.request-title'), request.title);
   setText(el.querySelector('.request-body'), request.body);
+  const details = el.querySelector('.request-details');
+  details.hidden = !request.details;
+  setText(details.querySelector('.muted'), request.details);
   const options = el.querySelector('.request-options');
   options.hidden = !open;
-  el.querySelector('.request-free').hidden = !open;
+  const person = request.kind === 'needs-input';
+  el.querySelector('.request-free').hidden = !open || person;
+  el.querySelector('.request-confirm').hidden = !open || !person;
   if (open && options.childElementCount !== (request.options || []).length) {
     options.replaceChildren(...(request.options || []).map((option) => {
-      const button = h('button', { class: 'btn btn-sm request-option', type: 'button', text: option });
+      const button = h('button', { class: `btn btn-sm request-option${person ? ' btn-ghost' : ''}`, type: 'button', text: person && option === 'skip' ? 'Skip this task' : option });
       button.addEventListener('click', () => el.answer(button, option));
       return button;
     }));

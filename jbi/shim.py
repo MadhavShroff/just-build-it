@@ -25,6 +25,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from . import open_files
 from .agents import Usage, child_env, parse_usage
@@ -219,11 +220,12 @@ def _watch_thread(parent: int, start: str | None, pgid: int, grace: float, done:
 
 
 def run_command(command: str | list[str], *, cwd: Path, env: dict, timeout: float, parent_pid: int | None = None,
-                groups: Groups | None = None, grace: float = COMMAND_GRACE, life: bool = False) -> CompletedResult:
+                groups: Groups | None = None, grace: float = COMMAND_GRACE, life: bool = False,
+                cut: Callable[[], bool] = lambda: False) -> CompletedResult:
     """Run one command in its own process group, tied to `parent_pid`. Never raises.
 
     `life` gives the command a pipe (`JBI_LIFE_FD`) for `tool_fence.guarded`. It takes the start mark, and a write
-    fails when this process is gone."""
+    fails when this process is gone. `cut` ends the command early: its task must stop."""
     parent = int(parent_pid or os.getpid())
     start = process_start(parent)
     use_shell = isinstance(command, str)
@@ -267,6 +269,8 @@ def run_command(command: str | list[str], *, cwd: Path, env: dict, timeout: floa
                 break
             if time.monotonic() >= deadline:
                 timed_out = True
+                _killpg(proc.pid, signal.SIGKILL)
+            elif cut():
                 _killpg(proc.pid, signal.SIGKILL)
             time.sleep(0.05)
         _killpg(proc.pid, signal.SIGKILL)       # the leader is unreaped: the pgid is still ours

@@ -270,7 +270,7 @@ def render_frame(
                 first = (r.get("body") or "").splitlines()[0][:80] if r.get("body") else ""
                 blocker_lines.append(f"  {c(RED, 'REQ')} {r['id']} ({r.get('task')}): {r['title']}  {c(DIM, first)}")
             for t in blockers["paused_tasks"][:4]:
-                blocker_lines.append(f"  {c(YELLOW, 'PAUS')} {t['id']} (by={t.get('paused_by') or '?'}, att={t['attempts']}) {c(DIM, t.get('last_finding', '')[:70])}")
+                blocker_lines.append(f"  {c(YELLOW, 'PAUS')} {t['id']} (by={t.get('paused_by') or '?'}, att={t['attempts']}) {c(DIM, (t.get('reason') or t.get('last_finding', ''))[:70])}")
             for t in blockers.get("awaiting_review_tasks", [])[:4]:
                 blocker_lines.append(f"  {c(YELLOW, 'AWRV')} {t['id']}: commit={str(t.get('commit') or '-')[:10]}")
             for t in blockers["waiting_model_tasks"][:4]:
@@ -324,7 +324,7 @@ def render_frame(
             elif row.get("waiting_reason"):
                 note = str(row["waiting_reason"])
             elif row.get("paused_by"):
-                note = f"paused_by={row['paused_by']}"
+                note = f"paused_by={row['paused_by']} {inspect_cli.pause_text(row)}"[:120]
             pointer = c(CYAN + BOLD, "▸") if idx == ui.selected else " "
             tid_col = c(BOLD, f"{tid:<8}") if idx == ui.selected else f"{tid:<8}"
             line = (

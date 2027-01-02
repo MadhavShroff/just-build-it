@@ -27,6 +27,7 @@ from pathlib import Path
 
 from . import __version__, metrics, netinfo, open_files, protocol, worktrees as wt
 from .planner import slug
+from .protocol import sent_pause
 from .client import Client, ClientError, Control
 from .engine import Engine
 from .server import App, Auth, Server
@@ -130,6 +131,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     pause_cmd.add_argument("--force", "--hard", dest="force", action="store_true",
                            help="with 'pause all', interrupt active sessions (SIGINT) and commit WIP instead of SIGSTOP suspend")
     pause_cmd.add_argument("--run-dir", type=Path)
+    pause_cmd.add_argument("--reason", default=None, help="why the task pauses; `jbi blockers` prints it")
+    pause_cmd.add_argument("--sender", default=None, help="the session that pauses the task (default: cli)")
     pause_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     unpause_cmd = sub.add_parser("unpause", help="resume a paused task")
     unpause_cmd.add_argument("task_id", help="task identifier")
@@ -144,10 +147,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     skip_cmd.add_argument("task_id", help="task identifier")
     skip_cmd.add_argument("--run-dir", type=Path)
     skip_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    amend_cmd = sub.add_parser("amend", help="name the environment variables that a person must supply for a task")
+    amend_cmd.add_argument("task_id", help="task identifier")
+    amend_cmd.add_argument("--needs-env", dest="needs_env", required=True,
+                           help="the full list of names, with commas. Never write a value")
+    amend_cmd.add_argument("--reason", required=True, help="the ruling behind the change")
+    amend_cmd.add_argument("--run-dir", type=Path)
+    amend_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     answer_cmd = sub.add_parser("answer", help="answer an open request")
     answer_cmd.add_argument("request_id", help="open request identifier")
     answer_cmd.add_argument("answer", help="one of the options of the request, or free text as guidance for the next attempt")
     answer_cmd.add_argument("--run-dir", type=Path)
+    answer_cmd.add_argument("--sender", default=None, help="the session that answers (default: cli)")
+    for cmd in (answer_cmd, amend_cmd):
+        cmd.add_argument("--confirmed-by", dest="confirmed_by", default=None, help="needs-input: who confirmed the act of the person")
+        cmd.add_argument("--founder-words", dest="founder_words", default=None,
+                         help="needs-input: the words of the founder. JBI does not store them. Never write a value")
+        cmd.add_argument("--card", default=None, help="needs-input: the id of the answered board card")
     answer_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     links = sub.add_parser("links", help="print fresh one-time sign-in links for a running dashboard")
     links.add_argument("run_dir", nargs="?", type=Path)
@@ -229,7 +245,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     resume = sub.add_parser("resume", help="reopen a stored run, or 'all' to resume all paused live JBI instances immediately")
     resume.add_argument("run_dir", nargs="?", default=None, help="stored run directory, or 'all' for every live JBI instance")
     resume.add_argument("--run-dir", dest="run_dir_opt", type=Path, help="target one specific live run when using 'resume all'")
-    resume.add_argument("--include-user", action="store_true", help="with 'resume all', also unpause tasks with paused_by=user")
+    resume.add_argument("--include-user", action="store_true", help="with 'resume all', also unpause tasks that a pause command stopped")
     resume.add_argument("--json", action="store_true", help="with 'resume all', emit machine-readable JSON")
     resume.add_argument("--port", type=int, default=0, help="the dashboard port (default: a free port)")
     resume.add_argument("--cascade", default=None,
@@ -498,21 +514,28 @@ def prepare_resume(store: Store, *, offline: bool = False) -> list[str]:
         str(req.get("task"))
         for req in (store.read("/requests") or {}).values()
         if isinstance(req, dict) and req.get("status") == "open" and req.get("task")
+        and req.get("kind") != "needs-input"          # a parked task stays paused; its own request stays open
     }
     for tid in plan.get("order") or list(tasks):
         task = tasks.get(tid)
         if not isinstance(task, dict):
             continue
         status = task.get("status")
+        if task.get("needs_input") and status in ("paused", "request") or (
+                status == "paused" and task.get("paused_by") == "needs-input"):
+            # A wait for input survives a restart. An older version of JBI gives such a task the status `request`.
+            if status != "paused":
+                changes.set("plan", "tasks", tid, "status", "paused")
+            continue
         if tid in open_request_tasks and status != "merged":
             if status != "request":
                 changes.set("plan", "tasks", tid, "status", "request")
             continue                          # an open operator request survives stand-down and restart
-        if status == "paused" and tid in keep and task.get("paused_by") != "user":
+        if status == "paused" and tid in keep and task.get("paused_by") in (None, "run_pause"):
             changes.set("plan", "tasks", tid, "paused_by", "user")
             continue
-        if status == "paused" and task.get("paused_by") == "user":
-            continue                          # a user pause survives a restart (F3)
+        if status == "paused" and sent_pause(task.get("paused_by")):
+            continue                          # an ordered pause survives a restart (F3)
         if status == "paused" and task.get("hold"):
             continue                          # a pending_deps hold waits for its outside task, also across a restart
         if status in ("running", "verifying", "queued", "merging", "paused"):
@@ -1896,11 +1919,17 @@ def client_command(args: argparse.Namespace) -> int:
             if data is None:
                 return _fail("not_found", f"No task {args.task_id!r} in the plan.")
             print(json.dumps(data, indent=2) if args.json else inspect_cli.format_task_detail(data))
-        elif args.command in ("pause", "unpause", "retry", "skip"):
-            cmd_map = {"pause": "task.pause", "unpause": "task.resume", "retry": "task.retry", "skip": "task.skip"}
+        elif args.command in ("pause", "unpause", "retry", "skip", "amend"):
+            cmd_map = {"pause": "task.pause", "unpause": "task.resume", "retry": "task.retry", "skip": "task.skip",
+                       "amend": "task.amend"}
             payload: dict = {"task": args.task_id}
             if args.command == "unpause" and getattr(args, "resume_after", None):
                 payload["resume_after"] = args.resume_after
+            if args.command == "amend":
+                payload.update(needs_env=[n.strip() for n in args.needs_env.split(",") if n.strip()], reason=args.reason,
+                               **{k: v for k in ("confirmed_by", "founder_words", "card") if (v := getattr(args, k, None))})
+            if args.command == "pause":
+                payload.update({k: v for k in ("sender", "reason") if (v := getattr(args, k, None))})
             res = client.send(cmd_map[args.command], payload)
             snap = client.state().get("state") or {}
             task_status = ((snap.get("plan") or {}).get("tasks") or {}).get(args.task_id, {}).get("status")
@@ -1909,7 +1938,9 @@ def client_command(args: argparse.Namespace) -> int:
             else:
                 print(f"{args.task_id}: {args.command} accepted -> status={task_status or '?'} (seq {res.get('seq')})")
         elif args.command == "answer":
-            res = client.send("request.answer", {"request": args.request_id, "answer": args.answer})
+            res = client.send("request.answer", {
+                "request": args.request_id, "answer": args.answer,
+                **{k: v for k in ("sender", "confirmed_by", "founder_words", "card") if (v := getattr(args, k, None))}})
             if args.json:
                 print(json.dumps({**res, "request": args.request_id, "answer": args.answer}, indent=2))
             else:
@@ -1986,7 +2017,7 @@ def client_command(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.command in (
-        "status", "summary", "watch", "blockers", "task", "pause", "unpause", "retry", "skip", "answer",
+        "status", "summary", "watch", "blockers", "task", "pause", "unpause", "retry", "skip", "amend", "answer",
         "links", "send", "fleet", "model", "provider",
     ):
         return client_command(args)

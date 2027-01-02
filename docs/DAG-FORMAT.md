@@ -10,7 +10,7 @@ The loader validates file syntax, schema fields, identifier syntax, owned paths,
 
 `jbi.dag_loader.load` and `just-build-it --dag <path>` accept two deterministic shapes:
 
-1. **Restricted YAML (`.yaml` / `.yml`)** — parsed and validated by `/home/madhavshroff/src/devloop-cli/wave-compiler`.
+1. **Restricted YAML (`.yaml` / `.yml`)** — parsed and validated by `~/src/devloop-cli/wave-compiler`.
 2. **Planning JSON (`dag.json`)** — `.planning/.../dag.json` objects containing a `nodes` or `tasks` list, with optional per-node `subtasks` or `batches` expansion.
 
 ---
@@ -162,7 +162,7 @@ tasks:
 {
   "schemaVersion": 1,
   "project": "tangram-v1",
-  "repo": "/home/madhavshroff/tangram-workspace",
+  "repo": "/path/to/repository",
   "mode": "existing",
   "features": [
     {

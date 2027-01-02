@@ -19,6 +19,8 @@ from html.parser import HTMLParser
 from pathlib import Path
 import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 
+from jbi import protocol
+
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "web"
 JS = WEB / "js"
@@ -202,6 +204,61 @@ class TestWebContract(unittest.TestCase):
         self.assertEqual(got["critical_path_eta_s"], expected["critical_path_eta_s"])
         self.assertEqual(got["remaining_eta_s"], expected["remaining_eta_s"])
         self.assertEqual([w["eta_s"] for w in got["waves"]], [w["eta_s"] for w in expected["waves"]])
+
+    @unittest.skipIf(shutil.which("node") is None, "node is not installed")
+    def test_a_needs_input_request_takes_a_confirmation(self) -> None:
+        """2026-12-31: the dashboard sent no confirmation fields, so JBI refused each answer of the founder."""
+        script = """
+            class El { constructor(tag) { Object.assign(this, { tag, kids: [], on: {}, dataset: {}, style: {}, attrs: {}, value: '', hidden: false,
+                classList: { add() {}, remove() {}, toggle() {} } }); }
+              append(...k) { this.kids.push(...k); } appendChild(k) { this.kids.push(k); return k; }
+              replaceChildren(...k) { this.kids = k; } get childElementCount() { return this.kids.length; }
+              setAttribute(k, v) { this.attrs[k] = v; } removeAttribute() {} addEventListener(n, f) { this.on[n] = f; } click() { return this.on.click(); }
+              get cls() { return this.className || this.attrs.class || ''; }
+              get all() { return this.kids.flatMap((k) => k instanceof El ? [k, ...k.all] : []); }
+              querySelector(q) { return this.all.find((e) => e.cls.split(' ').includes(q.slice(1))); } }
+            globalThis.Node = El; globalThis.Element = El; globalThis.HTMLElement = El; globalThis.SVGElement = class {};
+            globalThis.window = { matchMedia: () => ({ matches: false, addEventListener() {} }), addEventListener() {} };
+            globalThis.matchMedia = window.matchMedia; globalThis.localStorage = { getItem() {}, setItem() {} };
+            globalThis.document = { createElement: (t) => new El(t), createElementNS: (n, t) => new El(t), createTextNode: (t) => t,
+              addEventListener() {}, documentElement: new El('html'), body: new El('body'), querySelector() {} };
+            const { createRequest, updateRequest } = await import((await import('node:url')).pathToFileURL(process.argv[1]).href);
+            const sent = [], request = { id: 'r-1', kind: 'needs-input', status: 'open', title: 'T', body: 'B', details: 'LONG', options: ['skip'], task: 'a' };
+            const ctx = { store: { schema: JSON.parse(process.argv[2]) }, api: { send: async (...x) => { sent.push(x); } } };
+            const el = createRequest(ctx, request);
+            updateRequest(el, request, { plan: { tasks: {} } });
+            const shown = [el.querySelector('.request-confirm').hidden, el.querySelector('.request-free').hidden];
+            const [by, words, card] = el.querySelector('.request-confirm').all.filter((e) => e.tag === 'input');
+            const go = el.querySelector('.request-confirm-send');
+            await go.click(); by.value = 'Ann'; await go.click(); const early = sent.length;
+            words.value = 'I gave the consent'; await go.click(); words.value = ''; card.value = 'card-9'; await go.click();
+            const at = (e, c) => e.kids.findIndex((k) => k instanceof El && k.cls.split(' ').includes(c));
+            const hint = el.all.find((e) => e.attrs.id === words.attrs['aria-describedby']), details = el.querySelector('.request-details');
+            const skip = el.querySelector('.request-option');
+            const form = { hint: hint?.textContent, order: ['request-body', 'request-details', 'request-confirm', 'request-options'].map((c) => at(el, c)),
+              closed: !details.open && !('open' in details.attrs) && !details.hidden, details: details.querySelector('.muted').textContent, skip: [skip.cls, skip.textContent] };
+            const plain = { ...request, kind: 'defect', details: undefined, options: ['retry'] }, old = createRequest(ctx, plain);
+            updateRequest(old, plain, { plan: { tasks: {} } });
+            form.other = [at(old, 'request-options') < at(old, 'request-free'), old.querySelector('.request-details').hidden, old.querySelector('.request-option').cls];
+            updateRequest(el, { ...request, kind: 'defect' }, { plan: { tasks: {} } });
+            console.log(JSON.stringify({ form, shown, early, sent, other: [el.querySelector('.request-confirm').hidden, el.querySelector('.request-free').hidden] }));
+        """
+        done = subprocess.run(["node", "--input-type=module", "-e", script, str(JS / "board.js"), json.dumps(protocol.catalog())],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr[-1500:])
+        got = json.loads(done.stdout)
+        self.assertEqual((got["shown"], got["other"], got["early"]), ([False, True], [True, False], 0))
+        form = got["form"]
+        self.assertTrue(form["hint"].startswith("Write what you did"))                      # mutant R3_M4
+        self.assertEqual(form["order"], sorted(form["order"]))                              # skip comes last
+        self.assertNotIn(-1, form["order"])
+        self.assertEqual((form["closed"], form["details"]), (True, "LONG"))
+        self.assertIn("btn-ghost", form["skip"][0])
+        self.assertEqual(form["other"][:2], [True, True])                                   # the other requests stay as they are
+        self.assertNotIn("btn-ghost", form["other"][2])
+        base = {"request": "r-1", "answer": "done", "confirmed_by": "Ann"}
+        self.assertEqual(got["sent"], [["request.answer", {**base, "founder_words": "I gave the consent"}],
+                                       ["request.answer", {**base, "card": "card-9"}]])
 
     @unittest.skipIf(shutil.which("node") is None, "node is not installed")
     def test_patch_js_matches_jsonpatch(self) -> None:

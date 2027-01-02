@@ -24,6 +24,18 @@ TASK_STATUSES = ("blocked", "ready", "running", "verifying", "queued",
 TASK_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,39}$")
 COMMAND_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 ANY_PHASE = PHASES
+# The host writes these values of `paused_by`. A pause command writes "user", which does not mean the founder: an older
+# version of JBI keeps only that value across a restart. `pause_record` names the sender.
+HOST_PAUSES = ("run_pause", "needs-input", "hold")
+SENDER = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,39}\Z")
+CONFIRMER = re.compile(r"^[A-Za-z][A-Za-z .-]{0,39}\d{0,3}\Z")
+CARD_ID = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*-\d+\Z")
+ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]{1,119}\Z")
+
+
+def sent_pause(paused_by: object) -> bool:
+    """True for a pause that a command ordered. Such a pause survives a restart."""
+    return bool(paused_by) and paused_by not in HOST_PAUSES
 
 
 class ProtocolError(Exception):
@@ -82,6 +94,11 @@ def _enum(choices: tuple[str, ...], required: bool = True) -> Field:
 _TEXT = Field("string", max_length=20000)
 _TASK = Field("task")
 
+# Who confirmed the act of a person. `founder_words` is secret: a person can paste a value in it, so JBI stores no words.
+_CONFIRMATION = {"confirmed_by": Field("string", required=False, max_length=40),
+                 "founder_words": Field("string", required=False, max_length=2000, secret=True),
+                 "card": Field("string", required=False, max_length=64)}
+
 COMMANDS: dict[str, Command] = {c.type: c for c in (
     Command("plan.load", ("intake", "stack", "bootstrap", "configure"),
             "Load a typed task DAG and move the run to execute.",
@@ -135,12 +152,13 @@ COMMANDS: dict[str, Command] = {c.type: c for c in (
              "services": Field("list", required=False),
              "service_overrides": Field("object", required=False)}),
     Command("task.amend", ("configure", "execute"),
-            "Amend a task's goal, done criteria, invariants or acceptance command by a recorded owner ruling.",
+            "Amend a task's goal, done criteria, invariants, acceptance command or needs_env names by a recorded owner ruling.",
             {"task": _TASK, "reason": Field("string", max_length=2000),
              "goal": Field("string", required=False, max_length=8000),
              "done_criteria": Field("list", required=False),
              "invariants": Field("list", required=False),
              "spec_details": Field("list", required=False),
+             "needs_env": Field("list", required=False), **_CONFIRMATION,
              "acceptance": Field("string", required=False, max_length=4000)}),
     Command("task.add", ("configure", "execute"),
             "Add one task to the live plan by a recorded owner ruling; named blocked tasks then wait for it.",
@@ -148,7 +166,8 @@ COMMANDS: dict[str, Command] = {c.type: c for c in (
              "dependents": Field("list", required=False)}),
     Command("task.retry", ("execute",), "Retry a failed or paused task.", {"task": _TASK}),
     Command("task.pause", ("execute",), "Pause a task after its current stage, or end its live session with `stop`.",
-            {"task": _TASK, "stop": Field("bool", required=False)}),
+            {"task": _TASK, "stop": Field("bool", required=False), "sender": Field("string", required=False, max_length=40),
+             "reason": Field("string", required=False, max_length=2000)}),
     Command("task.resume", ("execute",), "Resume a paused task.",
             {"task": _TASK, "resume_after": Field("string", required=False, max_length=64)}),
     Command("task.skip", ("execute",), "Skip a task and block its dependents.", {"task": _TASK}),
@@ -168,7 +187,9 @@ COMMANDS: dict[str, Command] = {c.type: c for c in (
              "merge_sha": Field("string", required=False, max_length=64),
              "data": Field("object", required=False)}),
     Command("request.answer", ANY_PHASE, "Answer an open request.",
-            {"request": Field("string", max_length=64), "answer": Field("string", max_length=4000)}),
+            {"request": Field("string", max_length=64), "answer": Field("string", max_length=4000),
+             "sender": Field("string", required=False, max_length=40),
+             "revision": Field("string", required=False, max_length=64), **_CONFIRMATION}),
     Command("account.set", ANY_PHASE, "Enable or disable a provider, optionally with an API key.",
             {"provider": Field("string", max_length=40), "enabled": Field("bool"),
              "api_key": Field("string", required=False, max_length=400, secret=True)}),

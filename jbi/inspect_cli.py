@@ -30,6 +30,21 @@ def _bar(done: int, total: int, width: int = 20) -> str:
     return f"[{'#' * filled}{'-' * (width - filled)}] {done}/{total} ({pct}%)"
 
 
+def pause_text(task: dict) -> str:
+    """Who paused a task and why. The old value "user" names no person, so it never reads as the founder."""
+    record = task.get("pause_record") or {}
+    by = task.get("paused_by")
+    if task.get("needs_input") or by == "needs-input":
+        return str(task.get("hold") or "needs input from a person")
+    if not by:
+        return str(task.get("hold") or "")
+    if by in ("run_pause", "hold"):
+        return str(task.get("hold") or {"run_pause": "the whole run was paused"}.get(by, ""))
+    sender = record.get("sender") or (by if by != "user" else None)
+    who = f"sent by {sender}" if sender else "sender unknown (`user` does not mean the founder)"
+    return who + (f" at {record['at']}" if record.get("at") else "") + f": {record.get('reason') or 'no reason given'}"
+
+
 def _open_requests_for_tasks(state: dict, tasks: dict[str, dict]) -> list[dict]:
     """Strictly open requests on non-merged tasks, sorted by id."""
     requests = _as_map(state.get("requests"))
@@ -327,6 +342,7 @@ def build_blockers(envelope: dict, fleet: dict | None = None) -> dict:
             "title": r.get("title") or "",
             "options": r.get("options") or [],
             "body": str(r.get("body") or "")[:500],
+            **({"details": str(r["details"])} if r.get("details") else {}),
         }
         for r in _open_requests_for_tasks(state, tasks)
     ]
@@ -344,6 +360,7 @@ def build_blockers(envelope: dict, fleet: dict | None = None) -> dict:
             paused_tasks.append({
                 "id": tid,
                 "paused_by": t.get("paused_by"),
+                "reason": pause_text(t),
                 "stage": t.get("stage"),
                 "attempts": int(t.get("attempts") or 0),
                 "hold": t.get("hold"),
@@ -442,6 +459,8 @@ def format_blockers(data: dict) -> str:
         for t in data["paused_tasks"]:
             extra = f" paused_by={t['paused_by']}" if t.get("paused_by") else ""
             lines.append(f"    - {t['id']}: stage={t.get('stage') or '-'} attempts={t['attempts']}{extra}")
+            if t.get("reason"):
+                lines.append(f"      reason: {t['reason'][:400]}")
             if t.get("last_finding"):
                 lines.append(f"      {t['last_finding'][:160]}")
     if data["waiting_model_tasks"]:
@@ -498,6 +517,7 @@ def build_task_detail(envelope: dict, task_id: str, *, run_dir: Path | None = No
         "resume_after": task.get("resume_after"),
         "attempts": int(task.get("attempts") or 0),
         "paused_by": task.get("paused_by"),
+        "pause_reason": pause_text(task) if task.get("status") == "paused" else "",
         "waiting_reason": task.get("waiting_reason"),
         "lease_wait": task.get("lease_wait"),
         "awaiting_review_commit": task.get("awaiting_review_commit"),
@@ -514,7 +534,8 @@ def build_task_detail(envelope: dict, task_id: str, *, run_dir: Path | None = No
         "findings": list(task.get("findings") or [])[-10:],
         "live_session": live,
         "open_requests": [
-            {"id": r["id"], "title": r.get("title") or "", "options": r.get("options") or [], "body": r.get("body") or ""}
+            {"id": r["id"], "title": r.get("title") or "", "options": r.get("options") or [], "body": r.get("body") or "",
+             **({"details": str(r["details"])} if r.get("details") else {})}
             for r in open_reqs
         ],
         "latest_log": log_path,
@@ -529,7 +550,7 @@ def format_task_detail(data: dict) -> str:
         f"  Status: {data['status']}  Wave: {data.get('wave')}  Stage: {data.get('stage') or '-'}  Attempts: {data['attempts']}",
     ]
     if data.get("paused_by"):
-        lines.append(f"  Paused by: {data['paused_by']}")
+        lines.append(f"  Paused by: {data['paused_by']}" + (f" ({data['pause_reason']})" if data.get("pause_reason") else ""))
     if data.get("waiting_reason"):
         lines.append(f"  Waiting: {data['waiting_reason']}")
     if data.get("lease_wait"):
