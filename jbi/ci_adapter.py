@@ -109,6 +109,8 @@ def job_is_active(text: str) -> bool:
 class CIAdapter:
     """Pushes task branches, creates draft PRs with `gh`, and calls the CI service directly."""
 
+    settle_s = 5.0          # between two reads that must agree
+
     def __init__(self, runner: Runner = default_runner, executable: str = DEFAULT_EXECUTABLE,
                  env: dict[str, str] | None = None):
         self.runner = runner
@@ -370,6 +372,8 @@ class CIAdapter:
                 if state == "CLOSED":           # nobody tests it, so the wait had no end
                     raise CIAdapterError(f"PR #{result.pr_number} was closed without a merge, and CI does not hold it. "
                                          "The next handover opens a new pull request.") from error
+                if state == "OPEN" and self.withdrawn(repo, result.pr_number):
+                    raise CIAdapterError(f"CI has no job and no queue entry for PR #{result.pr_number}") from error
                 return state != "MERGED"
             raise
         return job_is_active(str(reply.get("text") or ""))
@@ -382,6 +386,63 @@ class CIAdapter:
         text = str(self._service(repo, "status", [str(number)]).get("text") or "")
         found = re.search(rf"#{number} (in L\d|queued|held)", text)
         return None if not found else "queue" if found.group(1) in ("queued", "held") else "lane"
+
+    def withdrawn(self, repo: Path, number: int) -> bool:
+        """True when a command took an open pull request out of CI.
+
+        CI keeps a pull request in its ready set after a void, a lost run and a red one. Only a merge, a close or
+        `unready` takes it out. CI can move an entry between two reads, so both answers must say the same.
+        An unreadable service is no withdrawal."""
+        try:
+            for wait in (0.0, self.settle_s):
+                time.sleep(wait)
+                text = str(self._service(repo, "status", [str(number)]).get("text") or "")
+                # An old refusal of a pull request stays in the answer after the pull request left.
+                held = [line for line in text.splitlines() if not line.startswith(("refusal ", "  ", "No lane and no queue entry"))]
+                if held or not text:
+                    return False
+            try:                        # an order that CI did not read yet shows only here
+                if job_is_active(str(self._service(repo, "job", [f"pr-{number}"]).get("text") or "")):
+                    return False
+            except CIAdapterError as error:
+                if "no-such-job" not in str(error):
+                    return False
+            return str(self._github_pr(repo, number, ("state",)).get("state") or "").upper() == "OPEN"
+        except (CIAdapterError, OSError, ValueError):
+            return False
+
+    def red_run(self, number: int, head: str, since: str) -> str | None:
+        """The red result of CI for this exact head since the time `since`, also after a later void hid it, else None.
+
+        `ci job pr-N` shows only the last run. Each run leaves `result.json`, and a later green of the same
+        group ends its red."""
+        first, seen = re.sub(r"\D", "", since)[:14], set()
+        try:
+            folders = sorted(host_paths.ci_evidence_root().glob("ci-conductor-*"), key=lambda p: p.name, reverse=True)
+        except OSError:
+            return None
+        for folder in folders:
+            stamp = re.match(r"ci-conductor-(\d{8})-(\d{6})", folder.name)
+            if stamp is None:
+                continue
+            if "".join(stamp.groups()) < first:
+                break
+            try:
+                result = json.loads((folder / "result.json").read_text())
+                prs, verdict, group = result["prs"], result["verdict"], result.get("split_group")
+                mine = any(p["number"] == number and p["head_sha"] == head for p in prs)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            if not mine or verdict not in ("red", "green") or group in seen:
+                continue
+            seen.add(group)
+            if verdict == "red":
+                job = folder.name.removeprefix("ci-conductor-")
+                return "\n".join([f"CI red (job {job}, PR #{number}, head {head[:12]})",
+                                  f"The run tested {len(prs)} pull requests together.",
+                                  "failed_gates: " + ", ".join(map(str, result.get("failed_gates") or [])),
+                                  *extract_evidence_failures(str(folder), job_id=job, max_lines=25)])
+        return None
 
     def withdraw(self, repo: Path, number: int) -> None:
         """Take a pull request out of the queue, because its head is about to change."""

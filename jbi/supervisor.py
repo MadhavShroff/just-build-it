@@ -4962,6 +4962,11 @@ class Supervisor:
         try:
             self.ci_adapter.withdraw(self.repo, int(number))
             self.store.log("ci", f"{tid}: PR #{number} left the queue; an agent changes its code", task=tid)
+            # No person ordered this. When the agent changes nothing, the same head goes to CI again.
+            self._task_update(tid, ci_resubmit=self.store.read(f"/plan/tasks/{tid}/commit"))
+            for row in self.tracking.pending_ci(tid):
+                self._record_ci_failure(ci_mod.HandoverResult(tid, f"jbi/{tid}", row["pr_number"], row["head_sha"],
+                                                              row["service_reply"], row["base_commit"]), "JBI took it out of the queue")
         except (ci_mod.CIAdapterError, OSError, ValueError) as error:
             self.store.log("ci", f"{tid}: the queue kept PR #{number}: {error}"[:300], task=tid)
 
@@ -5588,6 +5593,10 @@ class Supervisor:
             if (values.get("status") not in (None, "paused", "merged") and "needs_input" not in values
                     and task.get("status") == "paused" and self._waits_for_input(task)):
                 # A late result of a task thread. Only `_change_park` takes a task out of a park.
+                values["status"] = "paused"
+            elif (values.get("status") not in (None, "paused", "merged", "skipped", "failed") and "paused_by" not in values
+                    and task.get("status") == "paused" and sent_pause(task.get("paused_by")) and not self._open_input(task)):
+                # Only an order ends an ordered pause (2027-01-02: I04-FX1). An open input parks the task itself.
                 values["status"] = "paused"
             changes = Changes()
             for key, value in values.items():
@@ -10687,21 +10696,66 @@ class Supervisor:
             )
 
     def _hand_over(self, tid: str, task: dict, base: str) -> ci_mod.HandoverResult | None:
-        """The only way to CI. None means that the task has an open input, so no pull request goes out.
+        """The only way to CI. None means that the task is stopped or has an open input, so no pull request goes out.
 
         The push takes a minute, and no command waits for it. The key of `tid` in `_handovers`, still with no value, marks
         its start, in one step with the check: an input that comes later is an input after the handover. The key keeps the
         lease. A crash loses it, and no code reads it in place of the input. The caller holds `_handover_lock`."""
         with self._lock:
-            if self._open_input(self.store.read(f"/plan/tasks/{tid}") or {}):
+            if self._halted(tid) or self._open_input(self.store.read(f"/plan/tasks/{tid}") or {}):
                 return None
             self._handovers[tid] = None
         try:
             self._handovers[tid] = self.ci_adapter.handover(self.repo, task, base=base, tracking=self.tracking)
+            if task.get("ci_resubmit"):
+                self._task_update(tid, ci_resubmit=None)        # one order sends one time
         finally:
             if self._handovers.get(tid) is None:
                 self._handovers.pop(tid, None)
         return self._handovers[tid]
+
+    def _stop_merge(self, tid: str) -> bool:
+        """End the merge step of a stopped task: no attempt, no fault. The files go free when CI holds nothing of it."""
+        self._handovers.pop(tid, None)
+        self._merge_notes.pop(tid, None)
+        self._refuse_start(tid)
+        with self._lock:
+            doc = self.store.read(f"/plan/tasks/{tid}") or {}
+            if doc.get("paused_from") == "merging" and not self.tracking.pending_ci(tid):
+                self._task_update(tid, paused_from=None)
+        return False
+
+    def _withdrawn(self, tid: str, number: int | None) -> bool:
+        check = getattr(self.ci_adapter, "withdrawn", None)
+        return bool(number) and check is not None and check(self.repo, int(number)) is True
+
+    def _must_stay_out(self, tid: str, head: str | None) -> bool:
+        """True when a command took this exact head out of CI, and no order since then sends it again."""
+        doc = self.store.read(f"/plan/tasks/{tid}") or {}
+        if not head or doc.get("ci_resubmit") == head:
+            return False
+        if (doc.get("ci_withdrawn") or {}).get("head") == head:
+            return True
+        row = next((r for r in reversed(self.tracking.fleet()["ci_submissions"])
+                    if r["task_id"] == tid and r["head_sha"] == head), None)
+        return row is not None and row["state"] == "failed" and self._withdrawn(tid, row["pr_number"])
+
+    def _wait_withdrawn(self, tid: str, number: int, head: str, handover: ci_mod.HandoverResult | None = None) -> bool:
+        """Let the task wait for an order, because a command took its pull request out of CI. It always returns False.
+
+        2027-01-02: main took I04-FX1 and W05-FX5 out of CI, and the automatic retry put the same red head back."""
+        why = f"PR #{number} left the CI queue by a command"
+        if handover is not None:
+            self._record_ci_failure(handover, why)
+        with self._lock:
+            self._task_update(tid, ci_withdrawn={"pr_number": number, "head": head, "at": now()})
+            if not self._halted(tid):
+                self._post_request(tid, f"r-{tid}-withdrawn", f"{tid}: {why}", f"Commit {head}. JBI does not send this commit to CI "
+                                   "again by itself. `resume` sends the same commit. `retry` starts at the implementer. "
+                                   "A notice of CI for this commit ends the wait too.", kind="environment", reason=why,
+                                   options=["resume", "retry", "skip", "pause"])
+        self.store.log("ci", f"{tid}: {why}; the task waits for resume, retry or a notice of CI", task=tid)
+        return self._stop_merge(tid)
 
     def _merge(self, tid: str, level: str, worktree: Path) -> bool:
         dry_run = bool(self.store.read("/config/dry_run"))
@@ -10763,6 +10817,11 @@ class Supervisor:
                                                                  row["service_reply"], row["base_commit"])
                         if handover is not None:
                             self._handovers[tid] = handover
+                if handover is None:
+                    if self._halted(tid):
+                        return self._stop_merge(tid)
+                    if self._must_stay_out(tid, expected_head):
+                        return self._wait_withdrawn(tid, int(task.get("pr_number") or 0), expected_head)
                 if not self._take_turn(tid, worktree, merge_base, wait=handover is None):
                     return False
                 if handover is None:
@@ -10854,6 +10913,10 @@ class Supervisor:
                         if not self._finish_verified_merge(job, handover, evidence["squash_sha"]):
                             break
                     time.sleep(self.ci_poll_interval)
+                noted = "\n".join(self._merge_notes.get(tid) or [])
+                if (not self._merge_ok.get(tid) and self._halted(tid)
+                        and (_is_git_merge_conflict_error(noted) or _infra_fault("merge", noted))):
+                    return self._stop_merge(tid)
                 if (
                     not self._merge_ok.get(tid)
                     and self._stopping not in ("quit", "kill", "standdown")
@@ -10897,6 +10960,15 @@ class Supervisor:
                 if self.store.read(f"/plan/tasks/{tid}/status") == "merged":
                     return True
                 err_text = str(error)
+                stopping = self._stopping in ("quit", "kill", "standdown")
+                red = re.search(r"^\s*FAIL\s+\S|^verdict\s+RED\b", err_text, re.M)
+                if handover is not None and not stopping and not red and self._withdrawn(tid, handover.pr_number):
+                    if (self.store.read(f"/plan/tasks/{tid}") or {}).get("ci_resubmit") != handover.head_sha:
+                        return self._wait_withdrawn(tid, handover.pr_number, handover.head_sha, handover)
+                if not stopping and self._halted(tid) and (_is_git_merge_conflict_error(err_text) or _infra_fault("merge", err_text)):
+                    if handover is not None and _CI_RESULT_RE.search(err_text):     # else CI can still hold the head
+                        self._record_ci_failure(handover, err_text)
+                    return self._stop_merge(tid)
                 if (
                     _is_git_merge_conflict_error(err_text)
                     and self._stopping not in ("quit", "kill", "standdown")
@@ -11074,6 +11146,24 @@ class Supervisor:
         if job.task in self._merge_done:
             self._merge_done[job.task].set()
 
+    def _notice_ends_wait(self, tid: str, doc: Mapping, notice: dict) -> bool:
+        """A notice of CI for a withdrawn head ends the wait of the task, but never an ordered pause.
+
+        A red one goes to the implementer. Each other one goes to the merge step, which reads GitHub first."""
+        head = (doc.get("ci_withdrawn") or {}).get("head")
+        if not head or head != doc.get("commit") or doc.get("status") not in ("request", "paused") or notice.get("head_sha") not in (None, head):
+            return False
+        values: dict[str, Any] = {"ci_withdrawn": None, "ci_resubmit": head}
+        if str(notice.get("verdict") or "red") == "red":
+            notes = ci_mod.format_failure_findings(notice)
+            values = {"findings": [*notes, *(f for f in doc.get("findings") or [] if f not in notes)][:100],
+                      "resume_after": None, "stage": None}
+            self._task_cache.evict_commit(tid, head)
+        self._task_update(tid, **values, **({"status": "ready"} if doc.get("status") == "request" else {}))
+        self.store.log("ci", f"{tid}: a notice of CI ({notice.get('verdict')}) ended the wait of the withdrawn pull request", task=tid)
+        self.wake()
+        return True
+
     def ci_notice(self, tid: str, notice: dict) -> None:
         self._merge_done.setdefault(tid, threading.Event())
         self._merge_ok.pop(tid, None)
@@ -11101,6 +11191,8 @@ class Supervisor:
                     self._progress()
                 self._merge_ok[tid] = True
                 self._merge_done[tid].set()
+                return
+            if self._notice_ends_wait(tid, cur_doc, notice):
                 return
             job = MergeJob(tid, f"jbi/{tid}", self.store.read("/config/rigor") or "high",
                            self.run_dir / "worktrees" / tid)
@@ -11514,11 +11606,40 @@ class Supervisor:
             if doc.get("status") == "awaiting_review":
                 self._refresh_review_lanes_for_task(doc)
             values = lambda doc: self._retry_values(task, doc)
+        red, doc = None, self.store.read(f"/plan/tasks/{task}") or {}
+        if action in ("resume", "retry") and only is None and doc.get("pr_number"):    # `only`: the run resumes, no order for this task
+            red = self._red_of_withdrawn(task, doc) if action == "retry" else None
+            base, order = values, self._order_for_ci(task, doc, red)
+            values = lambda doc: {**base(doc), **order}
         slow = self._change_park(task, action, values=values, only=only)
+        if red and slow is not None:            # a cached implement gives the same commit back
+            self._task_cache.evict_commit(task, (doc.get("ci_withdrawn") or {}).get("head") or doc.get("commit"))
         if slow is not None:
             slow()
         self.wake()
         return None if only is None else slow is not None
+
+    def _red_of_withdrawn(self, tid: str, doc: dict) -> str | None:
+        """The red result of the exact head that a command took out of CI, or None.
+
+        The retry can come before the merge step saw the withdrawal, so CI answers when no mark is there."""
+        mark = doc.get("ci_withdrawn") or {}
+        head = mark.get("head") or doc.get("commit")
+        rows = [r for r in self.tracking.fleet()["ci_submissions"] if r["task_id"] == tid and r["head_sha"] == head]
+        if not rows or not mark and self._ci_place(rows[0]["pr_number"]) is not None:
+            return None
+        return self.ci_adapter.red_run(rows[0]["pr_number"], head, rows[0]["created_at"])
+
+    def _order_for_ci(self, tid: str, doc: dict, red: str | None) -> dict:
+        """What a resume or a retry of a person says about the head that CI does not hold now."""
+        mark, head = doc.get("ci_withdrawn") or {}, doc.get("commit")
+        if red:                                 # with the mark, only new code goes to CI
+            notes = red.splitlines()
+            return {"ci_withdrawn": mark or {"pr_number": doc.get("pr_number"), "head": head, "at": now()},
+                    "findings": [*notes, *(f for f in doc.get("findings") or [] if f not in notes)][:100]}
+        if not mark and any(r["head_sha"] == head for r in self.tracking.pending_ci(tid)):
+            return {}                           # a later withdrawal must still count
+        return {"ci_withdrawn": None, "ci_resubmit": mark.get("head") or head}
 
     def _retry_values(self, tid: str, task: dict) -> dict:
         """What a retry sets back. Attempts and attempt_history stay for escalation."""

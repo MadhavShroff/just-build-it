@@ -16,9 +16,14 @@ from pathlib import Path
 HOST_HELPER_DIR = ".tangram-dev"
 
 
+def ci_evidence_root() -> Path:
+    """Return the folder where ci-conductor keeps one folder for each run."""
+    return Path.home() / HOST_HELPER_DIR / "evidence"
+
+
 def ci_evidence_run_log(folder: str) -> Path:
     """Return the contracted ci-conductor run.log path for `folder`."""
-    return Path.home() / HOST_HELPER_DIR / "evidence" / folder / "run.log"
+    return ci_evidence_root() / folder / "run.log"
 
 
 def provenance_ledger() -> Path:
