@@ -51,8 +51,8 @@ class Runtime(Protocol):
     def wake(self) -> None:
         """State that affects scheduling changed (config, override, answer). Rescan now."""
 
-    def control(self, task: str, action: str) -> None:
-        """Apply `retry`, `pause` or `resume` to one task."""
+    def control(self, task: str, action: str, *, stop: bool = False) -> None:
+        """Apply `retry`, `pause` or `resume` to one task. A pause with `stop` also ends its live session."""
 
     def ci_notice(self, task: str, notice: dict) -> None:
         """Deliver a structured CI verdict or failure notice to a waiting task."""

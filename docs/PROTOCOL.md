@@ -144,7 +144,7 @@ POST /api/v1/commands
 | `task.amend` | configure, execute | `task`: id, `reason`: string, optional `goal`, optional `done_criteria` (list), optional `invariants` (list), optional `spec_details` (list), optional `acceptance` |
 | `task.add` | configure, execute | `spec`: object (one DAG task), `reason`: string, optional `dependents`: list of blocked task ids |
 | `task.retry` | execute | `task`: id |
-| `task.pause` | execute | `task`: id |
+| `task.pause` | execute | `task`: id, optional `stop`: bool. With `stop`, the live session ends now, its work is kept, and the lease is released. A merge or a CI handover goes on. |
 | `task.resume` | execute | `task`: id |
 | `task.skip` | execute | `task`: id |
 | `ci.notice` | execute | all optional: `task`: id, `schema`: string, `job_id`: string, `pr_number`: int, `head_sha`: string, `develop_sha`: string, `verdict`: `red` \| `void` \| `merge-blocked` \| `green` \| `merged`, `failed_gates`: list of strings, `evidence_url`: string, `first_failure_excerpt`: string, `owner_slot`: string, `retry_allowed`: bool, `merge_sha`: string, `data`: object |

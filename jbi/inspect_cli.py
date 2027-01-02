@@ -147,6 +147,8 @@ def build_summary(envelope: dict) -> dict:
                 item["waiting_reason"] = t["waiting_reason"]
             if t.get("not_started"):
                 item["not_started"] = t["not_started"]
+            if t.get("lease_wait"):
+                item["lease_wait"] = t["lease_wait"]
             if t.get("awaiting_review_commit"):
                 item["awaiting_review_commit"] = t["awaiting_review_commit"]
             if t.get("awaiting_review_since"):
@@ -174,6 +176,11 @@ def build_summary(envelope: dict) -> dict:
         "open_requests": len(open_reqs),
         "cascade": _cascade_snapshot(state, info),
     }
+
+
+def lease_wait_text(holders: dict[str, str]) -> str:
+    """Name each file that a live task waits for, and the task that holds it."""
+    return "waits for " + ", ".join(f"{path} ({holder} holds it)" for path, holder in holders.items())
 
 
 def format_summary(data: dict) -> str:
@@ -219,6 +226,8 @@ def format_summary(data: dict) -> str:
                 s += f" [{item['waiting_reason']}]"
             elif item.get("not_started") and st != "awaiting_review":
                 s += f" [not started: {item['not_started']['reason']}]"
+            if item.get("lease_wait"):
+                s += f" [{lease_wait_text(item['lease_wait'])}]"
             parts.append(s)
         lines.append(f"{labels.get(st, st)} ({len(items)}): {', '.join(parts)}")
 
@@ -490,6 +499,7 @@ def build_task_detail(envelope: dict, task_id: str, *, run_dir: Path | None = No
         "attempts": int(task.get("attempts") or 0),
         "paused_by": task.get("paused_by"),
         "waiting_reason": task.get("waiting_reason"),
+        "lease_wait": task.get("lease_wait"),
         "awaiting_review_commit": task.get("awaiting_review_commit"),
         "awaiting_review_since": task.get("awaiting_review_since"),
         "branch": task.get("branch"),
@@ -522,6 +532,8 @@ def format_task_detail(data: dict) -> str:
         lines.append(f"  Paused by: {data['paused_by']}")
     if data.get("waiting_reason"):
         lines.append(f"  Waiting: {data['waiting_reason']}")
+    if data.get("lease_wait"):
+        lines.append(f"  Lease: {lease_wait_text(data['lease_wait'])}")
     if data.get("awaiting_review_commit") or data.get("awaiting_review_since"):
         lines.append(
             f"  Awaiting review: commit={str(data.get('awaiting_review_commit') or '-')[:12]}"

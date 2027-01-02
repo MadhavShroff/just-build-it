@@ -703,7 +703,7 @@ class Engine:
             self.store.commit("task.status",
                               Changes().set("plan", "tasks", payload["task"], "resume_after", payload["resume_after"]),
                               {"task": payload["task"]})
-        self._require_runtime().control(payload["task"], action)
+        self._require_runtime().control(payload["task"], action, **({"stop": True} if payload.get("stop") else {}))
 
     def _ci_notice(self, ctype: str, payload: dict) -> None:
         notice = {**(payload.get("data") or {}), **{k: v for k, v in payload.items() if k != "data"}}

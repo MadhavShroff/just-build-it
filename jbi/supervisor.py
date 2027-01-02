@@ -2336,6 +2336,8 @@ class Supervisor:
         saved_op_pause = store.read("/run/operator_pause")
         self._operator_paused: bool = bool(isinstance(saved_op_pause, dict) and saved_op_pause.get("paused"))
         self._paused_interrupting: set[str] = set()
+        self._pause_stops: set[str] = set()     # tasks whose live session `task.pause` with `stop` ends now
+        self._in_merge: set[str] = set()        # tasks from the start of their merge stage to the record of its result
         self._turns: dict[str, Any] = {}             # task -> the open lock file of its landing turn
         wt.OWED[(self.run_dir / "worktrees").resolve()] = store
         self._stage_position: dict[str, tuple[str, str | None]] = {}   # the last stage that each task passed
@@ -2997,17 +2999,23 @@ class Supervisor:
         self._add_diagnosed_features(tid, [m.group(1) for line in lines
                                            if (m := re.match(r"FEATURES\s*\[([^\]]+)\]", line))])
         granted, held = self._widen_unleased_or_collect_conflicts(tid, files)
-        if held and self._wait_for_sibling_leases(tid, held):
-            granted, held = [*granted, *(p for p, _ in held)], []
-        if held:
-            self._task_update(tid, resume_after=None)       # a pause or a stop ended the wait; "due" stays
-            return
+        waits = "".join(f"; waits for {path}, which {holder} holds" for path, holder in held)
         self.store.log("task", f"{tid}: diagnosis {state['count']}/{rigor.DIAGNOSIS_MAX} by {model}: "
-                       f"{len(guidance)} cause(s), {len(granted)} file(s) added; retry", task=tid)
-        self._task_update(tid, findings=[*(f"Diagnosis {g}" for g in guidance),
-                                         *_diagnosis_details(lines, guidance), *findings][:100])
-        self.control(tid, "retry")
-        self._task_update(tid, diagnosis=state)
+                       f"{len(guidance)} cause(s), {len(granted) + len(held)} file(s) added; retry{waits}", task=tid)
+        with self._lock:
+            # A wait here kept the files of the task for 86 minutes (2027-01-02). The task now owns the held
+            # files in the plan only. Its thread ends and frees its lease, and the scheduler starts it when they are free.
+            doc = self.store.read(f"/plan/tasks/{tid}") or {}
+            values: dict[str, Any] = {}
+            if held:
+                owns = tracking_mod.normalize_owns([*(doc.get("owns") or []), *(path for path, _ in held)])
+                values = {"owns": owns, "pruned_owns": [p for p in doc.get("pruned_owns") or [] if p not in owns]}
+            # A pause or a skip that came during the diagnosis stays. One write holds all: the process can end after each.
+            stopped = ({k: doc.get(k) for k in ("status", "paused_by", "paused_from", "hold")}
+                       if doc.get("status") in ("paused", "skipped") else {})
+            self._task_update(tid, **{**self._retry_fields(tid, doc), **values, **stopped, "diagnosis": state, "findings": [
+                *(f"Diagnosis {g}" for g in guidance), *_diagnosis_details(lines, guidance), *findings][:100]})
+        self.wake()
 
     def _grant_diagnosed_services(self, tid: str, wanted: list[str]) -> None:
         """Give the task each declared service that its diagnosis names. A service on the same port leaves.
@@ -4554,6 +4562,7 @@ class Supervisor:
                 continue
             if task.get("status") == "ready" and task.get("infra_retry_at"):
                 self._task_update(tid, infra_retry_at=None)     # a start tries at once; the fault count stays
+            self._note_lease_wait(tid, {})      # the thread that waited ended with the last process
             if task.get("status") in ("paused", "request", "ready"):
                 self._release_paused_lease(tid)   # a restart leaves no session behind a paused, request, or ready task
             elif task.get("status") == "awaiting_review" and (self.repo / ".git").exists():
@@ -4768,6 +4777,7 @@ class Supervisor:
         return bool(
             getattr(self, "_operator_paused", False)
             or (tid is not None and tid in getattr(self, "_paused_interrupting", ()))
+            or (tid is not None and tid in getattr(self, "_pause_stops", ()))
         )
 
     def _paused_before_agent(self, tid: str) -> bool:
@@ -4950,8 +4960,9 @@ class Supervisor:
                         continue
                 others = [h for h in active_holders if h != tid]
                 holder = waves.owns_conflict(plan, tid, others, additive=additive)
-                if holder:
-                    waits[tid] = f"{holder} holds a path that this task owns"
+                if holder:                      # a lease names the file; the rows of this pass save a read for each task
+                    leased = self._lease_conflicts_in(fleet_leases, tid, task_doc.get("owns") or [], additive)
+                    waits[tid] = f"{leased[0][1]} holds {leased[0][0]}" if leased else f"{holder} holds a path that this task owns"
                     continue
                 leased = self._initial_lease_conflicts(tid, task_doc.get("owns") or [])
                 if leased:
@@ -5222,6 +5233,7 @@ class Supervisor:
             return closed
 
     def _run_task(self, tid: str) -> None:
+        self.__dict__.setdefault("_pause_stops", set()).discard(tid)    # a stop that came too late for the last thread
         try:
             self._run_task_body(tid)
             if hasattr(self, "_infra_retries"):
@@ -5258,11 +5270,39 @@ class Supervisor:
             except Exception:
                 pass
         finally:
+            self.__dict__.setdefault("_in_merge", set()).discard(tid)
             self._drop_turn(tid)
             self._end_task_services(tid)        # a lease never outlives its task
+            if tid in self._pause_stops:
+                self._end_pause_stop(tid)
             self._release_paused_lease(tid, include_skipped=True)   # no lease once the session ends
             if not self._stopping:
                 self.wake()
+
+    def _end_pause_stop(self, tid: str) -> None:
+        """Keep the work of a session that `task.pause` with `stop` ended, so that its lease can go.
+
+        The branch gets the edits of owned files. A saved ref gets an open merge and each other edit."""
+        worktree = self.run_dir / "worktrees" / tid
+        try:
+            if (worktree / ".git").exists() and wt.current_branch_or_none(worktree) == f"jbi/{tid}":
+                wt.abort_merge(worktree, interrupted=True)
+                if wt.dirty_paths(worktree):
+                    task = self.store.read(f"/plan/tasks/{tid}") or {}
+                    sha = wt.commit_owned(worktree, f"{tid}: work in progress (operator pause)",
+                                          task.get("owns") or [], reads=task.get("reads") or [])
+                    if sha:
+                        self._task_update(tid, commit=sha)
+                        self.tracking.record_commit(tid, sha)
+                    wt.discard_changes(worktree)
+        except Exception as error:              # the edits stay in the worktree, and so does the lease
+            self.store.log("task", f"{tid}: uncommitted work preserved: {error}", task=tid)
+        with self._lock:
+            self._pause_stops.discard(tid)
+            # A resume can come before the thread ends, and a stage then wrote its own status.
+            working = ("running", "verifying") if tid in self._handovers else ("running", "verifying", "queued", "merging")
+            if self.store.read(f"/plan/tasks/{tid}/status") in working:
+                self._task_update(tid, status="ready")
 
     def _save_failed(self, tid: str, error: wt.SaveError) -> None:
         """Try later: `save_faults` makes the next run prove a save before a session starts (`_finish_reverts`).
@@ -5293,7 +5333,9 @@ class Supervisor:
 
     def _run_task_body(self, tid: str) -> None:
         self._stage_position.pop(tid, None)
-        self.__dict__.setdefault("_gate_paused", set()).discard(tid)
+        for name in ("_gate_paused", "_in_merge"):
+            self.__dict__.setdefault(name, set()).discard(tid)
+        stops = self.__dict__.setdefault("_pause_stops", set())
         task = self.store.read(f"/plan/tasks/{tid}")
         # A PINNED task waits for its model. FOUNDER ORDER 2026-11-17: a pin is a
         # hard rule, so a task that pins a model runs on that model or waits. It
@@ -5463,6 +5505,7 @@ class Supervisor:
                     task=tid,
                 )
         while not self._stopping or self._stopping == "finish":
+            self._in_merge.discard(tid)
             task = self.store.read(f"/plan/tasks/{tid}")
             if self._halted(tid):     # stop after the current stage; keep progress
                 self._task_update(tid, resume_after=stage_name)
@@ -5500,7 +5543,8 @@ class Supervisor:
                 )
                 # A pause can come during the sync. Without this check the next stage started an agent for
                 # the paused task, and that agent held the paths of a waiting task (2026-12-25: S03-B1b).
-                if self._halted(tid):
+                # A stop of the session can end the sync too, also when a resume came after it: a new thread starts here.
+                if self._halted(tid) or tid in stops:
                     self._task_update(tid, resume_after=stage_name)
                     return
                 broken = "" if synced else _host_fault_of(sync_findings)
@@ -6802,8 +6846,14 @@ class Supervisor:
         tid = task["id"]
         self.__dict__.setdefault("_last_gate_results", {}).pop(tid, None)
         self.__dict__.setdefault("_gate_paused", set()).discard(tid)
+        stops = self.__dict__.setdefault("_pause_stops", set())
         with self._lock:            # a command cannot change the status between this check and the write
             if self._halted(tid) and not (stage.role == "merge" and self.store.read(f"/plan/tasks/{tid}/status") == "merged"):
+                return False, self._refuse_start(tid), None
+            if stage.role == "merge":       # a resume came after the stop, and a stop never touches a merge
+                stops.discard(tid)
+                self.__dict__.setdefault("_in_merge", set()).add(tid)
+            elif tid in stops:
                 return False, self._refuse_start(tid), None
             self._task_update(tid, "task.stage", stage=stage.name, error=None,
                               status=STAGE_STATUS.get(stage.role, "verifying"))
@@ -7722,6 +7772,8 @@ class Supervisor:
                     }), encoding="utf-8")
                 except OSError:
                     pass
+            elif discard and tid in self._pause_stops:
+                wt.discard_changes(worktree)    # the edits of a reviewer are not the work of the task
             return False, f"interrupted by {pause_label}", choice.model
         reason = session.status.get("reason")
         result = briefs.parse_receipt(receipt)
@@ -8109,11 +8161,12 @@ class Supervisor:
 
     def _initial_lease_conflicts(self, tid: str, owns: Iterable[str]) -> list[tuple[str, str]]:
         """Return `[(path, holder_tid), ...]` for any live unreleased sibling lease overlapping `owns`."""
-        live_leases = [
-            row for row in self.tracking.fleet()["leases"]
-            if row.get("released_at") is None and row.get("task_id") != tid
-        ]
-        additive = self._additive_paths()
+        return self._lease_conflicts_in(self.tracking.fleet()["leases"], tid, owns, self._additive_paths())
+
+    @staticmethod
+    def _lease_conflicts_in(leases: Iterable[dict], tid: str, owns: Iterable[str],
+                            additive: Iterable[str]) -> list[tuple[str, str]]:
+        live_leases = [row for row in leases if row.get("released_at") is None and row.get("task_id") != tid]
         conflicts: list[tuple[str, str]] = []
         for raw in owns:
             try:
@@ -8210,6 +8263,7 @@ class Supervisor:
                     last_conflict = conflicts[0]
                     with self._lock:
                         self._waiting_for_lease.add(tid)
+                    self._note_lease_wait(tid, dict(conflicts))
                     for item in conflicts:
                         if item not in logged:
                             logged.add(item)
@@ -8220,6 +8274,7 @@ class Supervisor:
         finally:
             with self._lock:
                 self._waiting_for_lease.discard(tid)
+            self._note_lease_wait(tid, {})
 
     def _record_agent_auto_widened(
         self,
@@ -8750,6 +8805,15 @@ class Supervisor:
         finally:
             with self._lock:
                 self._lease_waits.pop(tid, None)
+            self._note_lease_wait(tid, {})
+
+    def _note_lease_wait(self, tid: str, holders: dict[str, str]) -> None:
+        """Show in the record which file a live thread waits for, and which task holds it. Only a change is written."""
+        with self._lock:
+            task = self.store.read(f"/plan/tasks/{tid}")
+            if task is not None and (task.get("lease_wait") or {}) != holders:
+                self.store.commit("task.status", Changes().set("plan", "tasks", tid, "lease_wait", holders or None),
+                                  {"task": tid})
 
     def _sleep_until_leases_free(self, tid: str, conflicts: list[tuple[str, str]]) -> bool:
         """Sleep until sibling task leases holding `conflicts` release, then widen `tid`'s lease."""
@@ -8771,14 +8835,12 @@ class Supervisor:
             if self._end_lease_loop(tid, holders):
                 continue
             peer_leases = self._peer_monitor.snapshot(force=True).active_leases
-            still_held = [
-                path for path in wanted_paths
-                if any(
-                    tracking_mod.paths_conflict(path, held, additive)
-                    for lease in live_leases
-                    for held in (lease.get("owns") or [])
-                ) or peer_coordination.find_peer_lease_conflict([path], peer_leases, additive=additive) is not None
-            ]
+            still_held = dict(holders)
+            for path in wanted_paths:
+                hit = None if path in holders else peer_coordination.find_peer_lease_conflict(
+                    [path], peer_leases, additive=additive)
+                if hit is not None:
+                    still_held[path] = f"{hit[0].run_name}:{hit[0].task_id}"
             if not still_held:
                 _widened, remaining = self._widen_unleased_or_collect_conflicts(tid, wanted_paths)
                 if not remaining:
@@ -8786,6 +8848,8 @@ class Supervisor:
                 for path, other_tid in remaining:
                     self.store.log("lease", f"waiting on sibling lease from {other_tid} for {path}", task=tid)
                 wanted_paths = [path for path, _other in remaining]
+                still_held = dict(remaining)
+            self._note_lease_wait(tid, still_held)
             if not released:
                 # The wait can take hours, and no session of `tid` runs in it. The next stage starts the
                 # services again (2026-12-25: L02-FX5 held four services and 2.75 CPUs for an idle wait).
@@ -10881,13 +10945,26 @@ class Supervisor:
         self.wake()
         return resumed
 
-    def control(self, task: str, action: str) -> None:
+    def control(self, task: str, action: str, *, stop: bool = False) -> None:
         self.__dict__.setdefault("_gate_wait_logs", {}).pop(task, None)
         if action == "pause":
             # `paused_by` keeps a user pause across a restart (F3); `paused_from` keeps the
             # lease of a task that was merging (F2).
             with self._lock:            # a task thread tests the status and writes its own under this lock
-                prior = self.store.read(f"/plan/tasks/{task}/status")
+                doc = self.store.read(f"/plan/tasks/{task}") or {}
+                prior = doc.get("status")
+                if stop and prior == "paused":      # a pause with no stop came first
+                    prior = doc.get("paused_from") or prior
+                thread = self._running.get(task)
+                if stop and thread is not None and thread.is_alive():
+                    # A merge and a CI handover go on, and they keep the lease. The update below changes the fleet state.
+                    goes_on = (prior in ("merging", "queued") or task in self._handovers or task in self._in_merge
+                               or (self.tracking.get_task(task) or {}).get("state") == "merging"
+                               and bool(self.tracking.pending_ci(task)))
+                    if not goes_on:
+                        self._pause_stops.add(task)     # its thread keeps the work and frees the lease: `_end_pause_stop`
+                    self.store.log("task", f"{task}: paused; " + ("a merge or a CI handover is not stopped" if goes_on
+                                                                  else "its live session ends now"), task=task)
                 self._task_update(task, status="paused", paused_by="user", paused_from=prior, gate_wait=None)
             self._release_paused_lease(task)
             self._end_idle_task_services(task)
@@ -10946,38 +11023,40 @@ class Supervisor:
                     gate_wait=None,
                 )
             else:
-                # Retry: back to implement. Attempts and attempt_history stay for escalation;
-                # consecutive stage_stall_count, frontier escalation, conflict resolver, and retry anchors reset.
-                attempts_cache = getattr(self, "_conflict_resolver_attempts", None)
-                if isinstance(attempts_cache, dict):
-                    for key in [k for k in attempts_cache if k[0] == task]:
-                        attempts_cache.pop(key, None)
-                self._task_update(
-                    task,
-                    status="ready",
-                    stage=None,
-                    resume_after=None,
-                    awaiting_review_commit=None,
-                    awaiting_review_since=None,
-                    waiting_reason=None,
-                    stage_stall_count=0,
-                    retry_attempts_anchor=cur_attempts,
-                    retry_dispatches_anchor=cur_dispatches,
-                    review_rounds=0,
-                    infra_faults=0,
-                    infra_retry_at=None,
-                    waits_for=None,
-                    frontier_escalation_count=0,
-                    frontier_escalate=False,
-                    frontier_escalation_stage=None,
-                    conflict_resolver_attempts={},
-                    diagnosis=None,             # an answer of a person opens a new set of diagnoses
-                    paused_by=None,
-                    paused_from=None,
-                    hold=None,
-                    gate_wait=None,
-                )
+                self._task_update(task, **self._retry_fields(task, task_doc))
         self.wake()
+
+    def _retry_fields(self, tid: str, doc: dict) -> dict[str, Any]:
+        """The fields of a retry: back to implement. Attempts and attempt_history stay for escalation;
+        consecutive stage_stall_count, frontier escalation, conflict resolver, and retry anchors reset."""
+        attempts_cache = getattr(self, "_conflict_resolver_attempts", None)
+        if isinstance(attempts_cache, dict):
+            for key in [k for k in attempts_cache if k[0] == tid]:
+                attempts_cache.pop(key, None)
+        return dict(
+            status="ready",
+            stage=None,
+            resume_after=None,
+            awaiting_review_commit=None,
+            awaiting_review_since=None,
+            waiting_reason=None,
+            stage_stall_count=0,
+            retry_attempts_anchor=int(doc.get("attempts", 0) or 0),
+            retry_dispatches_anchor=self._raw_llm_dispatch_count(tid, doc),
+            review_rounds=0,
+            infra_faults=0,
+            infra_retry_at=None,
+            waits_for=None,
+            frontier_escalation_count=0,
+            frontier_escalate=False,
+            frontier_escalation_stage=None,
+            conflict_resolver_attempts={},
+            diagnosis=None,             # an answer of a person opens a new set of diagnoses
+            paused_by=None,
+            paused_from=None,
+            hold=None,
+            gate_wait=None,
+        )
 
     def _end_idle_task_services(self, tid: str) -> None:
         """Stop the services of a task that has no live session thread. A live thread stops
