@@ -540,6 +540,7 @@ def _clip_middle(text: str) -> str:
     return f"{text.splitlines()[0][:400]}\n... (middle truncated) ...\n{text[-3500:]}"
 
 
+LANE_KEYS_READ_S = 60.0         # between two questions to CI about the keys that stay for a lane
 # A result that CI itself gave. It counts also when it arrives during a stop.
 _CI_RESULT_RE = re.compile(r"^\s*FAIL\s+\S|^CI (?:red|void)\b|\bverdict\s+(?:RED|VOID)\b|\bmerge-blocked\b", re.M)
 
@@ -2375,6 +2376,8 @@ class Supervisor:
         self._all_merged = False
         self._scheduler: threading.Thread | None = None
         self._handovers: dict[str, ci_mod.HandoverResult | None] = {}      # None: the push runs
+        self._lane_keys: set[str] = set()       # keys of tasks with an earlier stage due, while a lane tests the old head
+        self._lane_keys_read = 0.0
         self._handover_lock = threading.Lock()
         self.ci_poll_interval = 1.0
         self._base_conflict: set[str] = set()       # tasks that go from the merge step back to acceptance
@@ -4962,6 +4965,22 @@ class Supervisor:
         except (ci_mod.CIAdapterError, OSError, ValueError) as error:
             self.store.log("ci", f"{tid}: the queue kept PR #{number}: {error}"[:300], task=tid)
 
+    def _drop_ended_lane_keys(self) -> None:
+        """Free the files of each task whose key stayed only for a lane, after that lane ended."""
+        if not self._lane_keys or time.monotonic() - self._lane_keys_read < LANE_KEYS_READ_S and self._lane_keys_read:
+            return
+        self._lane_keys_read = time.monotonic()
+        for tid in sorted(self._lane_keys):
+            bound = self._handovers.get(tid)
+            if bound is not None and self._ci_place(bound.pr_number) == "lane":
+                continue
+            with self._lock:
+                if tid not in self._lane_keys:          # the merge step took the key
+                    continue
+                self._lane_keys.discard(tid)
+                self._handovers.pop(tid, None)
+            self._release_paused_lease(tid)
+
     def _take_turn(self, tid: str, worktree: Path, base_branch: str, *, wait: bool = True) -> bool:
         """Let one approved task at a time merge, test and land a change of a `one_at_a_time` file.
 
@@ -5050,6 +5069,7 @@ class Supervisor:
         ):
             try:
                 self.reconcile_sessions()
+                self._drop_ended_lane_keys()
                 self._admit()
             except Exception as error:
                 try:
@@ -5911,7 +5931,12 @@ class Supervisor:
             elif last_synced_attempt == -1 and (due := rigor.next_stage(level, stage_name)) and due.role != "merge":
                 # `_restore_handovers` made a key, but an earlier stage is due. The key would keep the files of the
                 # task for ever. The merge step reads the open record and makes the key again.
-                self._handovers.pop(tid, None)
+                # While a lane tests the pull request it can still merge, so the key stays until the lane ends.
+                bound = self._handovers.get(tid)
+                if bound is not None and self._ci_place(bound.pr_number) == "lane":
+                    self._lane_keys.add(tid)
+                else:
+                    self._handovers.pop(tid, None)
             elif cur_attempts == last_synced_attempt:
                 # The base can move during a long stage. The merge step has its own check.
                 due = rigor.next_stage(level, stage_name)
@@ -10692,6 +10717,8 @@ class Supervisor:
             )
             self._task_update(tid, status="merged", commit=head, dry_run=True, **clear_open)
             return True
+        with self._lock:
+            self._lane_keys.discard(tid)        # from here the key is the key of this merge step
         done = threading.Event()
         self._merge_done[tid] = done
         self._merge_ok.pop(tid, None)
@@ -11519,7 +11546,8 @@ class Supervisor:
         thread = self._running.get(task)
         if thread is not None and thread.is_alive():
             # A merge and a CI handover go on, and they keep the lease. The pause itself changes the fleet state.
-            goes_on = (prior in ("merging", "queued") or task in self._handovers or task in self._in_merge
+            goes_on = (prior in ("merging", "queued") or task in self._in_merge
+                       or task in self._handovers and task not in self._lane_keys
                        or (self.tracking.get_task(task) or {}).get("state") == "merging"
                        and bool(self.tracking.pending_ci(task)))
             if not goes_on:

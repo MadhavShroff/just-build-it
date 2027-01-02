@@ -66,12 +66,14 @@ def default_runner(argv: list[str], cwd: Path, env: dict[str, str] | None = None
 
 NOT_FETCHED = "the fetch of the base failed, so this repository does not have merge commit "
 # The form that `_service` and `_exec` give to a command that a signal ended. `fetch_branch` hides its exit code.
-_SIGNAL_END_RE = re.compile(r"returned no JSON \(exit -\d+\)|\A(?:git|gh) .*failed \(exit -\d+\)|\A" + NOT_FETCHED)
+NOT_ON_BASE = "the fetched base does not contain merge commit "
+_SIGNAL_END_RE = re.compile(r"returned no JSON \(exit -\d+\)|\A(?:git|gh) .*failed \(exit -\d+\)|\A(?:"
+                            + NOT_FETCHED + "|" + NOT_ON_BASE + ")")
 
 
 def ended_by_signal(text: str) -> bool:
-    """True when a signal ended the command, or the fetch failed: a restart signals each process of the unit.
-    That is no result of CI."""
+    """True when a signal ended the command, or the base here does not show the merge: a restart signals each
+    process of the unit. That is no result of CI."""
     return bool(_SIGNAL_END_RE.search(text))
 
 
@@ -332,6 +334,14 @@ class CIAdapter:
             raise
         if not _full_sha(squash):
             raise CIAdapterError(f"merge commit {commit} does not resolve to a full commit")
+        try:
+            landed = wt.is_ancestor(repo, squash, f"refs/remotes/origin/{base}")
+        except wt.GitError:
+            landed = False
+        # An object of this id can be here although the base never got it.
+        # A repository with no `origin` has no fetched base to compare with.
+        if not landed and wt.git(repo, "remote", "get-url", "origin", check=False).strip():
+            raise CIAdapterError(f"{NOT_ON_BASE if fetched else NOT_FETCHED}{commit}")
         return squash
 
     def pending(self, repo: Path, result: HandoverResult) -> bool:
