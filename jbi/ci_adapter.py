@@ -398,7 +398,9 @@ class CIAdapter:
                 time.sleep(wait)
                 text = str(self._service(repo, "status", [str(number)]).get("text") or "")
                 # An old refusal of a pull request stays in the answer after the pull request left.
-                held = [line for line in text.splitlines() if not line.startswith(("refusal ", "  ", "No lane and no queue entry"))]
+                # A hold of CI can name it in its reason.
+                other = ("refusal ", "  ", "No lane and no queue entry", "LAUNCH HOLD ", "ONLY ")
+                held = [line for line in text.splitlines() if not line.startswith(other)]
                 if held or not text:
                     return False
             try:                        # an order that CI did not read yet shows only here
@@ -408,6 +410,13 @@ class CIAdapter:
                 if "no-such-job" not in str(error):
                     return False
             return str(self._github_pr(repo, number, ("state",)).get("state") or "").upper() == "OPEN"
+        except (CIAdapterError, OSError, ValueError):
+            return False
+
+    def closed(self, repo: Path, number: int) -> bool:
+        """True when GitHub says that the pull request was closed without a merge."""
+        try:
+            return str(self._github_pr(repo, number, ("state",)).get("state") or "").upper() == "CLOSED"
         except (CIAdapterError, OSError, ValueError):
             return False
 

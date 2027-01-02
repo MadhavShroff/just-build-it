@@ -178,8 +178,13 @@ def test_one_empty_answer_of_ci_is_no_withdrawal(live) -> None:
 
 def handed(live) -> None:
     """Let CI take the pull request again, and stop at the first poll after it."""
-    live.answers.update(gh=(0, json.dumps([{"number": 7, "baseRefName": "develop"}])),
-                        ready=(0, json.dumps({"type": "queued", "job": "pr-7", "text": f"#7 at {live.head[:9]} is queued"})))
+    run, found = live.sup.ci_adapter.runner, (0, json.dumps([{"number": 7, "baseRefName": "develop"}]))
+
+    def runner(argv, cwd):                      # `gh pr list` gives a list, and `gh pr view` gives one pull request
+        live.answers["gh"] = found if argv[:3] == ["gh", "pr", "list"] else pr(live, "OPEN")
+        return run(argv, cwd)
+    live.sup.ci_adapter.runner = runner
+    live.answers.update(ready=(0, json.dumps({"type": "queued", "job": "pr-7", "text": f"#7 at {live.head[:9]} is queued"})))
     live.sup.ci_adapter.pending = lambda *a: setattr(live.sup, "_stopping", "quit") or True
 
 
@@ -295,3 +300,303 @@ def test_a_merge_at_another_head_is_not_the_merge_of_this_task(live) -> None:
     live.answers = {"status": NO_ENTRY, "rev-parse": (0, squash), "job": data("#7@0000000\nverdict GREEN\nmerge: #7->" + squash),
                     "gh": (0, json.dumps({"state": "MERGED", "headRefOid": "0" * 40, "mergeCommit": {"oid": squash}}))}
     assert live.sup._still_in_ci("T1", {"resume_after": LAST}, live.world.tree, "develop") is False
+
+
+# ---- the review of 7f9ca99 ----------------------------------------------------------
+
+
+def merged_by_hand(live, head: str | None = None) -> str:
+    """A person put the pull request back, and it merged: the base moves and holds the squash."""
+    squash = live.world.move("src/a.txt", "ours\n")
+    at = pr(live, "MERGED", mergeCommit={"oid": squash}) if head is None else (0, json.dumps(
+        {"state": "MERGED", "headRefOid": head, "mergeCommit": {"oid": squash}}))
+    live.answers.update({"rev-parse": (0, squash), "gh": at, "status": NO_ENTRY,
+                         "job": data("prs: #7@{head}\nverdict GREEN\nmerge: #7->" + squash)})
+    return squash
+
+
+def checked_out(live) -> None:
+    """The worktree and the lease of T1 again, as at the start of a task thread."""
+    wt.restore_worktree(live.world.repo, "T1", live.world.base, live.sup.run_dir / "worktrees", expected_head=live.head)
+    live.sup._task_lease("T1", live.world.tree)
+
+
+def sends(live) -> list[str]:
+    """Record the head of each handover in place of a push."""
+    sent: list[str] = []
+
+    def handover(repo, task, **k):
+        sent.append(wt.head(live.world.tree, "HEAD"))
+        raise supervisor.ci_mod.CIAdapterError("the test ends here")
+    live.sup.ci_adapter.handover = handover
+    return sent
+
+
+def work(live, title: str, text: str = "second\n") -> str:
+    (live.world.tree / "src/a.txt").write_text(text)
+    head = wt.commit_all(live.world.tree, title)
+    live.sup._task_update("T1", commit=head)
+    return head
+
+
+def failed_row(live, head: str | None = None, text: str = "CI void (job 1)") -> None:
+    live.sup.tracking.record_ci("T1", pr_number=7, head_sha=head or live.head, base_commit=live.world.base, state="failed",
+                                service_reply={"type": "data", "job": "pr-7", "text": text})
+
+
+def deferred(live) -> None:
+    """A true void ended the merge step, and the automatic retry is due."""
+    live.answers.update(job=TRUE_VOID, status=data("#7 queued"))
+    live.sup._merge_retry_backoffs = ()
+    live.sup._run_task("T1")
+    assert live.task()["status"] == "ready"
+    live.answers.update(job=WITHDRAWN, status=NO_ENTRY)
+
+
+@pytest.mark.parametrize("with_head", [True, False])
+@pytest.mark.parametrize("paused", [False, True])
+def test_a_merged_notice_of_a_withdrawn_pull_request_records_the_merge(live, paused, with_head) -> None:
+    live.sup._run_task("T1")
+    if paused:
+        live.sup.control("T1", "pause")
+    squash, sent = merged_by_hand(live), sends(live)
+    live.sup.ci_notice("T1", {"verdict": "merged", "job": "pr-7", "pr_number": 7, "merge_sha": squash,
+                              **({"head_sha": live.head} if with_head else {})})
+    assert (live.task()["status"], live.task()["commit"]) == ("merged", squash) and live.requests() == [] and sent == []
+
+
+def test_a_green_that_merged_nothing_is_no_order(live) -> None:
+    live.sup._run_task("T1")
+    live.answers["job"] = data("prs: #7@{head}\nverdict GREEN")
+    live.sup.ci_notice("T1", {"verdict": "green", "job": "j9", "pr_number": 7, "head_sha": live.head})
+    assert live.task()["status"] == "request" and not live.task().get("ci_resubmit")
+
+
+@pytest.mark.parametrize("how", ["resume", "watch", "watch while paused", "start"])
+def test_a_merge_by_hand_is_recorded_and_opens_no_second_pull_request(live, how) -> None:
+    live.sup._run_task("T1")
+    if how == "watch while paused":
+        live.sup.control("T1", "pause")
+    squash, sent = merged_by_hand(live), sends(live)
+    if how.startswith("watch"):
+        live.answers["job"] = WITHDRAWN         # the last CI job is still the old one
+        live.sup._watch_withdrawn()
+    else:
+        live.sup.control("T1", "resume") if how == "resume" else live.sup._task_update("T1", status="ready")
+        live.sup._run_task("T1")
+    assert (live.task()["status"], live.task()["commit"]) == ("merged", squash) and sent == []
+
+
+def test_no_handover_while_github_cannot_say_if_the_pull_request_merged(live) -> None:
+    live.sup._run_task("T1")
+    live.sup.control("T1", "resume")
+    sent, live.answers["gh"] = sends(live), (1, "")
+    live.sup._run_task("T1")
+    assert sent == [] and (live.task()["status"], live.task()["infra_faults"]) == ("ready", 1)
+
+
+def test_a_close_by_hand_ends_the_wait(live) -> None:
+    live.sup._run_task("T1")
+    live.sup._watch_withdrawn()
+    assert live.task()["status"] == "request"           # GitHub says OPEN
+    live.answers["gh"] = pr(live, "CLOSED")
+    live.sup._watch_withdrawn()
+    assert live.task()["status"] == "request"           # the next question is not due
+    live.sup._withdrawn_read = 0.0
+    live.sup._watch_withdrawn()
+    assert live.task()["status"] == "ready" and live.requests() == []
+    sent = sends(live)
+    live.sup._run_task("T1")
+    assert sent == [live.head]
+
+
+def test_an_unready_during_the_host_checks_counts(live) -> None:
+    deferred(live)
+    live.answers["status"] = data("#7 queued")
+    live.sup._run_host_pre_merge_checks = mock.Mock(side_effect=lambda *a: live.answers.update(status=NO_ENTRY) or (True, []))
+    sent = sends(live)
+    live.sup._run_task("T1")
+    assert sent == [] and live.task()["status"] == "request" and not live.sup._handover_lock.locked()
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_an_unready_in_the_delay_of_a_retry_counts(live, moved) -> None:
+    deferred(live)
+    if moved:
+        live.world.move("other.txt")
+    sent = sends(live)
+    live.sup._run_task("T1")
+    assert sent == [] and live.task()["status"] == "request" and live.task()["ci_withdrawn"]["head"] == live.head
+
+
+def test_a_sync_of_the_base_keeps_the_withdrawal_also_after_a_restart(live) -> None:
+    live.sup._run_task("T1")
+    checked_out(live)
+    live.world.move("other.txt")
+    assert live.sup._sync_with_origin_base("T1", live.world.tree, "develop")[0]
+    synced = wt.head(live.world.tree, "HEAD")
+    assert synced != live.head
+    live.sup._task_update("T1", commit=synced, status="ready")
+    live.sup._handovers.clear()                         # the restart holds only the records on disk
+    live.sup._restore_handovers()
+    sent = sends(live)
+    live.sup._run_task("T1")
+    assert sent == [] and live.task()["status"] == "request" and live.task()["ci_withdrawn"]["head"] == live.head
+    live.sup.control("T1", "resume")
+    live.sup._run_task("T1")
+    assert sent == [synced]
+
+
+@pytest.mark.parametrize("title, goes", [("T1: implement attempt 2", True), ("chore(jbi): refresh derived pin", False)])
+def test_only_new_work_of_an_implementer_ends_a_withdrawal(live, title, goes) -> None:
+    live.sup._run_task("T1")
+    checked_out(live)
+    head = work(live, title)
+    live.sup._task_update("T1", status="ready", acceptance_head=head)
+    sent = sends(live)
+    live.sup._run_task("T1")
+    assert sent == ([head] if goes else []) and live.task()["status"] == ("request" if not goes else live.task()["status"])
+
+
+@pytest.mark.parametrize("action", ["retry", "resume"])
+def test_an_old_withdrawal_does_not_hide_the_present_head(live, action) -> None:
+    live.red_run("20990102-164339-l1-gB")
+    live.sup._run_task("T1")
+    live.sup.control("T1", "retry")
+    checked_out(live)
+    new = work(live, "T1: implement attempt 2")
+    live.sup._task_update("T1", findings=[], resume_after=LAST)
+    failed_row(live, new)
+    live.red_run("20990103-164339-l1-gC", head=new, group="C")
+    evicted: list = []
+    live.sup._task_cache.evict_commit = lambda tid, commit: evicted.append(commit) or []
+    live.sup.control("T1", "pause")
+    live.sup.control("T1", action)
+    if action == "retry":
+        assert evicted[0] == new and new[:12] in live.task()["findings"][0] and live.task()["ci_withdrawn"]["head"] == new
+    else:
+        assert live.task()["ci_resubmit"] == new and live.task()["ci_withdrawn"] is None
+
+
+def test_a_retry_after_a_sync_drops_the_cached_work_below_the_sync(live) -> None:
+    live.red_run("20990102-164339-l1-gB")
+    live.sup._run_task("T1")
+    checked_out(live)
+    live.world.move("other.txt")
+    live.sup._sync_with_origin_base("T1", live.world.tree, "develop")
+    live.sup._task_update("T1", commit=wt.head(live.world.tree, "HEAD"))
+    evicted: list = []
+    live.sup._task_cache.evict_commit = lambda tid, commit: evicted.append(commit) or []
+    live.sup.control("T1", "retry")
+    assert live.head in evicted and live.task()["commit"] in evicted and live.head[:12] in live.task()["findings"][0]
+
+
+@pytest.mark.parametrize("red", [True, False])
+def test_the_request_names_a_hidden_red(live, red) -> None:
+    if red:
+        live.red_run("20990102-164339-l1-gB")
+    live.sup._run_task("T1")
+    body = live.requests()[0]["body"]
+    assert ("CI red (job 20990102-164339-l1-gB" in body and "failed_gates: backend-core" in body) is red
+
+
+@pytest.mark.parametrize("line", ["LAUNCH HOLD by main until 2027-01-02T20:00:00Z: #7 is red", "ONLY #7 runs (set by main)"])
+def test_a_hold_that_names_the_pull_request_does_not_hide_a_withdrawal(live, line) -> None:
+    live.answers["status"] = data(line)
+    assert live.sup.ci_adapter.withdrawn(live.world.repo, 7) is True
+
+
+def test_two_pauses_in_a_merge_keep_the_files(live) -> None:
+    live.answers.update(job=(1, "Text file busy"), status=data("#7 in L0"))
+    live.sup._task_update("T1", status="merging")
+    live.sup.control("T1", "pause")
+    live.sup.control("T1", "pause", reason="again")
+    assert live.task()["paused_from"] == "merging"
+    live.sup._run_task("T1")
+    live.sup._release_paused_lease("T1")
+    assert len(leases(live)) == 1
+    live.sup.control("T1", "resume")
+    live.sup.control("T1", "pause")
+    assert live.task()["paused_from"] == "ready"        # a new pause starts again
+
+
+# ---- lines that no test held ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("end", ["done", "refused"])
+def test_the_own_withdrawal_of_jbi_is_no_order_of_a_person(live, end) -> None:
+    live.answers.update(status=data("#7 queued"), unready=(0, json.dumps({"type": "data", "text": "ok"})) if end == "done" else (1, ""))
+    live.sup._leave_queue("T1")
+    assert live.states() == (["failed", "failed"] if end == "done" else ["submitted"])
+    if end == "refused":
+        return                                          # nothing left the queue, so a later command must count
+    live.answers["status"] = NO_ENTRY
+    live.sup._handovers.clear()
+    sent = sends(live)
+    live.sup._run_task("T1")
+    assert sent == [live.head] and live.requests() == []
+
+
+def test_a_refused_own_withdrawal_leaves_no_order(live) -> None:
+    live.answers.update(status=data("#7 queued"), unready=(1, ""))
+    live.sup._leave_queue("T1")
+    assert not live.task().get("ci_resubmit")
+
+
+def test_one_order_sends_one_time(live) -> None:
+    live.sup._run_task("T1")
+    live.sup.control("T1", "resume")
+    handed(live)
+    live.sup._run_task("T1")
+    assert live.calls.count("ready") == 1 and not live.task().get("ci_resubmit") and not live.task().get("ci_withdrawn")
+    live.sup._stopping = None
+    del live.sup.ci_adapter.pending                     # the operator takes it out again
+    live.answers.update(gh=pr(live, "OPEN"))
+    live.sup._task_update("T1", status="ready", resume_after=LAST)
+    live.sup._run_task("T1")
+    assert live.task()["status"] == "request" and live.calls.count("ready") == 1
+
+
+def test_the_merge_step_takes_the_key_that_stayed_for_a_lane(live) -> None:
+    sup = live.sup
+    sup._restore_handovers()
+    sup._lane_keys.add("T1")
+    sup._stopping = "quit"
+    live.merge()
+    assert "T1" not in sup._lane_keys
+
+
+def test_a_pause_with_stop_ends_the_session_of_a_task_with_a_lane_key(live) -> None:
+    sup = live.sup
+    sup._restore_handovers()
+    sup.tracking.mark_task_state("T1", "running")
+    sup._task_update("T1", status="running")
+    sup._running["T1"] = mock.Mock(is_alive=lambda: True)
+    sup.control("T1", "pause", stop=True)
+    assert "T1" not in sup._pause_stops                 # the key of a merge step: nothing stops
+    sup._task_update("T1", status="running", paused_by=None)
+    sup._lane_keys.add("T1")
+    sup.control("T1", "pause", stop=True)
+    assert "T1" in sup._pause_stops
+
+
+def test_a_stopped_merge_frees_the_files_when_ci_holds_nothing(live) -> None:
+    live.answers.update(job=TRUE_VOID, status=data("#7 queued"))
+    live.sup._task_update("T1", status="merging")
+    pause_at(live, "job")
+    live.sup._merge("T1", "fast", live.world.tree)
+    assert live.task()["status"] == "paused" and live.task()["paused_from"] is None
+    live.sup._release_paused_lease("T1")
+    assert leases(live) == []
+
+
+def test_a_red_result_goes_to_the_implementer_also_when_the_pull_request_left(live) -> None:
+    live.answers["job"] = data(RED)
+    live.merge()
+    assert live.requests() == [] and not live.task().get("ci_withdrawn") and live.failed()
+
+
+@pytest.mark.parametrize("since, found", [("2027-01-02T16:43:39.000Z", True), ("2027-01-02T16:43:40.000Z", False)])
+def test_a_red_before_the_first_handover_does_not_count(live, since, found) -> None:
+    live.red_run("20270102-164339-l1-gB")
+    assert bool(live.sup.ci_adapter.red_run(7, live.head, since)) is found
