@@ -376,6 +376,44 @@ def test_the_acceptance_after_a_resolver_with_a_hold_and_an_input(held, first) -
     assert _doc(sup, "T1")["status"] == "ready" and not _doc(sup, "T1").get("findings")
 
 
+@pytest.mark.parametrize("kind", ["merge_conflict", "out_of_scope_shared_registry"])
+@pytest.mark.parametrize("what", ["hold", "input", "both"])
+def test_a_resolver_runs_its_acceptance_only_with_no_open_input(held, what, kind) -> None:
+    """The real resolver. During its session a hold begins, an amendment names an input, or both come."""
+    sup, path = held, "src/t1.ts"
+    _files(sup, path)
+    tree = wt.create_worktree(sup.repo, "T1", wt.head(sup.repo, "develop"), sup.run_dir / "worktrees")
+    sup._task_lease("T1", tree)
+    sup._task_update("T1", status="running")
+    (tree / path).write_text("ours\n")
+    sup.tracking.record_commit("T1", wt.commit_all(tree, "ours"))
+    (sup.repo / path).write_text("theirs\n")
+    theirs = wt.commit_all(sup.repo, "theirs")
+    if kind == "merge_conflict":
+        wt.start_merge_no_commit(tree, theirs)
+
+    def agent(*_a, **_k):
+        (tree / path).write_text("both\n")
+        if kind != "merge_conflict":            # the real stage commits the edits of a scope gap
+            sup.tracking.record_commit("T1", wt.commit_all(tree, "both"))
+        if what != "input":
+            sup.hold()
+        if what != "hold":
+            _send(sup, "task.amend", task="T1", reason="r", needs_env=[KEY])
+        return True, "", "m"
+    sup._agent_stage, commands = agent, []
+    real = sup._run_acceptance_command
+    sup._run_acceptance_command = lambda *a: commands.append(1) or real(*a)
+    ok, findings = sup._run_conflict_resolver_subagent("T1", tree, [path], theirs, kind)
+    task = _doc(sup, "T1")
+    assert wt.git(tree, "show", f"{sup.tracking.get_task('T1')['head_commit']}:{path}") == "both" and sup._gate_deferred == {}, _log(sup)
+    if what == "hold":
+        assert (ok, findings, commands, task["acceptance_owed"]) == (True, [], [1], True)
+    else:
+        assert not ok and not commands, "the acceptance started for a task that waits for a person"
+        assert (task["status"], task["paused_by"]) == ("paused", "needs-input") and not task.get("acceptance_owed")
+
+
 @pytest.mark.parametrize("restart", [False, True])
 def test_a_diagnosed_task_waits_for_the_file_and_then_for_the_hold(held, restart) -> None:
     sup = held
