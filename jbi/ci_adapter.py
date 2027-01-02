@@ -64,6 +64,15 @@ def default_runner(argv: list[str], cwd: Path, env: dict[str, str] | None = None
     raise AssertionError("unreachable")
 
 
+# The form that `_service` and `_exec` give to a command that a signal ended.
+_SIGNAL_END_RE = re.compile(r"returned no JSON \(exit -\d+\)|\A(?:git|gh) .*failed \(exit -\d+\)")
+
+
+def ended_by_signal(text: str) -> bool:
+    """True when a signal ended the command: a restart signals each process of the unit. That is no result of CI."""
+    return bool(_SIGNAL_END_RE.search(text))
+
+
 def _full_sha(value: Any) -> bool:
     return isinstance(value, str) and bool(SHA40_RE.match(value))
 
@@ -448,8 +457,9 @@ class CIAdapter:
                 # (2026-12-26: #1255 merged after a second run, and JBI recorded a failure).
                 try:
                     return self._confirm_symbolic_merge(repo, result, job, tracking)
-                except CIAdapterError:
-                    pass
+                except CIAdapterError as error:
+                    if ended_by_signal(str(error)):         # the red run can be old: GitHub did not answer
+                        raise
             detail_lines = [f"job {job} has no green verdict"]
             for line in text.splitlines():
                 stripped = line.rstrip()
@@ -476,7 +486,9 @@ class CIAdapter:
             if PR_JOB_RE.match(job):
                 try:
                     return self._confirm_symbolic_merge(repo, result, job, tracking)
-                except CIAdapterError:
+                except CIAdapterError as error:
+                    if ended_by_signal(str(error)):
+                        raise
                     raise CIAdapterError(f"job {job} has no merge record for PR #{number}") from None
             raise CIAdapterError(f"job {job} has no merge record for PR #{number}")
         self._fetch_base(repo, result)

@@ -540,13 +540,16 @@ def _clip_middle(text: str) -> str:
     return f"{text.splitlines()[0][:400]}\n... (middle truncated) ...\n{text[-3500:]}"
 
 
+# A result that CI itself gave. It counts also when it arrives during a stop.
+_CI_RESULT_RE = re.compile(r"^\s*FAIL\s+\S|^CI (?:red|void)\b|\bverdict\s+(?:RED|VOID)\b|\bmerge-blocked\b", re.M)
+
+
 def _is_transient_merge_infra_error(detail: str) -> bool:
     """True when a merge failed on a transient host/network/git-lock/CI-infra error."""
     text = str(detail or "")
     if re.search(r"^\s*FAIL\s+\S", text, re.M):
         return False
-    # A signal ended the CI command: a restart signals each process of the unit. It is no CI result (S01-B6a).
-    if re.search(r"returned no JSON \(exit -\d+\)", text):
+    if ci_mod.ended_by_signal(text):            # no CI result (S01-B6a)
         return True
     lower = text.lower()
     return any(token in lower for token in TRANSIENT_MERGE_INFRA_TOKENS)
@@ -5621,6 +5624,9 @@ class Supervisor:
             self._save_failed(tid, error)
         except (tracking_mod.LeaseError, wt.GitError) as error:
             note = f"{type(error).__name__}: {error}"
+            if self._stopping in ("quit", "kill", "standdown"):     # the signal of a stop ends each git command too
+                self.store.log("task", f"{tid}: a stop ended its work: {note[:300]}", task=tid)
+                return
             if not hasattr(self, "_infra_retries"):
                 self._infra_retries: dict[str, int] = {}
             retries = self._infra_retries.get(tid, 0) + 1
@@ -10842,6 +10848,8 @@ class Supervisor:
                     )
                     if delay > 0:
                         time.sleep(delay)
+                    if self._stopping in ("quit", "kill", "standdown"):
+                        return False
                     continue
                 break
             except (ci_mod.CIAdapterError, OSError, ValueError, KeyError) as error:
@@ -10880,14 +10888,30 @@ class Supervisor:
                     )
                     if delay > 0:
                         time.sleep(delay)
+                    if self._stopping in ("quit", "kill", "standdown"):     # no second handover: the restart does it
+                        return False
                     continue
                 bound = self._handovers.pop(tid, None)
-                if bound is not None and (self.tracking.get_task(tid) or {}).get("state") != "merged":
+                cut = self._ci_query_was_cut(tid, err_text)
+                if cut and self._stopping in ("quit", "kill", "standdown"):
+                    return False
+                if not cut and bound is not None and (self.tracking.get_task(tid) or {}).get("state") != "merged":
                     self._record_ci_failure(bound, err_text)
                 err_lines = [ln for ln in err_text.splitlines() if ln.strip()] or [err_text]
                 self._merge_failed(job, err_lines)
                 break
         return self._merge_ok.pop(tid, False)
+
+    def _ci_query_was_cut(self, tid: str, text: str) -> bool:
+        """True when a stop or a signal ended a CI command, and `text` holds no result of CI.
+
+        The open CI record then stays, and the restart waits for the same head. A record that became `failed` here
+        cost the task its CI run (2027-01-02: D06-B6b, W03-FX10 and I02-FX1)."""
+        stopped = self._stopping in ("quit", "kill", "standdown")
+        if not (stopped or ci_mod.ended_by_signal(text)) or _CI_RESULT_RE.search(text) or _is_git_merge_conflict_error(text):
+            return False
+        self.store.log("ci", f"{tid}: a stop or a signal ended the CI command; this is no CI result: {text[:200]}", task=tid)
+        return True
 
     def _record_ci_failure(self, handover: ci_mod.HandoverResult, detail: str) -> None:
         """Close the bound queued record without changing a verified terminal record."""
@@ -11083,13 +11107,16 @@ class Supervisor:
                 # (2026-12-29: I05-B4c2 was `ready`, held 65 paths for 9 hours, and blocked two tasks).
                 bound = self._handovers.pop(tid, None)
                 known = self.tracking.get_task(tid)
-                if bound is not None and known is not None and known.get("state") != "merged":
-                    self._record_ci_failure(bound, "\n".join(notes))
-                self._merge_failed(job, notes)
+                # A red, void or blocked notice is a result itself. A green one is not proven yet, so its record stays open.
+                cut = notice.get("verdict") in ("green", "merged") and self._ci_query_was_cut(tid, str(error))
+                if not cut:
+                    if bound is not None and known is not None and known.get("state") != "merged":
+                        self._record_ci_failure(bound, "\n".join(notes))
+                    self._merge_failed(job, notes)
                 # A stopped task has no merge step that waits, and its diagnosis reads the findings only
                 # (2026-12-25: I04-B5d got a red result three minutes after a void one stopped it).
                 doc = self.store.read(f"/plan/tasks/{tid}") or {}
-                if (doc.get("diagnosis") or {}).get("due"):
+                if not cut and (doc.get("diagnosis") or {}).get("due"):
                     fresh = self._merge_notes.get(tid) or notes
                     old = [f for f in doc.get("findings") or [] if f not in fresh]
                     self._task_update(tid, findings=[*fresh, *old][:100])
