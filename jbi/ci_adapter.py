@@ -373,7 +373,8 @@ class CIAdapter:
                     raise CIAdapterError(f"PR #{result.pr_number} was closed without a merge, and CI does not hold it. "
                                          "The next handover opens a new pull request.") from error
                 if state == "OPEN" and self.withdrawn(repo, result.pr_number):
-                    raise CIAdapterError(f"CI has no job and no queue entry for PR #{result.pr_number}") from error
+                    # The name of the reply makes it an infrastructure fault: no work failed, so no attempt counts.
+                    raise CIAdapterError(f"no-such-job: CI has no job and no queue entry for PR #{result.pr_number}") from error
                 return state != "MERGED"
             raise
         return job_is_active(str(reply.get("text") or ""))

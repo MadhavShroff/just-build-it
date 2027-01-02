@@ -609,3 +609,91 @@ def test_a_red_result_goes_to_the_implementer_also_when_the_pull_request_left(li
 def test_a_red_before_the_first_handover_does_not_count(live, since, found) -> None:
     live.red_run("20270102-164339-l1-gB")
     assert bool(live.sup.ci_adapter.red_run(7, live.head, since)) is found
+
+
+# ---- the second review: a pull request that left CI before it ever ran -----------------
+
+
+def stages(live) -> list[str]:
+    """Record each stage that starts. A start of an implementer ends the run, and so does a wait with no end."""
+    seen, real, pending, polls = [], live.sup._run_stage, live.sup.ci_adapter.pending, []
+
+    def stage(task, st, *a):
+        seen.append(st.name)
+        if st.role == "implement":
+            live.sup._stopping = "quit"
+            return False, "stop", None
+        return real(task, st, *a)
+
+    def bounded(*a):
+        polls.append(1)
+        if len(polls) > 40:
+            live.sup._stopping = "quit"
+        return pending(*a)
+    live.sup._run_stage, live.sup.ci_adapter.pending = stage, bounded
+    return seen
+
+
+def no_attempt(live, seen: list[str]) -> None:
+    assert "implement" not in seen and not live.task().get("attempts") and not live.task().get("findings")
+    assert live.sup._stopping is None
+
+
+def test_a_resume_after_a_restart_sends_work_that_never_ran(live) -> None:
+    live.answers.update(status=data("#7 queued"), job=data("gate queued"))
+    live.sup._task_update("T1", status="merging")
+    live.sup.control("T1", "pause", sender="main")
+    live.sup._handovers.clear()                         # the restart holds only the records on disk
+    live.sup._restore_handovers()
+    live.answers.update(status=NO_ENTRY, job=GONE)
+    live.sup.control("T1", "resume")
+    sent, seen = sends(live), stages(live)
+    handover = live.sup.ci_adapter.handover
+
+    def last(*args, **k):                               # the handover ends the test, so its error is no result
+        live.sup._stopping = "quit"
+        return handover(*args, **k)
+    live.sup.ci_adapter.handover = last
+    live.sup._run_task("T1")
+    if not sent:
+        assert live.task()["status"] == "ready"         # the delay of an infrastructure fault
+        live.sup._run_task("T1")
+    assert sent == [live.head] and "implement" not in seen and not live.task().get("attempts")
+
+
+def test_a_resume_before_the_next_poll_starts_no_implementer(live) -> None:
+    live.answers["job"] = GONE
+    live.sup._task_update("T1", status="merging")
+    run, first = live.sup.ci_adapter.runner, []
+
+    def runner(argv, cwd):
+        done = run(argv, cwd)
+        if live.calls[-1] == "job" and not first:
+            first.append(1)
+            live.sup.control("T1", "pause")
+            live.sup.control("T1", "resume")
+        return done
+    live.sup.ci_adapter.runner = runner
+    sends(live)
+    seen = stages(live)
+    live.sup._run_task("T1")
+    no_attempt(live, seen)
+
+
+@pytest.mark.parametrize("fault", ["gh", "status"])
+def test_a_fault_in_the_second_question_starts_no_implementer(live, fault) -> None:
+    live.answers["job"] = GONE
+    live.sup._task_update("T1", status="merging")
+    real, asked = live.sup.ci_adapter.withdrawn, []
+
+    def withdrawn(repo, number):
+        asked.append(1)
+        if len(asked) != 2:
+            return real(repo, number)
+        with mock.patch.dict(live.answers, {fault: (1, "")}):
+            return real(repo, number)
+    live.sup.ci_adapter.withdrawn = withdrawn
+    sent, seen = sends(live), stages(live)
+    live.sup._run_task("T1")
+    no_attempt(live, seen)
+    assert sent == [] and len(asked) > 2 and live.task()["status"] == "request"
