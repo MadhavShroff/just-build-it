@@ -106,10 +106,7 @@ ROLE_DIRECTIVES: dict[str, tuple[int, str]] = {
     "implement": (8, "Write the code for this task inside the owned paths. "
                      "Keep the change small and clear. "
                      "If a requirement or finding needs edits to unowned files, stop and report "
-                     "OUT_OF_SCOPE [<path>]: <reason> in a FAIL receipt instead of adding workarounds. "
-                     "In the reason, quote the done criterion or the invariant that is not met without the file. "
-                     "Never report PASS while one is not met. For a file that no requirement needs, write "
-                     "OUT_OF_SCOPE [<path>]: OPTIONAL: <reason>; it does not stop the task."),
+                     "OUT_OF_SCOPE [<path>]: <reason> in a FAIL receipt instead of adding workarounds."),
     "verify": (9, "Check the result against the goal and acceptance from outside. "
                   "Do not edit any file."),
     "review": (10, "Assess the diff against main for correctness, cohesion, DRY, SOLID, N+1 query/loop efficiency, "
@@ -119,6 +116,13 @@ ROLE_DIRECTIVES: dict[str, tuple[int, str]] = {
                      "Do not edit files. JBI's acceptance stage already passed at HEAD; do not re-run the acceptance command."),
     "bootstrap": (12, "Set up the repository only. Write no feature code."),
 }
+
+
+# The supervisor reads the OPTIONAL form (2027-01-02: S04-B5a passed with an invariant that needed an unowned file).
+UNMET_REQUIREMENT_RULE = (
+    "Never report PASS while a done criterion or an invariant is not met. When it needs an unowned file, quote it in the "
+    "reason of the OUT_OF_SCOPE line. For a file that no requirement needs, write "
+    "OUT_OF_SCOPE [<path>]: OPTIONAL: <reason>; it does not stop the task.")
 
 
 def step_directive(role: str, stage: str, base_branch: str | None = None) -> tuple[int, str] | None:
@@ -570,6 +574,8 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
     header_blocks += ["## Goal", goal or task.get("goal", ""), ""]
     if step:
         header_blocks += [f"Step {step[0]}. {step[1]}", ""]
+    if role == "implement" and (task.get("done_criteria") or task.get("invariants")):
+        header_blocks += [UNMET_REQUIREMENT_RULE, ""]
     if decisions:
         header_blocks += [DECISIONS_HEADING, DECISIONS_RULE, *(f"- {d}" for d in decisions), ""]
     method = method_review_lines(task) if role == "implement" else []

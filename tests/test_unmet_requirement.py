@@ -125,6 +125,9 @@ def test_an_optional_file_with_no_folder_opens_no_request(crossing) -> None:
     assert not requests(store)
 
 
-def test_the_brief_tells_the_implementer_both_forms() -> None:
-    text = briefs.step_directive("implement", "implement")[1]
-    assert "OUT_OF_SCOPE [<path>]: OPTIONAL: <reason>" in text and "done criterion or the invariant" in text
+@pytest.mark.parametrize("field,role,told", [("invariants", "implement", True), ("done_criteria", "implement", True),
+                                             ("notes", "implement", False), ("invariants", "review", False)])
+def test_the_brief_of_a_task_with_requirements_gives_the_optional_form(tmp_path, field: str, role: str, told: bool) -> None:
+    text = briefs.render(task={"id": "T1", "goal": "G", "owns": [OWN], field: ["Startup verifies all collections"]},
+                         role=role, stage=role, attempt=0, receipt=tmp_path / "r.txt")
+    assert ("OUT_OF_SCOPE [<path>]: OPTIONAL: <reason>" in text and "Never report PASS while" in text) is told
