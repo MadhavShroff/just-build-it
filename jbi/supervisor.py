@@ -10785,8 +10785,8 @@ class Supervisor:
     def _merged_outside(self, tid: str) -> ci_mod.HandoverResult | None:
         """The last handover of `tid` when GitHub already merged it and no implementer worked since.
 
-        It raises when GitHub gives no answer about a closed record: a guess can open a second pull request for
-        merged work. An open record is no reason to stop, because the merge step reads GitHub for it."""
+        It raises when GitHub gives no answer about a pull request that left CI by a command: a guess can open a
+        second one for merged work. Each other task goes on, because CI then sends the notice of a merge."""
         row = self._last_row(tid)
         doc = self.store.read(f"/plan/tasks/{tid}") or {}
         asks = getattr(self.ci_adapter, "merged_at", None)
@@ -10798,7 +10798,7 @@ class Supervisor:
         except (ci_mod.CIAdapterError, OSError, ValueError) as error:
             if ci_mod.ended_by_signal(str(error)):
                 raise
-            if row["state"] != "failed":
+            if not (doc.get("ci_withdrawn") or doc.get("ci_resubmit")):
                 return None
             raise ci_mod.CIAdapterError(f"{HOST_CHECK_FAULT}GitHub gave no state of PR #{row['pr_number']}: {str(error)[:200]}") from error
         reply = {**row["service_reply"], "job": f"pr-{row['pr_number']}", "already_merged": True}

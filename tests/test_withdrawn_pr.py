@@ -396,6 +396,14 @@ def test_no_handover_while_github_cannot_say_if_the_pull_request_merged(live) ->
     assert sent == [] and (live.task()["status"], live.task()["infra_faults"]) == ("ready", 1)
 
 
+def test_an_unreadable_github_does_not_stop_a_task_that_no_command_took_out(live) -> None:
+    deferred(live)
+    live.answers["status"] = data("#7 queued")
+    sent, live.answers["gh"] = sends(live), (1, "")
+    live.sup._run_task("T1")
+    assert sent == [live.head]
+
+
 def test_a_close_by_hand_ends_the_wait(live) -> None:
     live.sup._run_task("T1")
     live.sup._watch_withdrawn()
