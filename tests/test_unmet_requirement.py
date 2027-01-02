@@ -8,7 +8,8 @@ import pytest
 
 import tests  # noqa: F401  (a temporary JBI home, before jbi reads it)
 from jbi import briefs
-from tests.test_held_and_refused_files import FREE, GAP, HELD, OWN, REAL, hold, run, spend_cap, world  # noqa: F401
+from jbi.supervisor import AUTO_GRANT_MAX_FILES, AUTO_WIDEN_MAX_PATHS
+from tests.test_held_and_refused_files import FREE, GAP, HELD, OWN, PKG, REAL, hold, run, spend_cap, world  # noqa: F401
 
 OTHER = OWN.split("/src/")[0] + "/src/startup/checks.service.ts"     # the same package, another module
 NEED = f"OUT_OF_SCOPE [{OTHER}]: the invariant \"Startup verifies all collections\" is not met without it."
@@ -124,6 +125,34 @@ def test_an_optional_file_beside_a_needed_one_is_not_asked_for(crossing) -> None
     assert len(run(sup, implement=f"{NEED}\n- OUT_OF_SCOPE [{absent}]: OPTIONAL: a note.")) == 1
     (request,) = requests(store)
     assert OTHER in request["body"] and absent not in request["body"]
+
+
+@pytest.mark.parametrize("left", [1, 2])
+def test_a_needed_file_gets_the_last_slots_before_an_optional_one(crossing, left: int) -> None:
+    sup, store = crossing
+    needed = [f"{PKG}/needed{i}.service.ts" for i in range(left)]
+    sup._task_update("T1", auto_widened_owns=[f"{PKG}/old{i}.ts" for i in range(AUTO_WIDEN_MAX_PATHS - left)])
+    lines = [f"OUT_OF_SCOPE [{FREE}]: OPTIONAL: a rename.", *(f"OUT_OF_SCOPE [{p}]: the goal needs it." for p in needed)]
+    got = run(sup, implement="\n".join(lines))
+    owns = store.read("/plan/tasks/T1/owns")
+    assert len(got) == 2 and not requests(store) and set(needed) <= set(owns) and FREE not in owns
+    assert any(line.startswith(f"NOT IN THIS ATTEMPT: {FREE}") and "widening cap" in line for line in got[1])
+
+
+def test_a_wide_optional_pattern_refuses_no_needed_file(crossing) -> None:
+    sup, store = crossing
+    for i in range(AUTO_GRANT_MAX_FILES + 1):
+        (sup.repo / PKG / f"many{i}.ts").write_text("export const m = 1;\n")
+    from jbi import worktrees as wt
+    assert wt.commit_all(sup.repo, "seed 3")
+    got = run(sup, implement=f"OUT_OF_SCOPE [{PKG}/many*.ts]: OPTIONAL: old names.\n{FREE_NEED}")
+    assert len(got) == 2 and not requests(store) and FREE in store.read("/plan/tasks/T1/owns")
+
+
+def test_a_free_optional_file_is_still_added(crossing) -> None:
+    sup, store = crossing
+    got = run(sup, implement=f"The suite is red.\nOUT_OF_SCOPE [{FREE}]: OPTIONAL: a rename.")
+    assert len(got) == 2 and not requests(store) and FREE in store.read("/plan/tasks/T1/owns")
 
 
 def test_a_note_of_a_review_does_not_stop_the_repairs(crossing) -> None:

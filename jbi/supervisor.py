@@ -5940,6 +5940,11 @@ class Supervisor:
             # an OPTIONAL one (2027-01-02: S04-B5a passed with an unmet invariant, because JBI told it to). The text of
             # a guard or of a session with no receipt is no verdict: it repeats older findings.
             own_verdict = stage.role == "implement" and not guard_failed and not detail.startswith(NO_RECEIPT)
+
+            def needs(text: str) -> str:
+                """`asks` without the OPTIONAL lines of the implementer. Each step offers these files first, because an
+                optional file could take the last slot of the widening cap. The gap step offers the others last."""
+                return _split_optional_gaps(text)[0] if own_verdict else asks(text)
             task_pre_snap = self.store.read(f"/plan/tasks/{tid}") or {}
             current_owns_pre = list(task_pre_snap.get("owns") or [])
             pruned_owns_pre = list(task_pre_snap.get("pruned_owns") or [])
@@ -5947,7 +5952,7 @@ class Supervisor:
             auto_widened_pre = list(task_pre_snap.get("auto_widened_owns") or [])
             pre_remaining = _widen_slots_left(auto_widened_pre, worktree)
             shared_oos_files = _extract_shared_registry_oos_paths(
-                asks(detail),
+                needs(detail),
                 worktree,
                 current_owns_pre,
                 max_paths=pre_remaining,
@@ -5955,7 +5960,7 @@ class Supervisor:
                 reads=reads_pre,
             )
             if not shared_oos_files:
-                pre_gap_patterns = _gap_path_patterns(asks(detail), current_owns_pre, worktree, reads=reads_pre)
+                pre_gap_patterns = _gap_path_patterns(needs(detail), current_owns_pre, worktree, reads=reads_pre)
                 if pre_gap_patterns and any(_is_shared_registry_path(p) for p in pre_gap_patterns):
                     _pre_files, pre_refused = _resolve_gap_files(
                         worktree, pre_gap_patterns, current_owns_pre, pruned_owns=pruned_owns_pre
@@ -5966,7 +5971,7 @@ class Supervisor:
                         )
                         if synced:
                             shared_oos_files = _extract_shared_registry_oos_paths(
-                                asks(detail),
+                                needs(detail),
                                 worktree,
                                 current_owns_pre,
                                 max_paths=pre_remaining,
@@ -6003,7 +6008,7 @@ class Supervisor:
                     if res_ok:
                         updated_owns_res = list(self.store.read(f"/plan/tasks/{tid}/owns") or [])
                         remaining_gaps = _extract_ownership_gap_findings(
-                            asks(detail), updated_owns_res, worktree, reads=reads_pre
+                            needs(detail), updated_owns_res, worktree, reads=reads_pre
                         )
                         if not remaining_gaps:
                             pipe_names = [s.name for s in rigor.pipeline(level)]
@@ -6030,7 +6035,7 @@ class Supervisor:
             auto_widened_so_far = list(task_widen_snap.get("auto_widened_owns") or [])
             widen_remaining = _widen_slots_left(auto_widened_so_far, worktree)
             candidates = _extract_widenable_paths(
-                asks(detail),
+                needs(detail),
                 worktree,
                 current_owns_widen,
                 repo=self.repo,
@@ -6068,7 +6073,7 @@ class Supervisor:
                 if not own_verdict:
                     return False
                 doc = self.store.read(f"/plan/tasks/{tid}") or {}
-                owned, text = list(doc.get("owns") or []), _split_optional_gaps(detail)[0]
+                owned, text = list(doc.get("owns") or []), needs(detail)
                 for synced in (False, True):
                     files, absent = _resolve_gap_files(
                         worktree, _gap_path_patterns(text, owned, worktree, reads=reads_widen), owned,
@@ -6095,9 +6100,6 @@ class Supervisor:
                     tid, candidates, enforce_agent_cap=True, worktree=worktree
                 )
                 fresh_widened = [p for p in _widened if p not in pruned_set_widen]
-                spare = optional_of(p for p, _ in sibling_conflicts)
-                later.update({p: f"task {holder} holds it" for p, holder in sibling_conflicts if p in spare})
-                sibling_conflicts = [(p, holder) for p, holder in sibling_conflicts if p not in spare]
                 if sibling_conflicts and needed_file_refused():
                     sibling_conflicts = []          # the gap step below names these files again, in the request
                 if sibling_conflicts and goes_on([p for p, _ in sibling_conflicts], fresh_widened):
@@ -6134,12 +6136,24 @@ class Supervisor:
             pruned_owns_after = list(task_gap_snap.get("pruned_owns") or [])
             pruned_set_after = _normalize_pruned_set(pruned_owns_after)
             reads_after = list(task_gap_snap.get("reads") or [])
-            gap_patterns = _gap_path_patterns(asks(detail), current_owns_after, worktree, reads=reads_after)
+
+            def named_files() -> tuple[list[str], list[str]]:
+                """The files that the gap lines name, and the paths that JBI cannot add. The needed ones come first.
+
+                The optional ones have their own limit of files, so a wide optional pattern refuses no needed file."""
+                files: list[str] = []
+                absent: list[str] = []
+                for text in (needs(detail), _split_optional_gaps(detail)[1] if own_verdict else ""):
+                    found, missing = _resolve_gap_files(
+                        worktree, _gap_path_patterns(text, current_owns_after, worktree, reads=reads_after),
+                        current_owns_after, pruned_owns=pruned_owns_after)
+                    files += [p for p in found if p not in files]
+                    absent += [p for p in missing if p not in absent]
+                return files, absent
+
             refused_files: dict[str, str] = {}
-            if gap_patterns:
-                gap_files, gap_refused = _resolve_gap_files(
-                    worktree, gap_patterns, current_owns_after, pruned_owns=pruned_owns_after
-                )
+            gap_files, gap_refused = named_files()
+            if gap_files or gap_refused:
                 if gap_refused:
                     # A gap path added on origin/<base> after the worktree branched (e.g. a new
                     # expected-indexes or census file) does not exist in the stale worktree yet.
@@ -6148,10 +6162,7 @@ class Supervisor:
                         tid, worktree, self._sync_base_branch(level)
                     )
                     if synced:
-                        gap_patterns = _gap_path_patterns(asks(detail), current_owns_after, worktree, reads=reads_after)
-                        gap_files, gap_refused = _resolve_gap_files(
-                            worktree, gap_patterns, current_owns_after, pruned_owns=pruned_owns_after
-                        )
+                        gap_files, gap_refused = named_files()
                 refused_files = {p: "JBI cannot add it by itself (absent or protected)" for p in gap_refused}
                 _granted: list[str] = []
                 gap_conflicts: list[tuple[str, str]] = []
@@ -6208,8 +6219,7 @@ class Supervisor:
                             widened_any = True
                     current_owns_after = self.store.read(f"/plan/tasks/{tid}/owns") or []
             ownership_gaps = _extract_ownership_gap_findings(
-                _split_optional_gaps(detail)[0] if own_verdict else asks(detail),
-                [*current_owns_after, *later], worktree, reads=reads_after)
+                needs(detail), [*current_owns_after, *later], worktree, reads=reads_after)
             later_notes = [f"NOT IN THIS ATTEMPT: {path}: {why}. Do not edit it. {briefs.LATER_NOTE_END}"
                            for path, why in later.items()]
             if later:
