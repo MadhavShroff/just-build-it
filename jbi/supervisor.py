@@ -2815,7 +2815,10 @@ class Supervisor:
         updates: dict[str, Any] = {"status": "ready", "resume_after": stage_name, "gate_wait": True}
         if head:
             updates["commit"] = head
-        self._task_update(tid, **updates)
+        with self._lock:
+            if self._halted(tid):               # a pause or a skip came during the stop of the services, and it stays
+                del updates["status"], updates["gate_wait"]
+            self._task_update(tid, **updates)
         released = self._release_paused_lease(tid, gate_wait=True, log=False)
         reason = " ".join(str(detail or "").split())[:160]
         self.__dict__.setdefault("_gate_wait_logs", {})[tid] = (reason, time.monotonic())
