@@ -5028,6 +5028,11 @@ class Supervisor:
         mine = wt.head(worktree, "HEAD")
         row = next((r for r in self.tracking.pending_ci(tid) if r["head_sha"] == mine), None)
         place = self._ci_place(row["pr_number"]) if row else None
+        if row and place is None:       # it can merge while the run is down; a new commit then has no pull request
+            try:
+                return self.ci_adapter.merged_at(self.repo, row["pr_number"], mine)
+            except (ci_mod.CIAdapterError, OSError, ValueError) as error:
+                self.store.log("ci", f"{tid}: GitHub gave no state of PR #{row['pr_number']}: {str(error)[:160]}", task=tid)
         return place == "lane" or (place == "queue" and not wt.base_conflicts(worktree, f"origin/{base_branch}"))
 
     def wake(self) -> None:
@@ -5903,6 +5908,10 @@ class Supervisor:
             if last_synced_attempt == -1 and self._still_in_ci(tid, task, worktree, base_now):
                 last_synced_attempt, stage_name = cur_attempts, rigor.pipeline(level)[-2].name
                 self.store.log("ci", f"{tid}: CI still holds this head; the task waits for it with no new commit", task=tid)
+            elif last_synced_attempt == -1 and (due := rigor.next_stage(level, stage_name)) and due.role != "merge":
+                # `_restore_handovers` made a key, but an earlier stage is due. The key would keep the files of the
+                # task for ever. The merge step reads the open record and makes the key again.
+                self._handovers.pop(tid, None)
             elif cur_attempts == last_synced_attempt:
                 # The base can move during a long stage. The merge step has its own check.
                 due = rigor.next_stage(level, stage_name)
@@ -7284,6 +7293,11 @@ class Supervisor:
             red = self._ci_refused_head(tid, worktree)
             if red:
                 self.store.log("ci", f"{tid}: CI already refused this head; {stage.name} does not run", task=tid)
+                head = wt.head(worktree, "HEAD")
+                for row in self.tracking.pending_ci(tid):       # an open record makes the key again at each restart
+                    if row["head_sha"] == head:
+                        self._record_ci_failure(ci_mod.HandoverResult(tid, f"jbi/{tid}", row["pr_number"], head,
+                                                                      row["service_reply"], row["base_commit"]), red)
                 return False, red, None
         if stage.role == "acceptance":
             began = time.time()
@@ -10910,7 +10924,7 @@ class Supervisor:
         stopped = self._stopping in ("quit", "kill", "standdown")
         if not (stopped or ci_mod.ended_by_signal(text)) or _CI_RESULT_RE.search(text) or _is_git_merge_conflict_error(text):
             return False
-        self.store.log("ci", f"{tid}: a stop or a signal ended the CI command; this is no CI result: {text[:200]}", task=tid)
+        self.store.log("ci", f"{tid}: a stop, a signal or a failed fetch cut the CI command; this is no CI result: {text[:200]}", task=tid)
         return True
 
     def _record_ci_failure(self, handover: ci_mod.HandoverResult, detail: str) -> None:

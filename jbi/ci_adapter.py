@@ -64,12 +64,14 @@ def default_runner(argv: list[str], cwd: Path, env: dict[str, str] | None = None
     raise AssertionError("unreachable")
 
 
-# The form that `_service` and `_exec` give to a command that a signal ended.
-_SIGNAL_END_RE = re.compile(r"returned no JSON \(exit -\d+\)|\A(?:git|gh) .*failed \(exit -\d+\)")
+NOT_FETCHED = "the fetch of the base failed, so this repository does not have merge commit "
+# The form that `_service` and `_exec` give to a command that a signal ended. `fetch_branch` hides its exit code.
+_SIGNAL_END_RE = re.compile(r"returned no JSON \(exit -\d+\)|\A(?:git|gh) .*failed \(exit -\d+\)|\A" + NOT_FETCHED)
 
 
 def ended_by_signal(text: str) -> bool:
-    """True when a signal ended the command: a restart signals each process of the unit. That is no result of CI."""
+    """True when a signal ended the command, or the fetch failed: a restart signals each process of the unit.
+    That is no result of CI."""
     return bool(_SIGNAL_END_RE.search(text))
 
 
@@ -308,18 +310,29 @@ class CIAdapter:
             raise CIAdapterError("gh pr view returned no object")
         return data
 
-    def _github_says_merged(self, repo: Path, number: int) -> bool:
-        data = self._github_pr(repo, number, ("state",))
-        return str(data.get("state") or "").upper() == "MERGED"
+    def merged_at(self, repo: Path, number: int, head: str) -> bool:
+        """True when GitHub merged the pull request at this exact head."""
+        data = self._github_pr(repo, number, ("state", "headRefOid"))
+        return str(data.get("state") or "").upper() == "MERGED" and data.get("headRefOid") == head
 
-    def _fetch_base(self, repo: Path, result: HandoverResult) -> None:
-        """Pull the base from origin so a service-side squash commit resolves here.
+    def _fetched_squash(self, repo: Path, result: HandoverResult, commit: str) -> str:
+        """Pull the base from origin, and return the full id of the service-side squash commit.
 
         The CI service merges on GitHub and fetches inside its own lanes; this
         repository has never seen the squash commit. Without the fetch the local
         `rev-parse` below fails on every merge."""
         base = (result.reply.get("bound") or {}).get("base") or wt.MAIN
-        wt.fetch_branch(repo, str(base))
+        fetched = wt.fetch_branch(repo, str(base))
+        try:
+            squash = self._exec(["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-C", str(repo), "rev-parse", "--verify",
+                                 f"{commit}^{{commit}}"], repo)
+        except CIAdapterError as error:
+            if fetched is None and not ended_by_signal(str(error)):
+                raise CIAdapterError(f"{NOT_FETCHED}{commit}") from error
+            raise
+        if not _full_sha(squash):
+            raise CIAdapterError(f"merge commit {commit} does not resolve to a full commit")
+        return squash
 
     def pending(self, repo: Path, result: HandoverResult) -> bool:
         """Read the direct job record. A running job has not produced a verdict.
@@ -339,11 +352,15 @@ class CIAdapter:
         except CIAdapterError as error:
             if PR_JOB_RE.match(job) and "no-such-job" in str(error):
                 try:
-                    return not self._github_says_merged(repo, result.pr_number)
+                    state = str(self._github_pr(repo, result.pr_number, ("state",)).get("state") or "").upper()
                 except CIAdapterError:
                     # GitHub is unreadable too: the queue is all anyone knows, so the
                     # queued pull request keeps waiting instead of aborting the merge.
                     return True
+                if state == "CLOSED":           # nobody tests it, so the wait had no end
+                    raise CIAdapterError(f"PR #{result.pr_number} was closed without a merge, and CI does not hold it. "
+                                         "The next handover opens a new pull request.") from error
+                return state != "MERGED"
             raise
         return job_is_active(str(reply.get("text") or ""))
 
@@ -384,7 +401,6 @@ class CIAdapter:
         MERGED state on GitHub at this exact head is the merge evidence. The squash
         commit must still resolve here after a fetch of the base."""
         number, head = result.pr_number, result.head_sha
-        self._fetch_base(repo, result)
         data = self._github_pr(repo, number, ("state", "headRefOid", "mergeCommit"))
         state = str(data.get("state") or "").upper()
         if state != "MERGED":
@@ -396,10 +412,7 @@ class CIAdapter:
         merge_oid = str((data.get("mergeCommit") or {}).get("oid") or "")
         if not re.fullmatch(r"[0-9a-f]{7,40}", merge_oid):
             raise CIAdapterError(f"PR #{number} names no merge commit")
-        squash = self._exec(["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-C", str(repo), "rev-parse", "--verify",
-                             f"{merge_oid}^{{commit}}"], repo)
-        if not _full_sha(squash):
-            raise CIAdapterError(f"merge commit {merge_oid} does not resolve to a full commit")
+        squash = self._fetched_squash(repo, result, merge_oid)
         reply = {"type": "data", "job": job, "source": "github",
                  "text": f"#{number} merged at head {head[:9]}; the job record {job} is "
                          "unresolvable, the merge evidence comes from GitHub"}
@@ -439,16 +452,11 @@ class CIAdapter:
             hotfix_merged = re.search(rf"#{number}->([0-9a-f]{{7,40}})\b", text)
             hotfix_ok = False
             if re.search(r"verdict\s+GREEN\b", text) and hotfix_merged:
-                self._fetch_base(repo, result)
                 try:
-                    resolved = self._exec(
-                        ["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-C", str(repo), "rev-parse", "--verify",
-                         f"{hotfix_merged.group(1)}^{{commit}}"],
-                        repo,
-                    )
-                    hotfix_ok = _full_sha(resolved)
-                except CIAdapterError:
-                    hotfix_ok = False
+                    hotfix_ok = bool(self._fetched_squash(repo, result, hotfix_merged.group(1)))
+                except CIAdapterError as error:
+                    if ended_by_signal(str(error)):
+                        raise
             if not hotfix_ok:
                 raise CIAdapterError(f"job {job} does not name PR #{number} at head {head[:9]}")
         if not re.search(r"verdict\s+GREEN\b", text):
@@ -491,11 +499,7 @@ class CIAdapter:
                         raise
                     raise CIAdapterError(f"job {job} has no merge record for PR #{number}") from None
             raise CIAdapterError(f"job {job} has no merge record for PR #{number}")
-        self._fetch_base(repo, result)
-        squash = self._exec(["git", *wt.IDENTITY, *wt.HOST_CONFIG, "-C", str(repo), "rev-parse", "--verify",
-                             f"{merged.group(1)}^{{commit}}"], repo)
-        if not _full_sha(squash):
-            raise CIAdapterError(f"merge commit {merged.group(1)} does not resolve to a full commit")
+        squash = self._fetched_squash(repo, result, merged.group(1))
         evidence = {"job": str(job), "pr_number": number, "head_sha": head, "squash_sha": squash,
                     "green_run": str(job), "reply": reply}
         if tracking is not None:

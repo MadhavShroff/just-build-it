@@ -30,7 +30,7 @@ def ci(world):  # noqa: F811
     sup._task_lease("T1", world.tree)
     sup.tracking.record_commit("T1", head)
     sup._task_update("T1", status="merging", commit=head, pr_number=7, full_review_passed=True)
-    reply = {"type": "queued", "job": "pr-7", "bound": {"task": "T1", "base": "develop"}}
+    reply = {"type": "queued", "job": "pr-7", "bound": {"task": "T1", "base": "develop", "pr_number": 7, "head_sha": head}}
     sup.tracking.record_ci("T1", pr_number=7, head_sha=head, base_commit=world.base, service_reply=reply)
     sup._merge_retry_backoffs = (0.0,)
     c = SimpleNamespace(world=world, sup=sup, head=head, calls=[], stop=True, answers={})
