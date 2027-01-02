@@ -101,6 +101,19 @@ def test_old_findings_of_a_session_with_no_receipt_are_no_verdict(crossing) -> N
     assert len(run(sup, implement=text)) == 2 and not requests(store)
 
 
+def test_the_text_of_a_guard_is_no_verdict(crossing) -> None:
+    """A guard of the host can repeat older findings after its own line."""
+    sup, store = crossing
+    sup._guard_failed.add("T1")
+    assert len(run(sup, implement=f"no-op implement rejected\n{NEED}\n{FREE_NEED}")) == 2 and not requests(store)
+
+
+def test_an_optional_file_with_no_folder_opens_no_request(crossing) -> None:
+    sup, store = crossing
+    assert len(run(sup, implement="The suite is red.\nOUT_OF_SCOPE [NOTES.md]: OPTIONAL: a typo.")) == 2
+    assert not requests(store)
+
+
 def test_the_brief_tells_the_implementer_both_forms() -> None:
     text = briefs.step_directive("implement", "implement")[1]
     assert "OUT_OF_SCOPE [<path>]: OPTIONAL: <reason>" in text and "done criterion or the invariant" in text
