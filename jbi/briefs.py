@@ -125,6 +125,14 @@ UNMET_REQUIREMENT_RULE = (
     "OUT_OF_SCOPE [<path>]: OPTIONAL: <reason>; it does not stop the task.")
 
 
+# The end of the note about a file that an attempt must leave out. Tasks that stopped before 2027-01-02 still hold the
+# old end, which orders a PASS. `render` replaces it, so the stored state needs no change.
+OLD_LATER_NOTE_END = "Close each other finding, and end with PASS when only this file remains."
+LATER_NOTE_END = (
+    "Close each other finding. If a done criterion, an invariant or the goal is not met without this file, end with FAIL "
+    "and its OUT_OF_SCOPE line. If not, end with PASS when only this file remains.")
+
+
 def step_directive(role: str, stage: str, base_branch: str | None = None) -> tuple[int, str] | None:
     """The one instruction that is true of this step alone, or None."""
     entry = STAGE_DIRECTIVES.get(stage) or ROLE_DIRECTIVES.get(role)
@@ -543,6 +551,8 @@ def render(*, task: dict, role: str, stage: str, attempt: int, receipt: Path,
     `## Open review findings` in fixed gate order with per-gate line budgets, and
     `## Stage error` for distinct stage errors.
     """
+    if findings:
+        findings = [str(f).replace(OLD_LATER_NOTE_END, LATER_NOTE_END) for f in findings]
     effective_base = delta_from[:10] if delta_from else base_branch
     step = step_directive(role, stage, base_branch=effective_base)
     if step and fold_methodology and stage == "review-cascade":

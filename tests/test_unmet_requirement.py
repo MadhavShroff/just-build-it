@@ -131,3 +131,17 @@ def test_the_brief_of_a_task_with_requirements_gives_the_optional_form(tmp_path,
     text = briefs.render(task={"id": "T1", "goal": "G", "owns": [OWN], field: ["Startup verifies all collections"]},
                          role=role, stage=role, attempt=0, receipt=tmp_path / "r.txt")
     assert ("OUT_OF_SCOPE [<path>]: OPTIONAL: <reason>" in text and "Never report PASS while" in text) is told
+
+
+@pytest.mark.parametrize("stage", ["implement", "diagnosis"])
+@pytest.mark.parametrize("before", [[], ["Prior implement attempt ended without a receipt (exit 1); continue fixing:"]])
+def test_a_stored_note_of_an_older_version_orders_no_pass(tmp_path, stage: str, before: list[str]) -> None:
+    """The note is the exact text that 7680aff stored in the findings of a task."""
+    why = "JBI did not add it (cross-module path); no task holds it"
+    old = (f"NOT IN THIS ATTEMPT: {OTHER}: {why}. Do not edit it. Close each other finding, and end with "
+           "PASS when only this file remains.")
+    text = briefs.render(task={"id": "T1", "goal": "G", "owns": [OWN], "invariants": ["I"]}, role="implement", stage=stage,
+                         attempt=1, receipt=tmp_path / "r.txt", findings=[*before, old, NEED])
+    (note,) = [line for line in text.splitlines() if "NOT IN THIS ATTEMPT" in line]
+    assert "and end with PASS" not in text and why in note and NEED in text
+    assert note.index("end with FAIL") < note.index("If not, end with PASS")

@@ -6187,9 +6187,7 @@ class Supervisor:
             ownership_gaps = _extract_ownership_gap_findings(
                 _split_optional_gaps(detail)[0] if own_verdict else asks(detail),
                 [*current_owns_after, *later], worktree, reads=reads_after)
-            later_notes = [f"NOT IN THIS ATTEMPT: {path}: {why}. Do not edit it. Close each other finding. If a done "
-                           "criterion, an invariant or the goal is not met without this file, end with FAIL and its "
-                           "OUT_OF_SCOPE line. If not, end with PASS when only this file remains."
+            later_notes = [f"NOT IN THIS ATTEMPT: {path}: {why}. Do not edit it. {briefs.LATER_NOTE_END}"
                            for path, why in later.items()]
             if later:
                 self.store.log("lease", f"{tid}: the next attempt starts without {', '.join([*later][:6])}; "
